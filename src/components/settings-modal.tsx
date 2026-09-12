@@ -1,9 +1,10 @@
 import { useState } from 'react'
 import { useApp } from '@/lib/store'
-import { X, FolderPlus, Trash2, Plus, Tag, FolderOpen, Globe, Clapperboard, Users } from 'lucide-react'
+import { X, FolderPlus, Trash2, Plus, Tag, FolderOpen, Globe, Clapperboard, Users, ScanFace, GitMerge } from 'lucide-react'
 import { Button } from './ui/button'
 import { TagBadge, ColorPicker } from './tag-badge'
 import { toast } from './ui/toast'
+import type { FaceClusterInfo } from '@/lib/types'
 
 export function SettingsModal() {
   const {
@@ -13,6 +14,7 @@ export function SettingsModal() {
     countries, updateCountries,
     scenes, updateScenes,
     persons, updatePersons,
+    faceClusters, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
   } = useApp()
 
   if (!showSettings) return null
@@ -42,6 +44,14 @@ export function SettingsModal() {
             onAdd={addTag}
             onUpdate={updateTag}
             onDelete={deleteTag}
+          />
+
+          {/* Face Recognition People */}
+          <FaceManagementSection
+            clusters={faceClusters}
+            onRename={renameFaceCluster}
+            onDelete={deleteFaceCluster}
+            onMerge={mergeFaceClusters}
           />
 
           {/* Country List */}
@@ -273,6 +283,155 @@ function TagManagementSection({
           <div className="rounded-lg border border-dashed border-border px-6 py-6 text-center">
             <Tag className="h-8 w-8 text-muted-foreground/30 mx-auto mb-2" />
             <p className="text-sm text-muted-foreground">No tags yet</p>
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}
+
+function FaceManagementSection({
+  clusters,
+  onRename,
+  onDelete,
+  onMerge,
+}: {
+  clusters: FaceClusterInfo[]
+  onRename: (id: string, name: string) => Promise<void>
+  onDelete: (id: string) => Promise<void>
+  onMerge: (sourceId: string, targetId: string) => Promise<void>
+}) {
+  const [editId, setEditId] = useState<string | null>(null)
+  const [editName, setEditName] = useState('')
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+  const [mergeId, setMergeId] = useState<string | null>(null)
+  const [mergeTarget, setMergeTarget] = useState('')
+
+  const handleRename = async (id: string) => {
+    if (!editName.trim()) return
+    try {
+      await onRename(id, editName.trim())
+      setEditId(null)
+      toast('Person renamed', 'success')
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Failed to rename', 'error')
+    }
+  }
+
+  const handleDelete = async (id: string) => {
+    try {
+      await onDelete(id)
+      setConfirmDeleteId(null)
+      toast('Person removed', 'info')
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Failed to delete', 'error')
+    }
+  }
+
+  const handleMerge = async () => {
+    if (!mergeId || !mergeTarget) return
+    try {
+      await onMerge(mergeId, mergeTarget)
+      setMergeId(null)
+      setMergeTarget('')
+      toast('People merged', 'success')
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Failed to merge', 'error')
+    }
+  }
+
+  return (
+    <section>
+      <div className="flex items-center gap-2 mb-4">
+        <ScanFace className="h-5 w-5 text-primary" />
+        <h3 className="text-sm font-semibold text-foreground">People (Face Recognition)</h3>
+      </div>
+      <p className="text-xs text-muted-foreground mb-4">
+        People are detected automatically from video frames. Rename, merge or remove groups here.
+      </p>
+
+      <div className="space-y-2">
+        {clusters.map(c => (
+          <div key={c.id} className="rounded-lg border border-border bg-surface p-3">
+            {editId === c.id ? (
+              <div className="space-y-3 animate-fade-in">
+                <input
+                  type="text"
+                  value={editName}
+                  onChange={e => setEditName(e.target.value)}
+                  onKeyDown={e => e.key === 'Enter' && handleRename(c.id)}
+                  autoFocus
+                  className="h-9 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
+                />
+                <div className="flex gap-2">
+                  <Button size="sm" onClick={() => handleRename(c.id)}>Save</Button>
+                  <Button variant="ghost" size="sm" onClick={() => setEditId(null)}>Cancel</Button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <img src={c.repFaceUrl} alt={c.name} className="h-9 w-9 rounded-full border border-border object-cover" />
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-foreground truncate">{c.name}</p>
+                      <p className="text-xs text-muted-foreground">{c.videoIds.length} video{c.videoIds.length !== 1 ? 's' : ''} · {c.faceCount} face{c.faceCount !== 1 ? 's' : ''}</p>
+                    </div>
+                  </div>
+                  <div className="flex gap-1 shrink-0">
+                    <button
+                      onClick={() => { setEditId(c.id); setEditName(c.name); setConfirmDeleteId(null); setMergeId(null) }}
+                      className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth"
+                    >
+                      Edit
+                    </button>
+                    <button
+                      onClick={() => { setMergeId(mergeId === c.id ? null : c.id); setMergeTarget(''); setConfirmDeleteId(null) }}
+                      className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth"
+                    >
+                      Merge
+                    </button>
+                    <button
+                      onClick={() => { setConfirmDeleteId(confirmDeleteId === c.id ? null : c.id); setMergeId(null) }}
+                      className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth"
+                    >
+                      {confirmDeleteId === c.id ? 'Confirm?' : 'Delete'}
+                    </button>
+                  </div>
+                </div>
+                {confirmDeleteId === c.id && (
+                  <div className="mt-2 flex items-center justify-between rounded-md bg-destructive/10 px-3 py-2 animate-fade-in">
+                    <p className="text-xs text-foreground">Delete “{c.name}” and its face data?</p>
+                    <Button variant="destructive" size="sm" onClick={() => handleDelete(c.id)}>Delete</Button>
+                  </div>
+                )}
+                {mergeId === c.id && (
+                  <div className="mt-2 flex items-center gap-2 rounded-md border border-border bg-background px-3 py-2 animate-fade-in">
+                    <select
+                      value={mergeTarget}
+                      onChange={e => setMergeTarget(e.target.value)}
+                      className="h-8 flex-1 rounded-md border border-border bg-surface px-2 text-sm text-foreground focus:border-primary focus:outline-none"
+                    >
+                      <option value="">Select person to merge into…</option>
+                      {clusters.filter(o => o.id !== c.id).map(o => (
+                        <option key={o.id} value={o.id}>{o.name}</option>
+                      ))}
+                    </select>
+                    <Button size="sm" disabled={!mergeTarget} onClick={handleMerge}>
+                      <GitMerge className="h-3.5 w-3.5 mr-1" />
+                      Merge
+                    </Button>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        ))}
+        {clusters.length === 0 && (
+          <div className="rounded-lg border border-dashed border-border px-6 py-6 text-center">
+            <ScanFace className="h-8 w-8 text-muted-foreground/30 mx-auto mb-2" />
+            <p className="text-sm text-muted-foreground">No people detected yet</p>
+            <p className="text-xs text-muted-foreground mt-1">They appear automatically as videos are scanned</p>
           </div>
         )}
       </div>

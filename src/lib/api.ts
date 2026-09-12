@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta } from './types'
+import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, FacesResult } from './types'
 
 const BASE = '/api'
 
@@ -56,6 +56,14 @@ export const api = {
   getPersons: () => request<string[]>('/persons'),
   updatePersons: (persons: string[]) =>
     request<string[]>('/persons', { method: 'PUT', body: JSON.stringify({ persons }) }),
+
+  getFaces: () => request<FacesResult>('/faces'),
+  renameFaceCluster: (id: string, name: string) =>
+    request<void>(`/face-clusters/${id}`, { method: 'PUT', body: JSON.stringify({ name }) }),
+  deleteFaceCluster: (id: string) =>
+    request<void>(`/face-clusters/${id}`, { method: 'DELETE' }),
+  mergeFaceClusters: (sourceId: string, targetId: string) =>
+    request<void>('/face-clusters/merge', { method: 'POST', body: JSON.stringify({ sourceId, targetId }) }),
 }
 
 export function getVideoStreamUrl(videoId: string): string {
@@ -72,6 +80,15 @@ export async function uploadThumbnail(videoId: string, dataUrl: string): Promise
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ dataUrl }),
   })
+}
+
+export async function uploadFaces(videoId: string, faces: Array<{ descriptor: number[]; thumbDataUrl: string }>): Promise<void> {
+  const res = await fetch('/api/faces/batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ videoId, faces }),
+  })
+  if (!res.ok) throw new Error('Failed to upload faces')
 }
 
 export type { VideoFile, Tag }

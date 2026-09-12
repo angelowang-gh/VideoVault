@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useCallback, useEffect } from 'react'
 import { api } from './api'
-import type { VideoFile, Tag, VideoMeta, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection } from './types'
+import type { VideoFile, Tag, VideoMeta, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo } from './types'
 
 export interface Filters {
   searchQuery: string
@@ -13,6 +13,7 @@ export interface Filters {
   country: string | null
   scene: string | null
   person: string | null
+  faceClusterId: string | null
 }
 
 interface AppState {
@@ -22,6 +23,8 @@ interface AppState {
   countries: string[]
   scenes: string[]
   persons: string[]
+  faceClusters: FaceClusterInfo[]
+  faceProcessedIds: string[]
   loading: boolean
   filters: Filters
   sortField: SortField
@@ -50,6 +53,10 @@ interface AppContextType extends AppState {
   updateCountries: (list: string[]) => Promise<void>
   updateScenes: (list: string[]) => Promise<void>
   updatePersons: (list: string[]) => Promise<void>
+  refreshFaces: () => Promise<void>
+  renameFaceCluster: (id: string, name: string) => Promise<void>
+  deleteFaceCluster: (id: string) => Promise<void>
+  mergeFaceClusters: (sourceId: string, targetId: string) => Promise<void>
   filteredVideos: VideoFile[]
   resolutionCounts: Record<string, number>
   orientationCounts: Record<string, number>
@@ -72,6 +79,7 @@ const defaultFilters: Filters = {
   country: null,
   scene: null,
   person: null,
+  faceClusterId: null,
 }
 
 const AppContext = createContext<AppContextType | null>(null)
@@ -84,6 +92,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     countries: [],
     scenes: [],
     persons: [],
+    faceClusters: [],
+    faceProcessedIds: [],
     loading: true,
     filters: { ...defaultFilters },
     sortField: 'default' as SortField,
@@ -128,14 +138,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     catch (err) { console.error('Failed to load persons:', err) }
   }, [])
 
+  const refreshFaces = useCallback(async () => {
+    try {
+      const result = await api.getFaces()
+      setState(s => ({ ...s, faceClusters: result.clusters, faceProcessedIds: result.processedVideoIds }))
+    } catch (err) { console.error('Failed to load faces:', err) }
+  }, [])
+
   useEffect(() => {
     async function init() {
       setState(s => ({ ...s, loading: true }))
-      await Promise.all([refreshVideos(), refreshTags(), refreshScanPaths(), refreshCountries(), refreshScenes(), refreshPersons()])
+      await Promise.all([refreshVideos(), refreshTags(), refreshScanPaths(), refreshCountries(), refreshScenes(), refreshPersons(), refreshFaces()])
       setState(s => ({ ...s, loading: false }))
     }
     init()
-  }, [refreshVideos, refreshTags, refreshScanPaths, refreshCountries, refreshScenes, refreshPersons])
+  }, [refreshVideos, refreshTags, refreshScanPaths, refreshCountries, refreshScenes, refreshPersons, refreshFaces])
 
   const setFilter = useCallback(<K extends keyof Filters>(key: K, value: Filters[K]) => {
     setState(s => ({ ...s, filters: { ...s.filters, [key]: value } }))
@@ -178,6 +195,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const updateScenes = useCallback(async (list: string[]) => { await api.updateScenes(list); setState(s => ({ ...s, scenes: list })) }, [])
   const updatePersons = useCallback(async (list: string[]) => { await api.updatePersons(list); setState(s => ({ ...s, persons: list })) }, [])
 
+  const renameFaceCluster = useCallback(async (id: string, name: string) => { await api.renameFaceCluster(id, name); await refreshFaces() }, [refreshFaces])
+  const deleteFaceCluster = useCallback(async (id: string) => { await api.deleteFaceCluster(id); await refreshFaces() }, [refreshFaces])
+  const mergeFaceClusters = useCallback(async (sourceId: string, targetId: string) => { await api.mergeFaceClusters(sourceId, targetId); await refreshFaces() }, [refreshFaces])
+
   const { filters } = state
   const filtered = state.videos.filter(v => {
     if (filters.searchQuery && !v.name.toLowerCase().includes(filters.searchQuery.toLowerCase())) return false
@@ -190,6 +211,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (filters.country && v.meta.country !== filters.country) return false
     if (filters.scene && v.meta.scene !== filters.scene) return false
     if (filters.person && v.meta.person !== filters.person) return false
+    if (filters.faceClusterId) {
+      const cluster = state.faceClusters.find(c => c.id === filters.faceClusterId)
+      if (!cluster || !cluster.videoIds.includes(v.id)) return false
+    }
     return true
   })
 
@@ -233,6 +258,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       refreshVideos, refreshTags, addTag, updateTag, deleteTag,
       updateVideoTags, updateVideoMeta, batchUpdateMeta,
       addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons,
+      refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
       filteredVideos, resolutionCounts, orientationCounts, ratingCounts,
       durationCounts, countryCounts, sceneCounts, personCounts, pathCounts,
     }}>

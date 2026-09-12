@@ -48,6 +48,19 @@ export interface ScanResult {
   total: number
 }
 
+export interface FaceClusterInfo {
+  id: string
+  name: string
+  faceCount: number
+  videoIds: string[]
+  repFaceUrl: string
+}
+
+export interface FacesResult {
+  clusters: FaceClusterInfo[]
+  processedVideoIds: string[]
+}
+
 export interface ApiResponse<T> {
   success: boolean
   data?: T

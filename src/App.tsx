@@ -7,10 +7,10 @@ import { VideoPlayerPage } from '@/components/video-player'
 import { SettingsModal } from '@/components/settings-modal'
 import { ToastContainer } from '@/components/ui/toast'
 import { useApp } from '@/lib/store'
-import { setDimensionFlushCallback } from '@/lib/thumbnail'
+import { setDimensionFlushCallback, setFaceContext } from '@/lib/thumbnail'
 
 function MainPage() {
-  const { showSettings, batchUpdateMeta } = useApp()
+  const { showSettings, batchUpdateMeta, faceProcessedIds, refreshFaces } = useApp()
 
   // Set up auto-flush for detected video dimensions
   useEffect(() => {
@@ -20,6 +20,11 @@ function MainPage() {
       }
     })
   }, [batchUpdateMeta])
+
+  // Wire face processing context (processed video IDs + refresh after uploads)
+  useEffect(() => {
+    setFaceContext(() => new Set(faceProcessedIds), () => { refreshFaces() })
+  }, [faceProcessedIds, refreshFaces])
 
   return (
     <div className="flex h-screen overflow-hidden bg-background">

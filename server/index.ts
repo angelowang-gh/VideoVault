@@ -14,6 +14,7 @@ app.use(express.json({ limit: '2mb' }))
 const DATA_DIR = path.join(process.cwd(), 'data')
 const DATA_FILE = path.join(DATA_DIR, 'app-data.json')
 const THUMB_DIR = path.join(DATA_DIR, 'thumbnails')
+const FACES_DIR = path.join(DATA_DIR, 'faces')
 
 // Video extensions
 const VIDEO_EXTENSIONS = new Set([
@@ -46,6 +47,22 @@ interface VideoMeta {
   person: string
 }
 
+interface FaceRecord {
+  id: string
+  videoId: string
+  clusterId: string
+  descriptor: number[]
+  createdAt: number
+}
+
+interface FaceCluster {
+  id: string
+  name: string
+  centroid: number[]
+  faceIds: string[]
+  createdAt: number
+}
+
 interface AppData {
   tags: Tag[]
   videoTags: Record<string, string[]>
@@ -54,6 +71,9 @@ interface AppData {
   scenes: string[]
   persons: string[]
   scanPaths: string[]
+  faceProcessed: Record<string, boolean>
+  faces: Record<string, FaceRecord>
+  faceClusters: Record<string, FaceCluster>
 }
 
 function ensureDataDir() {
@@ -62,6 +82,9 @@ function ensureDataDir() {
   }
   if (!fs.existsSync(THUMB_DIR)) {
     fs.mkdirSync(THUMB_DIR, { recursive: true })
+  }
+  if (!fs.existsSync(FACES_DIR)) {
+    fs.mkdirSync(FACES_DIR, { recursive: true })
   }
 }
 
@@ -75,6 +98,9 @@ function loadData(): AppData {
     if (!data.countries) data.countries = DEFAULT_COUNTRIES
     if (!data.scenes) data.scenes = DEFAULT_SCENES
     if (!data.persons) data.persons = DEFAULT_PERSONS
+    if (!data.faceProcessed) data.faceProcessed = {}
+    if (!data.faces) data.faces = {}
+    if (!data.faceClusters) data.faceClusters = {}
     return data
   }
   const defaultData: AppData = {
@@ -91,6 +117,9 @@ function loadData(): AppData {
     scenes: DEFAULT_SCENES,
     persons: DEFAULT_PERSONS,
     scanPaths: [],
+    faceProcessed: {},
+    faces: {},
+    faceClusters: {},
   }
   saveData(defaultData)
   return defaultData
@@ -111,6 +140,30 @@ function generateVideoId(filePath: string): string {
     hash = hash & hash
   }
   return 'v_' + Math.abs(hash).toString(36)
+}
+
+// --- Face clustering helpers ---
+const FACE_DISTANCE_THRESHOLD = 0.55
+
+function euclideanDistance(a: number[], b: number[]): number {
+  let sum = 0
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    const d = a[i] - b[i]
+    sum += d * d
+  }
+  return Math.sqrt(sum)
+}
+
+function getFaceThumbPath(faceId: string): string {
+  return path.join(FACES_DIR, `${faceId}.jpg`)
+}
+
+function saveFaceThumb(faceId: string, dataUrl: string): boolean {
+  const base64 = dataUrl.split(',')[1]
+  if (!base64) return false
+  ensureDataDir()
+  fs.writeFileSync(getFaceThumbPath(faceId), Buffer.from(base64, 'base64'))
+  return true
 }
 
 const defaultMeta: VideoMeta = { rating: 0, country: '', scene: '', person: '' }
@@ -434,6 +487,153 @@ app.post('/api/thumbnails/:videoId', (req, res) => {
   const thumbPath = getThumbPath(videoId)
   fs.writeFileSync(thumbPath, Buffer.from(base64, 'base64'))
   res.json({ success: true })
+})
+
+// --- Face recognition ---
+app.post('/api/faces/batch', (req, res) => {
+  const { videoId, faces } = req.body
+  if (!videoId || typeof videoId !== 'string') {
+    res.status(400).json({ success: false, error: 'videoId is required' })
+    return
+  }
+  if (!Array.isArray(faces)) {
+    res.status(400).json({ success: false, error: 'faces array required' })
+    return
+  }
+
+  const data = loadData()
+  const existingClusterIds = new Set(
+    Object.values(data.faces).filter(f => f.videoId === videoId).map(f => f.clusterId)
+  )
+  const created: Array<{ id: string; clusterId: string }> = []
+
+  for (const face of faces) {
+    if (!face || !Array.isArray(face.descriptor) || face.descriptor.length !== 128) continue
+    if (!face.thumbDataUrl || typeof face.thumbDataUrl !== 'string' || !face.thumbDataUrl.startsWith('data:image/')) continue
+    const descriptor: number[] = face.descriptor.map(Number)
+
+    // Find the nearest existing cluster
+    let bestCluster: FaceCluster | null = null
+    let bestDist = Infinity
+    for (const cluster of Object.values(data.faceClusters)) {
+      const dist = euclideanDistance(descriptor, cluster.centroid)
+      if (dist < bestDist) { bestDist = dist; bestCluster = cluster }
+    }
+
+    if (bestCluster && bestDist < FACE_DISTANCE_THRESHOLD) {
+      // Person already recorded for this video
+      if (existingClusterIds.has(bestCluster.id)) continue
+      const faceId = uuidv4()
+      const n = bestCluster.faceIds.length
+      bestCluster.centroid = bestCluster.centroid.map((c, i) => (c * n + descriptor[i]) / (n + 1))
+      bestCluster.faceIds.push(faceId)
+      data.faces[faceId] = { id: faceId, videoId, clusterId: bestCluster.id, descriptor, createdAt: Date.now() }
+      existingClusterIds.add(bestCluster.id)
+      if (saveFaceThumb(faceId, face.thumbDataUrl)) created.push({ id: faceId, clusterId: bestCluster.id })
+    } else {
+      // Create a new person group
+      const faceId = uuidv4()
+      const clusterId = uuidv4()
+      const name = `Person ${Object.keys(data.faceClusters).length + 1}`
+      data.faceClusters[clusterId] = { id: clusterId, name, centroid: [...descriptor], faceIds: [faceId], createdAt: Date.now() }
+      data.faces[faceId] = { id: faceId, videoId, clusterId, descriptor, createdAt: Date.now() }
+      existingClusterIds.add(clusterId)
+      if (saveFaceThumb(faceId, face.thumbDataUrl)) created.push({ id: faceId, clusterId })
+    }
+  }
+
+  // Mark as processed even when no faces were detected
+  data.faceProcessed[videoId] = true
+  saveData(data)
+  res.json({ success: true, data: { created } })
+})
+
+app.get('/api/faces', (_req, res) => {
+  const data = loadData()
+  const clusters = Object.values(data.faceClusters)
+    .map(c => {
+      const videoIds = [...new Set(c.faceIds.map(fid => data.faces[fid]?.videoId).filter((v): v is string => !!v))]
+      return {
+        id: c.id,
+        name: c.name,
+        faceCount: c.faceIds.length,
+        videoIds,
+        repFaceUrl: c.faceIds.length > 0 ? `/api/face-thumbs/${c.faceIds[0]}` : '',
+      }
+    })
+    .sort((a, b) => b.videoIds.length - a.videoIds.length)
+  res.json({ success: true, data: { clusters, processedVideoIds: Object.keys(data.faceProcessed) } })
+})
+
+app.get('/api/face-thumbs/:faceId', (req, res) => {
+  const { faceId } = req.params
+  const thumbPath = getFaceThumbPath(faceId)
+  if (fs.existsSync(thumbPath)) {
+    res.setHeader('Content-Type', 'image/jpeg')
+    res.setHeader('Cache-Control', 'public, max-age=86400')
+    fs.createReadStream(thumbPath).pipe(res)
+  } else {
+    res.status(404).json({ success: false, error: 'Face thumbnail not found' })
+  }
+})
+
+app.put('/api/face-clusters/:id', (req, res) => {
+  const { id } = req.params
+  const { name } = req.body
+  if (!name || typeof name !== 'string' || !name.trim()) {
+    res.status(400).json({ success: false, error: 'Name is required' })
+    return
+  }
+  const data = loadData()
+  const cluster = data.faceClusters[id]
+  if (!cluster) { res.status(404).json({ success: false, error: 'Cluster not found' }); return }
+  cluster.name = name.trim()
+  saveData(data)
+  res.json({ success: true, data: cluster })
+})
+
+app.delete('/api/face-clusters/:id', (req, res) => {
+  const { id } = req.params
+  const data = loadData()
+  const cluster = data.faceClusters[id]
+  if (!cluster) { res.status(404).json({ success: false, error: 'Cluster not found' }); return }
+  for (const faceId of cluster.faceIds) {
+    delete data.faces[faceId]
+    const thumb = getFaceThumbPath(faceId)
+    if (fs.existsSync(thumb)) fs.unlinkSync(thumb)
+  }
+  delete data.faceClusters[id]
+  saveData(data)
+  res.json({ success: true })
+})
+
+app.post('/api/face-clusters/merge', (req, res) => {
+  const { sourceId, targetId } = req.body
+  if (!sourceId || !targetId || sourceId === targetId) {
+    res.status(400).json({ success: false, error: 'sourceId and targetId are required' })
+    return
+  }
+  const data = loadData()
+  const source = data.faceClusters[sourceId]
+  const target = data.faceClusters[targetId]
+  if (!source || !target) { res.status(404).json({ success: false, error: 'Cluster not found' }); return }
+  for (const faceId of source.faceIds) {
+    const face = data.faces[faceId]
+    if (face) face.clusterId = targetId
+    target.faceIds.push(faceId)
+  }
+  // Recompute centroid from all member descriptors
+  const descriptors = target.faceIds
+    .map(fid => data.faces[fid]?.descriptor)
+    .filter((d): d is number[] => Array.isArray(d))
+  if (descriptors.length > 0) {
+    target.centroid = descriptors[0].map((_, i) =>
+      descriptors.reduce((s, d) => s + d[i], 0) / descriptors.length
+    )
+  }
+  delete data.faceClusters[sourceId]
+  saveData(data)
+  res.json({ success: true, data: target })
 })
 
 app.listen(PORT, () => {

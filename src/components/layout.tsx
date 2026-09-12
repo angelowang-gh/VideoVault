@@ -66,15 +66,15 @@ function StarRating({ value, size = 14 }: { value: number; size?: number }) {
 export function Sidebar() {
   const {
     tags, filters, setFilter, clearFilters,
-    setShowSettings, videos, scanPaths,
+    setShowSettings, videos, scanPaths, faceClusters,
     resolutionCounts, orientationCounts, ratingCounts,
-    durationCounts, countryCounts, sceneCounts, personCounts, pathCounts,
+    durationCounts, countryCounts, sceneCounts, pathCounts,
   } = useApp()
 
   const hasActiveFilters = filters.selectedTagIds.length > 0 ||
     filters.selectedPath || filters.resolution || filters.orientation ||
     filters.rating !== null || filters.duration || filters.country ||
-    filters.scene || filters.person
+    filters.scene || filters.person || filters.faceClusterId
 
   const toggleTag = (id: string) => {
     const ids = filters.selectedTagIds.includes(id)
@@ -235,21 +235,30 @@ export function Sidebar() {
           )}
         </SidebarSection>
 
-        {/* Person */}
-        <SidebarSection title="Person" icon={Users} defaultOpen={false}>
-          {Object.entries(personCounts)
-            .sort((a, b) => b[1] - a[1])
-            .map(([p, count]) => (
-              <FilterItem
-                key={p}
-                label={p}
-                count={count}
-                active={filters.person === p}
-                onClick={() => setFilter('person', filters.person === p ? null : p)}
+        {/* People (face recognition) */}
+        <SidebarSection title="People" icon={Users}>
+          {faceClusters.map(c => (
+            <button
+              key={c.id}
+              onClick={() => setFilter('faceClusterId', filters.faceClusterId === c.id ? null : c.id)}
+              className={cn(
+                "flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-sm transition-smooth text-left",
+                filters.faceClusterId === c.id
+                  ? "bg-surface text-foreground"
+                  : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+              )}
+            >
+              <img
+                src={c.repFaceUrl}
+                alt={c.name}
+                className="h-7 w-7 shrink-0 rounded-full border border-border bg-surface-hover object-cover"
               />
-            ))}
-          {Object.keys(personCounts).length === 0 && (
-            <p className="px-3 py-2 text-xs text-muted-foreground">No persons assigned</p>
+              <span className="flex-1 truncate">{c.name}</span>
+              <span className="text-xs text-muted-foreground">{c.videoIds.length}</span>
+            </button>
+          ))}
+          {faceClusters.length === 0 && (
+            <p className="px-3 py-2 text-xs text-muted-foreground">No faces detected yet</p>
           )}
         </SidebarSection>
 
@@ -292,7 +301,12 @@ export function Sidebar() {
             {filters.rating !== null && <FilterChip label={`${filters.rating} star`} onRemove={() => setFilter('rating', null)} />}
             {filters.country && <FilterChip label={filters.country} onRemove={() => setFilter('country', null)} />}
             {filters.scene && <FilterChip label={filters.scene} onRemove={() => setFilter('scene', null)} />}
-            {filters.person && <FilterChip label={filters.person} onRemove={() => setFilter('person', null)} />}
+            {filters.faceClusterId && (
+              <FilterChip
+                label={faceClusters.find(c => c.id === filters.faceClusterId)?.name || 'Person'}
+                onRemove={() => setFilter('faceClusterId', null)}
+              />
+            )}
           </div>
         </div>
       )}

@@ -1,6 +1,7 @@
-import { getVideoStreamUrl, getThumbnailUrl, uploadThumbnail } from './api'
+import { getVideoStreamUrl, getThumbnailUrl, uploadThumbnail, uploadFaces } from './api'
 import { classifyResolution, classifyOrientation, classifyDuration } from './types'
 import type { Resolution, Orientation, DurationCategory } from './types'
+import { loadFaceModels, detectFacesInCanvas, dedupeFaces, type DetectedFace } from './face-detect'
 
 export interface ThumbnailResult {
   url: string | null
@@ -36,6 +37,21 @@ const queue: Array<{ videoId: string; resolve: (v: ThumbnailResult) => void }> =
 const detectedDimensions = new Map<string, DetectedMeta>()
 let dimensionFlushTimer: ReturnType<typeof setTimeout> | null = null
 
+// Face processing context provided by the app (keeps processed IDs fresh)
+let getFaceProcessedIds: (() => Set<string> | null) | null = null
+let onFacesUploaded: (() => void) | null = null
+
+export function setFaceContext(provider: () => Set<string> | null, uploaded: () => void) {
+  getFaceProcessedIds = provider
+  onFacesUploaded = uploaded
+}
+
+// Frame sampling positions (fractions of video duration)
+const THUMB_POSITION = 0.25
+const FACE_POSITIONS = [0.15, 0.4, 0.65, 0.9]
+// Cap captured frame width to keep memory usage sane on 4K sources
+const FRAME_MAX_WIDTH = 1280
+
 export function getCachedThumbnail(videoId: string): string | null {
   return thumbCache.get(videoId) ?? null
 }
@@ -52,7 +68,6 @@ export function flushDetectedDimensions(): Record<string, DetectedMeta> {
 
 // Set up a periodic flush that calls a callback with accumulated dimension data
 let flushCallback: ((updates: Record<string, DetectedMeta>) => void) | null = null
-
 export function setDimensionFlushCallback(cb: (updates: Record<string, DetectedMeta>) => void) {
   flushCallback = cb
   // Start periodic flush
@@ -109,7 +124,8 @@ async function runGenerate(videoId: string): Promise<ThumbnailResult> {
 }
 
 async function doGenerate(videoId: string): Promise<ThumbnailResult> {
-  // Check server cache (HEAD request to avoid noisy 404 bodies)
+  // Check server thumbnail cache (HEAD request to avoid noisy 404 bodies)
+  let cachedResult: ThumbnailResult | null = null
   try {
     const res = await fetch(getThumbnailUrl(videoId), { method: 'HEAD' })
     if (res.ok) {
@@ -117,121 +133,198 @@ async function doGenerate(videoId: string): Promise<ThumbnailResult> {
       const blob = await imgRes.blob()
       const url = URL.createObjectURL(blob)
       thumbCache.set(videoId, url)
-      // We don't know dimensions from cached thumbnail, return url only
-      return { url }
+      cachedResult = { url }
     }
   } catch {
     // Not on server
   }
 
-  // Generate client-side using video + canvas
+  const processed = getFaceProcessedIds?.() ?? null
+  const needsFaces = !processed || !processed.has(videoId)
+  // Fast path: thumbnail cached and faces already processed
+  if (cachedResult && !needsFaces) return cachedResult
+
+  // Load the video once and capture frames for both thumbnail and face detection
+  let thumbDataUrl: string | null = null
+  let width: number | undefined
+  let height: number | undefined
+  let duration: number | undefined
+  const faceCanvases: HTMLCanvasElement[] = []
+
   try {
-    const captureResult = await captureVideoFrame(getVideoStreamUrl(videoId))
-    if (captureResult.dataUrl) {
-      const blob = dataUrlToBlob(captureResult.dataUrl)
-      const url = URL.createObjectURL(blob)
-      thumbCache.set(videoId, url)
-      // Persist to server in background
-      uploadThumbnail(videoId, captureResult.dataUrl).catch(() => {})
+    const video = await loadVideoElement(getVideoStreamUrl(videoId))
+    width = video.videoWidth || undefined
+    height = video.videoHeight || undefined
+    duration = isFinite(video.duration) ? video.duration : undefined
 
-      // Store detected dimensions + duration for batch meta update
-      if (captureResult.width && captureResult.height) {
-        const resolution = classifyResolution(captureResult.width, captureResult.height)
-        const orientation = classifyOrientation(captureResult.width, captureResult.height)
-        const meta: DetectedMeta = {
-          width: captureResult.width,
-          height: captureResult.height,
-          resolution,
-          orientation,
-        }
-        if (captureResult.duration && isFinite(captureResult.duration)) {
-          meta.duration = captureResult.duration
-          meta.durationCategory = classifyDuration(captureResult.duration)
-        }
-        detectedDimensions.set(videoId, meta)
-      }
-
-      return {
-        url,
-        width: captureResult.width,
-        height: captureResult.height,
-        resolution: captureResult.width && captureResult.height
-          ? classifyResolution(captureResult.width, captureResult.height) : undefined,
-        orientation: captureResult.width && captureResult.height
-          ? classifyOrientation(captureResult.width, captureResult.height) : undefined,
-        duration: captureResult.duration,
-        durationCategory: captureResult.duration && isFinite(captureResult.duration)
-          ? classifyDuration(captureResult.duration) : undefined,
+    const thumbSeek = Math.min((duration || 0) * THUMB_POSITION, 3)
+    const positions = new Set<number>()
+    positions.add(Math.max(0, thumbSeek))
+    if (needsFaces) {
+      for (const p of FACE_POSITIONS) {
+        positions.add(Math.max(0, (duration || 0) * p))
       }
     }
+
+    for (const pos of [...positions].sort((a, b) => a - b)) {
+      const canvas = await seekAndCapture(video, pos)
+      if (!canvas) continue
+      if (thumbDataUrl === null && Math.abs(pos - thumbSeek) < 0.01) {
+        thumbDataUrl = downscaleToDataUrl(canvas, 320)
+      }
+      if (needsFaces) faceCanvases.push(canvas)
+    }
+
+    releaseVideo(video)
   } catch {
-    // Unsupported format
+    // Video couldn't be decoded (unsupported format etc.)
   }
 
-  return { url: null }
+  // Persist thumbnail + detected dimensions (same behavior as before)
+  if (thumbDataUrl && !cachedResult) {
+    const blob = dataUrlToBlob(thumbDataUrl)
+    const url = URL.createObjectURL(blob)
+    thumbCache.set(videoId, url)
+    uploadThumbnail(videoId, thumbDataUrl).catch(() => {})
+    cachedResult = { url }
+
+    if (width && height) {
+      const meta: DetectedMeta = {
+        width,
+        height,
+        resolution: classifyResolution(width, height),
+        orientation: classifyOrientation(width, height),
+      }
+      if (duration !== undefined) {
+        meta.duration = duration
+        meta.durationCategory = classifyDuration(duration)
+      }
+      detectedDimensions.set(videoId, meta)
+    }
+  }
+
+  // Run face detection on the sampled frames
+  if (needsFaces && faceCanvases.length > 0) {
+    try {
+      const ok = await loadFaceModels()
+      if (ok) {
+        const allFaces: DetectedFace[] = []
+        for (const canvas of faceCanvases) {
+          const faces = await detectFacesInCanvas(canvas)
+          allFaces.push(...faces)
+        }
+        const unique = dedupeFaces(allFaces)
+        // Upload even when empty: marks the video as face-processed
+        await uploadFaces(videoId, unique)
+        onFacesUploaded?.()
+      }
+    } catch (err) {
+      console.error('Face detection failed:', err)
+    }
+  }
+
+  return cachedResult ?? { url: null }
 }
 
-interface CaptureResult {
-  dataUrl: string | null
-  width?: number
-  height?: number
-  duration?: number
-}
+// --- Video frame capture helpers ---
 
-function captureVideoFrame(src: string): Promise<CaptureResult> {
-  return new Promise((resolve) => {
+function loadVideoElement(src: string): Promise<HTMLVideoElement> {
+  return new Promise((resolve, reject) => {
     const video = document.createElement('video')
     video.crossOrigin = 'anonymous'
     video.muted = true
     video.preload = 'metadata'
 
+    const timer = setTimeout(() => {
+      cleanup()
+      reject(new Error('Video load timeout'))
+    }, 8000)
+
+    const cleanup = () => {
+      clearTimeout(timer)
+      video.removeEventListener('loadedmetadata', onLoaded)
+      video.removeEventListener('error', onError)
+    }
+    const onLoaded = () => {
+      cleanup()
+      resolve(video)
+    }
+    const onError = () => {
+      cleanup()
+      reject(new Error('Video failed to load'))
+    }
+
+    video.addEventListener('loadedmetadata', onLoaded)
+    video.addEventListener('error', onError)
+    video.src = src
+  })
+}
+
+function releaseVideo(video: HTMLVideoElement) {
+  video.removeAttribute('src')
+  video.load()
+}
+
+function seekAndCapture(video: HTMLVideoElement, position: number): Promise<HTMLCanvasElement | null> {
+  return new Promise((resolve) => {
     let done = false
-    let videoDuration: number | undefined
-    const finish = (result: CaptureResult) => {
+    const timer = setTimeout(() => finish(null), 8000)
+
+    const finish = (canvas: HTMLCanvasElement | null) => {
       if (done) return
       done = true
       clearTimeout(timer)
-      video.removeAttribute('src')
-      video.load()
-      resolve(result)
+      video.removeEventListener('seeked', onSeeked)
+      video.removeEventListener('error', onError)
+      resolve(canvas)
     }
 
-    const timer = setTimeout(() => finish({ dataUrl: null }), 8000)
-
-    video.addEventListener('loadedmetadata', () => {
-      videoDuration = video.duration
-      const seekTime = Math.min(video.duration * 0.25, 3)
-      video.currentTime = seekTime
-    })
-
-    video.addEventListener('seeked', () => {
+    const onSeeked = () => {
       try {
-        const canvas = document.createElement('canvas')
         const w = video.videoWidth
         const h = video.videoHeight
-        const scale = Math.min(1, 320 / w)
+        if (!w || !h) { finish(null); return }
+        const scale = Math.min(1, FRAME_MAX_WIDTH / w)
+        const canvas = document.createElement('canvas')
         canvas.width = Math.round(w * scale)
         canvas.height = Math.round(h * scale)
         const ctx = canvas.getContext('2d')
-        if (ctx) {
-          ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-          finish({
-            dataUrl: canvas.toDataURL('image/jpeg', 0.7),
-            width: w,
-            height: h,
-            duration: videoDuration,
-          })
-        } else {
-          finish({ dataUrl: null })
-        }
+        if (!ctx) { finish(null); return }
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+        finish(canvas)
       } catch {
-        finish({ dataUrl: null })
+        finish(null)
       }
-    })
+    }
+    const onError = () => finish(null)
 
-    video.addEventListener('error', () => finish({ dataUrl: null }))
-    video.src = src
+    video.addEventListener('seeked', onSeeked)
+    video.addEventListener('error', onError)
+    if (Math.abs(video.currentTime - position) < 0.001) {
+      // Already at the target position
+      onSeeked()
+    } else {
+      try {
+        video.currentTime = position
+      } catch {
+        finish(null)
+      }
+    }
   })
+}
+
+function downscaleToDataUrl(source: HTMLCanvasElement, maxWidth: number): string | null {
+  const w = source.width
+  const h = source.height
+  if (!w || !h) return null
+  const scale = Math.min(1, maxWidth / w)
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.round(w * scale)
+  canvas.height = Math.round(h * scale)
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return null
+  ctx.drawImage(source, 0, 0, canvas.width, canvas.height)
+  return canvas.toDataURL('image/jpeg', 0.7)
 }
 
 function dataUrlToBlob(dataUrl: string): Blob {
