@@ -407,6 +407,15 @@ app.put('/api/persons', (req, res) => {
   res.json({ success: true, data: data.persons })
 })
 
+// --- Safe file streaming ---
+// Destroy the read stream when the client disconnects mid-stream; otherwise
+// aborted range requests leak file handles until the server hits EMFILE.
+function streamFile(filePath: string, res: express.Response, options?: { start?: number; end?: number }) {
+  const stream = fs.createReadStream(filePath, options)
+  stream.pipe(res)
+  res.on('close', () => { if (!stream.destroyed) stream.destroy() })
+}
+
 // --- Video streaming ---
 app.get('/video-stream/:videoId', (req, res) => {
   const { videoId } = req.params
@@ -443,17 +452,16 @@ app.get('/video-stream/:videoId', (req, res) => {
     const start = parseInt(parts[0], 10)
     const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1
     const chunkSize = end - start + 1
-    const stream = fs.createReadStream(targetVideo.path, { start, end })
     res.writeHead(206, {
       'Content-Range': `bytes ${start}-${end}/${fileSize}`,
       'Accept-Ranges': 'bytes',
       'Content-Length': chunkSize,
       'Content-Type': contentType,
     })
-    stream.pipe(res)
+    streamFile(targetVideo.path, res, { start, end })
   } else {
     res.writeHead(200, { 'Content-Length': fileSize, 'Content-Type': contentType })
-    fs.createReadStream(targetVideo.path).pipe(res)
+    streamFile(targetVideo.path, res)
   }
 })
 
@@ -468,7 +476,7 @@ app.get('/api/thumbnails/:videoId', (req, res) => {
   if (fs.existsSync(thumbPath)) {
     res.setHeader('Content-Type', 'image/jpeg')
     res.setHeader('Cache-Control', 'public, max-age=86400')
-    fs.createReadStream(thumbPath).pipe(res)
+    streamFile(thumbPath, res)
   } else {
     res.status(404).json({ success: false, error: 'Thumbnail not generated yet' })
   }
@@ -571,7 +579,7 @@ app.get('/api/face-thumbs/:faceId', (req, res) => {
   if (fs.existsSync(thumbPath)) {
     res.setHeader('Content-Type', 'image/jpeg')
     res.setHeader('Cache-Control', 'public, max-age=86400')
-    fs.createReadStream(thumbPath).pipe(res)
+    streamFile(thumbPath, res)
   } else {
     res.status(404).json({ success: false, error: 'Face thumbnail not found' })
   }
