@@ -1,0 +1,20 @@
+node_modules/
+dist/
+.cache/
+*.local
+.env
+.env.*
+!.env.example
+
+# Runtime data
+data/
+
+# Qoder internal
+.qoder/
+
+# Screenshots and generated images
+screenshot*.png
+vibe_images/
+
+# Build cache
+*.tsbuildinfo

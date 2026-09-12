@@ -1,0 +1,385 @@
+import { useApp } from '@/lib/store'
+import { getVideoStreamUrl } from '@/lib/api'
+import { formatFileSize } from '@/lib/utils'
+import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
+import type { Rating } from '@/lib/types'
+import { useParams, useNavigate } from 'react-router-dom'
+import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown } from 'lucide-react'
+import { Button } from './ui/button'
+import { TagBadge } from './tag-badge'
+import { useState, useRef, useEffect, useCallback } from 'react'
+import { cn } from '@/lib/utils'
+
+/* ── Confirmation dialog ── */
+function ConfirmDialog({
+  open,
+  message,
+  onConfirm,
+  onCancel,
+}: {
+  open: boolean
+  message: string
+  onConfirm: () => void
+  onCancel: () => void
+}) {
+  if (!open) return null
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm animate-fade-in">
+      <div className="w-full max-w-sm rounded-xl border border-border bg-card p-6 shadow-card-hover animate-scale-in">
+        <p className="text-sm text-foreground mb-6">{message}</p>
+        <div className="flex justify-end gap-3">
+          <Button variant="ghost" size="sm" onClick={onCancel}>Cancel</Button>
+          <Button size="sm" onClick={onConfirm}>Confirm</Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function useConfirm() {
+  const [state, setState] = useState<{ message: string; resolve: (v: boolean) => void } | null>(null)
+
+  const confirm = useCallback((message: string) => {
+    return new Promise<boolean>(resolve => {
+      setState({ message, resolve })
+    })
+  }, [])
+
+  const handleConfirm = useCallback(() => {
+    state?.resolve(true)
+    setState(null)
+  }, [state])
+
+  const handleCancel = useCallback(() => {
+    state?.resolve(false)
+    setState(null)
+  }, [state])
+
+  const dialog = (
+    <ConfirmDialog
+      open={!!state}
+      message={state?.message || ''}
+      onConfirm={handleConfirm}
+      onCancel={handleCancel}
+    />
+  )
+
+  return { confirm, dialog }
+}
+
+/* ── Video Player Page ── */
+export function VideoPlayerPage() {
+  const { id } = useParams<{ id: string }>()
+  const navigate = useNavigate()
+  const { videos, tags, updateVideoTags, updateVideoMeta, countries, scenes, persons, loading } = useApp()
+  const video = videos.find(v => v.id === id)
+  const { confirm, dialog } = useConfirm()
+
+  const videoRef = useRef<HTMLVideoElement>(null)
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const el = videoRef.current
+      if (!el) return
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        el.currentTime = Math.max(0, el.currentTime - 5)
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        el.currentTime = Math.min(el.duration || 0, el.currentTime + 5)
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [])
+
+  if (loading) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-background">
+        <div className="text-center animate-fade-in">
+          <div className="mx-auto mb-4 h-10 w-10 rounded-full gradient-primary animate-pulse" />
+          <p className="text-sm text-muted-foreground">Loading...</p>
+        </div>
+      </div>
+    )
+  }
+
+  if (!video) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-background">
+        <div className="text-center animate-fade-in">
+          <p className="text-sm text-muted-foreground mb-4">Video not found</p>
+          <Button variant="outline" size="sm" onClick={() => navigate('/')}>
+            <ArrowLeft className="h-4 w-4 mr-1" /> Back
+          </Button>
+        </div>
+      </div>
+    )
+  }
+
+  const videoTags = tags.filter(t => video.tagIds.includes(t.id))
+  const availableTags = tags.filter(t => !video.tagIds.includes(t.id))
+
+  const handleAddTag = async (tagId: string) => {
+    const tag = tags.find(t => t.id === tagId)
+    const ok = await confirm(`Add tag "${tag?.name}" to this video?`)
+    if (!ok) return
+    await updateVideoTags(video.id, [...video.tagIds, tagId])
+  }
+
+  const handleRemoveTag = async (tagId: string) => {
+    const tag = tags.find(t => t.id === tagId)
+    const ok = await confirm(`Remove tag "${tag?.name}" from this video?`)
+    if (!ok) return
+    await updateVideoTags(video.id, video.tagIds.filter(id => id !== tagId))
+  }
+
+  const handleSetRating = async (rating: Rating) => {
+    await updateVideoMeta(video.id, { rating })
+  }
+
+  const handleSetCountry = async (country: string) => {
+    await updateVideoMeta(video.id, { country })
+  }
+
+  const handleSetScene = async (scene: string) => {
+    await updateVideoMeta(video.id, { scene })
+  }
+
+  const handleSetPerson = async (person: string) => {
+    await updateVideoMeta(video.id, { person })
+  }
+
+  return (
+    <div className="flex h-screen flex-col bg-background">
+      {/* Header */}
+      <div className="flex items-center gap-3 border-b border-border px-5 py-3 shrink-0">
+        <Button variant="ghost" size="icon" onClick={() => window.close()}>
+          <ArrowLeft className="h-5 w-5" />
+        </Button>
+        <div className="min-w-0 flex-1">
+          <h2 className="text-sm font-semibold text-foreground truncate">{video.name}</h2>
+          <div className="flex items-center gap-3 mt-0.5 text-xs text-muted-foreground">
+            <span>{formatFileSize(video.size)}</span>
+            <span>{video.extension.toUpperCase()}</span>
+            <span>{new Date(video.lastModified).toLocaleDateString()}</span>
+            {video.meta.resolution && (
+              <span className="rounded bg-primary/20 px-1.5 py-0.5 text-[10px] font-bold text-primary">
+                {video.meta.resolution}
+              </span>
+            )}
+            {video.meta.orientation && (
+              <span className="flex items-center gap-0.5">
+                {video.meta.orientation === 'portrait' ? (
+                  <Smartphone className="h-3 w-3" />
+                ) : (
+                  <Monitor className="h-3 w-3" />
+                )}
+                {ORIENTATION_LABELS[video.meta.orientation]}
+              </span>
+            )}
+            {video.meta.width && video.meta.height && (
+              <span>{video.meta.width}x{video.meta.height}</span>
+            )}
+            {video.meta.durationCategory && (
+              <span className="flex items-center gap-0.5">
+                <Timer className="h-3 w-3" />
+                {DURATION_LABELS[video.meta.durationCategory]}
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Video */}
+      <div className="flex-1 bg-black flex items-center justify-center min-h-0">
+        <video
+          ref={videoRef}
+          key={video.id}
+          controls
+          autoPlay
+          className="max-h-full max-w-full"
+          src={getVideoStreamUrl(video.id)}
+        >
+          Your browser does not support the video tag.
+        </video>
+      </div>
+
+      {/* Bottom panel: metadata + tags */}
+      <div className="border-t border-border px-5 py-3 space-y-3 shrink-0">
+        {/* Rating + Country + Scene + Person row */}
+        <div className="flex items-center gap-6 flex-wrap">
+          {/* Star Rating */}
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-muted-foreground">Rating:</span>
+            <div className="flex items-center gap-0.5">
+              {[1, 2, 3, 4, 5].map(i => (
+                <button
+                  key={i}
+                  onClick={() => handleSetRating((video.meta.rating === i ? 0 : i) as Rating)}
+                  className="p-0.5 transition-smooth hover:scale-110"
+                >
+                  <Star
+                    className={cn(
+                      "h-4 w-4 transition-smooth",
+                      i <= video.meta.rating
+                        ? "fill-yellow-400 text-yellow-400"
+                        : "text-muted-foreground/40 hover:text-yellow-400/60"
+                    )}
+                  />
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Country */}
+          <div className="flex items-center gap-2">
+            <Globe className="h-3.5 w-3.5 text-muted-foreground" />
+            <MetaSelect
+              value={video.meta.country}
+              options={countries}
+              placeholder="Country"
+              onChange={handleSetCountry}
+            />
+          </div>
+
+          {/* Scene */}
+          <div className="flex items-center gap-2">
+            <Clapperboard className="h-3.5 w-3.5 text-muted-foreground" />
+            <MetaSelect
+              value={video.meta.scene}
+              options={scenes}
+              placeholder="Scene"
+              onChange={handleSetScene}
+            />
+          </div>
+
+          {/* Person */}
+          <div className="flex items-center gap-2">
+            <Users className="h-3.5 w-3.5 text-muted-foreground" />
+            <MetaSelect
+              value={video.meta.person}
+              options={persons}
+              placeholder="Person"
+              onChange={handleSetPerson}
+            />
+          </div>
+        </div>
+
+        {/* Tags row */}
+        <div className="flex items-center gap-2 flex-wrap">
+          <Tag className="h-4 w-4 text-muted-foreground shrink-0" />
+          {videoTags.map(tag => (
+            <TagBadge
+              key={tag.id}
+              name={tag.name}
+              color={tag.color}
+              size="md"
+              removable
+              onRemove={() => handleRemoveTag(tag.id)}
+            />
+          ))}
+          {availableTags.length > 0 && (
+            <AddTagDropdown availableTags={availableTags} onAdd={handleAddTag} />
+          )}
+          {videoTags.length === 0 && availableTags.length === 0 && (
+            <span className="text-xs text-muted-foreground">No tags available</span>
+          )}
+        </div>
+      </div>
+
+      {dialog}
+    </div>
+  )
+}
+
+function MetaSelect({
+  value,
+  options,
+  placeholder,
+  onChange,
+}: {
+  value: string
+  options: string[]
+  placeholder: string
+  onChange: (v: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+
+  return (
+    <div className="relative">
+      <button
+        onClick={() => setOpen(!open)}
+        className={cn(
+          "flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs transition-smooth hover:border-primary",
+          value ? "text-foreground" : "text-muted-foreground"
+        )}
+      >
+        {value || placeholder}
+        <ChevronDown className="h-3 w-3" />
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="absolute bottom-full left-0 z-50 mb-1 max-h-48 w-36 overflow-y-auto scrollbar-thin rounded-lg border border-border bg-popover p-1 shadow-card-hover animate-scale-in">
+            {/* Clear option */}
+            <button
+              onClick={() => { onChange(''); setOpen(false) }}
+              className="flex w-full items-center rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-surface-hover transition-smooth"
+            >
+              -- Clear --
+            </button>
+            {options.map(opt => (
+              <button
+                key={opt}
+                onClick={() => { onChange(opt); setOpen(false) }}
+                className={cn(
+                  "flex w-full items-center rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth",
+                  opt === value ? "text-primary font-medium" : "text-foreground"
+                )}
+              >
+                {opt}
+              </button>
+            ))}
+            {options.length === 0 && (
+              <p className="px-2 py-3 text-xs text-muted-foreground text-center">
+                Add options in Settings
+              </p>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+function AddTagDropdown({ availableTags, onAdd }: { availableTags: Array<{ id: string; name: string; color: string }>; onAdd: (id: string) => void }) {
+  const [open, setOpen] = useState(false)
+
+  return (
+    <div className="relative">
+      <button
+        onClick={() => setOpen(!open)}
+        className="inline-flex items-center gap-1 rounded-full border border-dashed border-muted-foreground/30 px-2.5 py-1 text-xs text-muted-foreground hover:border-primary hover:text-primary transition-smooth"
+      >
+        + Add Tag
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="absolute bottom-full left-0 z-50 mb-2 w-44 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
+            {availableTags.map(tag => (
+              <button
+                key={tag.id}
+                onClick={() => { onAdd(tag.id); setOpen(false) }}
+                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 hover:bg-surface-hover transition-smooth"
+              >
+                <TagBadge name={tag.name} color={tag.color} size="sm" />
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
