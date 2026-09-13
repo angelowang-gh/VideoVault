@@ -12,7 +12,7 @@ interface VideoCardProps {
   video: VideoFile
 }
 
-function Thumbnail({ videoId, className }: { videoId: string; className?: string }) {
+export function Thumbnail({ videoId, className }: { videoId: string; className?: string }) {
   const [src, setSrc] = useState<string | null>(() => getCachedThumbnail(videoId))
   const [failed, setFailed] = useState(false)
   const [shouldLoad, setShouldLoad] = useState(() => src !== null)

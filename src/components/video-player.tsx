@@ -2,11 +2,12 @@ import { useApp } from '@/lib/store'
 import { getVideoStreamUrl } from '@/lib/api'
 import { formatFileSize } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
-import type { Rating } from '@/lib/types'
+import type { Rating, VideoFile } from '@/lib/types'
 import { useParams, useNavigate } from 'react-router-dom'
 import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown } from 'lucide-react'
 import { Button } from './ui/button'
 import { TagBadge } from './tag-badge'
+import { Thumbnail } from './video-card'
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { cn } from '@/lib/utils'
 
@@ -71,9 +72,16 @@ function useConfirm() {
 export function VideoPlayerPage() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
-  const { videos, tags, updateVideoTags, updateVideoMeta, countries, scenes, persons, loading } = useApp()
+  const { videos, filteredVideos, tags, updateVideoTags, updateVideoMeta, countries, scenes, persons, loading } = useApp()
   const video = videos.find(v => v.id === id)
   const { confirm, dialog } = useConfirm()
+
+  // Playlist order follows the main grid (filtered list, default sort);
+  // sidebar only shows 6 items around the current one
+  const navList = filteredVideos.length > 0 ? filteredVideos : videos
+  const navIndex = navList.findIndex(v => v.id === id)
+  const playlistStart = Math.max(0, Math.min(navIndex < 0 ? 0 : navIndex - 3, Math.max(0, navList.length - 6)))
+  const playlist = navList.slice(playlistStart, playlistStart + 6)
 
   const videoRef = useRef<HTMLVideoElement>(null)
 
@@ -87,6 +95,14 @@ export function VideoPlayerPage() {
       } else if (e.key === 'ArrowRight') {
         e.preventDefault()
         el.currentTime = Math.min(el.duration || 0, el.currentTime + 5)
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        el.muted = false
+        el.volume = Math.min(1, Math.round((el.volume + 0.05) * 100) / 100)
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        el.muted = false
+        el.volume = Math.max(0, Math.round((el.volume - 0.05) * 100) / 100)
       }
     }
     window.addEventListener('keydown', handleKeyDown)
@@ -191,18 +207,34 @@ export function VideoPlayerPage() {
         </div>
       </div>
 
-      {/* Video */}
-      <div className="flex-1 bg-black flex items-center justify-center min-h-0">
-        <video
-          ref={videoRef}
-          key={video.id}
-          controls
-          autoPlay
-          className="max-h-full max-w-full"
-          src={getVideoStreamUrl(video.id)}
-        >
-          Your browser does not support the video tag.
-        </video>
+      {/* Video + prev/next sidebar */}
+      <div className="flex flex-1 min-h-0">
+        <div className="flex-1 bg-black flex items-center justify-center min-w-0 min-h-0">
+          <video
+            ref={videoRef}
+            key={video.id}
+            controls
+            autoPlay
+            className="h-full w-full object-contain"
+            src={getVideoStreamUrl(video.id)}
+          >
+            Your browser does not support the video tag.
+          </video>
+        </div>
+
+        {/* Playlist sidebar */}
+        <aside className="w-48 shrink-0 overflow-hidden border-l border-border p-3">
+          <div className="flex h-full flex-col gap-2">
+            {playlist.map(v => (
+              <NavThumb
+                key={v.id}
+                video={v}
+                active={v.id === id}
+                onClick={() => navigate(`/video/${v.id}`)}
+              />
+            ))}
+          </div>
+        </aside>
       </div>
 
       {/* Bottom panel: metadata + tags */}
@@ -290,6 +322,36 @@ export function VideoPlayerPage() {
 
       {dialog}
     </div>
+  )
+}
+
+function NavThumb({ video, active, onClick }: { video: VideoFile; active: boolean; onClick: () => void }) {
+  return (
+    <button
+      onClick={onClick}
+      title={video.name}
+      className={cn(
+        "group relative min-h-0 flex-1 overflow-hidden rounded-lg border text-left transition-smooth",
+        active
+          ? "border-primary ring-2 ring-primary ring-offset-2 ring-offset-background"
+          : "border-border hover:border-primary/50"
+      )}
+    >
+      <Thumbnail videoId={video.id} className="group-hover:scale-105" />
+      {active && (
+        <span className="absolute left-1 top-1 z-10 rounded bg-primary px-1.5 py-0.5 text-[10px] font-bold text-primary-foreground">
+          正在播放
+        </span>
+      )}
+      <div className="absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-background/95 via-background/60 to-transparent px-1.5 pb-1 pt-4">
+        <p className={cn(
+          "truncate text-[10px] leading-tight",
+          active ? "font-medium text-primary" : "text-foreground"
+        )}>
+          {video.name}
+        </p>
+      </div>
+    </button>
   )
 }
 
