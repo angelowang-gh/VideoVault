@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useApp } from '@/lib/store'
 import { formatFileSize } from '@/lib/utils'
 import type { VideoFile } from '@/lib/types'
@@ -15,9 +15,33 @@ interface VideoCardProps {
 function Thumbnail({ videoId, className }: { videoId: string; className?: string }) {
   const [src, setSrc] = useState<string | null>(() => getCachedThumbnail(videoId))
   const [failed, setFailed] = useState(false)
+  const [shouldLoad, setShouldLoad] = useState(() => src !== null)
+  const placeholderRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    if (src || failed) return
+    if (src || failed || shouldLoad) return
+
+    if (!('IntersectionObserver' in window)) {
+      setShouldLoad(true)
+      return
+    }
+
+    const placeholder = placeholderRef.current
+    if (!placeholder) return
+
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) {
+        setShouldLoad(true)
+        observer.disconnect()
+      }
+    }, { rootMargin: '300px 0px' })
+
+    observer.observe(placeholder)
+    return () => observer.disconnect()
+  }, [src, failed, shouldLoad])
+
+  useEffect(() => {
+    if (!shouldLoad || src || failed) return
     let cancelled = false
     generateThumbnail(videoId).then(url => {
       if (cancelled) return
@@ -25,9 +49,9 @@ function Thumbnail({ videoId, className }: { videoId: string; className?: string
       else setFailed(true)
     })
     return () => { cancelled = true }
-  }, [videoId, src, failed])
+  }, [videoId, shouldLoad, src, failed])
 
-  if (failed || (!src && failed)) {
+  if (failed) {
     return (
       <div className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-surface to-background">
         <FileVideo className="h-10 w-10 text-muted-foreground/30" />
@@ -37,8 +61,8 @@ function Thumbnail({ videoId, className }: { videoId: string; className?: string
 
   if (!src) {
     return (
-      <div className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-surface to-background">
-        <div className="h-6 w-6 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />
+      <div ref={placeholderRef} className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-surface to-background">
+        {shouldLoad && <div className="h-6 w-6 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />}
       </div>
     )
   }

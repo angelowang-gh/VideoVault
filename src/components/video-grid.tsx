@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react'
 import { useApp } from '@/lib/store'
 import { SORT_OPTIONS } from '@/lib/types'
 import type { SortField } from '@/lib/types'
@@ -5,8 +6,43 @@ import { VideoCard, VideoListItem } from './video-card'
 import { Film, FolderPlus, ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react'
 import { Button } from './ui/button'
 
+const INITIAL_BATCH_SIZE = 24
+const BATCH_SIZE = 24
+
 export function VideoGrid() {
   const { filteredVideos, viewMode, loading, filters, tags, setShowSettings, scanPaths, sortField, sortDirection, setSortField, setSortDirection } = useApp()
+  const [renderedCount, setRenderedCount] = useState(INITIAL_BATCH_SIZE)
+  const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const loadMoreRef = useRef<HTMLDivElement>(null)
+  const filteredVideoIds = filteredVideos.map(video => video.id).join('|')
+  const renderedVideos = filteredVideos.slice(0, renderedCount)
+  const hasMore = renderedCount < filteredVideos.length
+
+  useEffect(() => {
+    setRenderedCount(INITIAL_BATCH_SIZE)
+  }, [filteredVideoIds, viewMode])
+
+  useEffect(() => {
+    if (!hasMore) return
+
+    const container = scrollContainerRef.current
+    const trigger = loadMoreRef.current
+    if (!container || !trigger) return
+
+    if (!('IntersectionObserver' in window)) {
+      setRenderedCount(filteredVideos.length)
+      return
+    }
+
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) {
+        setRenderedCount(count => Math.min(count + BATCH_SIZE, filteredVideos.length))
+      }
+    }, { root: container, rootMargin: '600px 0px' })
+
+    observer.observe(trigger)
+    return () => observer.disconnect()
+  }, [filteredVideos.length, hasMore, renderedCount, viewMode])
 
   const handleSortChange = (field: SortField) => {
     if (field === sortField && field !== 'default') {
@@ -104,25 +140,27 @@ export function VideoGrid() {
 
   if (viewMode === 'list') {
     return (
-      <div className="flex-1 overflow-y-auto scrollbar-thin p-3">
+      <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-y-auto scrollbar-thin p-3">
         {sortBar}
         <div className="space-y-1.5">
-          {filteredVideos.map(video => (
+          {renderedVideos.map(video => (
             <VideoListItem key={video.id} video={video} />
           ))}
         </div>
+        {hasMore && <div ref={loadMoreRef} className="h-px" aria-hidden="true" />}
       </div>
     )
   }
 
   return (
-    <div className="flex-1 overflow-y-auto scrollbar-thin p-3">
+    <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-y-auto scrollbar-thin p-3">
       {sortBar}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-4">
-        {filteredVideos.map(video => (
+        {renderedVideos.map(video => (
           <VideoCard key={video.id} video={video} />
         ))}
       </div>
+      {hasMore && <div ref={loadMoreRef} className="h-px" aria-hidden="true" />}
     </div>
   )
 }
