@@ -1,22 +1,79 @@
 import { useEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { useApp } from '@/lib/store'
 import { SORT_OPTIONS } from '@/lib/types'
-import type { SortField } from '@/lib/types'
+import type { SortField, VideoFile } from '@/lib/types'
 import { VideoCard, VideoListItem } from './video-card'
-import { Film, FolderPlus, ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react'
+import { Film, FolderPlus, ArrowUpDown, ArrowUp, ArrowDown, Calendar, ChevronDown, ChevronRight } from 'lucide-react'
 import { Button } from './ui/button'
+import { cn } from '@/lib/utils'
 
 const INITIAL_BATCH_SIZE = 24
 const BATCH_SIZE = 24
 
+const UNKNOWN_MONTH_KEY = 'unknown'
+
+interface MonthGroup {
+  key: string
+  label: string
+  videos: VideoFile[]
+}
+
+function monthKeyOf(timestamp: number): string | null {
+  if (!timestamp || !isFinite(timestamp)) return null
+  const d = new Date(timestamp)
+  if (isNaN(d.getTime())) return null
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  return `${d.getFullYear()}-${m}`
+}
+
+// Group videos by month of lastModified; newest month first, unknown dates last.
+// Videos within a group keep their input order (i.e. the active sort).
+function groupByMonth(videos: VideoFile[]): MonthGroup[] {
+  const map = new Map<string, VideoFile[]>()
+  for (const video of videos) {
+    const key = monthKeyOf(video.lastModified) ?? UNKNOWN_MONTH_KEY
+    const existing = map.get(key)
+    if (existing) existing.push(video)
+    else map.set(key, [video])
+  }
+  return [...map.entries()]
+    .map(([key, groupVideos]) => ({
+      key,
+      label: key === UNKNOWN_MONTH_KEY ? 'Unknown Date' : key,
+      videos: groupVideos,
+    }))
+    .sort((a, b) => {
+      if (a.key === UNKNOWN_MONTH_KEY) return 1
+      if (b.key === UNKNOWN_MONTH_KEY) return -1
+      return b.key.localeCompare(a.key)
+    })
+}
+
 export function VideoGrid() {
   const { filteredVideos, viewMode, loading, filters, tags, setShowSettings, scanPaths, sortField, sortDirection, setSortField, setSortDirection } = useApp()
   const [renderedCount, setRenderedCount] = useState(INITIAL_BATCH_SIZE)
+  const [collapsedMonths, setCollapsedMonths] = useState<Set<string>>(new Set())
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const loadMoreRef = useRef<HTMLDivElement>(null)
   const filteredVideoIds = filteredVideos.map(video => video.id).join('|')
-  const renderedVideos = filteredVideos.slice(0, renderedCount)
-  const hasMore = renderedCount < filteredVideos.length
+
+  // Display order: month groups newest-first; within a month the active sort applies.
+  const fullGroups = groupByMonth(filteredVideos)
+  const displayVideos = fullGroups.flatMap(g => g.videos)
+  const renderedVideos = displayVideos.slice(0, renderedCount)
+  const renderedGroups = groupByMonth(renderedVideos)
+  const fullCountMap = new Map(fullGroups.map(g => [g.key, g.videos.length]))
+  const hasMore = renderedCount < displayVideos.length
+
+  const toggleMonth = (key: string) => {
+    setCollapsedMonths(prev => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
 
   useEffect(() => {
     setRenderedCount(INITIAL_BATCH_SIZE)
@@ -138,15 +195,43 @@ export function VideoGrid() {
     </div>
   )
 
+  const renderMonthGroups = (childrenClassName: string, renderVideo: (video: VideoFile) => ReactNode) => (
+    <div className="space-y-3">
+      {renderedGroups.map(group => {
+        const collapsed = collapsedMonths.has(group.key)
+        const total = fullCountMap.get(group.key) ?? group.videos.length
+        return (
+          <section key={group.key}>
+            <button
+              type="button"
+              onClick={() => toggleMonth(group.key)}
+              className="sticky top-0 z-10 -mx-1 flex w-full items-center gap-2 rounded-md bg-background/95 px-2 py-1.5 backdrop-blur-sm transition-smooth hover:bg-surface-hover"
+            >
+              {collapsed
+                ? <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
+                : <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />}
+              <Calendar className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <span className="text-sm font-semibold text-foreground">{group.label}</span>
+              <span className="text-xs text-muted-foreground">
+                {total} video{total !== 1 ? 's' : ''}
+              </span>
+            </button>
+            {!collapsed && (
+              <div className={cn('mt-2', childrenClassName)}>
+                {group.videos.map(video => renderVideo(video))}
+              </div>
+            )}
+          </section>
+        )
+      })}
+    </div>
+  )
+
   if (viewMode === 'list') {
     return (
       <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-y-auto scrollbar-thin p-3">
         {sortBar}
-        <div className="space-y-1.5">
-          {renderedVideos.map(video => (
-            <VideoListItem key={video.id} video={video} />
-          ))}
-        </div>
+        {renderMonthGroups('space-y-1.5', video => <VideoListItem key={video.id} video={video} />)}
         {hasMore && <div ref={loadMoreRef} className="h-px" aria-hidden="true" />}
       </div>
     )
@@ -155,11 +240,7 @@ export function VideoGrid() {
   return (
     <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-y-auto scrollbar-thin p-3">
       {sortBar}
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-4">
-        {renderedVideos.map(video => (
-          <VideoCard key={video.id} video={video} />
-        ))}
-      </div>
+      {renderMonthGroups('grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4', video => <VideoCard key={video.id} video={video} />)}
       {hasMore && <div ref={loadMoreRef} className="h-px" aria-hidden="true" />}
     </div>
   )
