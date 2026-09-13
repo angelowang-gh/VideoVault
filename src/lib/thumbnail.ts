@@ -47,10 +47,12 @@ export function setFaceContext(provider: () => Set<string> | null, uploaded: () 
 }
 
 // Frame sampling positions (fractions of video duration)
-const THUMB_POSITION = 0.25
+const THUMB_CANDIDATE_POSITIONS = [0.1, 0.25, 0.4, 0.6]
 const FACE_POSITIONS = [0.15, 0.4, 0.65, 0.9]
 // Cap captured frame width to keep memory usage sane on 4K sources
 const FRAME_MAX_WIDTH = 1280
+// Analysis resolution for frame quality scoring
+const ANALYSIS_WIDTH = 48
 
 export function getCachedThumbnail(videoId: string): string | null {
   return thumbCache.get(videoId) ?? null
@@ -127,13 +129,17 @@ async function doGenerate(videoId: string): Promise<ThumbnailResult> {
   // Check server thumbnail cache (HEAD request to avoid noisy 404 bodies)
   let cachedResult: ThumbnailResult | null = null
   try {
-    const res = await fetch(getThumbnailUrl(videoId), { method: 'HEAD' })
+    const res = await fetch(getThumbnailUrl(videoId), { method: 'HEAD', cache: 'no-store' })
     if (res.ok) {
-      const imgRes = await fetch(getThumbnailUrl(videoId))
+      const imgRes = await fetch(getThumbnailUrl(videoId), { cache: 'no-store' })
       const blob = await imgRes.blob()
-      const url = URL.createObjectURL(blob)
-      thumbCache.set(videoId, url)
-      cachedResult = { url }
+      // Self-heal: thumbnails captured by older logic may be black intro frames
+      const stats = await analyzeImageBlob(blob)
+      if (!stats || !isUninformativeFrame(stats)) {
+        const url = URL.createObjectURL(blob)
+        thumbCache.set(videoId, url)
+        cachedResult = { url }
+      }
     }
   } catch {
     // Not on server
@@ -157,25 +163,25 @@ async function doGenerate(videoId: string): Promise<ThumbnailResult> {
     height = video.videoHeight || undefined
     duration = isFinite(video.duration) ? video.duration : undefined
 
-    const thumbSeek = Math.min((duration || 0) * THUMB_POSITION, 3)
-    const positions = new Set<number>()
-    positions.add(Math.max(0, thumbSeek))
-    if (needsFaces) {
-      for (const p of FACE_POSITIONS) {
-        positions.add(Math.max(0, (duration || 0) * p))
-      }
-    }
+    const durationSec = duration || 0
+    const faceFractions = needsFaces ? FACE_POSITIONS : []
+    const allFractions = [...new Set([...THUMB_CANDIDATE_POSITIONS, ...faceFractions])].sort((a, b) => a - b)
 
-    for (const pos of [...positions].sort((a, b) => a - b)) {
-      const canvas = await seekAndCapture(video, pos)
-      if (!canvas) continue
-      if (thumbDataUrl === null && Math.abs(pos - thumbSeek) < 0.01) {
-        thumbDataUrl = downscaleToDataUrl(canvas, 320)
-      }
-      if (needsFaces) faceCanvases.push(canvas)
+    const captures = new Map<number, HTMLCanvasElement>()
+    for (const f of allFractions) {
+      const canvas = await seekAndCapture(video, Math.max(0, durationSec * f))
+      if (canvas) captures.set(f, canvas)
     }
 
     releaseVideo(video)
+
+    thumbDataUrl = pickBestThumbnail(captures)
+    if (needsFaces) {
+      for (const f of FACE_POSITIONS) {
+        const canvas = captures.get(f)
+        if (canvas) faceCanvases.push(canvas)
+      }
+    }
   } catch {
     // Video couldn't be decoded (unsupported format etc.)
   }
@@ -224,6 +230,100 @@ async function doGenerate(videoId: string): Promise<ThumbnailResult> {
   }
 
   return cachedResult ?? { url: null }
+}
+
+// --- Frame quality analysis ---
+
+interface FrameStats {
+  brightness: number
+  variance: number
+}
+
+function analyzeCanvasPixels(source: HTMLCanvasElement): FrameStats | null {
+  const w = source.width
+  const h = source.height
+  if (!w || !h) return null
+  const ctx = source.getContext('2d', { willReadFrequently: true })
+  if (!ctx) return null
+  let data: Uint8ClampedArray
+  try {
+    data = ctx.getImageData(0, 0, w, h).data
+  } catch {
+    return null
+  }
+  const count = w * h
+  const lums = new Float32Array(count)
+  let sum = 0
+  for (let i = 0; i < count; i++) {
+    const r = data[i * 4]
+    const g = data[i * 4 + 1]
+    const b = data[i * 4 + 2]
+    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    lums[i] = lum
+    sum += lum
+  }
+  const brightness = sum / count
+  let vsum = 0
+  for (let i = 0; i < count; i++) {
+    const d = lums[i] - brightness
+    vsum += d * d
+  }
+  return { brightness, variance: vsum / count }
+}
+
+function analyzeDrawnFrame(source: CanvasImageSource, srcWidth: number, srcHeight: number): FrameStats | null {
+  if (!srcWidth || !srcHeight) return null
+  const scale = Math.min(1, ANALYSIS_WIDTH / srcWidth)
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.max(1, Math.round(srcWidth * scale))
+  canvas.height = Math.max(1, Math.round(srcHeight * scale))
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return null
+  ctx.drawImage(source, 0, 0, canvas.width, canvas.height)
+  return analyzeCanvasPixels(canvas)
+}
+
+function analyzeImageBlob(blob: Blob): Promise<FrameStats | null> {
+  return new Promise(resolve => {
+    const url = URL.createObjectURL(blob)
+    const img = new Image()
+    img.onload = () => {
+      const stats = analyzeDrawnFrame(img, img.naturalWidth, img.naturalHeight)
+      URL.revokeObjectURL(url)
+      resolve(stats)
+    }
+    img.onerror = () => {
+      URL.revokeObjectURL(url)
+      resolve(null)
+    }
+    img.src = url
+  })
+}
+
+// Black frames and dark logo-intro screens make useless thumbnails
+function isUninformativeFrame(stats: FrameStats): boolean {
+  if (stats.brightness < 18) return true
+  return stats.brightness < 45 && stats.variance < 120
+}
+
+// Score thumbnail candidates and return the data URL of the best frame
+function pickBestThumbnail(captures: Map<number, HTMLCanvasElement>): string | null {
+  let best: { canvas: HTMLCanvasElement; score: number } | null = null
+  let fallback: { canvas: HTMLCanvasElement; brightness: number } | null = null
+  for (const f of THUMB_CANDIDATE_POSITIONS) {
+    const canvas = captures.get(f)
+    if (!canvas) continue
+    const stats = analyzeDrawnFrame(canvas, canvas.width, canvas.height)
+    if (!stats) continue
+    if (!fallback || stats.brightness > fallback.brightness) {
+      fallback = { canvas, brightness: stats.brightness }
+    }
+    if (isUninformativeFrame(stats)) continue
+    const score = stats.variance * Math.min(1, stats.brightness / 60)
+    if (!best || score > best.score) best = { canvas, score }
+  }
+  const chosen = best?.canvas ?? fallback?.canvas ?? null
+  return chosen ? downscaleToDataUrl(chosen, 320) : null
 }
 
 // --- Video frame capture helpers ---
