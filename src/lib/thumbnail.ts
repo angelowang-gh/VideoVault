@@ -24,6 +24,37 @@ interface DetectedMeta {
 
 // In-memory cache to avoid re-generating
 const thumbCache = new Map<string, string>()
+// Thumbnails confirmed good in a previous session: self-heal analysis passed or
+// freshly generated and uploaded. Verified IDs are served via the browser HTTP
+// cache (Cache-Control max-age) on later visits, skipping the image re-download.
+const VERIFIED_KEY = 'videovault:verified-thumbs'
+
+function loadVerifiedThumbs(): Set<string> {
+  try {
+    if (typeof localStorage === 'undefined') return new Set()
+    const arr = JSON.parse(localStorage.getItem(VERIFIED_KEY) ?? '[]')
+    return new Set(Array.isArray(arr) ? arr : [])
+  } catch {
+    return new Set()
+  }
+}
+
+const verifiedThumbs = loadVerifiedThumbs()
+let verifiedSaveTimer: ReturnType<typeof setTimeout> | null = null
+
+function markVerified(videoId: string) {
+  if (verifiedThumbs.has(videoId)) return
+  verifiedThumbs.add(videoId)
+  if (verifiedSaveTimer) clearTimeout(verifiedSaveTimer)
+  verifiedSaveTimer = setTimeout(() => {
+    try {
+      localStorage.setItem(VERIFIED_KEY, JSON.stringify([...verifiedThumbs]))
+    } catch {
+      // Quota exceeded — the in-memory set still works for this session
+    }
+  }, 2000)
+}
+
 // Track failed IDs to avoid retrying
 const failedIds = new Set<string>()
 // Track in-flight generation to avoid duplicates
@@ -126,27 +157,44 @@ async function runGenerate(videoId: string): Promise<ThumbnailResult> {
 }
 
 async function doGenerate(videoId: string): Promise<ThumbnailResult> {
+  const processed = getFaceProcessedIds?.() ?? null
+  const needsFaces = !processed || !processed.has(videoId)
+
   // Check server thumbnail cache (HEAD request to avoid noisy 404 bodies)
   let cachedResult: ThumbnailResult | null = null
-  try {
-    const res = await fetch(getThumbnailUrl(videoId), { method: 'HEAD', cache: 'no-store' })
-    if (res.ok) {
-      const imgRes = await fetch(getThumbnailUrl(videoId), { cache: 'no-store' })
-      const blob = await imgRes.blob()
-      // Self-heal: thumbnails captured by older logic may be black intro frames
-      const stats = await analyzeImageBlob(blob)
-      if (!stats || !isUninformativeFrame(stats)) {
-        const url = URL.createObjectURL(blob)
+  if (verifiedThumbs.has(videoId)) {
+    // Already verified good: probe existence with a light HEAD, then let the
+    // <img> load from the browser HTTP cache instead of downloading it here.
+    try {
+      const res = await fetch(getThumbnailUrl(videoId), { method: 'HEAD' })
+      if (res.ok) {
+        const url = getThumbnailUrl(videoId)
         thumbCache.set(videoId, url)
         cachedResult = { url }
       }
+    } catch {
+      // Server unreachable — fall through to local capture
     }
-  } catch {
-    // Not on server
+  } else {
+    try {
+      const res = await fetch(getThumbnailUrl(videoId), { method: 'HEAD', cache: 'no-store' })
+      if (res.ok) {
+        const imgRes = await fetch(getThumbnailUrl(videoId), { cache: 'no-store' })
+        const blob = await imgRes.blob()
+        // Self-heal: thumbnails captured by older logic may be black intro frames
+        const stats = await analyzeImageBlob(blob)
+        if (!stats || !isUninformativeFrame(stats)) {
+          const url = URL.createObjectURL(blob)
+          thumbCache.set(videoId, url)
+          cachedResult = { url }
+          markVerified(videoId)
+        }
+      }
+    } catch {
+      // Not on server
+    }
   }
 
-  const processed = getFaceProcessedIds?.() ?? null
-  const needsFaces = !processed || !processed.has(videoId)
   // Fast path: thumbnail cached and faces already processed
   if (cachedResult && !needsFaces) return cachedResult
 
@@ -193,6 +241,7 @@ async function doGenerate(videoId: string): Promise<ThumbnailResult> {
     thumbCache.set(videoId, url)
     uploadThumbnail(videoId, thumbDataUrl).catch(() => {})
     cachedResult = { url }
+    markVerified(videoId)
 
     if (width && height) {
       const meta: DetectedMeta = {
