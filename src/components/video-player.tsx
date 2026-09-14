@@ -4,7 +4,7 @@ import { formatFileSize } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import type { Rating, VideoFile } from '@/lib/types'
 import { useParams, useNavigate } from 'react-router-dom'
-import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown } from 'lucide-react'
+import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play } from 'lucide-react'
 import { Button } from './ui/button'
 import { TagBadge } from './tag-badge'
 import { Thumbnail } from './video-card'
@@ -84,6 +84,15 @@ export function VideoPlayerPage() {
   const playlist = navList.slice(playlistStart, playlistStart + 6)
 
   const videoRef = useRef<HTMLVideoElement>(null)
+
+  // Random recommendations shown after playback ends
+  const [recommendList, setRecommendList] = useState<VideoFile[]>([])
+  const [showRecommend, setShowRecommend] = useState(false)
+
+  useEffect(() => {
+    setShowRecommend(false)
+    setRecommendList([])
+  }, [id])
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -209,7 +218,7 @@ export function VideoPlayerPage() {
 
       {/* Video + prev/next sidebar */}
       <div className="flex flex-1 min-h-0">
-        <div className="flex-1 bg-black flex items-center justify-center min-w-0 min-h-0">
+        <div className="relative flex-1 bg-black flex items-center justify-center min-w-0 min-h-0">
           <video
             ref={videoRef}
             key={video.id}
@@ -217,9 +226,52 @@ export function VideoPlayerPage() {
             autoPlay
             className="h-full w-full object-contain"
             src={getVideoStreamUrl(video.id)}
+            onEnded={() => {
+              const pool = videos.filter(v => v.id !== video.id)
+              const shuffled = [...pool].sort(() => Math.random() - 0.5)
+              setRecommendList(shuffled.slice(0, 10))
+              setShowRecommend(true)
+            }}
           >
             Your browser does not support the video tag.
           </video>
+
+          {/* Recommendations after playback ends */}
+          {showRecommend && (
+            <div className="absolute inset-0 z-20 overflow-y-auto scrollbar-thin bg-background/95 backdrop-blur-sm p-5 animate-fade-in">
+              <div className="mb-4 flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-foreground">播放完成 · 为你随机推荐</h3>
+                <button
+                  onClick={() => setShowRecommend(false)}
+                  className="rounded-md p-1.5 text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="grid grid-cols-5 gap-3">
+                {recommendList.map(v => (
+                  <a
+                    key={v.id}
+                    href={`/video/${v.id}`}
+                    onClick={e => { e.preventDefault(); navigate(`/video/${v.id}`) }}
+                    className="group block"
+                  >
+                    <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-border bg-surface">
+                      <Thumbnail videoId={v.id} className="group-hover:scale-105" />
+                      <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-smooth bg-background/30">
+                        <div className="h-8 w-8 rounded-full gradient-primary flex items-center justify-center shadow-glow">
+                          <Play className="h-3.5 w-3.5 text-primary-foreground ml-0.5" />
+                        </div>
+                      </div>
+                    </div>
+                    <div className="mt-1 truncate text-[11px] text-foreground group-hover:text-primary transition-smooth">
+                      {v.name}
+                    </div>
+                  </a>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Playlist sidebar */}
