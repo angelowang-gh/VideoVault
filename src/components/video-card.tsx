@@ -3,11 +3,13 @@ import { useApp } from '@/lib/store'
 import { formatFileSize } from '@/lib/utils'
 import type { VideoFile } from '@/lib/types'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
-import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer } from 'lucide-react'
+import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images } from 'lucide-react'
 import { TagBadge } from './tag-badge'
 import { cn } from '@/lib/utils'
 import { getThumbnailUrl } from '@/lib/api'
 import { maybeProcessFaces } from '@/lib/thumbnail'
+import { useVideoDevice } from '@/lib/device'
+import { ShotsModal } from './shots-modal'
 
 interface VideoCardProps {
   video: VideoFile
@@ -96,6 +98,8 @@ function MiniStars({ rating }: { rating: number }) {
 export function VideoCard({ video }: VideoCardProps) {
   const { tags } = useApp()
   const [showTagMenu, setShowTagMenu] = useState(false)
+  const [showShots, setShowShots] = useState(false)
+  const device = useVideoDevice(video)
   const videoTags = tags.filter(t => video.tagIds.includes(t.id))
 
   const playerUrl = `/video/${video.id}`
@@ -137,9 +141,18 @@ export function VideoCard({ video }: VideoCardProps) {
               </span>
             )}
           </div>
-          <span className="rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-muted-foreground backdrop-blur-sm">
-            {video.extension}
-          </span>
+          {device ? (
+            <span
+              title={device}
+              className="inline-block max-w-[160px] truncate rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground backdrop-blur-sm"
+            >
+              {device}
+            </span>
+          ) : (
+            <span className="rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-muted-foreground backdrop-blur-sm">
+              {video.extension}
+            </span>
+          )}
         </div>
         {/* Duration badge bottom-right */}
         {video.meta.durationCategory && (
@@ -186,6 +199,13 @@ export function VideoCard({ video }: VideoCardProps) {
             <Clock className="h-3 w-3" />
             {new Date(video.lastModified).toLocaleDateString()}
           </span>
+          <button
+            onClick={() => setShowShots(true)}
+            className="ml-auto flex items-center gap-1 transition-smooth hover:text-primary hover:underline underline-offset-2"
+          >
+            <Images className="h-3 w-3" />
+            Shots
+          </button>
         </div>
 
         {/* Star rating */}
@@ -224,6 +244,8 @@ export function VideoCard({ video }: VideoCardProps) {
           </div>
         )}
       </div>
+
+      {showShots && <ShotsModal video={video} onClose={() => setShowShots(false)} />}
     </div>
   )
 }
@@ -231,6 +253,8 @@ export function VideoCard({ video }: VideoCardProps) {
 export function VideoListItem({ video }: VideoCardProps) {
   const { tags } = useApp()
   const [showTagMenu, setShowTagMenu] = useState(false)
+  const [showShots, setShowShots] = useState(false)
+  const device = useVideoDevice(video)
   const videoTags = tags.filter(t => video.tagIds.includes(t.id))
 
   const playerUrl = `/video/${video.id}`
@@ -256,8 +280,14 @@ export function VideoListItem({ video }: VideoCardProps) {
             {video.meta.resolution}
           </div>
         )}
-        <div className="absolute top-1 right-1 rounded bg-background/80 px-1 py-0.5 text-[9px] font-bold uppercase text-muted-foreground backdrop-blur-sm">
-          {video.extension}
+        <div
+          title={device || undefined}
+          className={cn(
+            'absolute top-1 right-1 max-w-[110px] truncate rounded bg-background/80 px-1 py-0.5 text-[9px] text-muted-foreground backdrop-blur-sm',
+            device ? 'font-medium' : 'font-bold uppercase',
+          )}
+        >
+          {device || video.extension}
         </div>
       </a>
 
@@ -293,6 +323,13 @@ export function VideoListItem({ video }: VideoCardProps) {
               {DURATION_LABELS[video.meta.durationCategory]}
             </span>
           )}
+          <button
+            onClick={() => setShowShots(true)}
+            className="ml-auto flex items-center gap-1 transition-smooth hover:text-primary hover:underline underline-offset-2"
+          >
+            <Images className="h-3 w-3" />
+            Shots
+          </button>
         </div>
         <div className="mt-1 flex items-center gap-2">
           <MiniStars rating={video.meta.rating} />
@@ -318,6 +355,8 @@ export function VideoListItem({ video }: VideoCardProps) {
           <TagDropdown video={video} onClose={() => setShowTagMenu(false)} />
         )}
       </div>
+
+      {showShots && <ShotsModal video={video} onClose={() => setShowShots(false)} />}
     </div>
   )
 }

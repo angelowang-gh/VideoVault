@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, FacesResult } from './types'
+import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoShot, FacesResult } from './types'
 
 const BASE = '/api'
 
@@ -31,6 +31,17 @@ export const api = {
     request<void>('/videos/batch-meta', {
       method: 'POST',
       body: JSON.stringify({ updates }),
+    }),
+
+  getVideoDevice: (videoId: string) =>
+    request<{ device: string | null }>(`/videos/${videoId}/device`),
+
+  getVideoShots: (videoId: string) =>
+    request<{ shots: VideoShot[]; version: number }>(`/videos/${videoId}/shots`),
+
+  regenerateVideoShots: (videoId: string) =>
+    request<{ shots: VideoShot[]; version: number }>(`/videos/${videoId}/shots`, {
+      method: 'POST',
     }),
 
   getTags: () => request<Tag[]>('/tags'),

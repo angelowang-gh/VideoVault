@@ -17,6 +17,7 @@ const DATA_DIR = path.join(process.cwd(), 'data')
 const DATA_FILE = path.join(DATA_DIR, 'app-data.json')
 const THUMB_DIR = path.join(DATA_DIR, 'thumbnails')
 const FACES_DIR = path.join(DATA_DIR, 'faces')
+const SHOTS_DIR = path.join(DATA_DIR, 'shots')
 
 // Video extensions
 const VIDEO_EXTENSIONS = new Set([
@@ -43,6 +44,7 @@ interface VideoMeta {
   orientation?: string
   duration?: number
   durationCategory?: string
+  device?: string
   rating: number
   country: string
   scene: string
@@ -87,6 +89,9 @@ function ensureDataDir() {
   }
   if (!fs.existsSync(FACES_DIR)) {
     fs.mkdirSync(FACES_DIR, { recursive: true })
+  }
+  if (!fs.existsSync(SHOTS_DIR)) {
+    fs.mkdirSync(SHOTS_DIR, { recursive: true })
   }
 }
 
@@ -142,6 +147,18 @@ function generateVideoId(filePath: string): string {
     hash = hash & hash
   }
   return 'v_' + Math.abs(hash).toString(36)
+}
+
+// Mirror of the frontend duration classifier, used when the server fills
+// in duration itself (e.g. during device probing).
+function classifyDuration(seconds: number): string {
+  const minutes = seconds / 60
+  if (minutes < 1) return '<1min'
+  if (minutes < 5) return '1-5min'
+  if (minutes < 10) return '5-10min'
+  if (minutes < 30) return '10-30min'
+  if (minutes < 60) return '30-60min'
+  return '>60min'
 }
 
 // --- Face clustering helpers ---
@@ -515,9 +532,76 @@ function runFfmpeg(args: string[]): Promise<boolean> {
   })
 }
 
-async function writeThumbnailFrame(videoPath: string, seekPos: number | null, outPath: string): Promise<boolean> {
+// --- Container metadata probing ---
+// `ffmpeg -i` prints the input's metadata (duration, EXIF make/model) to
+// stderr and exits non-zero because no output file is given. Shares the
+// ffmpeg process pool with thumbnail generation.
+interface ProbeInfo {
+  duration?: number
+  device?: string
+}
+
+const probeJobs = new Map<string, Promise<ProbeInfo>>()
+
+function parseProbeOutput(stderr: string): ProbeInfo {
+  const result: ProbeInfo = {}
+  const durationMatch = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/)
+  if (durationMatch) {
+    result.duration = Number(durationMatch[1]) * 3600 + Number(durationMatch[2]) * 60 + Number(durationMatch[3])
+  }
+  const make = stderr.match(/^\s*make\s*:\s*(.+)$/mi)?.[1]?.trim()
+  const model = stderr.match(/^\s*model\s*:\s*(.+)$/mi)?.[1]?.trim()
+  if (make && model && make.toLowerCase() !== model.toLowerCase()) {
+    result.device = `${make} ${model}`
+  } else if (make || model) {
+    result.device = model || make
+  }
+  return result
+}
+
+function probeVideoInfo(videoPath: string): Promise<ProbeInfo> {
+  return new Promise(resolve => {
+    let settled = false
+    const launch = () => {
+      if (activeFfmpeg >= FFMPEG_MAX_CONCURRENT) {
+        ffmpegWaiters.push(launch)
+        return
+      }
+      if (!ffmpegPath) { resolve({}); return }
+      activeFfmpeg++
+      const finish = (info: ProbeInfo) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        activeFfmpeg--
+        const next = ffmpegWaiters.shift()
+        if (next) next()
+        resolve(info)
+      }
+      const proc = spawn(ffmpegPath, ['-hide_banner', '-i', videoPath], { windowsHide: true })
+      let stderr = ''
+      proc.stdout?.resume()
+      proc.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
+      const timer = setTimeout(() => { try { proc.kill() } catch { /* already gone */ } finish({}) }, 20000)
+      proc.on('close', () => finish(parseProbeOutput(stderr)))
+      proc.on('error', () => finish({}))
+    }
+    launch()
+  })
+}
+
+function probeVideoInfoCached(videoId: string, videoPath: string): Promise<ProbeInfo> {
+  const pending = probeJobs.get(videoId)
+  if (pending) return pending
+  const job = probeVideoInfo(videoPath)
+  probeJobs.set(videoId, job)
+  job.finally(() => probeJobs.delete(videoId))
+  return job
+}
+
+async function writeThumbnailFrame(videoPath: string, seekPos: number | null, outPath: string, width = THUMB_WIDTH): Promise<boolean> {
   const args = seekPos !== null ? ['-ss', seekPos.toFixed(1)] : []
-  args.push('-i', videoPath, '-frames:v', '1', '-vf', `scale=${THUMB_WIDTH}:-2`, '-q:v', '4', outPath)
+  args.push('-i', videoPath, '-frames:v', '1', '-vf', `scale=${width}:-2`, '-q:v', '4', outPath)
   const ok = await runFfmpeg(args)
   return ok && fs.existsSync(outPath) && fs.statSync(outPath).size > 0
 }
@@ -556,6 +640,111 @@ function ensureThumbnail(video: VideoInfo): Promise<boolean> {
   return job
 }
 
+// --- Random preview screenshots ---
+// 12 frames captured at random timestamps per video, cached under
+// data/shots/<videoId>/ together with a meta.json (times + generatedAt) so
+// the client can cache-bust after a regenerate.
+const SHOT_COUNT = 12
+const SHOT_WIDTH = 480
+const shotJobs = new Map<string, Promise<number[] | null>>()
+
+function getShotsDir(videoId: string): string {
+  return path.join(SHOTS_DIR, videoId)
+}
+
+function getShotMetaPath(videoId: string): string {
+  return path.join(getShotsDir(videoId), 'meta.json')
+}
+
+function randomShotTimes(duration: number): number[] {
+  const lo = Math.min(0.5, duration)
+  const hi = Math.max(lo, duration - 0.5)
+  const times: number[] = []
+  for (let i = 0; i < SHOT_COUNT; i++) {
+    times.push(lo + Math.random() * (hi - lo))
+  }
+  return times.sort((a, b) => a - b)
+}
+
+async function captureShot(videoPath: string, seekPos: number, outPath: string): Promise<boolean> {
+  const tmpPath = outPath.replace(/\.jpg$/, '.tmp.jpg')
+  try {
+    if (await writeThumbnailFrame(videoPath, seekPos, tmpPath, SHOT_WIDTH)) {
+      fs.renameSync(tmpPath, outPath)
+      return true
+    }
+    return false
+  } finally {
+    fs.rmSync(tmpPath, { force: true })
+  }
+}
+
+async function generateShots(video: VideoInfo): Promise<number[] | null> {
+  let duration = video.meta.duration
+  if (!duration || !isFinite(duration) || duration <= 0) {
+    const info = await probeVideoInfoCached(video.id, video.path)
+    duration = info.duration
+  }
+  if (!duration || !isFinite(duration) || duration <= 0) return null
+
+  const dir = getShotsDir(video.id)
+  fs.rmSync(dir, { recursive: true, force: true })
+  fs.mkdirSync(dir, { recursive: true })
+  const times = randomShotTimes(duration)
+  await Promise.all(times.map((t, i) => captureShot(video.path, t, path.join(dir, `${i + 1}.jpg`))))
+  if (!times.some((_, i) => fs.existsSync(path.join(dir, `${i + 1}.jpg`)))) return null
+  fs.writeFileSync(getShotMetaPath(video.id), JSON.stringify({ times, generatedAt: Date.now() }))
+  return times
+}
+
+function ensureShots(video: VideoInfo): Promise<number[] | null> {
+  const metaPath = getShotMetaPath(video.id)
+  if (fs.existsSync(metaPath)) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'))
+      if (Array.isArray(meta.times) && meta.times.length > 0) return Promise.resolve(meta.times)
+    } catch {
+      // Fall through and regenerate
+    }
+  }
+  const pending = shotJobs.get(video.id)
+  if (pending) return pending
+  const job = generateShots(video)
+  shotJobs.set(video.id, job)
+  job.finally(() => shotJobs.delete(video.id))
+  return job
+}
+
+async function regenerateShots(video: VideoInfo): Promise<number[] | null> {
+  // Wait out any in-flight generation before starting a fresh one
+  const pending = shotJobs.get(video.id)
+  if (pending) await pending.catch(() => {})
+  const job = generateShots(video)
+  shotJobs.set(video.id, job)
+  job.finally(() => shotJobs.delete(video.id))
+  return job
+}
+
+function listShots(videoId: string, times: number[]): Array<{ url: string; time: number }> {
+  const dir = getShotsDir(videoId)
+  const shots: Array<{ url: string; time: number }> = []
+  times.forEach((time, i) => {
+    if (fs.existsSync(path.join(dir, `${i + 1}.jpg`))) {
+      shots.push({ url: `/api/shots/${videoId}/${i + 1}`, time })
+    }
+  })
+  return shots
+}
+
+function readShotsVersion(videoId: string): number {
+  try {
+    const meta = JSON.parse(fs.readFileSync(getShotMetaPath(videoId), 'utf-8'))
+    return typeof meta.generatedAt === 'number' ? meta.generatedAt : 0
+  } catch {
+    return 0
+  }
+}
+
 app.get('/api/thumbnails/:videoId', async (req, res) => {
   const { videoId } = req.params
   const thumbPath = getThumbPath(videoId)
@@ -592,6 +781,81 @@ app.post('/api/thumbnails/:videoId', (req, res) => {
   const thumbPath = getThumbPath(videoId)
   fs.writeFileSync(thumbPath, Buffer.from(base64, 'base64'))
   res.json({ success: true })
+})
+
+// --- Capture device (EXIF make/model) ---
+app.get('/api/videos/:videoId/device', async (req, res) => {
+  const { videoId } = req.params
+  const data = loadData()
+  const video = findVideo(data, videoId)
+  if (!video || !fs.existsSync(video.path)) {
+    res.status(404).json({ success: false, error: 'Video not found' })
+    return
+  }
+
+  const existing = data.videoMeta[videoId]?.device
+  if (typeof existing === 'string') {
+    res.json({ success: true, data: { device: existing || null } })
+    return
+  }
+
+  const info = await probeVideoInfoCached(videoId, video.path)
+  // Re-read after the probe: other writes may have landed while it ran
+  const fresh = loadData()
+  const meta = { ...(fresh.videoMeta[videoId] || { ...defaultMeta }) }
+  meta.device = info.device || ''
+  if (!meta.duration && info.duration) {
+    meta.duration = info.duration
+    meta.durationCategory = classifyDuration(info.duration)
+  }
+  fresh.videoMeta[videoId] = meta
+  saveData(fresh)
+  res.json({ success: true, data: { device: info.device || null } })
+})
+
+// --- Random preview screenshots ---
+async function handleShotsRequest(req: express.Request, res: express.Response, regenerate: boolean) {
+  const { videoId } = req.params
+  if (!/^\w+$/.test(videoId)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const data = loadData()
+  const video = findVideo(data, videoId)
+  if (!video || !fs.existsSync(video.path)) {
+    res.status(404).json({ success: false, error: 'Video not found' })
+    return
+  }
+  const times = regenerate ? await regenerateShots(video) : await ensureShots(video)
+  if (!times) {
+    res.status(500).json({ success: false, error: 'Screenshots could not be generated' })
+    return
+  }
+  res.json({ success: true, data: { shots: listShots(videoId, times), version: readShotsVersion(videoId) } })
+}
+
+app.get('/api/videos/:videoId/shots', (req, res) => handleShotsRequest(req, res, false))
+app.post('/api/videos/:videoId/shots', (req, res) => handleShotsRequest(req, res, true))
+
+app.get('/api/shots/:videoId/:index', (req, res) => {
+  const { videoId, index } = req.params
+  if (!/^\w+$/.test(videoId)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const idx = parseInt(index, 10)
+  if (!Number.isInteger(idx) || idx < 1 || idx > SHOT_COUNT) {
+    res.status(400).json({ success: false, error: 'Invalid shot index' })
+    return
+  }
+  const shotPath = path.join(SHOTS_DIR, videoId, `${idx}.jpg`)
+  if (!fs.existsSync(shotPath)) {
+    res.status(404).json({ success: false, error: 'Screenshot not found' })
+    return
+  }
+  res.setHeader('Content-Type', 'image/jpeg')
+  res.setHeader('Cache-Control', 'public, max-age=604800')
+  streamFile(shotPath, res)
 })
 
 // --- Face recognition ---

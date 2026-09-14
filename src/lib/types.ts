@@ -10,6 +10,7 @@ export interface VideoMeta {
   orientation?: Orientation
   duration?: number
   durationCategory?: DurationCategory
+  device?: string
   rating: Rating
   country: string
   scene: string
@@ -25,6 +26,11 @@ export interface VideoFile {
   lastModified: number
   tagIds: string[]
   meta: VideoMeta
+}
+
+export interface VideoShot {
+  url: string
+  time: number
 }
 
 export interface Tag {
