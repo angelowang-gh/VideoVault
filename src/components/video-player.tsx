@@ -91,10 +91,10 @@ export function VideoPlayerPage() {
       if (!el) return
       if (e.key === 'ArrowLeft') {
         e.preventDefault()
-        el.currentTime = Math.max(0, el.currentTime - 5)
+        el.currentTime = Math.max(0, el.currentTime - 15)
       } else if (e.key === 'ArrowRight') {
         e.preventDefault()
-        el.currentTime = Math.min(el.duration || 0, el.currentTime + 5)
+        el.currentTime = Math.min(el.duration || 0, el.currentTime + 15)
       } else if (e.key === 'ArrowUp') {
         e.preventDefault()
         el.muted = false
