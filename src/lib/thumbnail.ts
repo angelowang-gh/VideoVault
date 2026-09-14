@@ -1,7 +1,13 @@
-import { getVideoStreamUrl, getThumbnailUrl, uploadFaces } from './api'
+import { getVideoStreamUrl, uploadFaces } from './api'
 import { classifyResolution, classifyOrientation, classifyDuration } from './types'
 import type { Resolution, Orientation, DurationCategory } from './types'
 import { loadFaceModels, detectFacesInCanvas, dedupeFaces, type DetectedFace } from './face-detect'
+
+// Thumbnails are served by the server (ffmpeg-generated, disk-cached with a
+// 7-day HTTP cache). The client renders them as plain <img> tags pointing at
+// /api/thumbnails/:id — no blob download or object-URL lifetime management.
+// This module only keeps background face detection and dimension probing,
+// both decoupled from thumbnail display.
 
 interface DetectedMeta {
   width: number
@@ -11,22 +17,6 @@ interface DetectedMeta {
   duration?: number
   durationCategory?: DurationCategory
 }
-
-// Thumbnails are generated server-side by ffmpeg on demand and served from the
-// disk cache (Cache-Control max-age), so the client only does a plain GET.
-// Client-side frame capture remains only for background face detection.
-
-// In-memory cache: videoId -> object URL
-const thumbCache = new Map<string, string>()
-
-// Track failed IDs to avoid retrying within the session
-const failedIds = new Set<string>()
-// Track in-flight fetches to avoid duplicates
-const generating = new Map<string, Promise<string | null>>()
-// Concurrency control for thumbnail GETs
-let activeCount = 0
-const MAX_CONCURRENT = 6
-const queue: Array<{ videoId: string; resolve: (v: string | null) => void }> = []
 
 // Store detected dimensions for batch upload
 const detectedDimensions = new Map<string, DetectedMeta>()
@@ -45,10 +35,6 @@ export function setFaceContext(provider: () => Set<string> | null, uploaded: () 
 const FACE_POSITIONS = [0.15, 0.4, 0.65, 0.9]
 // Cap captured frame width to keep memory usage sane on 4K sources
 const FRAME_MAX_WIDTH = 1280
-
-export function getCachedThumbnail(videoId: string): string | null {
-  return thumbCache.get(videoId) ?? null
-}
 
 // Flush detected dimensions to a callback and clear the buffer
 export function flushDetectedDimensions(): Record<string, DetectedMeta> {
@@ -73,69 +59,15 @@ export function setDimensionFlushCallback(cb: (updates: Record<string, DetectedM
   }, 3000) // Flush every 3 seconds
 }
 
-export async function generateThumbnail(videoId: string): Promise<string | null> {
-  if (thumbCache.has(videoId)) return thumbCache.get(videoId)!
-  if (failedIds.has(videoId)) return null
-
-  const existing = generating.get(videoId)
-  if (existing) return existing
-
-  const promise = new Promise<string | null>((resolve) => {
-    if (activeCount < MAX_CONCURRENT) {
-      activeCount++
-      runFetch(videoId).then(resolve)
-    } else {
-      queue.push({ videoId, resolve })
-    }
-  })
-
-  generating.set(videoId, promise)
-  promise.finally(() => generating.delete(videoId))
-  return promise
+// Kick off face detection for a video if it hasn't been processed yet.
+// Fire-and-forget: deduped by processed IDs and the in-flight set.
+export function maybeProcessFaces(videoId: string): void {
+  const processed = getFaceProcessedIds?.() ?? null
+  if (processed && processed.has(videoId)) return
+  processFaces(videoId).catch(() => {})
 }
 
-function processQueue() {
-  while (queue.length > 0 && activeCount < MAX_CONCURRENT) {
-    const next = queue.shift()!
-    activeCount++
-    runFetch(next.videoId).then(next.resolve)
-  }
-}
-
-async function runFetch(videoId: string): Promise<string | null> {
-  try {
-    const url = await doFetch(videoId)
-    if (!url) {
-      failedIds.add(videoId)
-    } else {
-      // Thumbnail is visible now — queue face detection in the background
-      const processed = getFaceProcessedIds?.() ?? null
-      if (!processed || !processed.has(videoId)) {
-        processFaces(videoId).catch(() => {})
-      }
-    }
-    return url
-  } catch {
-    failedIds.add(videoId)
-    return null
-  } finally {
-    activeCount--
-    processQueue()
-  }
-}
-
-async function doFetch(videoId: string): Promise<string | null> {
-  // The server generates the thumbnail with ffmpeg on cache miss, so a single
-  // GET is enough. Object URL keeps the in-memory copy for instant reuse.
-  const res = await fetch(getThumbnailUrl(videoId))
-  if (!res.ok) return null
-  const blob = await res.blob()
-  const url = URL.createObjectURL(blob)
-  thumbCache.set(videoId, url)
-  return url
-}
-
-// --- Background face detection (decoupled from thumbnail display) ---
+// --- Background face detection ---
 
 const faceProcessing = new Set<string>()
 let faceActive = 0

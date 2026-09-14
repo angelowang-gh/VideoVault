@@ -6,50 +6,47 @@ import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer } from 'lucide-react'
 import { TagBadge } from './tag-badge'
 import { cn } from '@/lib/utils'
-import { generateThumbnail, getCachedThumbnail } from '@/lib/thumbnail'
+import { getThumbnailUrl } from '@/lib/api'
+import { maybeProcessFaces } from '@/lib/thumbnail'
 
 interface VideoCardProps {
   video: VideoFile
 }
 
-export function Thumbnail({ videoId, className }: { videoId: string; className?: string }) {
-  const [src, setSrc] = useState<string | null>(() => getCachedThumbnail(videoId))
-  const [failed, setFailed] = useState(false)
-  const [shouldLoad, setShouldLoad] = useState(() => src !== null)
-  const placeholderRef = useRef<HTMLDivElement>(null)
+// IDs whose thumbnail request already failed; avoid re-requesting on remount
+const failedThumbIds = new Set<string>()
 
+export function Thumbnail({ videoId, className }: { videoId: string; className?: string }) {
+  const [inView, setInView] = useState(false)
+  const [loaded, setLoaded] = useState(false)
+  const [failed, setFailed] = useState(() => failedThumbIds.has(videoId))
+  const containerRef = useRef<HTMLDivElement>(null)
+
+  // Mount the <img> only near the viewport and unmount it when scrolled away,
+  // so decoded bitmaps are freed instead of accumulating across the library.
   useEffect(() => {
-    if (src || failed || shouldLoad) return
+    if (failed) return
 
     if (!('IntersectionObserver' in window)) {
-      setShouldLoad(true)
+      setInView(true)
       return
     }
 
-    const placeholder = placeholderRef.current
-    if (!placeholder) return
+    const el = containerRef.current
+    if (!el) return
 
     const observer = new IntersectionObserver(([entry]) => {
-      if (entry.isIntersecting) {
-        setShouldLoad(true)
-        observer.disconnect()
-      }
+      setInView(entry.isIntersecting)
     }, { rootMargin: '300px 0px' })
 
-    observer.observe(placeholder)
+    observer.observe(el)
     return () => observer.disconnect()
-  }, [src, failed, shouldLoad])
+  }, [failed])
 
+  // Kick off background face detection once the thumbnail is near the viewport
   useEffect(() => {
-    if (!shouldLoad || src || failed) return
-    let cancelled = false
-    generateThumbnail(videoId).then(url => {
-      if (cancelled) return
-      if (url) setSrc(url)
-      else setFailed(true)
-    })
-    return () => { cancelled = true }
-  }, [videoId, shouldLoad, src, failed])
+    if (inView && !failed) maybeProcessFaces(videoId)
+  }, [inView, failed, videoId])
 
   if (failed) {
     return (
@@ -59,23 +56,23 @@ export function Thumbnail({ videoId, className }: { videoId: string; className?:
     )
   }
 
-  if (!src) {
-    return (
-      <div ref={placeholderRef} className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-surface to-background">
-        {shouldLoad && <div className="h-6 w-6 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />}
-      </div>
-    )
-  }
-
   return (
-    <img
-      src={src}
-      alt=""
-      className={cn(
-        "absolute inset-0 h-full w-full object-cover transition-smooth",
-        className,
+    <div ref={containerRef} className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-surface to-background">
+      {inView && (
+        <img
+          src={getThumbnailUrl(videoId)}
+          alt=""
+          onLoad={() => setLoaded(true)}
+          onError={() => { failedThumbIds.add(videoId); setFailed(true) }}
+          className={cn(
+            "absolute inset-0 h-full w-full object-cover transition-smooth",
+            loaded ? "opacity-100" : "opacity-0",
+            className,
+          )}
+        />
       )}
-    />
+      {(!inView || !loaded) && <div className="h-6 w-6 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />}
+    </div>
   )
 }
 
