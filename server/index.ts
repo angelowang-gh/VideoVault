@@ -2,6 +2,8 @@ import express from 'express'
 import cors from 'cors'
 import fs from 'fs'
 import path from 'path'
+import { spawn } from 'child_process'
+import ffmpegPath from 'ffmpeg-static'
 import { v4 as uuidv4 } from 'uuid'
 
 const app = express()
@@ -470,15 +472,110 @@ function getThumbPath(videoId: string): string {
   return path.join(THUMB_DIR, `${videoId}.jpg`)
 }
 
-app.get('/api/thumbnails/:videoId', (req, res) => {
+function findVideo(data: AppData, videoId: string): VideoInfo | null {
+  for (const scanPath of data.scanPaths) {
+    if (fs.existsSync(scanPath)) {
+      const videos = scanDirectory(scanPath, data.videoTags, data.videoMeta)
+      const found = videos.find(v => v.id === videoId)
+      if (found) return found
+    }
+  }
+  return null
+}
+
+// On-demand server-side thumbnail generation with ffmpeg.
+// A capped pool of ffmpeg processes keeps burst scrolls from forking hundreds.
+const THUMB_WIDTH = 320
+const FFMPEG_MAX_CONCURRENT = 4
+let activeFfmpeg = 0
+const ffmpegWaiters: Array<() => void> = []
+const thumbJobs = new Map<string, Promise<boolean>>()
+
+function runFfmpeg(args: string[]): Promise<boolean> {
+  return new Promise(resolve => {
+    const launch = () => {
+      if (activeFfmpeg >= FFMPEG_MAX_CONCURRENT) {
+        ffmpegWaiters.push(launch)
+        return
+      }
+      if (!ffmpegPath) { resolve(false); return }
+      activeFfmpeg++
+      const proc = spawn(ffmpegPath, ['-hide_banner', '-loglevel', 'error', '-y', ...args], { windowsHide: true })
+      proc.stderr?.on('data', (d: Buffer) => console.error('[ffmpeg]', d.toString().trim()))
+      proc.on('close', code => finish(code === 0))
+      proc.on('error', (err: Error) => { console.error('[ffmpeg spawn error]', err.message); finish(false) })
+      function finish(ok: boolean) {
+        activeFfmpeg--
+        const next = ffmpegWaiters.shift()
+        if (next) next()
+        resolve(ok)
+      }
+    }
+    launch()
+  })
+}
+
+async function writeThumbnailFrame(videoPath: string, seekPos: number | null, outPath: string): Promise<boolean> {
+  const args = seekPos !== null ? ['-ss', seekPos.toFixed(1)] : []
+  args.push('-i', videoPath, '-frames:v', '1', '-vf', `scale=${THUMB_WIDTH}:-2`, '-q:v', '4', outPath)
+  const ok = await runFfmpeg(args)
+  return ok && fs.existsSync(outPath) && fs.statSync(outPath).size > 0
+}
+
+function ensureThumbnail(video: VideoInfo): Promise<boolean> {
+  const thumbPath = getThumbPath(video.id)
+  if (fs.existsSync(thumbPath)) return Promise.resolve(true)
+
+  const pending = thumbJobs.get(video.id)
+  if (pending) return pending
+
+  const job = (async () => {
+    const duration = video.meta.duration
+    const candidates: Array<number | null> = duration && duration > 4
+      ? [Math.min(duration * 0.25, duration - 2)]
+      : duration
+        ? [1]
+        : [30, null]
+    for (const pos of candidates) {
+      // Keep a .jpg extension: ffmpeg infers the output format from it
+      const tmpPath = `${thumbPath.slice(0, -4)}.tmp.jpg`
+      try {
+        if (await writeThumbnailFrame(video.path, pos, tmpPath)) {
+          fs.renameSync(tmpPath, thumbPath)
+          return true
+        }
+      } finally {
+        fs.rmSync(tmpPath, { force: true })
+      }
+    }
+    return false
+  })()
+
+  thumbJobs.set(video.id, job)
+  job.finally(() => thumbJobs.delete(video.id))
+  return job
+}
+
+app.get('/api/thumbnails/:videoId', async (req, res) => {
   const { videoId } = req.params
   const thumbPath = getThumbPath(videoId)
+
+  if (!fs.existsSync(thumbPath)) {
+    const data = loadData()
+    const video = findVideo(data, videoId)
+    if (!video || !fs.existsSync(video.path)) {
+      res.status(404).json({ success: false, error: 'Video not found' })
+      return
+    }
+    await ensureThumbnail(video)
+  }
+
   if (fs.existsSync(thumbPath)) {
     res.setHeader('Content-Type', 'image/jpeg')
-    res.setHeader('Cache-Control', 'public, max-age=86400')
+    res.setHeader('Cache-Control', 'public, max-age=604800')
     streamFile(thumbPath, res)
   } else {
-    res.status(404).json({ success: false, error: 'Thumbnail not generated yet' })
+    res.status(404).json({ success: false, error: 'Thumbnail could not be generated' })
   }
 })
 

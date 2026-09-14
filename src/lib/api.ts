@@ -74,14 +74,6 @@ export function getThumbnailUrl(videoId: string): string {
   return `/api/thumbnails/${videoId}`
 }
 
-export async function uploadThumbnail(videoId: string, dataUrl: string): Promise<void> {
-  await fetch(`/api/thumbnails/${videoId}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ dataUrl }),
-  })
-}
-
 export async function uploadFaces(videoId: string, faces: Array<{ descriptor: number[]; thumbDataUrl: string }>): Promise<void> {
   const res = await fetch('/api/faces/batch', {
     method: 'POST',
