@@ -331,6 +331,29 @@ function FilterChip({ label, onRemove }: { label: string; onRemove: () => void }
   )
 }
 
+// --- Main area tabs ---
+export function MainTabs({ tab, onChange }: { tab: 'videos' | 'people'; onChange: (t: 'videos' | 'people') => void }) {
+  return (
+    <div className="flex h-11 shrink-0 items-center gap-1 border-b border-border bg-background px-4">
+      {(['videos', 'people'] as const).map(t => (
+        <button
+          key={t}
+          onClick={() => onChange(t)}
+          className={cn(
+            "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm capitalize transition-smooth",
+            tab === t
+              ? "bg-surface font-medium text-foreground"
+              : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+          )}
+        >
+          {t === 'videos' ? <Film className="h-3.5 w-3.5" /> : <Users className="h-3.5 w-3.5" />}
+          {t}
+        </button>
+      ))}
+    </div>
+  )
+}
+
 // --- TopBar ---
 export function TopBar() {
   const { filters, setFilter, viewMode, setViewMode, refreshVideos, setShowSettings } = useApp()

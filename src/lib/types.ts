@@ -67,6 +67,14 @@ export interface FacesResult {
   processedVideoIds: string[]
 }
 
+export interface FaceRecommendation {
+  clusterId: string
+  name: string
+  repFaceUrl: string
+  distance: number
+  videoCount: number
+}
+
 export interface ApiResponse<T> {
   success: boolean
   data?: T

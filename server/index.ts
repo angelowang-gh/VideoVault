@@ -641,10 +641,10 @@ function ensureThumbnail(video: VideoInfo): Promise<boolean> {
 }
 
 // --- Random preview screenshots ---
-// 12 frames captured at random timestamps per video, cached under
+// 20 frames captured at random timestamps per video, cached under
 // data/shots/<videoId>/ together with a meta.json (times + generatedAt) so
 // the client can cache-bust after a regenerate.
-const SHOT_COUNT = 12
+const SHOT_COUNT = 20
 const SHOT_WIDTH = 480
 const shotJobs = new Map<string, Promise<number[] | null>>()
 
@@ -702,7 +702,7 @@ function ensureShots(video: VideoInfo): Promise<number[] | null> {
   if (fs.existsSync(metaPath)) {
     try {
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'))
-      if (Array.isArray(meta.times) && meta.times.length > 0) return Promise.resolve(meta.times)
+      if (Array.isArray(meta.times) && meta.times.length === SHOT_COUNT) return Promise.resolve(meta.times)
     } catch {
       // Fall through and regenerate
     }
@@ -915,6 +915,84 @@ app.post('/api/faces/batch', (req, res) => {
   data.faceProcessed[videoId] = true
   saveData(data)
   res.json({ success: true, data: { created } })
+})
+
+// Match detected face descriptors against known clusters (recommendations only,
+// nothing is persisted) so the client can offer "join this person" choices.
+app.post('/api/faces/match', (req, res) => {
+  const { descriptors } = req.body
+  if (!Array.isArray(descriptors) || descriptors.length === 0) {
+    res.status(400).json({ success: false, error: 'descriptors array required' })
+    return
+  }
+  const data = loadData()
+  const recommendations = Object.values(data.faceClusters)
+    .map(cluster => {
+      let minDist = Infinity
+      for (const d of descriptors) {
+        if (!Array.isArray(d) || d.length !== 128) continue
+        const dist = euclideanDistance(d.map(Number), cluster.centroid)
+        if (dist < minDist) minDist = dist
+      }
+      return { cluster, distance: minDist }
+    })
+    .filter(r => isFinite(r.distance) && r.distance < FACE_DISTANCE_THRESHOLD * 1.4)
+    .sort((a, b) => a.distance - b.distance)
+    .slice(0, 6)
+    .map(r => ({
+      clusterId: r.cluster.id,
+      name: r.cluster.name,
+      repFaceUrl: r.cluster.faceIds.length > 0 ? `/api/face-thumbs/${r.cluster.faceIds[0]}` : '',
+      distance: Math.round(r.distance * 1000) / 1000,
+      videoCount: new Set(r.cluster.faceIds.map(fid => data.faces[fid]?.videoId).filter((v): v is string => !!v)).size,
+    }))
+  res.json({ success: true, data: { recommendations } })
+})
+
+// Assign detected faces of a video to a chosen cluster; with no clusterId each
+// face seeds its own new cluster (same rule as /api/faces/batch).
+app.post('/api/videos/:videoId/face-assign', (req, res) => {
+  const { videoId } = req.params
+  const { clusterId, faces } = req.body
+  if (!Array.isArray(faces) || faces.length === 0) {
+    res.status(400).json({ success: false, error: 'faces array required' })
+    return
+  }
+  const data = loadData()
+  const existingClusterIds = new Set(
+    Object.values(data.faces).filter(f => f.videoId === videoId).map(f => f.clusterId)
+  )
+  let target: FaceCluster | null = clusterId ? data.faceClusters[clusterId] ?? null : null
+  if (clusterId && !target) {
+    res.status(404).json({ success: false, error: 'Cluster not found' })
+    return
+  }
+  let created = 0
+
+  for (const face of faces) {
+    if (!face || !Array.isArray(face.descriptor) || face.descriptor.length !== 128) continue
+    if (!face.thumbDataUrl || typeof face.thumbDataUrl !== 'string' || !face.thumbDataUrl.startsWith('data:image/')) continue
+    const descriptor: number[] = face.descriptor.map(Number)
+
+    if (!target) {
+      const newClusterId = uuidv4()
+      const name = `Person ${Object.keys(data.faceClusters).length + 1}`
+      target = { id: newClusterId, name, centroid: [...descriptor], faceIds: [], createdAt: Date.now() }
+      data.faceClusters[newClusterId] = target
+    }
+    if (existingClusterIds.has(target.id)) continue
+    const faceId = uuidv4()
+    const n = target.faceIds.length
+    target.centroid = target.centroid.map((c, i) => (c * n + descriptor[i]) / (n + 1))
+    target.faceIds.push(faceId)
+    data.faces[faceId] = { id: faceId, videoId, clusterId: target.id, descriptor, createdAt: Date.now() }
+    existingClusterIds.add(target.id)
+    if (saveFaceThumb(faceId, face.thumbDataUrl)) created++
+  }
+
+  data.faceProcessed[videoId] = true
+  saveData(data)
+  res.json({ success: true, data: { clusterId: target?.id ?? null, name: target?.name ?? null, created } })
 })
 
 app.get('/api/faces', (_req, res) => {
