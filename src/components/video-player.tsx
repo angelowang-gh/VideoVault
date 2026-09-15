@@ -2,7 +2,7 @@ import { useApp } from '@/lib/store'
 import { getVideoStreamUrl } from '@/lib/api'
 import { formatFileSize } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
-import type { Rating, VideoFile } from '@/lib/types'
+import type { Rating, VideoFile, FaceClusterInfo } from '@/lib/types'
 import { useParams, useNavigate } from 'react-router-dom'
 import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play } from 'lucide-react'
 import { Button } from './ui/button'
@@ -72,7 +72,7 @@ function useConfirm() {
 export function VideoPlayerPage() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
-  const { videos, filteredVideos, tags, updateVideoTags, updateVideoMeta, countries, scenes, persons, loading } = useApp()
+  const { videos, filteredVideos, tags, updateVideoTags, updateVideoMeta, countries, scenes, persons, faceClusters, loading } = useApp()
   const video = videos.find(v => v.id === id)
   const { confirm, dialog } = useConfirm()
 
@@ -229,7 +229,7 @@ export function VideoPlayerPage() {
             onEnded={() => {
               const pool = videos.filter(v => v.id !== video.id)
               const shuffled = [...pool].sort(() => Math.random() - 0.5)
-              setRecommendList(shuffled.slice(0, 10))
+              setRecommendList(shuffled.slice(0, 15))
               setShowRecommend(true)
             }}
           >
@@ -341,10 +341,10 @@ export function VideoPlayerPage() {
           {/* Person */}
           <div className="flex items-center gap-2">
             <Users className="h-3.5 w-3.5 text-muted-foreground" />
-            <MetaSelect
-              value={video.meta.person}
-              options={persons}
-              placeholder="Person"
+            <PersonSelect
+              video={video}
+              clusters={faceClusters}
+              customPersons={persons}
               onChange={handleSetPerson}
             />
           </div>
@@ -458,6 +458,109 @@ function MetaSelect({
             {options.length === 0 && (
               <p className="px-2 py-3 text-xs text-muted-foreground text-center">
                 Add options in Settings
+              </p>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+function PersonSelect({
+  video,
+  clusters,
+  customPersons,
+  onChange,
+}: {
+  video: VideoFile
+  clusters: FaceClusterInfo[]
+  customPersons: string[]
+  onChange: (v: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const detected = clusters.filter(c => c.videoIds.includes(video.id))
+  const manual = video.meta.person
+  const displayValue = manual || detected.map(c => c.name).join(', ')
+  const displayCluster = manual
+    ? clusters.find(c => c.name === manual)
+    : detected[0]
+  const unmatchedCustom = customPersons.filter(p => !clusters.some(c => c.name === p))
+
+  return (
+    <div className="relative">
+      <button
+        onClick={() => setOpen(!open)}
+        className={cn(
+          "flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs transition-smooth hover:border-primary max-w-44",
+          displayValue ? "text-foreground" : "text-muted-foreground"
+        )}
+      >
+        {displayCluster && (
+          <img
+            src={displayCluster.repFaceUrl}
+            alt=""
+            className="h-4 w-4 shrink-0 rounded-full border border-border object-cover"
+          />
+        )}
+        <span className="truncate">{displayValue || 'Person'}</span>
+        <ChevronDown className="h-3 w-3 shrink-0" />
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="absolute bottom-full left-0 z-50 mb-1 max-h-56 w-60 overflow-y-auto scrollbar-thin rounded-lg border border-border bg-popover p-1 shadow-card-hover animate-scale-in">
+            <button
+              onClick={() => { onChange(''); setOpen(false) }}
+              className="flex w-full items-center rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-surface-hover transition-smooth"
+            >
+              -- Clear --
+            </button>
+            {clusters.map(c => {
+              const isDetected = c.videoIds.includes(video.id)
+              return (
+                <button
+                  key={c.id}
+                  onClick={() => { onChange(c.name); setOpen(false) }}
+                  className={cn(
+                    "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth",
+                    c.name === manual ? "text-primary font-medium" : "text-foreground"
+                  )}
+                >
+                  <img
+                    src={c.repFaceUrl}
+                    alt=""
+                    className="h-6 w-6 shrink-0 rounded-full border border-border object-cover"
+                  />
+                  <span className="flex-1 truncate text-left">{c.name}</span>
+                  {isDetected && (
+                    <span
+                      title="此视频中识别到该人物"
+                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary"
+                    />
+                  )}
+                  <span className="shrink-0 text-[10px] text-muted-foreground">{c.videoIds.length}</span>
+                </button>
+              )
+            })}
+            {unmatchedCustom.length > 0 && clusters.length > 0 && (
+              <div className="mx-2 my-1 border-t border-border" />
+            )}
+            {unmatchedCustom.map(p => (
+              <button
+                key={p}
+                onClick={() => { onChange(p); setOpen(false) }}
+                className={cn(
+                  "flex w-full items-center rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth",
+                  p === manual ? "text-primary font-medium" : "text-foreground"
+                )}
+              >
+                {p}
+              </button>
+            ))}
+            {clusters.length === 0 && unmatchedCustom.length === 0 && (
+              <p className="px-2 py-3 text-xs text-muted-foreground text-center">
+                No faces detected yet
               </p>
             )}
           </div>
