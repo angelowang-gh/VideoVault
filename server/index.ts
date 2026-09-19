@@ -235,6 +235,32 @@ function scanDirectory(dirPath: string, videoTags: Record<string, string[]>, vid
   return videos
 }
 
+function getActiveVideoIds(data: AppData): Set<string> {
+  const ids = new Set<string>()
+  for (const scanPath of data.scanPaths) {
+    for (const video of scanDirectory(scanPath, data.videoTags, data.videoMeta)) {
+      ids.add(video.id)
+    }
+  }
+  return ids
+}
+
+function getActiveFaceClusters(data: AppData, videoIds: Set<string>): FaceCluster[] {
+  return Object.values(data.faceClusters).flatMap(cluster => {
+    const faces = cluster.faceIds
+      .map(id => data.faces[id])
+      .filter(face => face && videoIds.has(face.videoId))
+    if (faces.length === 0) return []
+    return [{
+      ...cluster,
+      faceIds: faces.map(face => face.id),
+      centroid: faces[0].descriptor.map((_, i) =>
+        faces.reduce((sum, face) => sum + face.descriptor[i], 0) / faces.length
+      ),
+    }]
+  })
+}
+
 // --- Routes ---
 
 // Get all scanned videos
@@ -871,6 +897,11 @@ app.post('/api/faces/batch', (req, res) => {
   }
 
   const data = loadData()
+  const activeVideoIds = getActiveVideoIds(data)
+  if (!activeVideoIds.has(videoId)) {
+    res.status(404).json({ success: false, error: 'Video not found in loaded folders' })
+    return
+  }
   const existingClusterIds = new Set(
     Object.values(data.faces).filter(f => f.videoId === videoId).map(f => f.clusterId)
   )
@@ -884,9 +915,9 @@ app.post('/api/faces/batch', (req, res) => {
     // Find the nearest existing cluster
     let bestCluster: FaceCluster | null = null
     let bestDist = Infinity
-    for (const cluster of Object.values(data.faceClusters)) {
+    for (const cluster of getActiveFaceClusters(data, activeVideoIds)) {
       const dist = euclideanDistance(descriptor, cluster.centroid)
-      if (dist < bestDist) { bestDist = dist; bestCluster = cluster }
+      if (dist < bestDist) { bestDist = dist; bestCluster = data.faceClusters[cluster.id] }
     }
 
     if (bestCluster && bestDist < FACE_DISTANCE_THRESHOLD) {
@@ -926,7 +957,7 @@ app.post('/api/faces/match', (req, res) => {
     return
   }
   const data = loadData()
-  const recommendations = Object.values(data.faceClusters)
+  const recommendations = getActiveFaceClusters(data, getActiveVideoIds(data))
     .map(cluster => {
       let minDist = Infinity
       for (const d of descriptors) {
@@ -959,12 +990,17 @@ app.post('/api/videos/:videoId/face-assign', (req, res) => {
     return
   }
   const data = loadData()
+  const activeVideoIds = getActiveVideoIds(data)
+  if (!activeVideoIds.has(videoId)) {
+    res.status(404).json({ success: false, error: 'Video not found in loaded folders' })
+    return
+  }
   const existingClusterIds = new Set(
     Object.values(data.faces).filter(f => f.videoId === videoId).map(f => f.clusterId)
   )
   let target: FaceCluster | null = clusterId ? data.faceClusters[clusterId] ?? null : null
-  if (clusterId && !target) {
-    res.status(404).json({ success: false, error: 'Cluster not found' })
+  if (clusterId && (!target || !getActiveFaceClusters(data, activeVideoIds).some(c => c.id === clusterId))) {
+    res.status(404).json({ success: false, error: 'Cluster not found in loaded folders' })
     return
   }
   let created = 0
@@ -997,7 +1033,8 @@ app.post('/api/videos/:videoId/face-assign', (req, res) => {
 
 app.get('/api/faces', (_req, res) => {
   const data = loadData()
-  const clusters = Object.values(data.faceClusters)
+  const activeVideoIds = getActiveVideoIds(data)
+  const clusters = getActiveFaceClusters(data, activeVideoIds)
     .map(c => {
       const videoIds = [...new Set(c.faceIds.map(fid => data.faces[fid]?.videoId).filter((v): v is string => !!v))]
       return {
@@ -1009,7 +1046,8 @@ app.get('/api/faces', (_req, res) => {
       }
     })
     .sort((a, b) => b.videoIds.length - a.videoIds.length)
-  res.json({ success: true, data: { clusters, processedVideoIds: Object.keys(data.faceProcessed) } })
+  const processedVideoIds = Object.keys(data.faceProcessed).filter(id => activeVideoIds.has(id))
+  res.json({ success: true, data: { clusters, processedVideoIds } })
 })
 
 app.get('/api/face-thumbs/:faceId', (req, res) => {

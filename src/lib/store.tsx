@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback, useEffect } from 'react'
+import React, { createContext, useContext, useState, useCallback, useEffect, useRef } from 'react'
 import { api } from './api'
 import type { VideoFile, Tag, VideoMeta, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo } from './types'
 
@@ -102,11 +102,31 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     showSettings: false,
   })
 
+  const libraryRevision = useRef(0)
+  const faceRequestRevision = useRef(0)
+  const refreshingLibrary = useRef(false)
+
   const refreshVideos = useCallback(async () => {
+    const revision = ++libraryRevision.current
+    ++faceRequestRevision.current
+    refreshingLibrary.current = true
     try {
-      const result = await api.getVideos()
-      setState(s => ({ ...s, videos: result.videos }))
+      const [result, scanPaths, faces] = await Promise.all([api.getVideos(), api.getScanPaths(), api.getFaces()])
+      if (revision !== libraryRevision.current) return
+      setState(s => ({
+        ...s,
+        videos: result.videos,
+        scanPaths,
+        faceClusters: faces.clusters,
+        faceProcessedIds: faces.processedVideoIds,
+        filters: {
+          ...s.filters,
+          selectedPath: scanPaths.includes(s.filters.selectedPath ?? '') ? s.filters.selectedPath : null,
+          faceClusterId: faces.clusters.some(c => c.id === s.filters.faceClusterId) ? s.filters.faceClusterId : null,
+        },
+      }))
     } catch (err) { console.error('Failed to load videos:', err) }
+    finally { if (revision === libraryRevision.current) refreshingLibrary.current = false }
   }, [])
 
   const refreshTags = useCallback(async () => {
@@ -114,13 +134,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const tags = await api.getTags()
       setState(s => ({ ...s, tags }))
     } catch (err) { console.error('Failed to load tags:', err) }
-  }, [])
-
-  const refreshScanPaths = useCallback(async () => {
-    try {
-      const paths = await api.getScanPaths()
-      setState(s => ({ ...s, scanPaths: paths }))
-    } catch (err) { console.error('Failed to load scan paths:', err) }
   }, [])
 
   const refreshCountries = useCallback(async () => {
@@ -139,20 +152,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const refreshFaces = useCallback(async () => {
+    if (refreshingLibrary.current) return
+    const library = libraryRevision.current
+    const revision = ++faceRequestRevision.current
     try {
       const result = await api.getFaces()
-      setState(s => ({ ...s, faceClusters: result.clusters, faceProcessedIds: result.processedVideoIds }))
+      if (library !== libraryRevision.current || revision !== faceRequestRevision.current) return
+      setState(s => ({
+        ...s,
+        faceClusters: result.clusters,
+        faceProcessedIds: result.processedVideoIds,
+        filters: {
+          ...s.filters,
+          faceClusterId: result.clusters.some(c => c.id === s.filters.faceClusterId) ? s.filters.faceClusterId : null,
+        },
+      }))
     } catch (err) { console.error('Failed to load faces:', err) }
   }, [])
 
   useEffect(() => {
     async function init() {
       setState(s => ({ ...s, loading: true }))
-      await Promise.all([refreshVideos(), refreshTags(), refreshScanPaths(), refreshCountries(), refreshScenes(), refreshPersons(), refreshFaces()])
+      await Promise.all([refreshVideos(), refreshTags(), refreshCountries(), refreshScenes(), refreshPersons()])
       setState(s => ({ ...s, loading: false }))
     }
     init()
-  }, [refreshVideos, refreshTags, refreshScanPaths, refreshCountries, refreshScenes, refreshPersons, refreshFaces])
+  }, [refreshVideos, refreshTags, refreshCountries, refreshScenes, refreshPersons])
 
   const setFilter = useCallback(<K extends keyof Filters>(key: K, value: Filters[K]) => {
     setState(s => ({ ...s, filters: { ...s.filters, [key]: value } }))
@@ -189,8 +214,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }))
   }, [])
 
-  const addScanPath = useCallback(async (p: string) => { await api.addScanPath(p); await refreshScanPaths(); await refreshVideos() }, [refreshScanPaths, refreshVideos])
-  const removeScanPath = useCallback(async (p: string) => { await api.removeScanPath(p); await refreshScanPaths(); await refreshVideos() }, [refreshScanPaths, refreshVideos])
+  const reloadFolders = useCallback(async (scanPaths: string[]) => {
+    setState(s => ({
+      ...s,
+      scanPaths,
+      videos: [],
+      faceClusters: [],
+      faceProcessedIds: [],
+      filters: { ...s.filters, selectedPath: null, faceClusterId: null },
+      loading: true,
+    }))
+    await refreshVideos()
+    setState(s => ({ ...s, loading: false }))
+  }, [refreshVideos])
+
+  const addScanPath = useCallback(async (p: string) => { await reloadFolders(await api.addScanPath(p)) }, [reloadFolders])
+  const removeScanPath = useCallback(async (p: string) => { await reloadFolders(await api.removeScanPath(p)) }, [reloadFolders])
   const updateCountries = useCallback(async (list: string[]) => { await api.updateCountries(list); setState(s => ({ ...s, countries: list })) }, [])
   const updateScenes = useCallback(async (list: string[]) => { await api.updateScenes(list); setState(s => ({ ...s, scenes: list })) }, [])
   const updatePersons = useCallback(async (list: string[]) => { await api.updatePersons(list); setState(s => ({ ...s, persons: list })) }, [])
