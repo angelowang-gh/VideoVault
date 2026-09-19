@@ -178,13 +178,13 @@ export function VideoPlayerPage() {
   return (
     <div className="flex h-screen flex-col bg-background">
       {/* Header */}
-      <div className="flex items-center gap-3 border-b border-border px-5 py-3 shrink-0">
-        <Button variant="ghost" size="icon" onClick={() => window.close()}>
+      <div className="flex items-center gap-3 border-b border-border px-5 py-2 shrink-0">
+        <Button variant="ghost" size="icon" className="shrink-0" onClick={() => window.close()}>
           <ArrowLeft className="h-5 w-5" />
         </Button>
-        <div className="min-w-0 flex-1">
-          <h2 className="text-sm font-semibold text-foreground truncate">{video.name}</h2>
-          <div className="flex items-center gap-3 mt-0.5 text-xs text-muted-foreground">
+        <div className="flex min-w-0 flex-1 items-center gap-4">
+          <h2 title={video.name} className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">{video.name}</h2>
+          <div className="flex min-w-0 max-w-[65%] items-center gap-3 overflow-x-auto whitespace-nowrap text-xs text-muted-foreground [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [&>span]:shrink-0">
             <span>{formatFileSize(video.size)}</span>
             <span>{video.extension.toUpperCase()}</span>
             <span>{new Date(video.lastModified).toLocaleDateString()}</span>
@@ -290,9 +290,9 @@ export function VideoPlayerPage() {
       </div>
 
       {/* Bottom panel: metadata + tags */}
-      <div className="border-t border-border px-5 py-3 space-y-3 shrink-0">
+      <div className="flex shrink-0 items-start justify-between gap-4 border-t border-border px-5 py-3">
         {/* Rating + Country + Scene + Person row */}
-        <div className="flex items-center gap-6 flex-wrap">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-6 gap-y-2">
           {/* Star Rating */}
           <div className="flex items-center gap-2">
             <span className="text-xs text-muted-foreground">Rating:</span>
@@ -351,7 +351,7 @@ export function VideoPlayerPage() {
         </div>
 
         {/* Tags row */}
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="ml-auto flex min-w-0 max-w-[45%] flex-wrap items-center justify-end gap-2 [&>span]:max-w-full [&>span]:break-all">
           <Tag className="h-4 w-4 text-muted-foreground shrink-0" />
           {videoTags.map(tag => (
             <TagBadge
@@ -385,11 +385,11 @@ function NavThumb({ video, active, onClick }: { video: VideoFile; active: boolea
       className={cn(
         "group relative min-h-0 flex-1 overflow-hidden rounded-lg border text-left transition-smooth",
         active
-          ? "border-primary ring-2 ring-primary ring-offset-2 ring-offset-background"
+          ? "border-primary"
           : "border-border hover:border-primary/50"
       )}
     >
-      <Thumbnail videoId={video.id} className="group-hover:scale-105" />
+      <Thumbnail videoId={video.id} className="object-contain group-hover:scale-105" />
       {active && (
         <span className="absolute left-1 top-1 z-10 rounded bg-primary px-1.5 py-0.5 text-[10px] font-bold text-primary-foreground">
           正在播放
@@ -584,7 +584,7 @@ function AddTagDropdown({ availableTags, onAdd }: { availableTags: Array<{ id: s
       {open && (
         <>
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="absolute bottom-full left-0 z-50 mb-2 w-44 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
+          <div className="absolute bottom-full right-0 z-50 mb-2 w-44 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
             {availableTags.map(tag => (
               <button
                 key={tag.id}
