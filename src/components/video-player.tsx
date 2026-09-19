@@ -72,7 +72,7 @@ function useConfirm() {
 export function VideoPlayerPage() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
-  const { videos, filteredVideos, tags, updateVideoTags, updateVideoMeta, countries, scenes, persons, faceClusters, loading } = useApp()
+  const { videos, filteredVideos, tags, updateVideoTags, updateVideoMeta, countries, scenes, persons, updateCountries, updateScenes, updatePersons, faceClusters, loading } = useApp()
   const video = videos.find(v => v.id === id)
   const { confirm, dialog } = useConfirm()
 
@@ -324,6 +324,7 @@ export function VideoPlayerPage() {
               options={countries}
               placeholder="Country"
               onChange={handleSetCountry}
+              onAddOption={updateCountries}
             />
           </div>
 
@@ -335,6 +336,7 @@ export function VideoPlayerPage() {
               options={scenes}
               placeholder="Scene"
               onChange={handleSetScene}
+              onAddOption={updateScenes}
             />
           </div>
 
@@ -346,6 +348,7 @@ export function VideoPlayerPage() {
               clusters={faceClusters}
               customPersons={persons}
               onChange={handleSetPerson}
+              onAddPersons={updatePersons}
             />
           </div>
         </div>
@@ -412,13 +415,37 @@ function MetaSelect({
   options,
   placeholder,
   onChange,
+  onAddOption,
 }: {
   value: string
   options: string[]
   placeholder: string
   onChange: (v: string) => void
+  onAddOption?: (nextOptions: string[]) => Promise<void>
 }) {
   const [open, setOpen] = useState(false)
+  const [newOption, setNewOption] = useState('')
+  const [adding, setAdding] = useState(false)
+
+  const handleAddOption = async () => {
+    const option = newOption.trim()
+    if (!option || !onAddOption || adding) return
+    if (options.includes(option)) {
+      onChange(option)
+      setNewOption('')
+      setOpen(false)
+      return
+    }
+    setAdding(true)
+    try {
+      await onAddOption([...options, option])
+      onChange(option)
+      setNewOption('')
+      setOpen(false)
+    } finally {
+      setAdding(false)
+    }
+  }
 
   return (
     <div className="relative">
@@ -435,8 +462,7 @@ function MetaSelect({
       {open && (
         <>
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="absolute bottom-full left-0 z-50 mb-1 max-h-48 w-36 overflow-y-auto scrollbar-thin rounded-lg border border-border bg-popover p-1 shadow-card-hover animate-scale-in">
-            {/* Clear option */}
+          <div className="absolute bottom-full left-0 z-50 mb-1 max-h-48 w-44 overflow-y-auto scrollbar-thin rounded-lg border border-border bg-popover p-1 shadow-card-hover animate-scale-in">
             <button
               onClick={() => { onChange(''); setOpen(false) }}
               className="flex w-full items-center rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-surface-hover transition-smooth"
@@ -457,8 +483,33 @@ function MetaSelect({
             ))}
             {options.length === 0 && (
               <p className="px-2 py-3 text-xs text-muted-foreground text-center">
-                Add options in Settings
+                No options yet
               </p>
+            )}
+            {onAddOption && (
+              <div className="sticky bottom-0 -mx-1 -mb-1 border-t border-border bg-popover p-1">
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={newOption}
+                    onChange={e => setNewOption(e.target.value)}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter') void handleAddOption()
+                      if (e.key === 'Escape') setOpen(false)
+                    }}
+                    placeholder={`New ${placeholder.toLowerCase()}`}
+                    className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleAddOption()}
+                    disabled={adding || !newOption.trim()}
+                    className="h-8 shrink-0 rounded-md bg-primary px-2 text-xs font-medium text-primary-foreground transition-smooth hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Add
+                  </button>
+                </div>
+              </div>
             )}
           </div>
         </>
@@ -472,13 +523,17 @@ function PersonSelect({
   clusters,
   customPersons,
   onChange,
+  onAddPersons,
 }: {
   video: VideoFile
   clusters: FaceClusterInfo[]
   customPersons: string[]
   onChange: (v: string) => void
+  onAddPersons?: (nextPersons: string[]) => Promise<void>
 }) {
   const [open, setOpen] = useState(false)
+  const [newPerson, setNewPerson] = useState('')
+  const [adding, setAdding] = useState(false)
   const detected = clusters.filter(c => c.videoIds.includes(video.id))
   const manual = video.meta.person
   const displayValue = manual || detected.map(c => c.name).join(', ')
@@ -486,6 +541,27 @@ function PersonSelect({
     ? clusters.find(c => c.name === manual)
     : detected[0]
   const unmatchedCustom = customPersons.filter(p => !clusters.some(c => c.name === p))
+
+  const handleAddPerson = async () => {
+    const person = newPerson.trim()
+    if (!person || !onAddPersons || adding) return
+    const matchingCluster = clusters.find(c => c.name === person)
+    if (matchingCluster || customPersons.includes(person)) {
+      onChange(person)
+      setNewPerson('')
+      setOpen(false)
+      return
+    }
+    setAdding(true)
+    try {
+      await onAddPersons([...customPersons, person])
+      onChange(person)
+      setNewPerson('')
+      setOpen(false)
+    } finally {
+      setAdding(false)
+    }
+  }
 
   return (
     <div className="relative">
@@ -560,8 +636,33 @@ function PersonSelect({
             ))}
             {clusters.length === 0 && unmatchedCustom.length === 0 && (
               <p className="px-2 py-3 text-xs text-muted-foreground text-center">
-                No faces detected yet
+                No people yet
               </p>
+            )}
+            {onAddPersons && (
+              <div className="sticky bottom-0 -mx-1 -mb-1 border-t border-border bg-popover p-1">
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={newPerson}
+                    onChange={e => setNewPerson(e.target.value)}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter') void handleAddPerson()
+                      if (e.key === 'Escape') setOpen(false)
+                    }}
+                    placeholder="New person"
+                    className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleAddPerson()}
+                    disabled={adding || !newPerson.trim()}
+                    className="h-8 shrink-0 rounded-md bg-primary px-2 text-xs font-medium text-primary-foreground transition-smooth hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Add
+                  </button>
+                </div>
+              </div>
             )}
           </div>
         </>
