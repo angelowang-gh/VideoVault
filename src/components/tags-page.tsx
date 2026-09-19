@@ -1,0 +1,142 @@
+import { useState } from 'react'
+import { useApp } from '@/lib/store'
+import { ChevronDown, ChevronRight, Film, Tags } from 'lucide-react'
+import { TagBadge } from './tag-badge'
+import { cn } from '@/lib/utils'
+import type { Tag } from '@/lib/types'
+
+interface TagWithCount {
+  tag: Tag
+  count: number
+}
+
+interface TagGroup {
+  key: string
+  tags: TagWithCount[]
+}
+
+// Group tags by first letter (A-Z, non-letters fall into '#'). Groups sort
+// alphabetically with '#' last; tags within a group sort by name.
+function groupTagsAlphabetically(tags: TagWithCount[]): TagGroup[] {
+  const map = new Map<string, TagWithCount[]>()
+  for (const t of tags) {
+    const ch = t.tag.name.trim().charAt(0).toUpperCase()
+    const key = ch >= 'A' && ch <= 'Z' ? ch : '#'
+    const existing = map.get(key)
+    if (existing) existing.push(t)
+    else map.set(key, [t])
+  }
+  return [...map.entries()]
+    .map(([key, list]) => ({
+      key,
+      tags: list.sort((a, b) => a.tag.name.localeCompare(b.tag.name)),
+    }))
+    .sort((a, b) => {
+      if (a.key === '#') return 1
+      if (b.key === '#') return -1
+      return a.key.localeCompare(b.key)
+    })
+}
+
+// Full-page tag browser: alphabetical collapsible groups, click-through to the
+// filtered video grid. Video counts are derived from the currently loaded
+// folder videos (state.videos only contains active scan paths), so tag data is
+// isolated per folder exactly like the person clusters on the People page.
+export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void }) {
+  const { tags, videos } = useApp()
+  const [collapsedLetters, setCollapsedLetters] = useState<Set<string>>(new Set())
+
+  const tagCounts: Record<string, number> = {}
+  for (const v of videos) {
+    for (const tid of v.tagIds) tagCounts[tid] = (tagCounts[tid] || 0) + 1
+  }
+
+  const groups = groupTagsAlphabetically(
+    tags.map(tag => ({ tag, count: tagCounts[tag.id] || 0 }))
+  )
+
+  const toggleLetter = (key: string) => {
+    setCollapsedLetters(prev => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
+
+  return (
+    <div className="flex flex-1 min-h-0 flex-col">
+      <div className="flex h-14 shrink-0 items-center justify-between border-b border-border px-6">
+        <div className="flex items-center gap-2">
+          <Tags className="h-4 w-4 text-muted-foreground" />
+          <h2 className="text-sm font-semibold text-foreground">Tags</h2>
+          <span className="text-xs text-muted-foreground">{tags.length}</span>
+        </div>
+      </div>
+
+      <div className="flex-1 overflow-y-auto scrollbar-thin p-6">
+        {tags.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-muted-foreground">
+            <Tags className="h-8 w-8" />
+            <p className="text-sm">No tags yet</p>
+            <p className="text-xs">Create tags in Settings or from a video card</p>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {groups.map(group => {
+              const collapsed = collapsedLetters.has(group.key)
+              const totalVideos = group.tags.reduce((sum, t) => sum + t.count, 0)
+              return (
+                <section key={group.key} className="overflow-hidden rounded-xl border border-border bg-card">
+                  <button
+                    type="button"
+                    onClick={() => toggleLetter(group.key)}
+                    className="sticky top-0 z-10 flex w-full items-center gap-2.5 border-b border-border bg-card/95 px-4 py-2.5 backdrop-blur-sm transition-smooth hover:bg-surface-hover"
+                  >
+                    {collapsed
+                      ? <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
+                      : <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />}
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-sm font-bold text-primary">
+                      {group.key}
+                    </span>
+                    <span className="text-sm font-semibold text-foreground">
+                      {group.key === '#' ? 'Other' : group.key}
+                    </span>
+                    <span className="text-xs text-muted-foreground">
+                      {group.tags.length} tag{group.tags.length !== 1 ? 's' : ''}
+                      <span className="mx-1">·</span>
+                      {totalVideos} video{totalVideos !== 1 ? 's' : ''}
+                    </span>
+                  </button>
+                  {!collapsed && (
+                    <div
+                      className="grid gap-3 p-4"
+                      style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))' }}
+                    >
+                      {group.tags.map(({ tag, count }) => (
+                        <div
+                          key={tag.id}
+                          onClick={() => onSelectTag(tag.id)}
+                          className={cn(
+                            "group flex cursor-pointer items-center gap-2.5 rounded-lg border border-border bg-surface p-3 transition-smooth hover:border-primary/50 hover:shadow-card-hover",
+                            count === 0 && "opacity-50"
+                          )}
+                        >
+                          <TagBadge name={tag.name} color={tag.color} size="md" />
+                          <span className="ml-auto flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+                            <Film className="h-3 w-3" />
+                            {count}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

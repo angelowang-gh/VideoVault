@@ -1,17 +1,31 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { BrowserRouter, Routes, Route } from 'react-router-dom'
 import { AppProvider, useApp } from '@/lib/store'
-import { Sidebar, TopBar, MainTabs } from '@/components/layout'
+import { Sidebar, TopBar, MainTabs, type MainTab } from '@/components/layout'
 import { VideoGrid } from '@/components/video-grid'
 import { PeoplePage } from '@/components/people-page'
+import { TagsPage } from '@/components/tags-page'
 import { VideoPlayerPage } from '@/components/video-player'
-import { SettingsModal } from '@/components/settings-modal'
+import { SettingsPanel } from '@/components/settings-modal'
 import { ToastContainer } from '@/components/ui/toast'
 import { setDimensionFlushCallback, setFaceContext } from '@/lib/thumbnail'
 
 function MainPage() {
-  const { showSettings, batchUpdateMeta, faceProcessedIds, refreshFaces, setFilter } = useApp()
-  const [tab, setTab] = useState<'videos' | 'people'>('videos')
+  const { showSettings, setShowSettings, batchUpdateMeta, faceProcessedIds, refreshFaces, setFilter } = useApp()
+  const [tab, setTab] = useState<MainTab>('videos')
+  const prevTab = useRef<MainTab>('videos')
+
+  // Opening settings (from sidebar / top bar / empty state) switches to the settings tab
+  useEffect(() => {
+    if (showSettings) {
+      setTab(t => { if (t !== 'settings') prevTab.current = t; return 'settings' })
+    }
+  }, [showSettings])
+
+  const closeSettings = () => {
+    setShowSettings(false)
+    setTab(t => (t === 'settings' ? prevTab.current : t))
+  }
 
   // Set up auto-flush for detected video dimensions
   useEffect(() => {
@@ -31,22 +45,30 @@ function MainPage() {
     <div className="flex h-screen overflow-hidden bg-background">
       <Sidebar />
       <main className="flex flex-1 min-h-0 min-w-0 flex-col">
-        <MainTabs tab={tab} onChange={setTab} />
+        <MainTabs tab={tab} onChange={setTab} showSettings={showSettings} onCloseSettings={closeSettings} />
         {tab === 'videos' ? (
           <>
             <TopBar />
             <VideoGrid />
           </>
-        ) : (
+        ) : tab === 'people' ? (
           <PeoplePage
             onSelectCluster={id => {
               setFilter('faceClusterId', id)
               setTab('videos')
             }}
           />
+        ) : tab === 'tags' ? (
+          <TagsPage
+            onSelectTag={id => {
+              setFilter('selectedTagIds', [id])
+              setTab('videos')
+            }}
+          />
+        ) : (
+          <SettingsPanel />
         )}
       </main>
-      {showSettings && <SettingsModal />}
       <ToastContainer />
     </div>
   )

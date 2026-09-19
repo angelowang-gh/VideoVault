@@ -3,10 +3,9 @@ import { useApp } from '@/lib/store'
 import { RESOLUTION_OPTIONS, ORIENTATION_LABELS, DURATION_OPTIONS, DURATION_LABELS, type Orientation } from '@/lib/types'
 import {
   Search, Grid3X3, List, Settings, Film, FolderOpen, Plus, RefreshCw,
-  Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users, ChevronDown, X,
+  Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users, ChevronDown, X, Tag,
 } from 'lucide-react'
 import { Button } from './ui/button'
-import { TagBadge } from './tag-badge'
 import { cn } from '@/lib/utils'
 
 // --- Collapsible sidebar section ---
@@ -65,7 +64,7 @@ function StarRating({ value, size = 14 }: { value: number; size?: number }) {
 // --- Sidebar ---
 export function Sidebar() {
   const {
-    tags, filters, setFilter, clearFilters,
+    filters, setFilter, clearFilters,
     setShowSettings, videos, scanPaths, faceClusters,
     resolutionCounts, orientationCounts, ratingCounts,
     durationCounts, countryCounts, sceneCounts, pathCounts,
@@ -75,13 +74,6 @@ export function Sidebar() {
     filters.selectedPath || filters.resolution || filters.orientation ||
     filters.rating !== null || filters.duration || filters.country ||
     filters.scene || filters.person || filters.faceClusterId
-
-  const toggleTag = (id: string) => {
-    const ids = filters.selectedTagIds.includes(id)
-      ? filters.selectedTagIds.filter(t => t !== id)
-      : [...filters.selectedTagIds, id]
-    setFilter('selectedTagIds', ids)
-  }
 
   return (
     <aside className="flex h-full w-64 shrink-0 flex-col border-r border-border bg-sidebar">
@@ -234,54 +226,6 @@ export function Sidebar() {
             <p className="px-3 py-2 text-xs text-muted-foreground">No scenes assigned</p>
           )}
         </SidebarSection>
-
-        {/* People (face recognition) */}
-        <SidebarSection title="People" icon={Users}>
-          {faceClusters.map(c => (
-            <button
-              key={c.id}
-              onClick={() => setFilter('faceClusterId', filters.faceClusterId === c.id ? null : c.id)}
-              className={cn(
-                "flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-sm transition-smooth text-left",
-                filters.faceClusterId === c.id
-                  ? "bg-surface text-foreground"
-                  : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
-              )}
-            >
-              <img
-                src={c.repFaceUrl}
-                alt={c.name}
-                className="h-7 w-7 shrink-0 rounded-full border border-border bg-surface-hover object-cover"
-              />
-              <span className="flex-1 truncate">{c.name}</span>
-              <span className="text-xs text-muted-foreground">{c.videoIds.length}</span>
-            </button>
-          ))}
-          {faceClusters.length === 0 && (
-            <p className="px-3 py-2 text-xs text-muted-foreground">No faces detected yet</p>
-          )}
-        </SidebarSection>
-
-        {/* Tags */}
-        <SidebarSection title="Tags" icon={Film}>
-          {tags.map(tag => (
-            <button
-              key={tag.id}
-              onClick={() => toggleTag(tag.id)}
-              className={cn(
-                "flex items-center gap-2 rounded-md px-3 py-1.5 text-sm transition-smooth text-left",
-                filters.selectedTagIds.includes(tag.id)
-                  ? "bg-surface text-foreground"
-                  : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
-              )}
-            >
-              <TagBadge name={tag.name} color={tag.color} />
-            </button>
-          ))}
-          {tags.length === 0 && (
-            <p className="px-3 py-2 text-xs text-muted-foreground">No tags yet</p>
-          )}
-        </SidebarSection>
       </div>
 
       {/* Active filter chips */}
@@ -332,10 +276,17 @@ function FilterChip({ label, onRemove }: { label: string; onRemove: () => void }
 }
 
 // --- Main area tabs ---
-export function MainTabs({ tab, onChange }: { tab: 'videos' | 'people'; onChange: (t: 'videos' | 'people') => void }) {
+export type MainTab = 'videos' | 'people' | 'tags' | 'settings'
+
+export function MainTabs({ tab, onChange, showSettings, onCloseSettings }: {
+  tab: MainTab
+  onChange: (t: MainTab) => void
+  showSettings: boolean
+  onCloseSettings: () => void
+}) {
   return (
     <div className="flex h-11 shrink-0 items-center gap-1 border-b border-border bg-background px-4">
-      {(['videos', 'people'] as const).map(t => (
+      {(['videos', 'people', 'tags'] as const).map(t => (
         <button
           key={t}
           onClick={() => onChange(t)}
@@ -346,10 +297,32 @@ export function MainTabs({ tab, onChange }: { tab: 'videos' | 'people'; onChange
               : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
           )}
         >
-          {t === 'videos' ? <Film className="h-3.5 w-3.5" /> : <Users className="h-3.5 w-3.5" />}
+          {t === 'videos' ? <Film className="h-3.5 w-3.5" /> : t === 'people' ? <Users className="h-3.5 w-3.5" /> : <Tag className="h-3.5 w-3.5" />}
           {t}
         </button>
       ))}
+      {showSettings && (
+        <button
+          onClick={() => onChange('settings')}
+          className={cn(
+            "group flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm capitalize transition-smooth",
+            tab === 'settings'
+              ? "bg-surface font-medium text-foreground"
+              : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+          )}
+        >
+          <Settings className="h-3.5 w-3.5" />
+          settings
+          <span
+            role="button"
+            title="Close settings"
+            onClick={e => { e.stopPropagation(); onCloseSettings() }}
+            className="ml-0.5 rounded p-0.5 text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
+          >
+            <X className="h-3 w-3" />
+          </span>
+        </button>
+      )}
     </div>
   )
 }

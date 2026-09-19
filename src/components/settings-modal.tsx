@@ -6,9 +6,8 @@ import { TagBadge, ColorPicker } from './tag-badge'
 import { toast } from './ui/toast'
 import type { FaceClusterInfo } from '@/lib/types'
 
-export function SettingsModal() {
+export function SettingsPanel() {
   const {
-    showSettings, setShowSettings,
     scanPaths, addScanPath, removeScanPath,
     tags, addTag, updateTag, deleteTag,
     countries, updateCountries,
@@ -17,20 +16,9 @@ export function SettingsModal() {
     faceClusters, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
   } = useApp()
 
-  if (!showSettings) return null
-
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/90 backdrop-blur-sm animate-fade-in">
-      <div className="relative w-full max-w-2xl rounded-2xl border border-border bg-card shadow-card-hover overflow-hidden max-h-[85vh] flex flex-col">
-        {/* Header */}
-        <div className="flex items-center justify-between border-b border-border px-6 py-4">
-          <h2 className="text-lg font-semibold text-foreground">Settings</h2>
-          <Button variant="ghost" size="icon" onClick={() => setShowSettings(false)}>
-            <X className="h-5 w-5" />
-          </Button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto scrollbar-thin p-6 space-y-8">
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex-1 overflow-y-auto scrollbar-thin p-6 space-y-8">
           {/* Scan Paths */}
           <ScanPathsSection
             scanPaths={scanPaths}
@@ -81,7 +69,6 @@ export function SettingsModal() {
             onUpdate={updatePersons}
           />
         </div>
-      </div>
     </div>
   )
 }
