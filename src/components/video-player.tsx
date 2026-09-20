@@ -4,11 +4,12 @@ import { formatFileSize } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import type { Rating, VideoFile, FaceClusterInfo } from '@/lib/types'
 import { useParams, useNavigate } from 'react-router-dom'
-import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play } from 'lucide-react'
+import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling } from 'lucide-react'
 import { Button } from './ui/button'
 import { TagBadge } from './tag-badge'
 import { Thumbnail } from './video-card'
-import { useState, useRef, useEffect, useCallback } from 'react'
+import { useState, useRef, useEffect, useCallback, useMemo } from 'react'
+import type { CSSProperties } from 'react'
 import { cn } from '@/lib/utils'
 
 /* ── Confirmation dialog ── */
@@ -68,6 +69,83 @@ function useConfirm() {
   return { confirm, dialog }
 }
 
+/* ── Aspect ratio / display fit ── */
+type FitMode = 'contain' | 'cover' | 'fill'
+type RatioOption = 'auto' | '16:9' | '4:3' | '3:2' | '1:1' | '2.35:1'
+
+const RATIO_OPTIONS: Array<{ value: RatioOption; label: string }> = [
+  { value: 'auto', label: '原始比例' },
+  { value: '16:9', label: '16:9' },
+  { value: '4:3', label: '4:3' },
+  { value: '3:2', label: '3:2' },
+  { value: '1:1', label: '1:1' },
+  { value: '2.35:1', label: '2.35:1' },
+]
+
+const FIT_OPTIONS: Array<{ value: FitMode; label: string }> = [
+  { value: 'contain', label: '适应窗口' },
+  { value: 'cover', label: '铺满窗口' },
+  { value: 'fill', label: '拉伸填满' },
+]
+
+const RATIO_VALUES: Record<Exclude<RatioOption, 'auto'>, number> = {
+  '16:9': 16 / 9,
+  '4:3': 4 / 3,
+  '3:2': 3 / 2,
+  '1:1': 1,
+  '2.35:1': 2.35,
+}
+
+function RatioMenu({
+  fitMode,
+  aspectRatio,
+  onFitMode,
+  onAspectRatio,
+}: {
+  fitMode: FitMode
+  aspectRatio: RatioOption
+  onFitMode: (m: FitMode) => void
+  onAspectRatio: (r: RatioOption) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const itemCls = (active: boolean) =>
+    cn(
+      "flex w-full items-center rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth",
+      active ? "text-primary font-medium" : "text-foreground"
+    )
+  return (
+    <div className="relative">
+      <button
+        onClick={() => setOpen(!open)}
+        title="画面比例 / 显示模式"
+        className="rounded-md bg-background/70 p-1.5 text-muted-foreground hover:text-foreground transition-smooth"
+      >
+        <Scaling className="h-4 w-4" />
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="absolute right-0 top-full z-50 mt-1 w-40 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
+            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">画面比例</p>
+            {RATIO_OPTIONS.map(opt => (
+              <button key={opt.value} onClick={() => onAspectRatio(opt.value)} className={itemCls(aspectRatio === opt.value)}>
+                {opt.label}
+              </button>
+            ))}
+            <div className="mx-2 my-1 border-t border-border" />
+            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">显示模式</p>
+            {FIT_OPTIONS.map(opt => (
+              <button key={opt.value} onClick={() => onFitMode(opt.value)} className={itemCls(fitMode === opt.value)}>
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
 /* ── Video Player Page ── */
 export function VideoPlayerPage() {
   const { id } = useParams<{ id: string }>()
@@ -84,26 +162,65 @@ export function VideoPlayerPage() {
   const playlist = navList.slice(playlistStart, playlistStart + 6)
 
   const videoRef = useRef<HTMLVideoElement>(null)
+  const containerRef = useRef<HTMLDivElement>(null)
 
   // Random recommendations shown after playback ends
   const [recommendList, setRecommendList] = useState<VideoFile[]>([])
   const [showRecommend, setShowRecommend] = useState(false)
 
+  // Display fit / aspect ratio state
+  const [fitMode, setFitMode] = useState<FitMode>('contain')
+  const [aspectRatio, setAspectRatio] = useState<RatioOption>('auto')
+  const [naturalAspect, setNaturalAspect] = useState(16 / 9)
+  const [containerSize, setContainerSize] = useState<{ w: number; h: number } | null>(null)
+
   useEffect(() => {
     setShowRecommend(false)
     setRecommendList([])
+    setNaturalAspect(16 / 9)
   }, [id])
+
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const update = () => setContainerSize({ w: el.clientWidth, h: el.clientHeight })
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [loading, video])
+
+  const videoStyle = useMemo<CSSProperties>(() => {
+    if (fitMode === 'fill') {
+      return { width: '100%', height: '100%', objectFit: 'fill' }
+    }
+    if (!containerSize) {
+      return { width: '100%', height: '100%', objectFit: 'contain' }
+    }
+    const aspect = aspectRatio === 'auto' ? naturalAspect : RATIO_VALUES[aspectRatio]
+    const { w, h } = containerSize
+    let width = w
+    let height = w / aspect
+    if (fitMode === 'cover') {
+      if (height < h) { height = h; width = h * aspect }
+    } else if (height > h) {
+      height = h; width = h * aspect
+    }
+    return { width, height, objectFit: 'fill' }
+  }, [fitMode, aspectRatio, naturalAspect, containerSize])
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const el = videoRef.current
       if (!el) return
+      const target = e.target as HTMLElement
+      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable) return
       if (e.key === 'ArrowLeft') {
         e.preventDefault()
-        el.currentTime = Math.max(0, el.currentTime - 15)
+        el.currentTime = Math.max(0, el.currentTime - 5)
       } else if (e.key === 'ArrowRight') {
         e.preventDefault()
-        el.currentTime = Math.min(el.duration || 0, el.currentTime + 15)
+        el.currentTime = Math.min(el.duration || 0, el.currentTime + 5)
       } else if (e.key === 'ArrowUp') {
         e.preventDefault()
         el.muted = false
@@ -218,13 +335,17 @@ export function VideoPlayerPage() {
 
       {/* Video + prev/next sidebar */}
       <div className="flex flex-1 min-h-0">
-        <div className="relative flex-1 bg-black flex items-center justify-center min-w-0 min-h-0">
+        <div ref={containerRef} className="relative flex-1 bg-black flex items-center justify-center min-w-0 min-h-0">
           <video
             ref={videoRef}
             key={video.id}
             controls
             autoPlay
-            className="h-full w-full object-contain"
+            style={videoStyle}
+            onLoadedMetadata={e => {
+              const v = e.currentTarget
+              if (v.videoWidth && v.videoHeight) setNaturalAspect(v.videoWidth / v.videoHeight)
+            }}
             src={getVideoStreamUrl(video.id)}
             onEnded={() => {
               const pool = videos.filter(v => v.id !== video.id)
@@ -235,6 +356,11 @@ export function VideoPlayerPage() {
           >
             Your browser does not support the video tag.
           </video>
+
+          {/* Aspect ratio / fit menu */}
+          <div className="absolute right-3 top-3 z-20">
+            <RatioMenu fitMode={fitMode} aspectRatio={aspectRatio} onFitMode={setFitMode} onAspectRatio={setAspectRatio} />
+          </div>
 
           {/* Recommendations after playback ends */}
           {showRecommend && (
