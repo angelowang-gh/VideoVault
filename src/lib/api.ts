@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoShot, FacesResult, FaceRecommendation } from './types'
+import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoShot, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult } from './types'
 
 const BASE = '/api'
 
@@ -73,6 +73,7 @@ export const api = {
     request<void>(`/face-clusters/${id}`, { method: 'PUT', body: JSON.stringify({ name }) }),
   deleteFaceCluster: (id: string) =>
     request<void>(`/face-clusters/${id}`, { method: 'DELETE' }),
+  getFaceMergeSuggestions: () => request<FaceMergeSuggestionsResult>('/face-clusters/merge-suggestions'),
   mergeFaceClusters: (sourceId: string, targetId: string) =>
     request<void>('/face-clusters/merge', { method: 'POST', body: JSON.stringify({ sourceId, targetId }) }),
   matchFaces: (descriptors: number[][]) =>

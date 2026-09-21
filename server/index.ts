@@ -95,8 +95,8 @@ function ensureDataDir() {
   }
 }
 
-function loadData(): AppData {
-  ensureDataDir()
+function loadData(readOnly = false): AppData {
+  if (!readOnly) ensureDataDir()
   if (fs.existsSync(DATA_FILE)) {
     const raw = fs.readFileSync(DATA_FILE, 'utf-8')
     const data = JSON.parse(raw)
@@ -128,7 +128,7 @@ function loadData(): AppData {
     faces: {},
     faceClusters: {},
   }
-  saveData(defaultData)
+  if (!readOnly) saveData(defaultData)
   return defaultData
 }
 
@@ -163,6 +163,27 @@ function classifyDuration(seconds: number): string {
 
 // --- Face clustering helpers ---
 const FACE_DISTANCE_THRESHOLD = 0.55
+// Suggestions require explicit confirmation and do not change automatic matching.
+const FACE_MERGE_SUGGESTION_THRESHOLD = 0.65
+
+function isValidFaceDescriptor(descriptor: unknown): descriptor is number[] {
+  if (!Array.isArray(descriptor) || descriptor.length !== 128) return false
+  for (const value of descriptor) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return false
+  }
+  return true
+}
+
+function computeFaceCentroid(descriptors: number[][]): number[] {
+  if (descriptors.length === 0) return []
+  return descriptors[0].map((_, i) =>
+    descriptors.reduce((sum, descriptor) => sum + descriptor[i] / descriptors.length, 0)
+  )
+}
+
+function compareStableIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
 
 function euclideanDistance(a: number[], b: number[]): number {
   let sum = 0
@@ -245,7 +266,7 @@ function getActiveVideoIds(data: AppData): Set<string> {
   return ids
 }
 
-function getActiveFaceClusters(data: AppData, videoIds: Set<string>): FaceCluster[] {
+function getActiveFaceClusters(data: AppData, videoIds: Set<string>, calculateCentroid = true): FaceCluster[] {
   return Object.values(data.faceClusters).flatMap(cluster => {
     const faces = cluster.faceIds
       .map(id => data.faces[id])
@@ -254,11 +275,109 @@ function getActiveFaceClusters(data: AppData, videoIds: Set<string>): FaceCluste
     return [{
       ...cluster,
       faceIds: faces.map(face => face.id),
-      centroid: faces[0].descriptor.map((_, i) =>
+      centroid: calculateCentroid ? faces[0].descriptor.map((_, i) =>
         faces.reduce((sum, face) => sum + face.descriptor[i], 0) / faces.length
-      ),
+      ) : [],
     }]
   })
+}
+
+interface FaceMergePerson {
+  id: string
+  name: string
+  faceCount: number
+  videoCount: number
+  faceUrls: string[]
+}
+
+interface FaceMergeSuggestion {
+  left: FaceMergePerson
+  right: FaceMergePerson
+  distance: number
+}
+
+function selectRepresentativeFaces(faces: FaceRecord[], centroid: number[]): FaceRecord[] {
+  // Sorting first also resolves ties in each subsequent greedy selection.
+  const remaining = [...faces].sort((a, b) => compareStableIds(a.id, b.id))
+  const selected: FaceRecord[] = []
+  while (remaining.length > 0 && selected.length < 3) {
+    let bestIndex = 0
+    let bestScore = -Infinity
+    for (let i = 0; i < remaining.length; i++) {
+      const descriptor = remaining[i].descriptor
+      const score = selected.length === 0
+        ? -euclideanDistance(descriptor, centroid)
+        : Math.min(...selected.map(face => euclideanDistance(descriptor, face.descriptor)))
+      if (score > bestScore) {
+        bestScore = score
+        bestIndex = i
+      }
+    }
+    selected.push(remaining.splice(bestIndex, 1)[0])
+  }
+  return selected
+}
+
+function meanNearestFaceDistance(representatives: FaceRecord[], faces: FaceRecord[]): number {
+  let total = 0
+  for (const representative of representatives) {
+    let nearest = Infinity
+    for (const face of faces) {
+      nearest = Math.min(nearest, euclideanDistance(representative.descriptor, face.descriptor))
+    }
+    total += nearest
+  }
+  return total / representatives.length
+}
+
+function getFaceMergeSuggestions(data: AppData): { suggestions: FaceMergeSuggestion[], total: number } {
+  // Validate historical descriptors before calculating suggestion centroids.
+  const clusters = getActiveFaceClusters(data, getActiveVideoIds(data), false)
+    .sort((a, b) => compareStableIds(a.id, b.id))
+    .flatMap(cluster => {
+      const faces = [...new Set(cluster.faceIds)]
+        .map(id => data.faces[id])
+        .filter(face => face && isValidFaceDescriptor(face.descriptor))
+        .sort((a, b) => compareStableIds(a.id, b.id))
+      if (faces.length === 0) return []
+      const centroid = computeFaceCentroid(faces.map(face => face.descriptor))
+      const representatives = selectRepresentativeFaces(faces, centroid)
+      const person: FaceMergePerson = {
+        id: cluster.id,
+        name: cluster.name,
+        faceCount: faces.length,
+        videoCount: new Set(faces.map(face => face.videoId)).size,
+        faceUrls: representatives.map(face => `/api/face-thumbs/${face.id}`),
+      }
+      return [{ person, faces, representatives }]
+    })
+
+  const suggestions: FaceMergeSuggestion[] = []
+  for (let i = 0; i < clusters.length; i++) {
+    for (let j = i + 1; j < clusters.length; j++) {
+      const left = clusters[i]
+      const right = clusters[j]
+      if (left.person.id === right.person.id) continue
+      // Each representative is compared with all valid active faces opposite it.
+      const distance = Math.max(
+        meanNearestFaceDistance(left.representatives, right.faces),
+        meanNearestFaceDistance(right.representatives, left.faces)
+      )
+      if (Number.isFinite(distance) && distance <= FACE_MERGE_SUGGESTION_THRESHOLD) {
+        suggestions.push({ left: left.person, right: right.person, distance })
+      }
+    }
+  }
+  suggestions.sort((a, b) => a.distance - b.distance
+    || compareStableIds(a.left.id, b.left.id)
+    || compareStableIds(a.right.id, b.right.id))
+  return {
+    suggestions: suggestions.slice(0, 20).map(suggestion => ({
+      ...suggestion,
+      distance: Math.round(suggestion.distance * 1000) / 1000,
+    })),
+    total: suggestions.length,
+  }
 }
 
 // --- Routes ---
@@ -1059,6 +1178,12 @@ app.get('/api/face-thumbs/:faceId', (req, res) => {
   }
 })
 
+app.get('/api/face-clusters/merge-suggestions', (_req, res) => {
+  // Even a first request with no data file must not create records or directories.
+  const data = loadData(true)
+  res.json({ success: true, data: getFaceMergeSuggestions(data) })
+})
+
 app.put('/api/face-clusters/:id', (req, res) => {
   const { id } = req.params
   const { name } = req.body
@@ -1090,29 +1215,34 @@ app.delete('/api/face-clusters/:id', (req, res) => {
 })
 
 app.post('/api/face-clusters/merge', (req, res) => {
-  const { sourceId, targetId } = req.body
-  if (!sourceId || !targetId || sourceId === targetId) {
-    res.status(400).json({ success: false, error: 'sourceId and targetId are required' })
+  const { sourceId, targetId } = req.body ?? {}
+  if (typeof sourceId !== 'string' || !sourceId.trim()
+    || typeof targetId !== 'string' || !targetId.trim() || sourceId === targetId) {
+    res.status(400).json({ success: false, error: 'sourceId and targetId must be distinct non-empty strings' })
     return
   }
-  const data = loadData()
+  const data = loadData(true)
   const source = data.faceClusters[sourceId]
   const target = data.faceClusters[targetId]
-  if (!source || !target) { res.status(404).json({ success: false, error: 'Cluster not found' }); return }
-  for (const faceId of source.faceIds) {
-    const face = data.faces[faceId]
-    if (face) face.clusterId = targetId
-    target.faceIds.push(faceId)
+  const activeClusterIds = new Set(
+    getActiveFaceClusters(data, getActiveVideoIds(data), false).map(cluster => cluster.id)
+  )
+  if (!source || !target || !activeClusterIds.has(sourceId) || !activeClusterIds.has(targetId)) {
+    res.status(404).json({ success: false, error: 'Cluster not found in loaded folders' })
+    return
   }
-  // Recompute centroid from all member descriptors
-  const descriptors = target.faceIds
+  // Confirmation merges the whole identity, including unloaded historical faces.
+  const targetFaceIds = new Set(target.faceIds)
+  for (const face of Object.values(data.faces)) {
+    if (face.clusterId !== sourceId) continue
+    face.clusterId = targetId
+    targetFaceIds.add(face.id)
+  }
+  target.faceIds = [...targetFaceIds]
+  // Recompute from valid global members, not just the loaded-video projection.
+  target.centroid = computeFaceCentroid(target.faceIds
     .map(fid => data.faces[fid]?.descriptor)
-    .filter((d): d is number[] => Array.isArray(d))
-  if (descriptors.length > 0) {
-    target.centroid = descriptors[0].map((_, i) =>
-      descriptors.reduce((s, d) => s + d[i], 0) / descriptors.length
-    )
-  }
+    .filter(isValidFaceDescriptor))
   delete data.faceClusters[sourceId]
   saveData(data)
   res.json({ success: true, data: target })

@@ -117,7 +117,7 @@ async function startServer(tempRoot) {
   }
 }
 
-async function fixture(t) {
+async function fixture(t, clusterSeeds) {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-folder-isolation-'))
   let server
   t.after(async () => {
@@ -175,27 +175,33 @@ async function fixture(t) {
     const faceIds = members.map(([faceId, videoKey, value]) => {
       data.faces[faceId] = {
         id: faceId, videoId: ids[videoKey], clusterId: id,
-        descriptor: descriptor(value), createdAt: 1,
+        descriptor: typeof value === 'number' ? descriptor(value) : value, createdAt: 1,
       }
       fs.writeFileSync(path.join(facesDir, `${faceId}.jpg`), thumbBytes)
       return faceId
     })
+    const valid = faceIds.map(faceId => data.faces[faceId].descriptor)
+      .filter(d => Array.isArray(d) && d.length === 128 && d.every(Number.isFinite))
     data.faceClusters[id] = {
       id, name: `Fixture ${id}`, faceIds, createdAt: 1,
-      centroid: descriptor(members.reduce((sum, member) => sum + member[2], 0) / members.length),
+      centroid: valid.length
+        ? valid[0].map((_, i) => valid.reduce((sum, d) => sum + d[i], 0) / valid.length)
+        : descriptor(0),
     }
   }
   // Old-first ordering and duplicate video IDs distinguish scoped avatars, centroids and counts.
-  addCluster('mixed', [
-    ['old-mixed', 'old', 9],
-    ['current-first', 'current', 0],
-    ['current-second', 'current', 0.2],
-    ['nested-face', 'nested', 0.4],
-  ])
-  addCluster('old-only', [['old-face', 'old', 6]])
-  addCluster('sibling-only', [['sibling-face', 'sibling', 12]])
-  addCluster('missing-only', [['missing-face', 'missing', 15]])
-  addCluster('gone-only', [['gone-face', 'gone', 18]])
+  for (const [id, members] of clusterSeeds ?? [
+    ['mixed', [
+      ['old-mixed', 'old', 9],
+      ['current-first', 'current', 0],
+      ['current-second', 'current', 0.2],
+      ['nested-face', 'nested', 0.4],
+    ]],
+    ['old-only', [['old-face', 'old', 6]]],
+    ['sibling-only', [['sibling-face', 'sibling', 12]]],
+    ['missing-only', [['missing-face', 'missing', 15]]],
+    ['gone-only', [['gone-face', 'gone', 18]]],
+  ]) addCluster(id, members)
   data.faceProcessed = Object.fromEntries(
     Object.entries(ids).filter(([key]) => key !== 'incoming').map(([, id]) => [id, true]),
   )
@@ -208,7 +214,7 @@ async function fixture(t) {
   fs.rmSync(dirs.gone, { recursive: true })
 
   return {
-    api, dirs, files, ids, readData,
+    api, dirs, files, ids, readData, dataFile,
     request: (...args) => server.request(...args),
     diskState: () => ({
       json: fs.readFileSync(dataFile, 'utf8'),
@@ -547,3 +553,296 @@ for (const entryPoint of ['faces', 'match', 'batch', 'face-assign']) {
     }
   })
 }
+
+const mergeSuggestions = f => f.api('GET', '/api/face-clusters/merge-suggestions')
+const suggestionPairs = data => data.suggestions.map(s => [s.left.id, s.right.id, s.distance])
+const suggestionSide = (id, faceIds, videoCount = 1, faceCount = faceIds.length) => ({
+  id, name: `Fixture ${id}`, faceCount, videoCount,
+  faceUrls: faceIds.map(faceId => `/api/face-thumbs/${faceId}`),
+})
+
+test('merge suggestions are empty with zero or one active cluster and never suggest self-merges', async t => {
+  const f = await fixture(t, [])
+  let before = f.diskState()
+  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0 })
+  assert.deepEqual(f.diskState(), before)
+  await f.api('POST', `/api/videos/${f.ids.incoming}/face-assign`, { faces: [detectedFace(0)] })
+  before = f.diskState()
+  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0 })
+  assert.deepEqual(f.diskState(), before)
+})
+
+test('merge suggestions sort unique pairs by raw distance before rounding and enforce the inclusive .65 cutoff', async t => {
+  const far = descriptor(0)
+  far[127] = 50 // Distance must use all 128 dimensions, not just the first coordinate.
+  const f = await fixture(t, [
+    ['z', [['z-face', 'nested', 10.12349]]],
+    ['c', [['c-face', 'incoming', 20.12341]]],
+    ['edge-b', [['edge-b-face', 'nested', 0.65]]],
+    ['over-b', [['over-b-face', 'nested', 30.65001]]],
+    ['far', [['far-face', 'current', far]]],
+    ['over-a', [['over-a-face', 'current', 30]]],
+    ['edge-a', [['edge-a-face', 'current', 0]]],
+    ['b', [['b-face', 'current', 20]]],
+    ['a', [['a-face', 'current', 10]]],
+  ])
+  const before = f.diskState()
+  const expected = {
+    total: 3,
+    suggestions: [
+      { left: suggestionSide('b', ['b-face']), right: suggestionSide('c', ['c-face']), distance: 0.123 },
+      { left: suggestionSide('a', ['a-face']), right: suggestionSide('z', ['z-face']), distance: 0.123 },
+      { left: suggestionSide('edge-a', ['edge-a-face']), right: suggestionSide('edge-b', ['edge-b-face']), distance: 0.65 },
+    ],
+  }
+  assert.deepEqual(await mergeSuggestions(f), expected,
+    'rounding must neither reorder close scores nor admit a score just above .65')
+  assert.deepEqual(await mergeSuggestions(f), expected)
+  assert.deepEqual(f.diskState(), before)
+})
+
+test('merge suggestions use three center-first farthest representatives with ID ties and the worse directional mean', async t => {
+  const f = await fixture(t, [
+    ['wide', [
+      ['wide-z-positive', 'incoming', 1],
+      ['wide-middle', 'incoming', 0],
+      ['wide-a-negative', 'incoming', -1],
+    ]],
+    ['selected', [
+      ['e-near-negative', 'current', -0.75],
+      ['f-near-positive', 'current', 0.75],
+      ['d-positive', 'current', 0.875],
+      ['b-center', 'current', 0.125],
+      ['c-negative', 'nested', -0.875],
+      ['a-center', 'current', -0.125],
+    ]],
+    ['center', [['center-face', 'current', 0]]],
+  ])
+  const before = f.diskState()
+  const data = await mergeSuggestions(f)
+  // Binary-exact values force ties; a shared centroid or one face must not mask the wide cluster's spread.
+  assert.equal(data.total, 2)
+  assert.deepEqual(suggestionPairs(data), [['selected', 'wide', 0.125], ['center', 'selected', 0.625]])
+  const selected = suggestionSide('selected', ['a-center', 'd-positive', 'c-negative'], 2, 6)
+  assert.deepEqual(data.suggestions[0].left, selected)
+  assert.deepEqual(data.suggestions[1].right, selected)
+  assert.deepEqual(data.suggestions[0].right,
+    suggestionSide('wide', ['wide-middle', 'wide-a-negative', 'wide-z-positive']))
+  assert.deepEqual(data.suggestions[1].left, suggestionSide('center', ['center-face']))
+  assert.deepEqual(f.diskState(), before)
+})
+
+test('merge suggestions ignore old-first hidden faces on a cold restart, reflect missing files live, and are read-only', async t => {
+  const f = await fixture(t)
+  const assigned = await f.api('POST', `/api/videos/${f.ids.incoming}/face-assign`, {
+    faces: [detectedFace(0.2)],
+  })
+  const seeded = f.readData()
+  const peer = seeded.faceClusters[assigned.clusterId]
+  // Each inactive-only cluster would be an exact match if folder/file scoping leaked.
+  for (const id of ['old-only', 'sibling-only', 'missing-only', 'gone-only']) {
+    const cluster = seeded.faceClusters[id]
+    cluster.centroid = descriptor(0.2)
+    for (const faceId of cluster.faceIds) seeded.faces[faceId].descriptor = descriptor(0.2)
+  }
+  fs.writeFileSync(f.dataFile, JSON.stringify(seeded, null, 2))
+  const before = f.diskState()
+  const persistedPaths = [f.dataFile, ...before.thumbnails.map(([name]) =>
+    path.join(path.dirname(f.dataFile), 'faces', name))]
+  // Detect even a rewrite of identical JSON/image bytes without relying on sleeps.
+  const oldTime = new Date('2000-01-01T00:00:00Z')
+  for (const file of persistedPaths) fs.utimesSync(file, oldTime, oldTime)
+  const modifiedTimes = () => persistedPaths.map(file => fs.statSync(file).mtimeMs)
+  const timesBefore = modifiedTimes()
+  await f.restart()
+  const data = await mergeSuggestions(f) // First request after restart, not GET /api/videos.
+  assert.equal(data.total, 1)
+  assert.equal(data.suggestions.length, 1)
+  const pair = data.suggestions[0]
+  assert.equal(pair.distance, 0.133)
+  const sides = [pair.left, pair.right]
+  assert.deepEqual(sides.find(side => side.id === 'mixed'),
+    suggestionSide('mixed', ['current-second', 'current-first', 'nested-face'], 2))
+  assert.deepEqual(sides.find(side => side.id === peer.id), {
+    id: peer.id, name: peer.name, faceCount: 1, videoCount: 1,
+    faceUrls: peer.faceIds.map(id => `/api/face-thumbs/${id}`),
+  })
+  for (const side of sides) {
+    for (const url of side.faceUrls) {
+      const thumb = await f.request('GET', url)
+      assert.equal(thumb.status, 200)
+      assert.deepEqual(thumb.body, thumbBytes)
+    }
+  }
+  assert.deepEqual(await mergeSuggestions(f), data)
+  assert.deepEqual(f.diskState(), before)
+  assert.deepEqual(modifiedTimes(), timesBefore)
+
+  fs.unlinkSync(f.files.nested)
+  const withoutNested = await mergeSuggestions(f)
+  assert.equal(withoutNested.total, 1)
+  assert.equal(withoutNested.suggestions[0].distance, 0.1)
+  assert.deepEqual([withoutNested.suggestions[0].left, withoutNested.suggestions[0].right]
+    .find(side => side.id === 'mixed'), suggestionSide('mixed', ['current-first', 'current-second']))
+  fs.unlinkSync(f.files.current)
+  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0 })
+  assert.deepEqual(f.diskState(), before, 'missing videos must not delete historical face records or images')
+  assert.deepEqual(modifiedTimes(), timesBefore)
+})
+
+test('merge suggestions cap at 20 but report all 21 pairs with stable ID ordering for tied scores', async t => {
+  const ids = ['g', 'f', 'e', 'd', 'c', 'b', 'a']
+  const f = await fixture(t, ids.map(id => [id, [[`${id}-face`, 'current', 0]]]))
+  const before = f.diskState()
+  const expected = []
+  const sorted = [...ids].sort()
+  for (let i = 0; i < sorted.length; i++) {
+    for (let j = i + 1; j < sorted.length; j++) expected.push([sorted[i], sorted[j], 0])
+  }
+  const data = await mergeSuggestions(f)
+  assert.equal(data.total, 21)
+  assert.equal(data.suggestions.length, 20)
+  assert.deepEqual(suggestionPairs(data), expected.slice(0, 20))
+  assert.equal(new Set(data.suggestions.map(s => `${s.left.id}/${s.right.id}`)).size, 20)
+  assert.ok(data.suggestions.every(s => s.left.id !== s.right.id))
+  assert.deepEqual(await mergeSuggestions(f), data)
+  assert.deepEqual(f.diskState(), before)
+})
+
+test('merge suggestions ignore malformed, nonnumeric and nonfinite descriptors, including invalid-first clusters', async t => {
+  const withFirst = value => [value, ...descriptor(0).slice(1)]
+  const invalid = [
+    [], descriptor(0).slice(1), [...descriptor(0), 0],
+    withFirst('0'), withFirst(null), withFirst(false),
+    withFirst('__fixture_infinity__'), null, 'not-an-array', { 0: 0 },
+  ]
+  const f = await fixture(t, [
+    ['mixed-invalid', [
+      ...invalid.map((d, i) => [`bad-mixed-${i}`, 'nested', d]),
+      ['valid-mixed', 'current', 0],
+    ]],
+    ['invalid-only', invalid.map((d, i) => [`bad-only-${i}`, 'nested', d])],
+    ['valid-peer', [['valid-peer-face', 'incoming', 0.25]]],
+  ])
+  // JSON.stringify converts Infinity to null, so use a JSON overflow literal.
+  fs.writeFileSync(f.dataFile, fs.readFileSync(f.dataFile, 'utf8')
+    .replaceAll('"__fixture_infinity__"', '1e400'))
+  assert.equal(f.readData().faces['bad-mixed-6'].descriptor[0], Infinity)
+  const before = f.diskState()
+  const data = await mergeSuggestions(f)
+  assert.equal(data.total, 1)
+  assert.deepEqual(suggestionPairs(data), [['mixed-invalid', 'valid-peer', 0.25]])
+  assert.deepEqual(data.suggestions[0].left.faceUrls, ['/api/face-thumbs/valid-mixed'])
+  assert.deepEqual(data.suggestions[0].right, suggestionSide('valid-peer', ['valid-peer-face']))
+  assert.deepEqual(f.diskState(), before, 'invalid historical data must be ignored, not repaired on disk')
+})
+
+test('the manual .65 suggestion cutoff does not widen automatic batch matching from .55', async t => {
+  const f = await fixture(t, [['known', [['known-face', 'current', 0]]]])
+  const { created } = await f.api('POST', '/api/faces/batch', {
+    videoId: f.ids.incoming, faces: [detectedFace(0.6)],
+  })
+  assert.equal(created.length, 1)
+  assert.notEqual(created[0].clusterId, 'known', '.6 requires human confirmation, not automatic matching')
+  const data = await mergeSuggestions(f)
+  assert.equal(data.total, 1)
+  assert.equal(data.suggestions[0].distance, 0.6)
+  assertIds([data.suggestions[0].left.id, data.suggestions[0].right.id], ['known', created[0].clusterId])
+})
+
+test('merge keeps target identity, all global historical faces, videos and images while projecting only active members', async t => {
+  const f = await fixture(t, [
+    ['source', [['source-old', 'old', 6], ['source-live', 'nested', 0.1]]],
+    ['target', [['target-old', 'old', 9], ['target-live', 'current', 0]]],
+    ['untouched', [['untouched-face', 'sibling', 12]]],
+  ])
+  const seeded = f.readData()
+  seeded.videoTags[f.ids.old] = [seeded.tags[0].id]
+  seeded.videoMeta[f.ids.old] = { rating: 4, country: 'Japan', scene: 'Travel', person: 'Original label' }
+  fs.writeFileSync(f.dataFile, JSON.stringify(seeded, null, 2))
+  const before = f.diskState()
+  const videosBefore = await f.api('GET', '/api/videos')
+  const fileBytes = Object.values(f.files).filter(file => fs.existsSync(file))
+    .map(file => [file, fs.readFileSync(file)])
+  assert.deepEqual(suggestionPairs(await mergeSuggestions(f)), [['source', 'target', 0.1]])
+  const result = await f.api('POST', '/api/face-clusters/merge', { sourceId: 'source', targetId: 'target' })
+  assert.equal(result.id, 'target')
+  assert.equal(result.name, 'Fixture target')
+
+  const expected = JSON.parse(before.json)
+  expected.faceClusters.target.faceIds.push(...expected.faceClusters.source.faceIds)
+  for (const id of expected.faceClusters.source.faceIds) expected.faces[id].clusterId = 'target'
+  expected.faceClusters.target.centroid = descriptor(3.775) // (9 + 0 + 6 + .1) / 4, including history.
+  delete expected.faceClusters.source
+  assert.deepEqual(f.readData(), expected, 'only cluster membership and the target centroid may change')
+  assert.deepEqual(f.diskState().thumbnails, before.thumbnails)
+  for (const [file, bytes] of fileBytes) assert.deepEqual(fs.readFileSync(file), bytes)
+  assert.deepEqual(await f.api('GET', '/api/videos'), videosBefore)
+  const catalog = await f.api('GET', '/api/faces')
+  assert.equal(catalog.clusters.length, 1)
+  assert.equal(catalog.clusters[0].id, 'target')
+  assert.equal(catalog.clusters[0].name, 'Fixture target')
+  assert.equal(catalog.clusters[0].faceCount, 2)
+  assertIds(catalog.clusters[0].videoIds, [f.ids.current, f.ids.nested])
+  assert.equal(catalog.clusters[0].repFaceUrl, '/api/face-thumbs/target-live')
+  for (const faceId of expected.faceClusters.target.faceIds) {
+    const thumb = await f.request('GET', `/api/face-thumbs/${faceId}`)
+    assert.equal(thumb.status, 200)
+    assert.deepEqual(thumb.body, thumbBytes)
+  }
+  const afterMerge = f.diskState()
+  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0 })
+  await f.restart()
+  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0 })
+  assert.deepEqual(f.diskState(), afterMerge)
+})
+
+test('merge rejects missing, blank, non-string and self IDs with 400 without writing anything', async t => {
+  const f = await fixture(t)
+  const before = f.diskState()
+  for (const value of [undefined, null, '', ' \t ', 0, 1, false, true, [], ['unknown'], {}]) {
+    for (const body of [{ sourceId: value, targetId: 'mixed' }, { sourceId: 'mixed', targetId: value }]) {
+      await f.api('POST', '/api/face-clusters/merge', body, 400)
+      assert.deepEqual(f.diskState(), before, `invalid merge ${JSON.stringify(body)} must not write`)
+    }
+  }
+  await f.api('POST', '/api/face-clusters/merge', { sourceId: 'mixed', targetId: 'mixed' }, 400)
+  assert.deepEqual(f.diskState(), before)
+})
+
+test('merge rejects unknown and every inactive source or target with 404 and retains all stored records', async t => {
+  const f = await fixture(t)
+  const before = f.diskState()
+  for (const id of ['unknown', 'old-only', 'sibling-only', 'missing-only', 'gone-only']) {
+    for (const body of [{ sourceId: id, targetId: 'mixed' }, { sourceId: 'mixed', targetId: id }]) {
+      await f.api('POST', '/api/face-clusters/merge', body, 404)
+      assert.deepEqual(f.diskState(), before, `inactive merge ${JSON.stringify(body)} must not write`)
+    }
+  }
+})
+
+test('removing a folder invalidates an already offered merge in either direction, including after restart', async t => {
+  const f = await fixture(t, [
+    ['nested-person', [['nested-person-face', 'nested', 0]]],
+    ['parent-person', [['parent-person-face', 'current', 0.1]]],
+  ])
+  await f.api('POST', '/api/scan-paths', { path: f.dirs.nested })
+  assert.deepEqual(suggestionPairs(await mergeSuggestions(f)), [['nested-person', 'parent-person', 0.1]])
+  const before = f.readData()
+  await f.api('DELETE', '/api/scan-paths', { path: f.dirs.current })
+  assertRetainedData(before, f.readData())
+  const afterRemoval = f.diskState()
+  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0 })
+  await f.api('POST', '/api/face-clusters/merge', {
+    sourceId: 'parent-person', targetId: 'nested-person',
+  }, 404)
+  assert.deepEqual(f.diskState(), afterRemoval)
+  await f.restart()
+  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0 })
+  await f.api('POST', '/api/face-clusters/merge', {
+    sourceId: 'nested-person', targetId: 'parent-person',
+  }, 404)
+  assert.deepEqual(f.diskState(), afterRemoval)
+  await f.api('POST', '/api/scan-paths', { path: f.dirs.current })
+  assert.deepEqual(suggestionPairs(await mergeSuggestions(f)), [['nested-person', 'parent-person', 0.1]])
+})

@@ -75,6 +75,25 @@ export interface FaceRecommendation {
   videoCount: number
 }
 
+export interface FaceMergePerson {
+  id: string
+  name: string
+  faceCount: number
+  videoCount: number
+  faceUrls: string[]
+}
+
+export interface FaceMergeSuggestion {
+  left: FaceMergePerson
+  right: FaceMergePerson
+  distance: number
+}
+
+export interface FaceMergeSuggestionsResult {
+  suggestions: FaceMergeSuggestion[]
+  total: number
+}
+
 export interface ApiResponse<T> {
   success: boolean
   data?: T
