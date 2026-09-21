@@ -3,7 +3,7 @@ import { useApp } from '@/lib/store'
 import { RESOLUTION_OPTIONS, ORIENTATION_LABELS, DURATION_OPTIONS, DURATION_LABELS, type Orientation } from '@/lib/types'
 import {
   Search, Grid3X3, List, Settings, Film, FolderOpen, Plus, RefreshCw,
-  Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users, ChevronDown, X, Tag,
+  Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users, ChevronDown, X, Tag, Calendar,
 } from 'lucide-react'
 import { Button } from './ui/button'
 import { cn } from '@/lib/utils'
@@ -17,6 +17,7 @@ function SidebarSection({ title, icon: Icon, children, defaultOpen = true }: {
     <div className="px-3 pb-1">
       <button
         onClick={() => setOpen(!open)}
+        aria-expanded={open}
         className="flex w-full items-center gap-2 px-2 py-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground transition-smooth"
       >
         <Icon className="h-3.5 w-3.5" />
@@ -34,6 +35,7 @@ function FilterItem({ label, count, active, onClick }: {
   return (
     <button
       onClick={onClick}
+      aria-pressed={active}
       className={cn(
         "flex items-center justify-between rounded-md px-3 py-1.5 text-sm transition-smooth text-left",
         active ? "bg-surface text-foreground" : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
@@ -67,11 +69,16 @@ export function Sidebar() {
     filters, setFilter, clearFilters,
     setShowSettings, videos, scanPaths, faceClusters,
     resolutionCounts, orientationCounts, ratingCounts,
-    durationCounts, countryCounts, sceneCounts, pathCounts,
+    durationCounts, countryCounts, sceneCounts, pathCounts, yearCounts,
   } = useApp()
 
+  const years = Object.keys(yearCounts).sort((a, b) => {
+    if (a === 'unknown') return 1
+    if (b === 'unknown') return -1
+    return Number(b) - Number(a)
+  })
   const hasActiveFilters = filters.selectedTagIds.length > 0 ||
-    filters.selectedPath || filters.resolution || filters.orientation ||
+    filters.selectedPath || filters.year || filters.resolution || filters.orientation ||
     filters.rating !== null || filters.duration || filters.country ||
     filters.scene || filters.person || filters.faceClusterId
 
@@ -128,6 +135,21 @@ export function Sidebar() {
             })}
           </SidebarSection>
         )}
+
+        <SidebarSection title="Year" icon={Calendar} defaultOpen={false}>
+          {years.map(year => (
+            <FilterItem
+              key={year}
+              label={year === 'unknown' ? 'Unknown Date' : year}
+              count={yearCounts[year]}
+              active={filters.year === year}
+              onClick={() => setFilter('year', filters.year === year ? null : year)}
+            />
+          ))}
+          {years.length === 0 && (
+            <p className="px-3 py-2 text-xs text-muted-foreground">No videos available</p>
+          )}
+        </SidebarSection>
 
         {/* Resolution */}
         <SidebarSection title="Resolution" icon={Monitor} defaultOpen={false}>
@@ -238,6 +260,9 @@ export function Sidebar() {
           <div className="flex flex-wrap gap-1">
             {filters.selectedPath && (
               <FilterChip label={filters.selectedPath.split(/[/\\]/).pop() || ''} onRemove={() => setFilter('selectedPath', null)} />
+            )}
+            {filters.year && (
+              <FilterChip label={filters.year === 'unknown' ? 'Unknown Date' : `Year: ${filters.year}`} onRemove={() => setFilter('year', null)} />
             )}
             {filters.resolution && <FilterChip label={filters.resolution} onRemove={() => setFilter('resolution', null)} />}
             {filters.orientation && <FilterChip label={ORIENTATION_LABELS[filters.orientation]} onRemove={() => setFilter('orientation', null)} />}

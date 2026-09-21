@@ -6,6 +6,7 @@ export interface Filters {
   searchQuery: string
   selectedTagIds: string[]
   selectedPath: string | null
+  year: string | null
   resolution: Resolution | null
   orientation: Orientation | null
   rating: Rating | null
@@ -66,12 +67,14 @@ interface AppContextType extends AppState {
   sceneCounts: Record<string, number>
   personCounts: Record<string, number>
   pathCounts: Record<string, number>
+  yearCounts: Record<string, number>
 }
 
 const defaultFilters: Filters = {
   searchQuery: '',
   selectedTagIds: [],
   selectedPath: null,
+  year: null,
   resolution: null,
   orientation: null,
   rating: null,
@@ -80,6 +83,11 @@ const defaultFilters: Filters = {
   scene: null,
   person: null,
   faceClusterId: null,
+}
+
+function yearOf(timestamp: number): string {
+  const year = new Date(timestamp).getFullYear()
+  return timestamp && Number.isFinite(year) ? String(year) : 'unknown'
 }
 
 const AppContext = createContext<AppContextType | null>(null)
@@ -243,6 +251,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (filters.searchQuery && !v.name.toLowerCase().includes(filters.searchQuery.toLowerCase())) return false
     if (filters.selectedTagIds.length > 0 && !filters.selectedTagIds.some(tid => v.tagIds.includes(tid))) return false
     if (filters.selectedPath && !v.path.startsWith(filters.selectedPath)) return false
+    if (filters.year && yearOf(v.lastModified) !== filters.year) return false
     if (filters.resolution && v.meta.resolution !== filters.resolution) return false
     if (filters.orientation && v.meta.orientation !== filters.orientation) return false
     if (filters.rating !== null && v.meta.rating !== filters.rating) return false
@@ -277,8 +286,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const sceneCounts: Record<string, number> = {}
   const personCounts: Record<string, number> = {}
   const pathCounts: Record<string, number> = {}
+  const yearCounts: Record<string, number> = {}
 
   for (const v of state.videos) {
+    const year = yearOf(v.lastModified)
+    yearCounts[year] = (yearCounts[year] || 0) + 1
     if (v.meta.resolution) resolutionCounts[v.meta.resolution] = (resolutionCounts[v.meta.resolution] || 0) + 1
     if (v.meta.orientation) orientationCounts[v.meta.orientation] = (orientationCounts[v.meta.orientation] || 0) + 1
     ratingCounts[v.meta.rating] = (ratingCounts[v.meta.rating] || 0) + 1
@@ -299,7 +311,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons,
       refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
       filteredVideos, resolutionCounts, orientationCounts, ratingCounts,
-      durationCounts, countryCounts, sceneCounts, personCounts, pathCounts,
+      durationCounts, countryCounts, sceneCounts, personCounts, pathCounts, yearCounts,
     }}>
       {children}
     </AppContext.Provider>
