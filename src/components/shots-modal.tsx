@@ -1,24 +1,23 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '@/lib/api'
 import { useApp } from '@/lib/store'
 import { loadFaceModels, detectFacesInCanvas, dedupeFaces, type DetectedFace } from '@/lib/face-detect'
 import { cn, formatDuration } from '@/lib/utils'
 import type { VideoFile, VideoShot, FaceRecommendation } from '@/lib/types'
-import { X, RefreshCw, Check, UserPlus } from 'lucide-react'
+import { X, RefreshCw, Check, UserPlus, ChevronLeft, ChevronRight } from 'lucide-react'
 
 interface ShotsModalProps {
   video: VideoFile
   onClose: () => void
 }
 
-// Dialog showing 20 screenshots taken at random points of the video.
-// The first open generates (and disk-caches) them server-side via ffmpeg;
-// "Regenerate" discards the cache and samples fresh random timestamps.
-// While the shots are visible the client runs face detection over them and
-// offers recommended people albums; picking one assigns the video to it.
 export function ShotsModal({ video, onClose }: ShotsModalProps) {
   const { refreshFaces } = useApp()
   const [shots, setShots] = useState<VideoShot[] | null>(null)
+  const [selectedIndex, setSelectedIndex] = useState<number | null>(null)
+  const previewRef = useRef<HTMLDialogElement>(null)
+  const selectedShot = selectedIndex === null ? null : shots?.[selectedIndex]
+  const shotCount = shots?.length ?? 0
   const [version, setVersion] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [regenerating, setRegenerating] = useState(false)
@@ -30,6 +29,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
   useEffect(() => {
     let cancelled = false
     setShots(null)
+    setSelectedIndex(null)
     setError(null)
     setDetectedFaces(null)
     setRecommendations(null)
@@ -59,11 +59,11 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
           await img.decode()
           if (cancelled) return
           const canvas = document.createElement('canvas')
-          canvas.width = img.naturalWidth
-          canvas.height = img.naturalHeight
+          canvas.width = Math.min(480, img.naturalWidth)
+          canvas.height = Math.round(img.naturalHeight * canvas.width / img.naturalWidth)
           const ctx = canvas.getContext('2d')
           if (!ctx) continue
-          ctx.drawImage(img, 0, 0)
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
           all.push(...await detectFacesInCanvas(canvas))
         } catch {
           // Skip undecodable frames
@@ -85,14 +85,34 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
   }, [shots, version])
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
+    const dialog = previewRef.current
+    if (selectedIndex !== null) {
+      if (!dialog?.open) dialog?.showModal()
+    } else {
+      dialog?.close()
+    }
+  }, [selectedIndex])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        if (selectedIndex !== null) setSelectedIndex(null)
+        else onClose()
+      } else if (selectedIndex !== null && shotCount > 1 && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        e.preventDefault()
+        const step = e.key === 'ArrowLeft' ? -1 : 1
+        setSelectedIndex(index => index === null ? null : (index + step + shotCount) % shotCount)
+      }
+    }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
+  }, [onClose, selectedIndex, shotCount])
 
   const handleRegenerate = async () => {
     if (regenerating) return
     setRegenerating(true)
+    setSelectedIndex(null)
     setDetectedFaces(null)
     setRecommendations(null)
     setAssignedName(null)
@@ -123,14 +143,14 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm p-4 animate-fade-in" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm p-2 sm:p-4 animate-fade-in" onClick={onClose}>
       <div
-        className="flex max-h-[85vh] w-full max-w-5xl flex-col rounded-xl border border-border bg-card shadow-card-hover animate-scale-in"
+        className="flex max-h-[92dvh] w-full max-w-[1440px] flex-col rounded-xl border border-border bg-card shadow-card-hover animate-scale-in"
         onClick={e => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
           <div className="min-w-0">
-            <h3 className="text-sm font-semibold text-foreground">Random Screenshots</h3>
+            <h3 className="text-sm font-semibold text-foreground">Random Screenshots{shots && ` (${shots.length})`}</h3>
             <p className="mt-0.5 truncate text-xs text-muted-foreground" title={video.name}>{video.name}</p>
           </div>
           <div className="flex shrink-0 items-center gap-1">
@@ -144,13 +164,14 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
             </button>
             <button
               onClick={onClose}
+              aria-label="关闭截图"
               className="rounded-md p-1.5 text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
         </div>
-        <div className="flex-1 overflow-y-auto scrollbar-thin p-4">
+        <div className="min-h-0 flex-1 overflow-y-auto scrollbar-thin p-4">
           {error ? (
             <div className="flex flex-col items-center gap-3 py-10">
               <p className="text-sm text-muted-foreground">{error}</p>
@@ -161,22 +182,28 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
           ) : !shots ? (
             <div className="flex flex-col items-center justify-center gap-3 py-10">
               <div className="h-6 w-6 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />
-              <p className="text-xs text-muted-foreground">Generating 20 screenshots…</p>
+              <p className="text-xs text-muted-foreground">Generating 36 screenshots…</p>
             </div>
           ) : (
-            <div className="grid grid-cols-5 gap-2">
-              {shots.map(shot => (
-                <div key={shot.url} className="relative overflow-hidden rounded-lg border border-border bg-surface">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+              {shots.map((shot, index) => (
+                <button
+                  key={shot.url}
+                  type="button"
+                  onClick={() => setSelectedIndex(index)}
+                  aria-label={`放大截图 ${index + 1}，${formatDuration(shot.time)}`}
+                  className="relative cursor-zoom-in overflow-hidden rounded-lg border border-border bg-surface transition-smooth hover:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
                   <img
                     src={`${shot.url}?v=${version}`}
                     alt={`Screenshot at ${formatDuration(shot.time)}`}
                     loading="lazy"
-                    className="aspect-video w-full object-cover"
+                    className="aspect-video w-full object-contain"
                   />
-                  <span className="absolute bottom-1 right-1 rounded bg-background/80 px-1 py-0.5 text-[10px] font-medium text-muted-foreground backdrop-blur-sm">
+                  <span className="absolute bottom-2 right-2 rounded bg-background/80 px-1.5 py-0.5 text-xs font-medium text-foreground backdrop-blur-sm">
                     {formatDuration(shot.time)}
                   </span>
-                </div>
+                </button>
               ))}
             </div>
           )}
@@ -236,6 +263,65 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
           )}
         </div>
       </div>
+      <dialog
+        ref={previewRef}
+        aria-label="截图预览"
+        onCancel={e => { e.preventDefault(); setSelectedIndex(null) }}
+        onClick={e => { e.stopPropagation(); if (e.target === e.currentTarget) setSelectedIndex(null) }}
+        className="fixed inset-0 m-auto h-[100dvh] max-h-none w-screen max-w-none border-0 bg-black/95 p-0 text-white backdrop:bg-black/80"
+      >
+        {selectedShot && selectedIndex !== null && (
+          <div className="flex h-full flex-col" onClick={() => setSelectedIndex(null)}>
+            <div className="flex shrink-0 items-center justify-between gap-3 px-4 py-3" onClick={e => e.stopPropagation()}>
+              <div className="min-w-0">
+                <p className="truncate text-sm" title={video.name}>{video.name}</p>
+                <p className="mt-1 text-xs text-white/70" aria-live="polite">
+                  {selectedIndex + 1} / {shotCount} · {formatDuration(selectedShot.time)}
+                </p>
+              </div>
+              <button
+                type="button"
+                autoFocus
+                aria-label="关闭大图预览"
+                onClick={() => setSelectedIndex(null)}
+                className="shrink-0 rounded-full p-3 transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+              >
+                <X className="h-6 w-6" />
+              </button>
+            </div>
+            <div className="relative flex min-h-0 flex-1 items-center justify-center px-12 sm:px-20">
+              <button
+                type="button"
+                aria-label="上一张截图"
+                title="上一张（←）"
+                disabled={shotCount < 2}
+                onClick={e => { e.stopPropagation(); setSelectedIndex(index => index === null ? null : (index - 1 + shotCount) % shotCount) }}
+                className="absolute left-1 z-10 rounded-full bg-white/10 p-2 transition-colors hover:bg-white/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white disabled:opacity-30 sm:left-4 sm:p-3"
+              >
+                <ChevronLeft className="h-6 w-6 sm:h-8 sm:w-8" />
+              </button>
+              <img
+                src={`${selectedShot.url}?v=${version}`}
+                alt={`Screenshot at ${formatDuration(selectedShot.time)}`}
+                draggable={false}
+                onClick={e => e.stopPropagation()}
+                className="h-full w-full object-contain"
+              />
+              <button
+                type="button"
+                aria-label="下一张截图"
+                title="下一张（→）"
+                disabled={shotCount < 2}
+                onClick={e => { e.stopPropagation(); setSelectedIndex(index => index === null ? null : (index + 1) % shotCount) }}
+                className="absolute right-1 z-10 rounded-full bg-white/10 p-2 transition-colors hover:bg-white/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white disabled:opacity-30 sm:right-4 sm:p-3"
+              >
+                <ChevronRight className="h-6 w-6 sm:h-8 sm:w-8" />
+              </button>
+            </div>
+            <p className="shrink-0 py-3 text-center text-xs text-white/60">← → 切换截图 · Esc 返回</p>
+          </div>
+        )}
+      </dialog>
     </div>
   )
 }

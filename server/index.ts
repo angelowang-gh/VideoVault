@@ -667,11 +667,8 @@ function ensureThumbnail(video: VideoInfo): Promise<boolean> {
 }
 
 // --- Random preview screenshots ---
-// 20 frames captured at random timestamps per video, cached under
-// data/shots/<videoId>/ together with a meta.json (times + generatedAt) so
-// the client can cache-bust after a regenerate.
-const SHOT_COUNT = 20
-const SHOT_WIDTH = 480
+const SHOT_COUNT = 36
+const SHOT_WIDTH = 1280
 const shotJobs = new Map<string, Promise<number[] | null>>()
 
 function getShotsDir(videoId: string): string {
@@ -719,7 +716,7 @@ async function generateShots(video: VideoInfo): Promise<number[] | null> {
   const times = randomShotTimes(duration)
   await Promise.all(times.map((t, i) => captureShot(video.path, t, path.join(dir, `${i + 1}.jpg`))))
   if (!times.some((_, i) => fs.existsSync(path.join(dir, `${i + 1}.jpg`)))) return null
-  fs.writeFileSync(getShotMetaPath(video.id), JSON.stringify({ times, generatedAt: Date.now() }))
+  fs.writeFileSync(getShotMetaPath(video.id), JSON.stringify({ times, width: SHOT_WIDTH, generatedAt: Date.now() }))
   return times
 }
 
@@ -728,7 +725,7 @@ function ensureShots(video: VideoInfo): Promise<number[] | null> {
   if (fs.existsSync(metaPath)) {
     try {
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'))
-      if (Array.isArray(meta.times) && meta.times.length === SHOT_COUNT) return Promise.resolve(meta.times)
+      if (Array.isArray(meta.times) && meta.times.length === SHOT_COUNT && meta.width === SHOT_WIDTH) return Promise.resolve(meta.times)
     } catch {
       // Fall through and regenerate
     }
