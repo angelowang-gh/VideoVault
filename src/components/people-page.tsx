@@ -155,9 +155,9 @@ function MergeSuggestions() {
 function MergePersonPreview({ person }: { person: FaceMergePerson }) {
   return (
     <div className="min-w-0">
-      <div className="mb-2 flex flex-wrap gap-1">
+      <div className="mb-2 flex flex-wrap gap-2">
         {person.faceUrls.map((url, index) => (
-          <img key={url} src={url} alt={`${person.name} 参考人脸 ${index + 1}`} className="h-12 w-12 rounded-lg border border-border bg-surface object-cover" />
+          <img key={url} src={url} alt={`${person.name} 参考人脸 ${index + 1}`} className="h-16 w-16 shrink-0 rounded-lg border border-border bg-surface object-cover" />
         ))}
       </div>
       <p className="truncate text-sm font-medium text-foreground" title={person.name}>{person.name}</p>
@@ -273,7 +273,7 @@ function PersonCard({ cluster, editMode, editing, onStartEdit, onStopEdit, onOpe
     <img
       src={cluster.repFaceUrl}
       alt={cluster.name}
-      className="h-24 w-24 rounded-full border-2 border-border bg-surface-hover object-cover transition-smooth group-hover:border-primary"
+      className="h-32 w-32 shrink-0 rounded-full border-2 border-border bg-surface-hover object-cover transition-smooth group-hover:border-primary"
     />
   )
 

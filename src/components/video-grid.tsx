@@ -240,7 +240,7 @@ export function VideoGrid() {
   return (
     <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-y-auto scrollbar-thin p-3">
       {sortBar}
-      {renderMonthGroups('grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4', video => <VideoCard key={video.id} video={video} />)}
+      {renderMonthGroups('grid grid-cols-[repeat(auto-fill,minmax(min(100%,320px),1fr))] gap-3', video => <VideoCard key={video.id} video={video} />)}
       {hasMore && <div ref={loadMoreRef} className="h-px" aria-hidden="true" />}
     </div>
   )

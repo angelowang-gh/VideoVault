@@ -33,6 +33,8 @@ async function startServer(tempRoot) {
   let capturedApp
   const spawnCalls = []
   const running = new Set()
+  const holds = new Set()
+  const clock = { now: undefined }
   const wrappedExpress = Object.assign(function (...args) {
     assert.equal(capturedApp, undefined)
     capturedApp = express(...args)
@@ -53,6 +55,21 @@ async function startServer(tempRoot) {
       const closed = new Promise(resolve => proc.once('close', resolve))
       running.add(closed)
       closed.then(() => running.delete(closed))
+      const hold = [...holds].find(item => !item.matched && item.predicate(args))
+      if (hold) {
+        hold.matched = true
+        const emit = proc.emit
+        // Finish real FFmpeg, but hold its completion event at the HTTP race boundary.
+        proc.emit = function (event, ...values) {
+          if (event !== 'close' || hold.released) return emit.call(this, event, ...values)
+          hold.resume = () => {
+            proc.emit = emit
+            emit.call(proc, event, ...values)
+          }
+          hold.arrive()
+          return true
+        }
+      }
       return proc
     },
   }
@@ -70,6 +87,9 @@ async function startServer(tempRoot) {
     __dirname: path.dirname(sourcePath),
     process: isolatedProcess,
     Buffer,
+    Date: class extends Date {
+      static now() { return clock.now ?? Date.now() }
+    },
     console,
     setTimeout,
     clearTimeout,
@@ -94,7 +114,29 @@ async function startServer(tempRoot) {
   assert.notEqual(port, 3001)
   return {
     spawnCalls,
+    clock,
+    holdNextSpawn(predicate) {
+      let arrive
+      let timer
+      const reached = new Promise((resolve, reject) => {
+        arrive = () => { clearTimeout(timer); resolve() }
+        timer = setTimeout(() => reject(new Error('Expected FFmpeg completion was not reached')), 15000)
+        timer.unref()
+      })
+      const hold = {
+        predicate, reached, arrive, matched: false, released: false,
+        release() {
+          clearTimeout(timer)
+          hold.released = true
+          hold.resume?.()
+          holds.delete(hold)
+        },
+      }
+      holds.add(hold)
+      return hold
+    },
     async stop() {
+      for (const hold of holds) hold.release()
       if (server.listening) {
         await new Promise((resolve, reject) => {
           server.close(error => error ? reject(error) : resolve())
@@ -104,9 +146,9 @@ async function startServer(tempRoot) {
       // Let any in-flight generation finish before removing its temporary cwd.
       while (running.size) await Promise.all([...running])
     },
-    request(method, route, body) {
+    request(method, route, body, rawBody) {
       return new Promise((resolve, reject) => {
-        const payload = body === undefined ? undefined : JSON.stringify(body)
+        const payload = rawBody ?? (body === undefined ? undefined : JSON.stringify(body))
         const req = http.request({
           hostname: '127.0.0.1', port, path: route, method, agent: false,
           headers: payload === undefined ? {} : {
@@ -202,10 +244,25 @@ async function fixture(t) {
     assert.ok(scanned, 'obtain the video ID through the real scanner')
     video.id = scanned.id
     video.route = `/api/videos/${video.id}/shots`
+    video.coverRoute = `/api/videos/${video.id}/cover`
+    video.thumbRoute = `/api/thumbnails/${video.id}`
     video.dir = path.join(tempRoot, 'data', 'shots', video.id)
     video.metaPath = path.join(video.dir, 'meta.json')
+    video.coverPath = path.join(tempRoot, 'data', 'thumbnails', `${video.id}.cover.jpg`)
+    video.thumbPath = path.join(tempRoot, 'data', 'thumbnails', `${video.id}.jpg`)
   }
-  return { ...server, api, videos }
+  return {
+    api, videos, tempRoot, library,
+    dataPath: path.join(tempRoot, 'data', 'app-data.json'),
+    get spawnCalls() { return server.spawnCalls },
+    get clock() { return server.clock },
+    request: (...args) => server.request(...args),
+    holdNextSpawn: predicate => server.holdNextSpawn(predicate),
+    async restart() {
+      await server.stop()
+      server = await startServer(tempRoot)
+    },
+  }
 }
 
 function seedCache(video, count, width) {
@@ -239,6 +296,7 @@ async function assertGenerated(f, video, result, previousVersion) {
     [...Array.from({ length: 36 }, (_, i) => `${i + 1}.jpg`), 'meta.json'].sort(),
     'complete generation, without leftover temporary files')
   for (const [i, shot] of result.shots.entries()) {
+    assert.equal(shot.index, i + 1, 'physical screenshot index is a number')
     assert.equal(shot.url, `/api/shots/${video.id}/${i + 1}`, 'numeric rather than lexical index order')
     assert.ok(Number.isFinite(shot.time) && shot.time >= 0.5 && shot.time <= duration - 0.5,
       'timestamp lies inside the short source video')
@@ -262,7 +320,70 @@ function assertOneBatch(f, start) {
     'exactly one real extraction per screenshot; no redundant generation')
 }
 
-test('isolated screenshot API regression (real FFmpeg)', { timeout: 240000 }, async t => {
+function fileTree(root, ignored = []) {
+  const files = []
+  function visit(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const file = path.join(dir, entry.name)
+      if (ignored.includes(file)) continue
+      if (entry.isDirectory()) visit(file)
+      else files.push({ name: path.relative(root, file), bytes: fs.readFileSync(file), mtimeMs: fs.statSync(file).mtimeMs })
+    }
+  }
+  visit(root)
+  return files
+}
+
+function readData(f) {
+  return JSON.parse(fs.readFileSync(f.dataPath, 'utf8'))
+}
+
+function shotVersion(video) {
+  return JSON.parse(fs.readFileSync(video.metaPath, 'utf8')).generatedAt
+}
+
+async function assertThumbnail(f, video, bytes) {
+  const response = await f.request('GET', video.thumbRoute)
+  assert.equal(response.status, 200)
+  assert.match(response.headers['content-type'], /^image\/jpeg\b/)
+  assert.deepEqual(response.body, bytes)
+  return response
+}
+
+async function selectCover(f, video, index, version = shotVersion(video)) {
+  const before = readData(f)
+  const files = fileTree(f.tempRoot, [f.dataPath, video.coverPath])
+  const bytes = fs.readFileSync(path.join(video.dir, `${index}.jpg`))
+  const start = f.spawnCalls.length
+  const earliest = f.clock.now ?? Date.now()
+  const cover = await f.api('PUT', video.coverRoute, { shotIndex: index, shotVersion: version })
+  assert.deepEqual(cover, { version: cover.version, shotIndex: index, shotVersion: version })
+  assert.ok(Number.isInteger(cover.version) && cover.version >= earliest, 'cover has a timestamp version')
+  assert.ok(cover.version > (before.videoMeta[video.id]?.cover?.version ?? 0), 'every selection advances the cover version')
+  before.videoMeta[video.id] = { ...before.videoMeta[video.id], cover }
+  assert.deepEqual(readData(f), before, 'only VideoMeta.cover changes in app data')
+  assert.deepEqual(fs.readFileSync(video.coverPath), bytes, 'saved cover is an exact JPEG copy')
+  assert.ok(fs.lstatSync(video.coverPath).isFile(), 'cover is a file, not a symlink')
+  assert.equal(fs.statSync(video.coverPath).nlink, 1, 'cover is not a hard link to the screenshot')
+  await assertThumbnail(f, video, bytes)
+  const catalog = await f.api('GET', '/api/videos')
+  assert.deepEqual(catalog.videos.find(item => item.id === video.id).meta.cover, cover)
+  assert.equal(f.spawnCalls.length, start, 'selection and manual thumbnail reads never invoke FFmpeg')
+  assert.deepEqual(fileTree(f.tempRoot, [f.dataPath, video.coverPath]), files,
+    'screenshots, source videos, auto thumbnails and all other files remain unchanged; no temporary files remain')
+  return cover
+}
+
+async function rejectCover(f, video, body, status, route = video.coverRoute, rawBody) {
+  const before = fileTree(f.tempRoot)
+  const start = f.spawnCalls.length
+  const response = await f.request('PUT', route, body, rawBody)
+  assert.equal(response.status, status, `${route} ${rawBody ?? JSON.stringify(body)}: ${JSON.stringify(response.body)}`)
+  assert.equal(f.spawnCalls.length, start, 'rejected selection does not invoke FFmpeg')
+  assert.deepEqual(fileTree(f.tempRoot), before, 'rejected selection leaves every file and mtime untouched')
+}
+
+test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 360000 }, async t => {
   const f = await fixture(t)
   const { landscape, portrait } = f.videos
 
@@ -293,6 +414,7 @@ test('isolated screenshot API regression (real FFmpeg)', { timeout: 240000 }, as
       assert.equal(first.shots.length, 36)
       assert.equal(first.version, meta.generatedAt)
       assert.deepEqual(first.shots.map(shot => shot.time), meta.times)
+      assert.deepEqual(first.shots.map(shot => shot.index), Array.from({ length: 36 }, (_, i) => i + 1))
       assert.deepEqual(second, first)
       assert.equal(f.spawnCalls.length, start, 'cache hit must not even probe the video')
       assert.deepEqual(diskState(video), before, 'cache files and mtimes remain untouched')
@@ -329,6 +451,208 @@ test('isolated screenshot API regression (real FFmpeg)', { timeout: 240000 }, as
       assert.deepEqual(diskState(landscape), before)
     } finally {
       fs.rmSync(extraFile, { force: true })
+    }
+  })
+
+  await t.test('automatic thumbnails still generate and reuse their cache without a manual cover', async () => {
+    await f.api('PUT', `/api/videos/${landscape.id}/meta`, {
+      rating: 4, country: 'Japan', scene: 'Travel', person: 'Other',
+      width: landscape.width, height: landscape.height, duration, device: 'Fixture camera',
+    })
+    await f.api('PUT', `/api/videos/${portrait.id}/meta`, { rating: 2, country: 'France', scene: 'Nature' })
+    const tag = await f.api('POST', '/api/tags', { name: 'Cover regression', color: 'blue' })
+    await f.api('PUT', `/api/videos/${landscape.id}/tags`, { tagIds: [tag.id] })
+    const before = fileTree(f.tempRoot, [landscape.thumbPath])
+    const start = f.spawnCalls.length
+    const response = await f.request('GET', landscape.thumbRoute)
+    assert.equal(response.status, 200)
+    assert.match(response.headers['content-type'], /^image\/jpeg\b/)
+    assert.equal(jpegSize(response.body).width, 320)
+    assert.deepEqual(response.body, fs.readFileSync(landscape.thumbPath))
+    assert.equal(f.spawnCalls.length, start + 1, 'one real automatic thumbnail extraction')
+    assert.equal(fs.existsSync(landscape.coverPath), false)
+    assert.equal(readData(f).videoMeta[landscape.id].cover, undefined)
+    const cached = fileTree(f.tempRoot)
+    await assertThumbnail(f, landscape, response.body)
+    assert.equal(f.spawnCalls.length, start + 1)
+    assert.deepEqual(fileTree(f.tempRoot), cached)
+    assert.deepEqual(fileTree(f.tempRoot, [landscape.thumbPath]), before)
+  })
+
+  await t.test('selects first and 36th screenshots and advances versions on same-timestamp reselection', async () => {
+    assert.notDeepEqual(fs.readFileSync(path.join(landscape.dir, '1.jpg')),
+      fs.readFileSync(path.join(landscape.dir, '36.jpg')), 'fixture endpoints have different JPEG bytes')
+    f.clock.now = Date.now()
+    try {
+      for (const index of [1, 36, 36, 1]) await selectCover(f, landscape, index)
+    } finally {
+      f.clock.now = undefined
+    }
+  })
+
+  await t.test('manual cover and catalog metadata survive restarting the isolated server', async () => {
+    const before = fileTree(f.tempRoot)
+    const cover = readData(f).videoMeta[landscape.id].cover
+    const bytes = fs.readFileSync(landscape.coverPath)
+    await f.restart()
+    const catalog = await f.api('GET', '/api/videos')
+    assert.deepEqual(catalog.videos.find(video => video.id === landscape.id).meta.cover, cover)
+    await assertThumbnail(f, landscape, bytes)
+    assert.equal((await f.api('GET', landscape.route)).version, cover.shotVersion)
+    assert.equal(f.spawnCalls.length, 0)
+    assert.deepEqual(fileTree(f.tempRoot), before)
+  })
+
+  await t.test('legacy thumbnail uploads cannot replace an independently saved manual cover', async () => {
+    const bytes = fs.readFileSync(landscape.coverPath)
+    const upload = fs.readFileSync(portrait.seed)
+    assert.notDeepEqual(upload, bytes)
+    const before = fileTree(f.tempRoot, [landscape.thumbPath])
+    const start = f.spawnCalls.length
+    await f.api('POST', landscape.thumbRoute, { dataUrl: `data:image/jpeg;base64,${upload.toString('base64')}` })
+    await assertThumbnail(f, landscape, bytes)
+    assert.deepEqual(fs.readFileSync(landscape.coverPath), bytes)
+    assert.equal(f.spawnCalls.length, start)
+    assert.deepEqual(fileTree(f.tempRoot, [landscape.thumbPath]), before)
+  })
+
+  await t.test('a manual selection wins a race with an in-flight automatic thumbnail', async () => {
+    assert.equal(fs.existsSync(portrait.coverPath), false)
+    assert.equal(fs.existsSync(portrait.thumbPath), false)
+    const hold = f.holdNextSpawn(args => args.includes('-frames:v') && !args.includes('-ss'))
+    const thumbnail = f.request('GET', portrait.thumbRoute)
+    let cover
+    let response
+    try {
+      await hold.reached
+      cover = await selectCover(f, portrait, 36)
+    } finally {
+      hold.release()
+      response = await thumbnail
+    }
+    const bytes = fs.readFileSync(portrait.coverPath)
+    assert.equal(response.status, 200)
+    assert.deepEqual(response.body, bytes, 'the already-pending GET also returns the newly selected cover')
+    assert.deepEqual(readData(f).videoMeta[portrait.id].cover, cover)
+    assert.equal(jpegSize(fs.readFileSync(portrait.thumbPath)).width, 320)
+    assert.notDeepEqual(fs.readFileSync(portrait.thumbPath), bytes)
+    await assertThumbnail(f, portrait, bytes)
+  })
+
+  await t.test('missing earlier images retain physical indices and selection uses that index', async () => {
+    const firstFile = path.join(portrait.dir, '1.jpg')
+    const firstBytes = fs.readFileSync(firstFile)
+    fs.rmSync(firstFile)
+    try {
+      const before = fileTree(f.tempRoot)
+      const start = f.spawnCalls.length
+      const result = await f.api('GET', portrait.route)
+      const times = JSON.parse(fs.readFileSync(portrait.metaPath, 'utf8')).times
+      assert.equal(result.version, shotVersion(portrait))
+      assert.deepEqual(result.shots.map(shot => shot.index), Array.from({ length: 35 }, (_, i) => i + 2))
+      for (const shot of result.shots) {
+        assert.equal(shot.url, `/api/shots/${portrait.id}/${shot.index}`)
+        assert.equal(shot.time, times[shot.index - 1])
+      }
+      assert.deepEqual(fileTree(f.tempRoot), before)
+      assert.equal(f.spawnCalls.length, start)
+      await rejectCover(f, portrait, { shotIndex: 1, shotVersion: result.version }, 404)
+      const selected = result.shots[0]
+      assert.equal(selected.index, 2)
+      await selectCover(f, portrait, selected.index, result.version)
+    } finally {
+      fs.writeFileSync(firstFile, firstBytes)
+    }
+  })
+
+  await t.test('regeneration rejects selection while busy and cannot change the saved cover', async () => {
+    const version = shotVersion(portrait)
+    const cover = readData(f).videoMeta[portrait.id].cover
+    const bytes = fs.readFileSync(portrait.coverPath)
+    const before = fileTree(f.tempRoot, [portrait.dir])
+    const start = f.spawnCalls.length
+    const hold = f.holdNextSpawn(args => args.includes('-i') && !args.includes('-frames:v'))
+    const regeneration = f.api('POST', portrait.route)
+    let result
+    try {
+      await hold.reached
+      assert.equal(shotVersion(portrait), version, 'probe is held before replacing the current generation')
+      await rejectCover(f, portrait, { shotIndex: 2, shotVersion: version }, 409)
+    } finally {
+      hold.release()
+      result = await regeneration
+    }
+    await assertGenerated(f, portrait, result, version)
+    assertOneBatch(f, start)
+    assert.deepEqual(readData(f).videoMeta[portrait.id].cover, cover)
+    await assertThumbnail(f, portrait, bytes)
+    assert.deepEqual(fileTree(f.tempRoot, [portrait.dir]), before)
+    await rejectCover(f, portrait, { shotIndex: 2, shotVersion: version }, 409)
+  })
+
+  await t.test('invalid identifiers, indices and versions reject without mutating any files', async () => {
+    const valid = { shotIndex: 1, shotVersion: shotVersion(landscape) }
+    for (const id of ['bad-id', 'bad.id', 'bad%20id', '..%2Foutside', '%E8%A7%86%E9%A2%91']) {
+      await rejectCover(f, landscape, valid, 400, `/api/videos/${id}/cover`)
+    }
+    for (const body of [undefined, {}, [], { shotIndex: 1 }, { shotVersion: valid.shotVersion }]) {
+      await rejectCover(f, landscape, body, 400)
+    }
+    for (const shotIndex of [0, -1, 37, 1.5, '1', true, null, [], {}]) {
+      await rejectCover(f, landscape, { ...valid, shotIndex }, 400)
+    }
+    for (const version of [0, -1, 1.5, String(valid.shotVersion), true, null, [], {}]) {
+      await rejectCover(f, landscape, { ...valid, shotVersion: version }, 400)
+    }
+    await rejectCover(f, landscape, undefined, 400, landscape.coverRoute,
+      `{"shotIndex":1,"shotVersion":1e309}`)
+    await rejectCover(f, landscape, undefined, 400, landscape.coverRoute,
+      `{"shotIndex":1e309,"shotVersion":${valid.shotVersion}}`)
+    await rejectCover(f, landscape, { ...valid, shotVersion: valid.shotVersion + 1 }, 409)
+    await rejectCover(f, landscape, valid, 404, '/api/videos/unknown_cover_video/cover')
+  })
+
+  await t.test('missing screenshot metadata rejects an otherwise valid selection without mutation', async () => {
+    const version = shotVersion(landscape)
+    const savedMeta = `${landscape.metaPath}.saved`
+    fs.renameSync(landscape.metaPath, savedMeta)
+    try {
+      await rejectCover(f, landscape, { shotIndex: 1, shotVersion: version }, 409)
+    } finally {
+      fs.renameSync(savedMeta, landscape.metaPath)
+    }
+  })
+
+  await t.test('cached screenshots cannot select a cover for inactive or removed videos', async () => {
+    const body = { shotIndex: 1, shotVersion: shotVersion(landscape) }
+    await f.api('DELETE', '/api/scan-paths', { path: f.library })
+    try {
+      assert.equal((await f.api('GET', '/api/videos')).total, 0)
+      await rejectCover(f, landscape, body, 404)
+    } finally {
+      await f.api('POST', '/api/scan-paths', { path: f.library })
+    }
+    const movedVideo = `${landscape.file}.removed`
+    fs.renameSync(landscape.file, movedVideo)
+    try {
+      assert.equal((await f.api('GET', '/api/videos')).total, 1)
+      await rejectCover(f, landscape, body, 404)
+    } finally {
+      fs.renameSync(movedVideo, landscape.file)
+    }
+  })
+
+  await t.test('a missing manual JPEG falls back to the cached automatic thumbnail', async () => {
+    const savedCover = `${landscape.coverPath}.saved`
+    fs.renameSync(landscape.coverPath, savedCover)
+    try {
+      const before = fileTree(f.tempRoot)
+      const start = f.spawnCalls.length
+      await assertThumbnail(f, landscape, fs.readFileSync(landscape.thumbPath))
+      assert.equal(f.spawnCalls.length, start)
+      assert.deepEqual(fileTree(f.tempRoot), before)
+    } finally {
+      fs.renameSync(savedCover, landscape.coverPath)
     }
   })
 })

@@ -15,13 +15,14 @@ interface VideoCardProps {
   video: VideoFile
 }
 
-// IDs whose thumbnail request already failed; avoid re-requesting on remount
-const failedThumbIds = new Set<string>()
+// Cache failures by URL so a newly selected cover can still load.
+const failedThumbUrls = new Set<string>()
 
-export function Thumbnail({ videoId, className }: { videoId: string; className?: string }) {
+export function Thumbnail({ videoId, coverVersion, className }: { videoId: string; coverVersion?: number; className?: string }) {
+  const thumbnailUrl = getThumbnailUrl(videoId, coverVersion)
   const [inView, setInView] = useState(false)
   const [loaded, setLoaded] = useState(false)
-  const [failed, setFailed] = useState(() => failedThumbIds.has(videoId))
+  const [failed, setFailed] = useState(() => failedThumbUrls.has(thumbnailUrl))
   const containerRef = useRef<HTMLDivElement>(null)
 
   // Mount the <img> only near the viewport and unmount it when scrolled away,
@@ -62,10 +63,10 @@ export function Thumbnail({ videoId, className }: { videoId: string; className?:
     <div ref={containerRef} className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-surface to-background">
       {inView && (
         <img
-          src={getThumbnailUrl(videoId)}
+          src={thumbnailUrl}
           alt=""
           onLoad={() => setLoaded(true)}
-          onError={() => { failedThumbIds.add(videoId); setFailed(true) }}
+          onError={() => { failedThumbUrls.add(thumbnailUrl); setFailed(true) }}
           className={cn(
             "absolute inset-0 h-full w-full object-cover transition-smooth",
             loaded ? "opacity-100" : "opacity-0",
@@ -113,7 +114,7 @@ export function VideoCard({ video }: VideoCardProps) {
         rel="noopener noreferrer"
         className="relative block aspect-video bg-surface cursor-pointer overflow-hidden"
       >
-        <Thumbnail videoId={video.id} className="group-hover:scale-105" />
+        <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} className="group-hover:scale-105" />
 
         {/* Play overlay */}
         <div className="absolute inset-0 flex items-center justify-center bg-background/0 group-hover:bg-background/40 transition-smooth">
@@ -268,7 +269,7 @@ export function VideoListItem({ video }: VideoCardProps) {
         rel="noopener noreferrer"
         className="relative block h-16 w-28 shrink-0 rounded-lg bg-surface overflow-hidden cursor-pointer"
       >
-        <Thumbnail videoId={video.id} />
+        <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} />
         <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-smooth bg-background/30">
           <div className="h-8 w-8 rounded-full gradient-primary flex items-center justify-center shadow-glow">
             <Play className="h-3.5 w-3.5 text-primary-foreground ml-0.5" />

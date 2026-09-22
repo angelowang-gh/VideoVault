@@ -3,7 +3,14 @@ export type Orientation = 'landscape' | 'portrait' | 'square'
 export type Rating = 0 | 1 | 2 | 3 | 4 | 5
 export type DurationCategory = '<1min' | '1-5min' | '5-10min' | '10-30min' | '30-60min' | '>60min'
 
+export interface VideoCover {
+  version: number
+  shotIndex: number
+  shotVersion: number
+}
+
 export interface VideoMeta {
+  cover?: VideoCover
   width?: number
   height?: number
   resolution?: Resolution
@@ -29,6 +36,7 @@ export interface VideoFile {
 }
 
 export interface VideoShot {
+  index: number
   url: string
   time: number
 }

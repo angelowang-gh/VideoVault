@@ -48,6 +48,7 @@ interface AppContextType extends AppState {
   deleteTag: (id: string) => Promise<void>
   updateVideoTags: (videoId: string, tagIds: string[]) => Promise<void>
   updateVideoMeta: (videoId: string, meta: Partial<VideoMeta>) => Promise<void>
+  setVideoCover: (videoId: string, shotIndex: number, shotVersion: number) => Promise<void>
   batchUpdateMeta: (updates: Record<string, Partial<VideoMeta>>) => Promise<void>
   addScanPath: (path: string) => Promise<void>
   removeScanPath: (path: string) => Promise<void>
@@ -214,6 +215,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, meta: updated } : v) }))
   }, [])
 
+  const setVideoCover = useCallback(async (videoId: string, shotIndex: number, shotVersion: number) => {
+    const cover = await api.setVideoCover(videoId, shotIndex, shotVersion)
+    setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, meta: { ...v.meta, cover } } : v) }))
+  }, [])
+
   const batchUpdateMeta = useCallback(async (updates: Record<string, Partial<VideoMeta>>) => {
     await api.batchUpdateMeta(updates)
     setState(s => ({
@@ -307,7 +313,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     <AppContext.Provider value={{
       ...state, setFilter, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
       refreshVideos, refreshTags, addTag, updateTag, deleteTag,
-      updateVideoTags, updateVideoMeta, batchUpdateMeta,
+      updateVideoTags, updateVideoMeta, setVideoCover, batchUpdateMeta,
       addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons,
       refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
       filteredVideos, resolutionCounts, orientationCounts, ratingCounts,

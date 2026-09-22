@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoShot, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult } from './types'
+import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoCover, VideoShot, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult } from './types'
 
 const BASE = '/api'
 
@@ -35,6 +35,12 @@ export const api = {
 
   getVideoDevice: (videoId: string) =>
     request<{ device: string | null }>(`/videos/${videoId}/device`),
+
+  setVideoCover: (videoId: string, shotIndex: number, shotVersion: number) =>
+    request<VideoCover>(`/videos/${videoId}/cover`, {
+      method: 'PUT',
+      body: JSON.stringify({ shotIndex, shotVersion }),
+    }),
 
   getVideoShots: (videoId: string) =>
     request<{ shots: VideoShot[]; version: number }>(`/videos/${videoId}/shots`),
@@ -86,8 +92,8 @@ export function getVideoStreamUrl(videoId: string): string {
   return `/video-stream/${videoId}`
 }
 
-export function getThumbnailUrl(videoId: string): string {
-  return `/api/thumbnails/${videoId}`
+export function getThumbnailUrl(videoId: string, coverVersion?: number): string {
+  return `/api/thumbnails/${videoId}${coverVersion ? `?v=${coverVersion}` : ''}`
 }
 
 export async function uploadFaces(videoId: string, faces: Array<{ descriptor: number[]; thumbDataUrl: string }>): Promise<void> {

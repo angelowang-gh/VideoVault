@@ -383,7 +383,7 @@ export function VideoPlayerPage() {
                     className="group block"
                   >
                     <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-border bg-surface">
-                      <Thumbnail videoId={v.id} className="group-hover:scale-105" />
+                      <Thumbnail key={`${v.id}:${v.meta.cover?.version ?? 0}`} videoId={v.id} coverVersion={v.meta.cover?.version} className="group-hover:scale-105" />
                       <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-smooth bg-background/30">
                         <div className="h-8 w-8 rounded-full gradient-primary flex items-center justify-center shadow-glow">
                           <Play className="h-3.5 w-3.5 text-primary-foreground ml-0.5" />
@@ -518,7 +518,7 @@ function NavThumb({ video, active, onClick }: { video: VideoFile; active: boolea
           : "border-border hover:border-primary/50"
       )}
     >
-      <Thumbnail videoId={video.id} className="object-contain group-hover:scale-105" />
+      <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} className="object-contain group-hover:scale-105" />
       {active && (
         <span className="absolute left-1 top-1 z-10 rounded bg-primary px-1.5 py-0.5 text-[10px] font-bold text-primary-foreground">
           正在播放

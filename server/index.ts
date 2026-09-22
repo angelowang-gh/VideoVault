@@ -49,6 +49,7 @@ interface VideoMeta {
   country: string
   scene: string
   person: string
+  cover?: { version: number; shotIndex: number; shotVersion: number }
 }
 
 interface FaceRecord {
@@ -634,6 +635,10 @@ function getThumbPath(videoId: string): string {
   return path.join(THUMB_DIR, `${videoId}.jpg`)
 }
 
+function getCoverPath(videoId: string): string {
+  return path.join(THUMB_DIR, `${videoId}.cover.jpg`)
+}
+
 function findVideo(data: AppData, videoId: string): VideoInfo | null {
   for (const scanPath of data.scanPaths) {
     if (fs.existsSync(scanPath)) {
@@ -867,12 +872,12 @@ async function regenerateShots(video: VideoInfo): Promise<number[] | null> {
   return job
 }
 
-function listShots(videoId: string, times: number[]): Array<{ url: string; time: number }> {
+function listShots(videoId: string, times: number[]): Array<{ index: number; url: string; time: number }> {
   const dir = getShotsDir(videoId)
-  const shots: Array<{ url: string; time: number }> = []
+  const shots: Array<{ index: number; url: string; time: number }> = []
   times.forEach((time, i) => {
     if (fs.existsSync(path.join(dir, `${i + 1}.jpg`))) {
-      shots.push({ url: `/api/shots/${videoId}/${i + 1}`, time })
+      shots.push({ index: i + 1, url: `/api/shots/${videoId}/${i + 1}`, time })
     }
   })
   return shots
@@ -887,11 +892,69 @@ function readShotsVersion(videoId: string): number {
   }
 }
 
+app.put('/api/videos/:videoId/cover', (req, res) => {
+  const { videoId } = req.params
+  if (!/^\w+$/.test(videoId)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const { shotIndex, shotVersion } = req.body || {}
+  if (!Number.isInteger(shotIndex) || shotIndex < 1 || shotIndex > SHOT_COUNT) {
+    res.status(400).json({ success: false, error: 'Invalid shot index' })
+    return
+  }
+  if (typeof shotVersion !== 'number' || !Number.isFinite(shotVersion) || !Number.isInteger(shotVersion) || shotVersion <= 0) {
+    res.status(400).json({ success: false, error: 'Invalid shot version' })
+    return
+  }
+
+  let tmpPath: string | undefined
+  try {
+    const data = loadData(true)
+    const video = findVideo(data, videoId)
+    if (!video || !fs.existsSync(video.path)) {
+      res.status(404).json({ success: false, error: 'Video not found' })
+      return
+    }
+    if (shotJobs.has(videoId) || readShotsVersion(videoId) !== shotVersion) {
+      res.status(409).json({ success: false, error: 'Screenshots have changed or are being generated' })
+      return
+    }
+    const shotPath = path.join(getShotsDir(videoId), `${shotIndex}.jpg`)
+    if (!fs.existsSync(shotPath)) {
+      res.status(404).json({ success: false, error: 'Screenshot not found' })
+      return
+    }
+
+    const previousCover = data.videoMeta[videoId]?.cover
+    const cover = { version: Math.max(Date.now(), (previousCover?.version || 0) + 1), shotIndex, shotVersion }
+    fs.mkdirSync(THUMB_DIR, { recursive: true })
+    tmpPath = path.join(THUMB_DIR, `${videoId}.cover.${uuidv4()}.tmp.jpg`)
+    // Keep the chosen bytes independent of screenshot regeneration and auto thumbnails.
+    fs.copyFileSync(shotPath, tmpPath)
+    fs.renameSync(tmpPath, getCoverPath(videoId))
+    data.videoMeta[videoId] = { ...(data.videoMeta[videoId] || { ...defaultMeta }), cover }
+    saveData(data)
+    res.json({ success: true, data: cover })
+  } catch {
+    res.status(500).json({ success: false, error: 'Cover could not be saved' })
+  } finally {
+    if (tmpPath) {
+      try { fs.rmSync(tmpPath, { force: true }) } catch (error) { console.error('[cover cleanup]', error) }
+    }
+  }
+})
+
 app.get('/api/thumbnails/:videoId', async (req, res) => {
   const { videoId } = req.params
+  if (!/^\w+$/.test(videoId)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const coverPath = getCoverPath(videoId)
   const thumbPath = getThumbPath(videoId)
 
-  if (!fs.existsSync(thumbPath)) {
+  if (!fs.existsSync(coverPath) && !fs.existsSync(thumbPath)) {
     const data = loadData()
     const video = findVideo(data, videoId)
     if (!video || !fs.existsSync(video.path)) {
@@ -901,10 +964,12 @@ app.get('/api/thumbnails/:videoId', async (req, res) => {
     await ensureThumbnail(video)
   }
 
-  if (fs.existsSync(thumbPath)) {
+  // A cover selected while automatic generation was awaiting must still win.
+  const imagePath = fs.existsSync(coverPath) ? coverPath : thumbPath
+  if (fs.existsSync(imagePath)) {
     res.setHeader('Content-Type', 'image/jpeg')
     res.setHeader('Cache-Control', 'public, max-age=604800')
-    streamFile(thumbPath, res)
+    streamFile(imagePath, res)
   } else {
     res.status(404).json({ success: false, error: 'Thumbnail could not be generated' })
   }
@@ -912,6 +977,10 @@ app.get('/api/thumbnails/:videoId', async (req, res) => {
 
 app.post('/api/thumbnails/:videoId', (req, res) => {
   const { videoId } = req.params
+  if (!/^\w+$/.test(videoId)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
   const { dataUrl } = req.body
   if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
     res.status(400).json({ success: false, error: 'Invalid image data' })

@@ -12,9 +12,13 @@ interface ShotsModalProps {
 }
 
 export function ShotsModal({ video, onClose }: ShotsModalProps) {
-  const { refreshFaces } = useApp()
+  const { refreshFaces, setVideoCover } = useApp()
   const [shots, setShots] = useState<VideoShot[] | null>(null)
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null)
+  const [savingCoverIndex, setSavingCoverIndex] = useState<number | null>(null)
+  const [coverError, setCoverError] = useState<string | null>(null)
+  const [coverSaved, setCoverSaved] = useState(false)
+  const coverSavingRef = useRef(false)
   const previewRef = useRef<HTMLDialogElement>(null)
   const selectedShot = selectedIndex === null ? null : shots?.[selectedIndex]
   const shotCount = shots?.length ?? 0
@@ -109,10 +113,31 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose, selectedIndex, shotCount])
 
+  const isCover = (shot: VideoShot) => video.meta.cover?.shotVersion === version && video.meta.cover.shotIndex === shot.index
+
+  const handleSetCover = async (shot: VideoShot) => {
+    if (coverSavingRef.current || regenerating || isCover(shot)) return
+    coverSavingRef.current = true
+    setSavingCoverIndex(shot.index)
+    setCoverError(null)
+    setCoverSaved(false)
+    try {
+      await setVideoCover(video.id, shot.index, version)
+      setCoverSaved(true)
+    } catch (err) {
+      setCoverError(`封面保存失败：${(err as Error).message}`)
+    } finally {
+      coverSavingRef.current = false
+      setSavingCoverIndex(null)
+    }
+  }
+
   const handleRegenerate = async () => {
-    if (regenerating) return
+    if (regenerating || coverSavingRef.current) return
     setRegenerating(true)
     setSelectedIndex(null)
+    setCoverError(null)
+    setCoverSaved(false)
     setDetectedFaces(null)
     setRecommendations(null)
     setAssignedName(null)
@@ -156,7 +181,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
           <div className="flex shrink-0 items-center gap-1">
             <button
               onClick={handleRegenerate}
-              disabled={regenerating || (!shots && !error)}
+              disabled={regenerating || savingCoverIndex !== null || (!shots && !error)}
               className="flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth disabled:pointer-events-none disabled:opacity-50"
             >
               <RefreshCw className={cn('h-3.5 w-3.5', regenerating && 'animate-spin')} />
@@ -172,6 +197,9 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
           </div>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto scrollbar-thin p-4">
+          <p className="mb-3 text-xs text-muted-foreground">Choose any screenshot as the video cover. Regenerating screenshots will not change your saved cover.</p>
+          {coverError && <p role="alert" className="mb-3 text-xs text-destructive">{coverError}</p>}
+          {coverSaved && <p role="status" className="mb-3 text-xs text-primary">封面已更新</p>}
           {error ? (
             <div className="flex flex-col items-center gap-3 py-10">
               <p className="text-sm text-muted-foreground">{error}</p>
@@ -187,23 +215,34 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
           ) : (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {shots.map((shot, index) => (
-                <button
-                  key={shot.url}
-                  type="button"
-                  onClick={() => setSelectedIndex(index)}
-                  aria-label={`放大截图 ${index + 1}，${formatDuration(shot.time)}`}
-                  className="relative cursor-zoom-in overflow-hidden rounded-lg border border-border bg-surface transition-smooth hover:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-                >
-                  <img
-                    src={`${shot.url}?v=${version}`}
-                    alt={`Screenshot at ${formatDuration(shot.time)}`}
-                    loading="lazy"
-                    className="aspect-video w-full object-contain"
-                  />
-                  <span className="absolute bottom-2 right-2 rounded bg-background/80 px-1.5 py-0.5 text-xs font-medium text-foreground backdrop-blur-sm">
-                    {formatDuration(shot.time)}
-                  </span>
-                </button>
+                <div key={shot.url} className={cn('overflow-hidden rounded-lg border bg-surface', isCover(shot) ? 'border-primary' : 'border-border')}>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIndex(index)}
+                    aria-label={`放大截图 ${index + 1}，${formatDuration(shot.time)}`}
+                    className="relative block w-full cursor-zoom-in focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
+                  >
+                    <img
+                      src={`${shot.url}?v=${version}`}
+                      alt={`Screenshot at ${formatDuration(shot.time)}`}
+                      loading="lazy"
+                      className="aspect-video w-full object-contain"
+                    />
+                    <span className="absolute bottom-2 right-2 rounded bg-background/80 px-1.5 py-0.5 text-xs font-medium text-foreground backdrop-blur-sm">
+                      {formatDuration(shot.time)}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={regenerating || savingCoverIndex !== null || isCover(shot)}
+                    onClick={() => handleSetCover(shot)}
+                    aria-label={isCover(shot) ? `截图 ${index + 1} 为当前封面` : `将截图 ${index + 1} 设为封面`}
+                    className="flex w-full items-center justify-center gap-1 border-t border-border px-2 py-2 text-xs text-primary transition-smooth hover:bg-surface-hover disabled:cursor-default disabled:opacity-60"
+                  >
+                    {isCover(shot) && <Check className="h-3.5 w-3.5" />}
+                    {savingCoverIndex === shot.index ? '保存中…' : isCover(shot) ? '当前封面' : '设为封面'}
+                  </button>
+                </div>
               ))}
             </div>
           )}
@@ -279,16 +318,29 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
                   {selectedIndex + 1} / {shotCount} · {formatDuration(selectedShot.time)}
                 </p>
               </div>
-              <button
-                type="button"
-                autoFocus
-                aria-label="关闭大图预览"
-                onClick={() => setSelectedIndex(null)}
-                className="shrink-0 rounded-full p-3 transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
-              >
-                <X className="h-6 w-6" />
-              </button>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  disabled={regenerating || savingCoverIndex !== null || isCover(selectedShot)}
+                  onClick={() => handleSetCover(selectedShot)}
+                  className="flex items-center gap-1 rounded-md bg-white/15 px-3 py-2 text-xs transition-colors hover:bg-white/25 disabled:cursor-default disabled:opacity-60"
+                >
+                  {isCover(selectedShot) && <Check className="h-3.5 w-3.5" />}
+                  {savingCoverIndex === selectedShot.index ? '保存中…' : isCover(selectedShot) ? '当前封面' : '设为封面'}
+                </button>
+                <button
+                  type="button"
+                  autoFocus
+                  aria-label="关闭大图预览"
+                  onClick={() => setSelectedIndex(null)}
+                  className="shrink-0 rounded-full p-3 transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                >
+                  <X className="h-6 w-6" />
+                </button>
+              </div>
             </div>
+            {coverError && <p role="alert" className="shrink-0 px-4 pb-2 text-xs text-red-300">{coverError}</p>}
+            {coverSaved && <p role="status" className="shrink-0 px-4 pb-2 text-xs text-green-300">封面已更新</p>}
             <div className="relative flex min-h-0 flex-1 items-center justify-center px-12 sm:px-20">
               <button
                 type="button"
