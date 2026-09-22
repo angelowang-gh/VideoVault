@@ -572,6 +572,255 @@ app.put('/api/persons', (req, res) => {
   res.json({ success: true, data: data.persons })
 })
 
+interface NameEvidence {
+  kind: 'filename' | 'subtitle' | 'providedText' | 'manualLabel'
+  source: string
+  excerpt: string
+}
+
+interface NameCandidate {
+  name: string
+  evidence: NameEvidence[]
+}
+
+function personNameKey(value: string): string {
+  return value.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase()
+}
+
+function normalizePersonName(value: unknown): string | null {
+  if (typeof value !== 'string' || /[\p{Cc}\p{Cf}]/u.test(value)) return null
+  const name = value.normalize('NFKC').trim().replace(/\s+/gu, ' ')
+  if (name.length < 2 || name.length > 80 || name.split(' ').length > 6
+    || !/^[\p{L}][\p{L}\p{M} '’·・.\-]*$/u.test(name)
+    || /^(?:other|unknown|新人物|person(?:\s+(?:\d+|n))?|cast|starring|actors?|actress(?:es)?|主演|演员|出演|人物|角色|姓名|名字|name|配音|演出)$/iu.test(name)) return null
+  return name
+}
+
+function nameMatchText(value: string): string {
+  return value.normalize('NFKC').toLowerCase().replace(/[_.]/g, ' ').replace(/\s+/gu, ' ').trim()
+}
+
+function findTextName(text: string, name: string): number {
+  let start = 0
+  while (start <= text.length - name.length) {
+    const index = text.indexOf(name, start)
+    if (index < 0) return -1
+    if ((!/[a-z]/.test(name[0]) || !/[a-z]/.test(text[index - 1] || ''))
+      && (!/[a-z]/.test(name[name.length - 1]) || !/[a-z]/.test(text[index + name.length] || ''))) return index
+    start = index + 1
+  }
+  return -1
+}
+
+function readNameSubtitle(filePath: string, directory: string): string {
+  const limit = 512 * 1024
+  const before = fs.lstatSync(filePath)
+  if (before.isSymbolicLink() || !before.isFile()
+    || path.dirname(fs.realpathSync(filePath)) !== directory) throw new Error('unsafe subtitle')
+  if (before.size > limit) throw new Error('oversized subtitle')
+  const file = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0))
+  let bytes: Buffer
+  try {
+    const opened = fs.fstatSync(file)
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino
+      || fs.lstatSync(filePath).isSymbolicLink()
+      || path.dirname(fs.realpathSync(filePath)) !== directory) throw new Error('unsafe subtitle')
+    if (opened.size > limit) throw new Error('oversized subtitle')
+    const buffer = Buffer.alloc(limit + 1)
+    let length = 0
+    while (length < buffer.length) {
+      const count = fs.readSync(file, buffer, length, buffer.length - length, length)
+      if (!count) break
+      length += count
+    }
+    if (length > limit) throw new Error('oversized subtitle')
+    bytes = buffer.subarray(0, length)
+  } finally {
+    fs.closeSync(file)
+  }
+  let text: string
+  if ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff)) {
+    const littleEndian = bytes[0] === 0xff
+    bytes = bytes.subarray(2)
+    if (bytes.length % 2) throw new Error('unsupported subtitle encoding')
+    if (!littleEndian) bytes = Buffer.from(bytes).swap16()
+    text = bytes.toString('utf16le')
+  } else {
+    if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) bytes = bytes.subarray(3)
+    text = bytes.toString('utf8')
+    if (!Buffer.from(text, 'utf8').equals(bytes)) throw new Error('unsupported subtitle encoding')
+  }
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\uD800-\uDFFF]/u.test(text)) throw new Error('unsupported subtitle encoding')
+  return text
+}
+
+function getNameSuggestions(data: AppData, video: VideoInfo, providedText?: string) {
+  const warnings = new Set<string>()
+  const candidates = new Map<string, NameCandidate>()
+  const vocabulary = new Map<string, string>()
+  const basename = path.basename(video.path)
+  const stem = path.basename(basename, path.extname(basename))
+  const manualName = normalizePersonName(video.meta.person)
+  for (const value of [manualName, ...(Array.isArray(data.persons) ? data.persons : [])]) {
+    const name = normalizePersonName(value)
+    if (name && !vocabulary.has(personNameKey(name))) vocabulary.set(personNameKey(name), name)
+  }
+  const knownNames = [...vocabulary.values()].map(name => ({ name, match: nameMatchText(name) }))
+  let scannedSources = 0
+  const add = (name: string, kind: NameEvidence['kind'], source: string, text: string, start = 0) => {
+    const key = personNameKey(name)
+    const candidate = candidates.get(key) || { name, evidence: [] }
+    const excerptText = text.replace(/\s+/gu, ' ').trim()
+    if (excerptText.length > 240) warnings.add('Evidence excerpts truncated to 240 characters.')
+    const evidence = { kind, source: path.basename(source), excerpt: excerptText.slice(start, start + 240) }
+    if (candidate.evidence.some(item => item.kind === evidence.kind
+      && personNameKey(item.source) === personNameKey(evidence.source)
+      && personNameKey(item.excerpt) === personNameKey(evidence.excerpt))) return
+    if (candidate.evidence.length < 5) candidate.evidence.push(evidence)
+    else warnings.add('Evidence truncated to 5 entries per candidate.')
+    candidates.set(key, candidate)
+  }
+  const scan = (kind: NameEvidence['kind'], source: string, text: string) => {
+    scannedSources++
+    for (const rawLine of text.split(/\r\n|[\n\r\u2028\u2029]/u)) {
+      const line = rawLine.normalize('NFKC').replace(/\s+/gu, ' ').trim()
+      if (!line) continue
+      const displayLine = line.replace(/[_.]/g, ' ').replace(/\s+/gu, ' ').trim()
+      const matchedText = displayLine.toLowerCase()
+      for (const known of knownNames) {
+        const index = findTextName(matchedText, known.match)
+        const start = line.length <= 240 ? 0 : Math.max(0, index - 60)
+        if (index >= 0) add(known.name, kind, source, line.length <= 240 ? line : displayLine, start)
+      }
+      const label = kind === 'filename'
+        ? /(?:^|[_.\s-])(?:主演|演员|出演|cast|starring)\s*:\s*(.+)$/iu.exec(line)
+        : /^(?:主演|演员|出演|cast|starring)\s*:\s*(.+)$/iu.exec(line)
+      if (!label) continue
+      const names = kind === 'filename' ? label[1].replace(/[_.]/g, ' ') : label[1]
+      let offset = 0
+      for (const value of names.split(/[,、;；&/|。]+/u)) {
+        const index = names.indexOf(value, offset)
+        offset = index + value.length
+        const name = normalizePersonName(value)
+        const start = line.length <= 240 ? 0 : Math.max(0, label.index + label[0].length - label[1].length + index - 60)
+        if (name) add(vocabulary.get(personNameKey(name)) || name, kind, source, line, start)
+      }
+    }
+  }
+  if (manualName) {
+    scannedSources++
+    add(manualName, 'manualLabel', basename, video.meta.person)
+  }
+  scan('filename', basename, stem)
+  if (providedText !== undefined) scan('providedText', 'providedText', providedText)
+  try {
+    const directory = fs.realpathSync(path.dirname(video.path))
+    const sidecars = fs.readdirSync(directory).filter(name => {
+      const extension = path.extname(name)
+      if (!/^\.(?:srt|vtt)$/i.test(extension)) return false
+      const candidateStem = name.slice(0, -extension.length).toLowerCase()
+      const videoStem = stem.toLowerCase()
+      return candidateStem === videoStem || (candidateStem.startsWith(videoStem)
+        && /^\.[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(candidateStem.slice(videoStem.length)))
+    }).sort(compareStableIds)
+    if (sidecars.length > 6) warnings.add('Subtitle sidecars truncated to 6 files.')
+    for (const sidecar of sidecars.slice(0, 6)) {
+      try {
+        scan('subtitle', sidecar, readNameSubtitle(path.join(directory, sidecar), directory))
+      } catch (error) {
+        const reason = error instanceof Error && ['unsafe subtitle', 'oversized subtitle', 'unsupported subtitle encoding'].includes(error.message)
+          ? error.message : 'unreadable subtitle'
+        warnings.add(`${sidecar}: skipped ${reason}.`)
+      }
+    }
+  } catch {
+    warnings.add(`${basename}: subtitle directory could not be read.`)
+  }
+  const sorted = [...candidates.values()].sort((a, b) => b.evidence.length - a.evidence.length
+    || compareStableIds(personNameKey(a.name), personNameKey(b.name)) || compareStableIds(a.name, b.name))
+  if (sorted.length > 20) warnings.add('Candidates truncated to 20 names.')
+  return { candidates: sorted.slice(0, 20), warnings: [...warnings], scannedSources }
+}
+
+app.post('/api/videos/:videoId/name-suggestions', (req, res) => {
+  const { videoId } = req.params
+  const body = req.body === undefined ? {} : req.body
+  if (!/^v_[a-z0-9]+$/.test(videoId) || !body || typeof body !== 'object' || Array.isArray(body)
+    || (body.text !== undefined && (typeof body.text !== 'string' || body.text.length > 20000))) {
+    res.status(400).json({ success: false, error: 'Invalid video id or text (maximum 20000 characters)' })
+    return
+  }
+  try {
+    const data = loadData(true)
+    const video = findVideo(data, videoId)
+    if (!video) {
+      res.status(404).json({ success: false, error: 'Video not found in loaded folders' })
+      return
+    }
+    res.json({ success: true, data: getNameSuggestions(data, video, body.text) })
+  } catch {
+    res.status(500).json({ success: false, error: 'Name suggestions could not be read' })
+  }
+})
+
+app.put('/api/videos/:videoId/person-name', (req, res) => {
+  const { videoId } = req.params
+  const body = req.body
+  if (!/^v_[a-z0-9]+$/.test(videoId) || !body || typeof body !== 'object' || Array.isArray(body)) {
+    res.status(400).json({ success: false, error: 'Invalid video id or confirmation body' })
+    return
+  }
+  const name = normalizePersonName(body.name)
+  const { expectedPerson, clusterId, expectedClusterName } = body
+  if (!name || typeof expectedPerson !== 'string'
+    || (clusterId !== undefined && (typeof clusterId !== 'string' || !clusterId.trim() || clusterId.length > 100
+      || typeof expectedClusterName !== 'string'))
+    || (expectedClusterName !== undefined && typeof expectedClusterName !== 'string')) {
+    res.status(400).json({ success: false, error: 'A valid name and expected current names are required' })
+    return
+  }
+  try {
+    const data = loadData(true)
+    const video = findVideo(data, videoId)
+    if (!video) {
+      res.status(404).json({ success: false, error: 'Video not found in loaded folders' })
+      return
+    }
+    if ((video.meta.person || '') !== expectedPerson) {
+      res.status(409).json({ success: false, error: 'Video person has changed' })
+      return
+    }
+    let cluster: FaceCluster | null = null
+    if (clusterId !== undefined) {
+      cluster = Object.prototype.hasOwnProperty.call(data.faceClusters, clusterId) ? data.faceClusters[clusterId] : null
+      const activeVideoIds = getActiveVideoIds(data)
+      // Membership records, not cached faceIds or identity similarity, establish activity.
+      if (!cluster || !Object.values(data.faces).some(face => face && face.clusterId === clusterId && activeVideoIds.has(face.videoId))) {
+        res.status(404).json({ success: false, error: 'Cluster not found in loaded folders' })
+        return
+      }
+      if (cluster.name !== expectedClusterName) {
+        res.status(409).json({ success: false, error: 'Cluster name has changed' })
+        return
+      }
+    }
+    data.videoMeta[videoId] = { ...video.meta, person: name }
+    const persons = Array.isArray(data.persons) ? data.persons : []
+    if (!persons.some(person => typeof person === 'string' && personNameKey(person) === personNameKey(name))) {
+      data.persons = [...persons, name]
+    }
+    if (cluster) cluster.name = name
+    saveData(data)
+    res.json({ success: true, data: {
+      person: name,
+      persons: data.persons.filter(person => typeof person === 'string'),
+      cluster: cluster ? { id: cluster.id, name: cluster.name } : null,
+    } })
+  } catch {
+    res.status(500).json({ success: false, error: 'Person name could not be saved' })
+  }
+})
+
 // --- Safe file streaming ---
 // Destroy the read stream when the client disconnects mid-stream; otherwise
 // aborted range requests leak file handles until the server hits EMFILE.

@@ -8,6 +8,7 @@ import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, 
 import { Button } from './ui/button'
 import { TagBadge } from './tag-badge'
 import { Thumbnail } from './video-card'
+import { PersonNameSuggestionsDialog } from './person-name-suggestions'
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react'
 import type { CSSProperties } from 'react'
 import { cn } from '@/lib/utils'
@@ -658,6 +659,7 @@ function PersonSelect({
   onAddPersons?: (nextPersons: string[]) => Promise<void>
 }) {
   const [open, setOpen] = useState(false)
+  const [showNameSuggestions, setShowNameSuggestions] = useState(false)
   const [newPerson, setNewPerson] = useState('')
   const [adding, setAdding] = useState(false)
   const detected = clusters.filter(c => c.videoIds.includes(video.id))
@@ -690,7 +692,7 @@ function PersonSelect({
   }
 
   return (
-    <div className="relative">
+    <div className="relative flex items-center gap-1">
       <button
         onClick={() => setOpen(!open)}
         className={cn(
@@ -708,6 +710,10 @@ function PersonSelect({
         <span className="truncate">{displayValue || 'Person'}</span>
         <ChevronDown className="h-3 w-3 shrink-0" />
       </button>
+      <button type="button" onClick={() => { setOpen(false); setShowNameSuggestions(true) }} className="shrink-0 rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-surface-hover hover:text-primary">
+        姓名建议
+      </button>
+      {showNameSuggestions && <PersonNameSuggestionsDialog key={video.id} video={video} onClose={() => setShowNameSuggestions(false)} />}
       {open && (
         <>
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />

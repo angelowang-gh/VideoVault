@@ -41,6 +41,31 @@ export interface VideoShot {
   time: number
 }
 
+export interface PersonNameEvidence {
+  kind: 'filename' | 'subtitle' | 'providedText' | 'manualLabel'
+  source: string
+  excerpt: string
+}
+
+export interface PersonNameSuggestions {
+  candidates: Array<{ name: string; evidence: PersonNameEvidence[] }>
+  warnings: string[]
+  scannedSources: number
+}
+
+export interface PersonNameConfirmation {
+  name: string
+  expectedPerson: string
+  clusterId?: string
+  expectedClusterName?: string
+}
+
+export interface PersonNameConfirmationResult {
+  person: string
+  persons: string[]
+  cluster: { id: string; name: string } | null
+}
+
 export interface Tag {
   id: string
   name: string

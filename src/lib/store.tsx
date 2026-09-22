@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef } from 'react'
 import { api } from './api'
-import type { VideoFile, Tag, VideoMeta, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo } from './types'
+import type { VideoFile, Tag, VideoMeta, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation, PersonNameConfirmationResult } from './types'
 
 export interface Filters {
   searchQuery: string
@@ -49,6 +49,7 @@ interface AppContextType extends AppState {
   updateVideoTags: (videoId: string, tagIds: string[]) => Promise<void>
   updateVideoMeta: (videoId: string, meta: Partial<VideoMeta>) => Promise<void>
   setVideoCover: (videoId: string, shotIndex: number, shotVersion: number) => Promise<void>
+  confirmPersonName: (videoId: string, confirmation: PersonNameConfirmation) => Promise<PersonNameConfirmationResult>
   batchUpdateMeta: (updates: Record<string, Partial<VideoMeta>>) => Promise<void>
   addScanPath: (path: string) => Promise<void>
   removeScanPath: (path: string) => Promise<void>
@@ -220,6 +221,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, meta: { ...v.meta, cover } } : v) }))
   }, [])
 
+  const confirmPersonName = useCallback(async (videoId: string, confirmation: PersonNameConfirmation) => {
+    const revision = libraryRevision.current
+    const result = await api.confirmPersonName(videoId, confirmation)
+    if (revision === libraryRevision.current) {
+      ++faceRequestRevision.current
+      setState(s => ({
+        ...s,
+        persons: result.persons,
+        videos: s.videos.map(v => v.id === videoId ? { ...v, meta: { ...v.meta, person: result.person } } : v),
+        faceClusters: s.faceClusters.map(c => c.id === result.cluster?.id ? { ...c, name: result.cluster.name } : c),
+      }))
+    }
+    return result
+  }, [])
+
   const batchUpdateMeta = useCallback(async (updates: Record<string, Partial<VideoMeta>>) => {
     await api.batchUpdateMeta(updates)
     setState(s => ({
@@ -313,7 +329,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     <AppContext.Provider value={{
       ...state, setFilter, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
       refreshVideos, refreshTags, addTag, updateTag, deleteTag,
-      updateVideoTags, updateVideoMeta, setVideoCover, batchUpdateMeta,
+      updateVideoTags, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,
       addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons,
       refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
       filteredVideos, resolutionCounts, orientationCounts, ratingCounts,

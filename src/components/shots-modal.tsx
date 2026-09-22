@@ -5,6 +5,7 @@ import { loadFaceModels, detectFacesInCanvas, dedupeFaces, type DetectedFace } f
 import { cn, formatDuration } from '@/lib/utils'
 import type { VideoFile, VideoShot, FaceRecommendation } from '@/lib/types'
 import { X, RefreshCw, Check, UserPlus, ChevronLeft, ChevronRight } from 'lucide-react'
+import { PersonNameSuggestionsDialog } from './person-name-suggestions'
 
 interface ShotsModalProps {
   video: VideoFile
@@ -15,6 +16,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
   const { refreshFaces, setVideoCover } = useApp()
   const [shots, setShots] = useState<VideoShot[] | null>(null)
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null)
+  const [showNameSuggestions, setShowNameSuggestions] = useState(false)
   const [savingCoverIndex, setSavingCoverIndex] = useState<number | null>(null)
   const [coverError, setCoverError] = useState<string | null>(null)
   const [coverSaved, setCoverSaved] = useState(false)
@@ -99,6 +101,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (showNameSuggestions) return
       if (e.key === 'Escape') {
         e.preventDefault()
         if (selectedIndex !== null) setSelectedIndex(null)
@@ -111,7 +114,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [onClose, selectedIndex, shotCount])
+  }, [onClose, selectedIndex, shotCount, showNameSuggestions])
 
   const isCover = (shot: VideoShot) => video.meta.cover?.shotVersion === version && video.meta.cover.shotIndex === shot.index
 
@@ -178,7 +181,15 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
             <h3 className="text-sm font-semibold text-foreground">Random Screenshots{shots && ` (${shots.length})`}</h3>
             <p className="mt-0.5 truncate text-xs text-muted-foreground" title={video.name}>{video.name}</p>
           </div>
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
+            <button
+              type="button"
+              onClick={() => setShowNameSuggestions(true)}
+              className="rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-surface-hover hover:text-primary"
+            >
+              姓名建议
+              <span className="sr-only">（仅文字线索）</span>
+            </button>
             <button
               onClick={handleRegenerate}
               disabled={regenerating || savingCoverIndex !== null || (!shots && !error)}
@@ -374,6 +385,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
           </div>
         )}
       </dialog>
+      {showNameSuggestions && <PersonNameSuggestionsDialog key={video.id} video={video} onClose={() => setShowNameSuggestions(false)} />}
     </div>
   )
 }

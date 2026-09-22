@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoCover, VideoShot, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult } from './types'
+import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoCover, VideoShot, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult } from './types'
 
 const BASE = '/api'
 
@@ -35,6 +35,18 @@ export const api = {
 
   getVideoDevice: (videoId: string) =>
     request<{ device: string | null }>(`/videos/${videoId}/device`),
+
+  getPersonNameSuggestions: (videoId: string, text: string) =>
+    request<PersonNameSuggestions>(`/videos/${videoId}/name-suggestions`, {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+    }),
+
+  confirmPersonName: (videoId: string, confirmation: PersonNameConfirmation) =>
+    request<PersonNameConfirmationResult>(`/videos/${videoId}/person-name`, {
+      method: 'PUT',
+      body: JSON.stringify(confirmation),
+    }),
 
   setVideoCover: (videoId: string, shotIndex: number, shotVersion: number) =>
     request<VideoCover>(`/videos/${videoId}/cover`, {
