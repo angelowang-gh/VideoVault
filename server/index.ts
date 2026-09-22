@@ -3,6 +3,8 @@ import cors from 'cors'
 import fs from 'fs'
 import path from 'path'
 import { spawn } from 'child_process'
+import { createHash } from 'crypto'
+import { URL } from 'url'
 import ffmpegPath from 'ffmpeg-static'
 import { v4 as uuidv4 } from 'uuid'
 
@@ -381,7 +383,424 @@ function getFaceMergeSuggestions(data: AppData): { suggestions: FaceMergeSuggest
   }
 }
 
+// --- Read-only duplicate detection ---
+interface DuplicateFile {
+  id: string
+  path: string
+  root: string
+  size: number
+  key: string
+}
+
+interface DuplicateSnapshot {
+  files: DuplicateFile[]
+  rejected: string[]
+  signature: string
+}
+
+interface DuplicateRun {
+  snapshot: DuplicateSnapshot
+  groups: DuplicateFile[][]
+  processed: Set<string>
+  failed: Set<string>
+  done: boolean
+  stream?: fs.ReadStream
+}
+
+const DUPLICATE_SAMPLE_BYTES = 64 * 1024
+const duplicateHashes = new Map<string, { sample?: string; full?: string }>()
+let duplicatePathsKey = ''
+let duplicatePathVersion = 0
+let duplicateRun: DuplicateRun | null = null
+let duplicateWorker: Promise<void> | null = null
+let duplicateSnapshotJob: { version: number; promise: Promise<DuplicateSnapshot> } | null = null
+
+function canonicalVideoPath(filePath: string): string {
+  const resolved = path.resolve(filePath)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function isInsideVideoRoot(filePath: string, root: string): boolean {
+  const relative = path.relative(root, filePath)
+  return !!relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+}
+
+function videoStatKey(filePath: string, stat: fs.BigIntStats): string {
+  // ctime catches replacements whose size and restored mtime would otherwise reuse a digest.
+  return JSON.stringify([canonicalVideoPath(filePath), ...[
+    stat.size, stat.mtimeNs, stat.ctimeNs, stat.ino, stat.dev, stat.mode,
+  ].map(value => value.toString())])
+}
+
+function scanPathsKey(scanPaths: string[]): string {
+  return JSON.stringify(scanPaths)
+}
+
+function cancelDuplicateRun() {
+  duplicateRun?.stream?.destroy(new Error('Duplicate snapshot invalidated'))
+  duplicateRun = null
+}
+
+function syncDuplicatePaths(scanPaths: string[]) {
+  const key = scanPathsKey(scanPaths)
+  if (key === duplicatePathsKey) return
+  duplicatePathsKey = key
+  duplicatePathVersion++
+  cancelDuplicateRun()
+  duplicateSnapshotJob = null
+  duplicateHashes.clear()
+}
+
+async function validateDuplicateFile(file: DuplicateFile): Promise<void> {
+  const realPath = await fs.promises.realpath(file.path)
+  if (canonicalVideoPath(realPath) !== canonicalVideoPath(file.path)
+    || !isInsideVideoRoot(realPath, file.root)) throw new Error('Unsafe video path')
+  await fs.promises.access(file.path, fs.constants.R_OK)
+  const stat = await fs.promises.lstat(file.path, { bigint: true })
+  if (stat.isSymbolicLink() || !stat.isFile() || videoStatKey(file.path, stat) !== file.key
+    || !VIDEO_EXTENSIONS.has(path.extname(file.path).toLowerCase())) throw new Error('Video changed')
+}
+
+async function scanDuplicateSnapshot(scanPaths: string[], version: number): Promise<DuplicateSnapshot> {
+  const files = new Map<string, DuplicateFile>()
+  const rejected = new Set<string>()
+  const seen = new Set<string>()
+  const visited = new Set<string>()
+  const current = () => version === duplicatePathVersion
+  async function walk(directory: string, root: string): Promise<void> {
+    if (!current() || visited.has(directory)) return
+    visited.add(directory)
+    try {
+      const stat = await fs.promises.lstat(directory)
+      const realDirectory = await fs.promises.realpath(directory)
+      if (!current()) return
+      if (stat.isSymbolicLink() || !stat.isDirectory()
+        || canonicalVideoPath(realDirectory) !== canonicalVideoPath(directory)) throw new Error('Unsafe directory')
+      const entries = await fs.promises.readdir(directory, { withFileTypes: true })
+      for (const entry of entries) {
+        if (!current()) return
+        const filePath = path.join(directory, entry.name)
+        if (entry.isDirectory()) {
+          await walk(filePath, root)
+        } else if (VIDEO_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
+          const id = generateVideoId(filePath)
+          if (seen.has(id)) continue
+          seen.add(id)
+          try {
+            const stat = await fs.promises.lstat(filePath, { bigint: true })
+            if (!current()) return
+            if (!entry.isFile() || !stat.isFile() || stat.isSymbolicLink()
+              || stat.size > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('Unsafe video')
+            await fs.promises.access(filePath, fs.constants.R_OK)
+            const absolutePath = path.resolve(filePath)
+            files.set(id, { id, path: absolutePath, root, size: Number(stat.size), key: videoStatKey(absolutePath, stat) })
+          } catch {
+            rejected.add(filePath)
+          }
+        } else if (entry.isSymbolicLink()) {
+          rejected.add(filePath)
+        }
+      }
+    } catch {
+      rejected.add(directory)
+    }
+  }
+  for (const scanPath of scanPaths) await walk(scanPath, path.resolve(scanPath))
+  const sortedFiles = [...files.values()].sort((a, b) => compareStableIds(a.id, b.id))
+  const sortedRejected = [...rejected].sort(compareStableIds)
+  return {
+    files: sortedFiles,
+    rejected: sortedRejected,
+    signature: JSON.stringify([sortedFiles.map(file => [file.id, file.key]), sortedRejected]),
+  }
+}
+
+function getDuplicateSnapshot(scanPaths: string[]): Promise<DuplicateSnapshot> {
+  if (duplicateSnapshotJob?.version === duplicatePathVersion) return duplicateSnapshotJob.promise
+  // Share metadata traversal across simultaneous polls; no media is read by the request.
+  const job = { version: duplicatePathVersion, promise: scanDuplicateSnapshot(scanPaths, duplicatePathVersion) }
+  duplicateSnapshotJob = job
+  void job.promise.finally(() => {
+    if (duplicateSnapshotJob === job) duplicateSnapshotJob = null
+  }).catch(() => {})
+  return job.promise
+}
+
+function requireCurrentDuplicateRun(run: DuplicateRun) {
+  if (duplicateRun !== run) throw new Error('Duplicate snapshot invalidated')
+}
+
+async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, sample: boolean): Promise<string> {
+  requireCurrentDuplicateRun(run)
+  await validateDuplicateFile(file)
+  requireCurrentDuplicateRun(run)
+  const cached = duplicateHashes.get(file.key)
+  const digest = sample ? cached?.sample : cached?.full
+  if (digest !== undefined) return digest
+  const handle = await fs.promises.open(file.path,
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0))
+  let result: string
+  try {
+    const opened = await handle.stat({ bigint: true })
+    if (!opened.isFile() || videoStatKey(file.path, opened) !== file.key) throw new Error('Video changed')
+    await validateDuplicateFile(file)
+    requireCurrentDuplicateRun(run)
+    const hash = createHash('sha256')
+    if (sample) {
+      const length = Math.min(file.size, DUPLICATE_SAMPLE_BYTES)
+      const buffer = Buffer.alloc(length)
+      for (const position of [0, Math.floor((file.size - length) / 2), file.size - length]) {
+        let offset = 0
+        while (offset < length) {
+          requireCurrentDuplicateRun(run)
+          const { bytesRead } = await handle.read(buffer, offset, length - offset, position + offset)
+          if (!bytesRead) throw new Error('Video changed')
+          offset += bytesRead
+        }
+        hash.update(buffer)
+      }
+    } else if (file.size > 0) {
+      const stream = handle.createReadStream({ autoClose: false, start: 0, end: file.size - 1, highWaterMark: 256 * 1024 })
+      run.stream = stream
+      let bytes = 0
+      try {
+        for await (const chunk of stream) {
+          requireCurrentDuplicateRun(run)
+          bytes += chunk.length
+          hash.update(chunk)
+        }
+        if (bytes !== file.size) throw new Error('Video changed')
+      } finally {
+        run.stream = undefined
+      }
+    }
+    const after = await handle.stat({ bigint: true })
+    if (videoStatKey(file.path, after) !== file.key) throw new Error('Video changed')
+    await validateDuplicateFile(file)
+    requireCurrentDuplicateRun(run)
+    result = hash.digest('hex')
+  } finally {
+    await handle.close()
+  }
+  requireCurrentDuplicateRun(run)
+  duplicateHashes.set(file.key, { ...cached, [sample ? 'sample' : 'full']: result })
+  return result
+}
+
+function rejectDuplicateFile(run: DuplicateRun, file: DuplicateFile) {
+  run.failed.add(file.path)
+  run.processed.add(file.path)
+  duplicateHashes.delete(file.key)
+  run.groups = run.groups.map(group => group.filter(member => member.id !== file.id)).filter(group => group.length > 1)
+}
+
+async function detectDuplicates(run: DuplicateRun): Promise<void> {
+  const bySize = new Map<number, DuplicateFile[]>()
+  const confirmed = new Map<string, DuplicateFile[]>()
+  for (const file of run.snapshot.files) {
+    const group = bySize.get(file.size) || []
+    group.push(file)
+    bySize.set(file.size, group)
+  }
+  for (const files of bySize.values()) {
+    requireCurrentDuplicateRun(run)
+    if (files.length < 2) {
+      run.processed.add(files[0].path)
+      continue
+    }
+    const bySample = new Map<string, DuplicateFile[]>()
+    for (const file of files) {
+      try {
+        const sample = file.size > DUPLICATE_SAMPLE_BYTES * 3 ? await hashDuplicateFile(file, run, true) : 'small'
+        requireCurrentDuplicateRun(run)
+        const group = bySample.get(sample) || []
+        group.push(file)
+        bySample.set(sample, group)
+      } catch {
+        requireCurrentDuplicateRun(run)
+        rejectDuplicateFile(run, file)
+      }
+    }
+    for (const candidates of bySample.values()) {
+      if (candidates.length < 2) {
+        run.processed.add(candidates[0].path)
+        continue
+      }
+      for (const file of candidates) {
+        try {
+          const digest = await hashDuplicateFile(file, run, false)
+          requireCurrentDuplicateRun(run)
+          const key = `${file.size}:${digest}`
+          const group = confirmed.get(key) || []
+          group.push(file)
+          confirmed.set(key, group)
+          run.processed.add(file.path)
+          run.groups = [...confirmed.values()]
+            .map(members => members.filter(member => !run.failed.has(member.path)))
+            .filter(members => members.length > 1)
+            .map(members => members.sort((a, b) => compareStableIds(a.id, b.id)))
+            .sort((a, b) => compareStableIds(a[0].id, b[0].id))
+        } catch {
+          requireCurrentDuplicateRun(run)
+          rejectDuplicateFile(run, file)
+        }
+      }
+    }
+  }
+}
+
+function startDuplicateWorker() {
+  if (duplicateWorker || !duplicateRun || duplicateRun.done) return
+  const run = duplicateRun
+  duplicateWorker = (async () => {
+    await new Promise<void>(resolve => setImmediate(resolve))
+    requireCurrentDuplicateRun(run)
+    await detectDuplicates(run)
+  })().catch(() => {
+    if (duplicateRun !== run) return
+    run.groups = []
+    for (const file of run.snapshot.files) {
+      if (!run.processed.has(file.path)) rejectDuplicateFile(run, file)
+    }
+  }).finally(() => {
+    run.done = true
+    duplicateWorker = null
+    // A replacement waits for cancellation/handle cleanup, never overlaps a reader.
+    startDuplicateWorker()
+  })
+}
+
+function scheduleDuplicateSnapshot(snapshot: DuplicateSnapshot): DuplicateRun {
+  if (!duplicateRun || duplicateRun.snapshot.signature !== snapshot.signature) {
+    cancelDuplicateRun()
+    const activeKeys = new Set(snapshot.files.map(file => file.key))
+    for (const key of duplicateHashes.keys()) {
+      if (!activeKeys.has(key)) duplicateHashes.delete(key)
+    }
+    duplicateRun = {
+      snapshot, groups: [], processed: new Set(snapshot.rejected), failed: new Set(snapshot.rejected), done: false,
+    }
+  }
+  startDuplicateWorker()
+  return duplicateRun
+}
+
 // --- Routes ---
+
+app.get('/api/video-duplicates', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store')
+  try {
+    const data = loadData(true)
+    syncDuplicatePaths(data.scanPaths)
+    const version = duplicatePathVersion
+    const snapshot = await getDuplicateSnapshot(data.scanPaths)
+    if (version !== duplicatePathVersion) {
+      res.json({ success: true, data: { groups: [], running: true, processed: 0, total: 0, failed: 0 } })
+      return
+    }
+    const run = scheduleDuplicateSnapshot(snapshot)
+    const groups: string[][] = []
+    for (const group of run.groups) {
+      const ids: string[] = []
+      for (const file of group) {
+        if (duplicateRun !== run) break
+        try {
+          await validateDuplicateFile(file)
+          ids.push(file.id)
+        } catch {
+          if (duplicateRun === run) rejectDuplicateFile(run, file)
+        }
+      }
+      if (ids.length > 1) groups.push(ids)
+    }
+    syncDuplicatePaths(loadData(true).scanPaths)
+    if (duplicateRun !== run) {
+      res.json({ success: true, data: { groups: [], running: true, processed: 0, total: 0, failed: 0 } })
+      return
+    }
+    const failedIds = new Set(snapshot.files.filter(file => run.failed.has(file.path)).map(file => file.id))
+    res.json({ success: true, data: {
+      groups: groups.map(group => group.filter(id => !failedIds.has(id))).filter(group => group.length > 1)
+        .sort((a, b) => compareStableIds(a[0], b[0])),
+      running: !run.done,
+      processed: run.processed.size,
+      total: snapshot.files.length + snapshot.rejected.length,
+      failed: run.failed.size,
+    } })
+  } catch {
+    res.status(500).json({ success: false, error: 'Video duplicates could not be read' })
+  }
+})
+
+function isLocalRevealRequest(req: express.Request): boolean {
+  const address = req.socket.remoteAddress || ''
+  if (address !== '::1' && !/^(?:::ffff:)?127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(address)) return false
+  const origin = req.get('Origin')
+  if (origin === undefined) return true
+  try {
+    const url = new URL(origin)
+    return ['http:', 'https:'].includes(url.protocol)
+      && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+      && url.origin === origin
+  } catch {
+    return false
+  }
+}
+
+app.post('/api/videos/:videoId/reveal', async (req, res) => {
+  // CORS alone does not prevent a foreign page from launching a local application.
+  if (!isLocalRevealRequest(req)) {
+    res.status(403).json({ success: false, error: 'Reveal is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { videoId } = req.params
+  const body = req.body === undefined ? {} : req.body
+  if (!/^v_[a-z0-9]{1,16}$/.test(videoId) || !body || typeof body !== 'object'
+    || Array.isArray(body) || Object.keys(body).length > 0) {
+    res.status(400).json({ success: false, error: 'Provide a valid video id and an empty JSON object, not a file path' })
+    return
+  }
+  if (process.platform !== 'win32') {
+    res.status(501).json({ success: false, error: 'Reveal in Explorer is only supported on Windows' })
+    return
+  }
+  try {
+    const data = loadData(true)
+    const video = findVideo(data, videoId)
+    if (!video) {
+      res.status(404).json({ success: false, error: 'Video not found in loaded folders' })
+      return
+    }
+    const absolutePath = path.resolve(video.path)
+    const root = data.scanPaths.map(scanPath => path.resolve(scanPath)).find(scanPath => isInsideVideoRoot(absolutePath, scanPath))
+    try {
+      if (!root) throw new Error('Inactive video')
+      const stat = await fs.promises.lstat(absolutePath, { bigint: true })
+      await validateDuplicateFile({ id: videoId, path: absolutePath, root, size: Number(stat.size), key: videoStatKey(absolutePath, stat) })
+      if (scanPathsKey(loadData(true).scanPaths) !== scanPathsKey(data.scanPaths)) throw new Error('Loaded folders changed')
+    } catch {
+      res.status(404).json({ success: false, error: 'Video is missing, changed, or outside loaded folders' })
+      return
+    }
+    // Explorer needs literal quotes after /select, for filenames containing commas.
+    const child = spawn('C:\\Windows\\explorer.exe', [`/select,"${absolutePath}"`], {
+      shell: false, windowsVerbatimArguments: true, stdio: 'ignore', detached: true,
+    })
+    child.once('error', () => {
+      if (!res.headersSent) res.status(500).json({ success: false, error: 'Windows Explorer could not be started' })
+    })
+    child.once('spawn', () => {
+      child.unref()
+      res.json({ success: true, data: null })
+    })
+  } catch {
+    res.status(500).json({ success: false, error: 'Windows Explorer could not be started' })
+  }
+})
 
 // Get all scanned videos
 app.get('/api/videos', (_req, res) => {
@@ -427,6 +846,7 @@ app.post('/api/scan-paths', (req, res) => {
   if (!data.scanPaths.includes(normalizedPath)) {
     data.scanPaths.push(normalizedPath)
     saveData(data)
+    syncDuplicatePaths(data.scanPaths)
   }
   res.json({ success: true, data: data.scanPaths })
 })
@@ -436,6 +856,7 @@ app.delete('/api/scan-paths', (req, res) => {
   const data = loadData()
   data.scanPaths = data.scanPaths.filter(p => p !== scanPath)
   saveData(data)
+  syncDuplicatePaths(data.scanPaths)
   res.json({ success: true, data: data.scanPaths })
 })
 

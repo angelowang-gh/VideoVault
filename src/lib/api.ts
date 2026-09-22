@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoCover, VideoShot, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult } from './types'
+import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoCover, VideoShot, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult } from './types'
 
 const BASE = '/api'
 
@@ -14,6 +14,11 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 
 export const api = {
   getVideos: () => request<ScanResult>('/videos'),
+  getVideoDuplicates: (signal?: AbortSignal) => request<VideoDuplicatesResult>('/video-duplicates', { signal }),
+  revealVideoFile: (videoId: string) => request<null>(`/videos/${videoId}/reveal`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  }),
 
   updateVideoTags: (videoId: string, tagIds: string[]) =>
     request<{ id: string; tagIds: string[] }>(`/videos/${videoId}/tags`, {

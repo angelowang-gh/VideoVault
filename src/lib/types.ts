@@ -35,6 +35,14 @@ export interface VideoFile {
   meta: VideoMeta
 }
 
+export interface VideoDuplicatesResult {
+  groups: string[][]
+  running: boolean
+  processed: number
+  total: number
+  failed: number
+}
+
 export interface VideoShot {
   index: number
   url: string

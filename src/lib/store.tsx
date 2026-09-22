@@ -1,6 +1,6 @@
-import React, { createContext, useContext, useState, useCallback, useEffect, useRef } from 'react'
+import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react'
 import { api } from './api'
-import type { VideoFile, Tag, VideoMeta, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation, PersonNameConfirmationResult } from './types'
+import type { VideoFile, Tag, VideoMeta, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult } from './types'
 
 export interface Filters {
   searchQuery: string
@@ -35,6 +35,9 @@ interface AppState {
 }
 
 interface AppContextType extends AppState {
+  duplicatesByVideoId: Record<string, VideoFile[]>
+  duplicateScan: VideoDuplicatesResult | null
+  duplicateError: string | null
   setFilter: <K extends keyof Filters>(key: K, value: Filters[K]) => void
   clearFilters: () => void
   setViewMode: (mode: 'grid' | 'list') => void
@@ -115,11 +118,54 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const libraryRevision = useRef(0)
   const faceRequestRevision = useRef(0)
   const refreshingLibrary = useRef(false)
+  const [duplicateResult, setDuplicateResult] = useState<{
+    paths: string[]
+    data: VideoDuplicatesResult | null
+    error: string | null
+  } | null>(null)
+  const duplicateScan = duplicateResult?.paths === state.scanPaths ? duplicateResult.data : null
+  const duplicateError = duplicateResult?.paths === state.scanPaths ? duplicateResult.error : null
+  const duplicatesByVideoId = useMemo(() => {
+    const result: Record<string, VideoFile[]> = {}
+    const videos = new Map(state.videos.map(video => [video.id, video]))
+    for (const group of duplicateScan?.groups ?? []) {
+      const members = group.map(id => videos.get(id)).filter((video): video is VideoFile => !!video)
+      if (members.length > 1) for (const video of members) result[video.id] = members
+    }
+    return result
+  }, [duplicateScan, state.videos])
+
+  useEffect(() => {
+    if (!state.scanPaths.length) return
+    const paths = state.scanPaths
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    const poll = async () => {
+      const revision = libraryRevision.current
+      let delay = 3000
+      try {
+        if (refreshingLibrary.current) return
+        const data = await api.getVideoDuplicates(controller.signal)
+        if (controller.signal.aborted || revision !== libraryRevision.current) return
+        setDuplicateResult({ paths, data, error: null })
+        delay = data.running ? 3000 : 30000
+      } catch (error) {
+        if (controller.signal.aborted || revision !== libraryRevision.current) return
+        setDuplicateResult({ paths, data: null, error: (error as Error).message })
+        delay = 30000
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(poll, delay)
+      }
+    }
+    void poll()
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [state.scanPaths])
 
   const refreshVideos = useCallback(async () => {
     const revision = ++libraryRevision.current
     ++faceRequestRevision.current
     refreshingLibrary.current = true
+    setDuplicateResult(null)
     try {
       const [result, scanPaths, faces] = await Promise.all([api.getVideos(), api.getScanPaths(), api.getFaces()])
       if (revision !== libraryRevision.current) return
@@ -327,7 +373,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <AppContext.Provider value={{
-      ...state, setFilter, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
+      ...state, duplicatesByVideoId, duplicateScan, duplicateError,
+      setFilter, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
       refreshVideos, refreshTags, addTag, updateTag, deleteTag,
       updateVideoTags, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,
       addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons,

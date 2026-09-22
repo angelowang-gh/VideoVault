@@ -51,7 +51,7 @@ function groupByMonth(videos: VideoFile[]): MonthGroup[] {
 }
 
 export function VideoGrid() {
-  const { filteredVideos, viewMode, loading, filters, tags, setShowSettings, scanPaths, sortField, sortDirection, setSortField, setSortDirection } = useApp()
+  const { filteredVideos, viewMode, loading, filters, tags, setShowSettings, scanPaths, sortField, sortDirection, setSortField, setSortDirection, duplicateScan, duplicateError } = useApp()
   const [renderedCount, setRenderedCount] = useState(INITIAL_BATCH_SIZE)
   const [collapsedMonths, setCollapsedMonths] = useState<Set<string>>(new Set())
   const scrollContainerRef = useRef<HTMLDivElement>(null)
@@ -171,6 +171,13 @@ export function VideoGrid() {
       <span className="text-xs text-muted-foreground shrink-0">
         {filteredVideos.length} video{filteredVideos.length !== 1 ? 's' : ''}
       </span>
+      {duplicateError ? (
+        <span role="status" className="text-xs text-amber-300" title={duplicateError}>重复检测失败，将自动重试</span>
+      ) : duplicateScan?.running ? (
+        <span role="status" className="text-xs text-muted-foreground">后台检查重复文件 {duplicateScan.processed}/{duplicateScan.total}</span>
+      ) : duplicateScan && duplicateScan.failed > 0 ? (
+        <span role="status" className="text-xs text-amber-300">{duplicateScan.failed} 个文件未能完成重复检查</span>
+      ) : null}
       <div className="flex items-center gap-1">
         <ArrowUpDown className="h-3 w-3 text-muted-foreground" />
         {SORT_OPTIONS.map(opt => (

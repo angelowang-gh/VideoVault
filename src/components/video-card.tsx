@@ -3,10 +3,10 @@ import { useApp } from '@/lib/store'
 import { formatFileSize } from '@/lib/utils'
 import type { VideoFile } from '@/lib/types'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
-import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images } from 'lucide-react'
+import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen } from 'lucide-react'
 import { TagBadge } from './tag-badge'
 import { cn } from '@/lib/utils'
-import { getThumbnailUrl } from '@/lib/api'
+import { api, getThumbnailUrl } from '@/lib/api'
 import { maybeProcessFaces } from '@/lib/thumbnail'
 import { useVideoDevice } from '@/lib/device'
 import { ShotsModal } from './shots-modal'
@@ -96,6 +96,51 @@ function MiniStars({ rating }: { rating: number }) {
   )
 }
 
+function DuplicateLinks({ video, className }: VideoCardProps & { className?: string }) {
+  const { duplicatesByVideoId } = useApp()
+  const copies = duplicatesByVideoId[video.id]?.filter(copy => copy.id !== video.id) ?? []
+  const opening = useRef(false)
+  const [openingId, setOpeningId] = useState<string | null>(null)
+  const [error, setError] = useState('')
+  const openCopy = async (copy: VideoFile) => {
+    if (opening.current) return
+    opening.current = true
+    setOpeningId(copy.id)
+    setError('')
+    try {
+      await api.revealVideoFile(copy.id)
+    } catch (error) {
+      setError(`无法打开文件位置：${(error as Error).message}`)
+    } finally {
+      opening.current = false
+      setOpeningId(null)
+    }
+  }
+  if (!copies.length) return null
+  return (
+    <div className={cn('flex max-h-20 flex-wrap items-center gap-x-2 gap-y-1 overflow-y-auto rounded-md bg-black/80 px-2 py-1 text-[11px] text-amber-200 backdrop-blur-sm scrollbar-thin', className)}>
+      <span className="flex items-center gap-1" title="完整文件 SHA-256 相同，不会自动删除或合并">
+        <Copy className="h-3 w-3" />重复文件
+      </span>
+      {copies.map((copy, index) => (
+        <button
+          key={copy.id}
+          type="button"
+          disabled={openingId !== null}
+          aria-label={`在资源管理器中定位重复文件：${copy.path}`}
+          title={`打开副本所在文件夹：${copy.path}`}
+          onClick={event => { event.preventDefault(); event.stopPropagation(); void openCopy(copy) }}
+          className="inline-flex items-center gap-1 rounded-sm underline decoration-amber-200/50 underline-offset-2 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-60"
+        >
+          <FolderOpen className="h-3 w-3" />
+          {openingId === copy.id ? '正在打开…' : copies.length === 1 ? '打开副本' : `副本 ${index + 1}`}
+        </button>
+      ))}
+      {error && <span role="alert" className="basis-full break-all text-red-300">{error}</span>}
+    </div>
+  )
+}
+
 export function VideoCard({ video }: VideoCardProps) {
   const { tags } = useApp()
   const [showTagMenu, setShowTagMenu] = useState(false)
@@ -165,6 +210,7 @@ export function VideoCard({ video }: VideoCardProps) {
           </div>
         )}
       </a>
+      <DuplicateLinks video={video} className="absolute left-2 right-2 top-9" />
 
       {/* Info */}
       <div className="p-2">
@@ -302,6 +348,7 @@ export function VideoListItem({ video }: VideoCardProps) {
         >
           {video.name}
         </a>
+        <DuplicateLinks video={video} className="mt-1 w-fit max-w-full" />
         <div className="mt-1 flex items-center gap-3 text-xs text-muted-foreground">
           <span>{formatFileSize(video.size)}</span>
           <span>{new Date(video.lastModified).toLocaleDateString()}</span>
