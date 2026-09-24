@@ -157,6 +157,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const duplicateControlPending = useRef(false)
   const duplicateControlController = useRef<AbortController | null>(null)
   const visibleDuplicateIds = useRef(new Map<string, number>())
+  const previewedDuplicateIds = useRef({ key: duplicateSelection.key, ids: new Set<string>() })
   const duplicateQueue = useRef<{
     visibilityChanged: () => void
     refresh: () => void
@@ -187,10 +188,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return result
   }, [duplicateScan, state.videos])
 
+  const getPreviewedDuplicateIds = useCallback(() => {
+    const selection = duplicateSelectionRef.current
+    if (previewedDuplicateIds.current.key !== selection.key) {
+      previewedDuplicateIds.current = {
+        key: selection.key,
+        ids: new Set(Array.from(visibleDuplicateIds.current.keys()).filter(id => selection.allowed.has(id))),
+      }
+    }
+    return previewedDuplicateIds.current.ids
+  }, [])
+
   // Stable across store renders: multiple thumbnails may represent the same video.
   const registerVisibleDuplicateVideo = useCallback((videoId: string) => {
     const visible = visibleDuplicateIds.current
     visible.set(videoId, (visible.get(videoId) ?? 0) + 1)
+    if (duplicateSelectionRef.current.allowed.has(videoId)) getPreviewedDuplicateIds().add(videoId)
     duplicateQueue.current?.visibilityChanged()
     let registered = true
     return () => {
@@ -201,7 +214,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       else visible.delete(videoId)
       duplicateQueue.current?.visibilityChanged()
     }
-  }, [])
+  }, [getPreviewedDuplicateIds])
 
   const checkAllDuplicates = useCallback(() => duplicateQueue.current?.checkAll(), [])
 
@@ -226,9 +239,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     let submitTimer: ReturnType<typeof setTimeout> | undefined
     let getController: AbortController | null = null
     // Keep the lock until an aborted request settles as well.
-    let post: { controller: AbortController; ids: string[] | null; kind: 'scope' | 'visible' | 'all' } | null = null
+    let post: { controller: AbortController; ids: string[] | null } | null = null
 
-    const pendingIds = () => Array.from(visibleDuplicateIds.current.keys())
+    // Retain preview intent while metadata polling, retries, or pauses delay submission.
+    const pendingIds = () => Array.from(getPreviewedDuplicateIds())
       .filter(id => duplicateSelectionRef.current.allowed.has(id) && !submitted.has(id)).slice(0, 100)
     const blocked = () => disposed || refreshingLibrary.current || duplicateControlPending.current
 
@@ -309,14 +323,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const kind = needsScope ? 'scope' : allRequested ? 'all' : 'visible'
       const checkingAll = kind === 'all'
       const selection = duplicateSelectionRef.current
-      // Read visibility and filter scope at send time, not at the batching event.
       const ids = kind === 'scope' ? selection.ids : checkingAll ? null : pendingIds()
       if (kind === 'visible' && (snapshot.scope === 'all' || !ids?.length)) return
       if (checkingAll) allRequested = false
       const generation = snapshot.generation
       const revision = libraryRevision.current
       const controller = new AbortController()
-      const request: { controller: AbortController; ids: string[] | null; kind: 'scope' | 'visible' | 'all' } = { controller, ids, kind }
+      const request = { controller, ids }
       post = request
       const requestRevision = ++duplicateRequestRevision.current
       getController?.abort()
@@ -384,7 +397,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     const actions = {
       visibilityChanged() {
-        if (post?.kind === 'visible' && post.ids?.some(id => !visibleDuplicateIds.current.has(id))) post.controller.abort()
         if (!needsScope && !allRequested && !pendingIds().length) {
           clearTimeout(submitTimer)
           submitTimer = undefined
@@ -393,6 +405,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       },
       refresh,
       filterChanged() {
+        getPreviewedDuplicateIds()
         needsScope = true
         setDuplicateScopeBusy(true)
         submitted.clear()
@@ -446,7 +459,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       clearTimeout(submitTimer)
       if (duplicateQueue.current === actions) duplicateQueue.current = null
     }
-  }, [state.scanPaths])
+  }, [state.scanPaths, getPreviewedDuplicateIds])
 
   useEffect(() => {
     duplicateQueue.current?.filterChanged()
