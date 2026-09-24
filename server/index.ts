@@ -405,8 +405,10 @@ interface DuplicateRun {
   failed: Set<string>
   done: boolean
   stream?: fs.ReadStream
+  resume?: () => void
 }
 
+let duplicatePaused = process.env.VIDEOVAULT_DUPLICATES_PAUSED === '1'
 const DUPLICATE_SAMPLE_BYTES = 64 * 1024
 const duplicateHashes = new Map<string, { sample?: string; full?: string }>()
 let duplicatePathsKey = ''
@@ -438,6 +440,7 @@ function scanPathsKey(scanPaths: string[]): string {
 
 function cancelDuplicateRun() {
   duplicateRun?.stream?.destroy(new Error('Duplicate snapshot invalidated'))
+  duplicateRun?.resume?.()
   duplicateRun = null
 }
 
@@ -530,8 +533,17 @@ function requireCurrentDuplicateRun(run: DuplicateRun) {
   if (duplicateRun !== run) throw new Error('Duplicate snapshot invalidated')
 }
 
-async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, sample: boolean): Promise<string> {
+async function waitForDuplicateResume(run: DuplicateRun): Promise<void> {
   requireCurrentDuplicateRun(run)
+  while (duplicatePaused) {
+    await new Promise<void>(resolve => { run.resume = resolve })
+    run.resume = undefined
+    requireCurrentDuplicateRun(run)
+  }
+}
+
+async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, sample: boolean): Promise<string> {
+  await waitForDuplicateResume(run)
   await validateDuplicateFile(file)
   requireCurrentDuplicateRun(run)
   const cached = duplicateHashes.get(file.key)
@@ -552,7 +564,7 @@ async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, sample:
       for (const position of [0, Math.floor((file.size - length) / 2), file.size - length]) {
         let offset = 0
         while (offset < length) {
-          requireCurrentDuplicateRun(run)
+          await waitForDuplicateResume(run)
           const { bytesRead } = await handle.read(buffer, offset, length - offset, position + offset)
           if (!bytesRead) throw new Error('Video changed')
           offset += bytesRead
@@ -565,7 +577,7 @@ async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, sample:
       let bytes = 0
       try {
         for await (const chunk of stream) {
-          requireCurrentDuplicateRun(run)
+          await waitForDuplicateResume(run)
           bytes += chunk.length
           hash.update(chunk)
         }
@@ -574,6 +586,7 @@ async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, sample:
         run.stream = undefined
       }
     }
+    await waitForDuplicateResume(run)
     const after = await handle.stat({ bigint: true })
     if (videoStatKey(file.path, after) !== file.key) throw new Error('Video changed')
     await validateDuplicateFile(file)
@@ -603,7 +616,7 @@ async function detectDuplicates(run: DuplicateRun): Promise<void> {
     bySize.set(file.size, group)
   }
   for (const files of bySize.values()) {
-    requireCurrentDuplicateRun(run)
+    await waitForDuplicateResume(run)
     if (files.length < 2) {
       run.processed.add(files[0].path)
       continue
@@ -629,7 +642,7 @@ async function detectDuplicates(run: DuplicateRun): Promise<void> {
       for (const file of candidates) {
         try {
           const digest = await hashDuplicateFile(file, run, false)
-          requireCurrentDuplicateRun(run)
+          await waitForDuplicateResume(run)
           const key = `${file.size}:${digest}`
           const group = confirmed.get(key) || []
           group.push(file)
@@ -650,7 +663,7 @@ async function detectDuplicates(run: DuplicateRun): Promise<void> {
 }
 
 function startDuplicateWorker() {
-  if (duplicateWorker || !duplicateRun || duplicateRun.done) return
+  if (duplicatePaused || duplicateWorker || !duplicateRun || duplicateRun.done) return
   const run = duplicateRun
   duplicateWorker = (async () => {
     await new Promise<void>(resolve => setImmediate(resolve))
@@ -695,7 +708,7 @@ app.get('/api/video-duplicates', async (_req, res) => {
     const version = duplicatePathVersion
     const snapshot = await getDuplicateSnapshot(data.scanPaths)
     if (version !== duplicatePathVersion) {
-      res.json({ success: true, data: { groups: [], running: true, processed: 0, total: 0, failed: 0 } })
+      res.json({ success: true, data: { groups: [], running: !duplicatePaused, paused: duplicatePaused, processed: 0, total: 0, failed: 0 } })
       return
     }
     const run = scheduleDuplicateSnapshot(snapshot)
@@ -715,14 +728,15 @@ app.get('/api/video-duplicates', async (_req, res) => {
     }
     syncDuplicatePaths(loadData(true).scanPaths)
     if (duplicateRun !== run) {
-      res.json({ success: true, data: { groups: [], running: true, processed: 0, total: 0, failed: 0 } })
+      res.json({ success: true, data: { groups: [], running: !duplicatePaused, paused: duplicatePaused, processed: 0, total: 0, failed: 0 } })
       return
     }
     const failedIds = new Set(snapshot.files.filter(file => run.failed.has(file.path)).map(file => file.id))
     res.json({ success: true, data: {
       groups: groups.map(group => group.filter(id => !failedIds.has(id))).filter(group => group.length > 1)
         .sort((a, b) => compareStableIds(a[0], b[0])),
-      running: !run.done,
+      running: !run.done && !duplicatePaused,
+      paused: duplicatePaused,
       processed: run.processed.size,
       total: snapshot.files.length + snapshot.rejected.length,
       failed: run.failed.size,
@@ -732,7 +746,7 @@ app.get('/api/video-duplicates', async (_req, res) => {
   }
 })
 
-function isLocalRevealRequest(req: express.Request): boolean {
+function isLocalControlRequest(req: express.Request): boolean {
   const address = req.socket.remoteAddress || ''
   if (address !== '::1' && !/^(?:::ffff:)?127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(address)) return false
   const origin = req.get('Origin')
@@ -747,9 +761,33 @@ function isLocalRevealRequest(req: express.Request): boolean {
   }
 }
 
+app.post('/api/video-duplicates/state', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store')
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Scan control is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const body = req.body
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+    || Object.keys(body).length !== 1 || typeof body.paused !== 'boolean') {
+    res.status(400).json({ success: false, error: 'Provide a paused boolean' })
+    return
+  }
+  duplicatePaused = body.paused
+  if (!duplicatePaused) {
+    duplicateRun?.resume?.()
+    startDuplicateWorker()
+  }
+  res.json({ success: true, data: { paused: duplicatePaused } })
+})
+
 app.post('/api/videos/:videoId/reveal', async (req, res) => {
   // CORS alone does not prevent a foreign page from launching a local application.
-  if (!isLocalRevealRequest(req)) {
+  if (!isLocalControlRequest(req)) {
     res.status(403).json({ success: false, error: 'Reveal is only available to local clients' })
     return
   }

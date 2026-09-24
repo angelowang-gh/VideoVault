@@ -38,6 +38,9 @@ interface AppContextType extends AppState {
   duplicatesByVideoId: Record<string, VideoFile[]>
   duplicateScan: VideoDuplicatesResult | null
   duplicateError: string | null
+  duplicateControlBusy: boolean
+  duplicateControlError: string | null
+  setDuplicateScanPaused: (paused: boolean) => Promise<void>
   setFilter: <K extends keyof Filters>(key: K, value: Filters[K]) => void
   clearFilters: () => void
   setViewMode: (mode: 'grid' | 'list') => void
@@ -118,6 +121,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const libraryRevision = useRef(0)
   const faceRequestRevision = useRef(0)
   const refreshingLibrary = useRef(false)
+  const duplicateRequestRevision = useRef(0)
+  const duplicateControlPending = useRef(false)
+  const [duplicateControlBusy, setDuplicateControlBusy] = useState(false)
+  const [duplicateControlError, setDuplicateControlError] = useState<string | null>(null)
+  const [duplicatePollRevision, setDuplicatePollRevision] = useState(0)
   const [duplicateResult, setDuplicateResult] = useState<{
     paths: string[]
     data: VideoDuplicatesResult | null
@@ -142,16 +150,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     let timer: ReturnType<typeof setTimeout>
     const poll = async () => {
       const revision = libraryRevision.current
+      const requestRevision = duplicateRequestRevision.current
       let delay = 3000
       try {
-        if (refreshingLibrary.current) return
+        if (refreshingLibrary.current || duplicateControlPending.current) return
         const data = await api.getVideoDuplicates(controller.signal)
-        if (controller.signal.aborted || revision !== libraryRevision.current) return
+        if (controller.signal.aborted || revision !== libraryRevision.current || requestRevision !== duplicateRequestRevision.current) return
         setDuplicateResult({ paths, data, error: null })
         delay = data.running ? 3000 : 30000
       } catch (error) {
-        if (controller.signal.aborted || revision !== libraryRevision.current) return
-        setDuplicateResult({ paths, data: null, error: (error as Error).message })
+        if (controller.signal.aborted || revision !== libraryRevision.current || requestRevision !== duplicateRequestRevision.current) return
+        setDuplicateResult(previous => ({
+          paths,
+          data: previous?.paths === paths ? previous.data : null,
+          error: (error as Error).message,
+        }))
         delay = 30000
       } finally {
         if (!controller.signal.aborted) timer = setTimeout(poll, delay)
@@ -159,13 +172,47 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     void poll()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [state.scanPaths])
+  }, [state.scanPaths, duplicatePollRevision])
+
+  const setDuplicateScanPaused = useCallback(async (paused: boolean) => {
+    if (refreshingLibrary.current || duplicateControlPending.current || !duplicateScan) return
+    const revision = libraryRevision.current
+    const paths = state.scanPaths
+    // Invalidate older GETs and hold the POST lock even if the library refreshes.
+    ++duplicateRequestRevision.current
+    duplicateControlPending.current = true
+    setDuplicateControlBusy(true)
+    setDuplicateControlError(null)
+    try {
+      const result = await api.setVideoDuplicatesPaused(paused)
+      if (revision !== libraryRevision.current) return
+      setDuplicateResult(previous => previous?.paths === paths && previous.data ? {
+        ...previous,
+        data: {
+          ...previous.data,
+          paused: result.paused,
+          running: !result.paused && previous.data.processed < previous.data.total,
+        },
+        error: null,
+      } : previous)
+    } catch (error) {
+      if (revision === libraryRevision.current) {
+        setDuplicateControlError(`${paused ? '暂停' : '继续'}检查失败，请重试：${(error as Error).message}`)
+      }
+    } finally {
+      duplicateControlPending.current = false
+      setDuplicateControlBusy(false)
+      // Reconcile immediately, including when a refresh invalidated the POST result.
+      setDuplicatePollRevision(value => value + 1)
+    }
+  }, [duplicateScan, state.scanPaths])
 
   const refreshVideos = useCallback(async () => {
     const revision = ++libraryRevision.current
     ++faceRequestRevision.current
     refreshingLibrary.current = true
     setDuplicateResult(null)
+    setDuplicateControlError(null)
     try {
       const [result, scanPaths, faces] = await Promise.all([api.getVideos(), api.getScanPaths(), api.getFaces()])
       if (revision !== libraryRevision.current) return
@@ -374,6 +421,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   return (
     <AppContext.Provider value={{
       ...state, duplicatesByVideoId, duplicateScan, duplicateError,
+      duplicateControlBusy, duplicateControlError, setDuplicateScanPaused,
       setFilter, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
       refreshVideos, refreshTags, addTag, updateTag, deleteTag,
       updateVideoTags, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,

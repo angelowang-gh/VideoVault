@@ -15,6 +15,10 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 export const api = {
   getVideos: () => request<ScanResult>('/videos'),
   getVideoDuplicates: (signal?: AbortSignal) => request<VideoDuplicatesResult>('/video-duplicates', { signal }),
+  setVideoDuplicatesPaused: (paused: boolean) => request<{ paused: boolean }>('/video-duplicates/state', {
+    method: 'POST',
+    body: JSON.stringify({ paused }),
+  }),
   revealVideoFile: (videoId: string) => request<null>(`/videos/${videoId}/reveal`, {
     method: 'POST',
     body: JSON.stringify({}),

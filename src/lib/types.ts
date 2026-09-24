@@ -38,6 +38,7 @@ export interface VideoFile {
 export interface VideoDuplicatesResult {
   groups: string[][]
   running: boolean
+  paused: boolean
   processed: number
   total: number
   failed: number
