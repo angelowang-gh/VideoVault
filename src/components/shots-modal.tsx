@@ -187,8 +187,8 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
               onClick={() => setShowNameSuggestions(true)}
               className="rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-surface-hover hover:text-primary"
             >
-              姓名建议
-              <span className="sr-only">（仅文字线索）</span>
+              Name suggestions
+              <span className="sr-only"> (text clues only)</span>
             </button>
             <button
               onClick={handleRegenerate}
@@ -261,7 +261,6 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
 
         {/* Actor recommendations from face detection on the shots */}
         <div className="shrink-0 border-t border-border px-4 py-3">
-          <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">演员推荐</h4>
           {detectedFaces === null ? (
             <p className="flex items-center gap-2 text-xs text-muted-foreground">
               <span className="h-3.5 w-3.5 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />
