@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react'
-import { api } from './api'
+import { api, ApiError } from './api'
 import type { VideoFile, Tag, VideoMeta, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult } from './types'
 
 export interface Filters {
@@ -39,7 +39,13 @@ interface AppContextType extends AppState {
   duplicateScan: VideoDuplicatesResult | null
   duplicateError: string | null
   duplicateControlBusy: boolean
+  duplicateScopeBusy: boolean
   duplicateControlError: string | null
+  duplicateQueueError: string | null
+  duplicateCheckAllBusy: boolean
+  duplicateCheckAllError: string | null
+  registerVisibleDuplicateVideo: (videoId: string) => () => void
+  checkAllDuplicates: () => void
   setDuplicateScanPaused: (paused: boolean) => Promise<void>
   setFilter: <K extends keyof Filters>(key: K, value: Filters[K]) => void
   clearFilters: () => void
@@ -118,14 +124,52 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     showSettings: false,
   })
 
+  const { filters } = state
+  const filtered = useMemo(() => state.videos.filter(v => {
+    if (filters.searchQuery && !v.name.toLowerCase().includes(filters.searchQuery.toLowerCase())) return false
+    if (filters.selectedTagIds.length > 0 && !filters.selectedTagIds.some(tid => v.tagIds.includes(tid))) return false
+    if (filters.selectedPath && !v.path.startsWith(filters.selectedPath)) return false
+    if (filters.year && yearOf(v.lastModified) !== filters.year) return false
+    if (filters.resolution && v.meta.resolution !== filters.resolution) return false
+    if (filters.orientation && v.meta.orientation !== filters.orientation) return false
+    if (filters.rating !== null && v.meta.rating !== filters.rating) return false
+    if (filters.duration && v.meta.durationCategory !== filters.duration) return false
+    if (filters.country && v.meta.country !== filters.country) return false
+    if (filters.scene && v.meta.scene !== filters.scene) return false
+    if (filters.person && v.meta.person !== filters.person) return false
+    if (filters.faceClusterId) {
+      const cluster = state.faceClusters.find(c => c.id === filters.faceClusterId)
+      if (!cluster || !cluster.videoIds.includes(v.id)) return false
+    }
+    return true
+  }), [state.videos, filters, state.faceClusters])
+  const duplicateSelection = useMemo(() => {
+    const ids = filtered.map(video => video.id).sort()
+    return { ids, key: ids.join('|'), allowed: new Set(ids) }
+  }, [filtered])
+  const duplicateSelectionRef = useRef(duplicateSelection)
+  duplicateSelectionRef.current = duplicateSelection
+
   const libraryRevision = useRef(0)
   const faceRequestRevision = useRef(0)
   const refreshingLibrary = useRef(false)
   const duplicateRequestRevision = useRef(0)
   const duplicateControlPending = useRef(false)
+  const duplicateControlController = useRef<AbortController | null>(null)
+  const visibleDuplicateIds = useRef(new Map<string, number>())
+  const duplicateQueue = useRef<{
+    visibilityChanged: () => void
+    refresh: () => void
+    reset: () => void
+    filterChanged: () => void
+    checkAll: () => void
+  } | null>(null)
   const [duplicateControlBusy, setDuplicateControlBusy] = useState(false)
+  const [duplicateScopeBusy, setDuplicateScopeBusy] = useState(false)
   const [duplicateControlError, setDuplicateControlError] = useState<string | null>(null)
-  const [duplicatePollRevision, setDuplicatePollRevision] = useState(0)
+  const [duplicateQueueError, setDuplicateQueueError] = useState<string | null>(null)
+  const [duplicateCheckAllBusy, setDuplicateCheckAllBusy] = useState(false)
+  const [duplicateCheckAllError, setDuplicateCheckAllError] = useState<string | null>(null)
   const [duplicateResult, setDuplicateResult] = useState<{
     paths: string[]
     data: VideoDuplicatesResult | null
@@ -143,23 +187,104 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return result
   }, [duplicateScan, state.videos])
 
+  // Stable across store renders: multiple thumbnails may represent the same video.
+  const registerVisibleDuplicateVideo = useCallback((videoId: string) => {
+    const visible = visibleDuplicateIds.current
+    visible.set(videoId, (visible.get(videoId) ?? 0) + 1)
+    duplicateQueue.current?.visibilityChanged()
+    let registered = true
+    return () => {
+      if (!registered) return
+      registered = false
+      const count = visible.get(videoId) ?? 0
+      if (count > 1) visible.set(videoId, count - 1)
+      else visible.delete(videoId)
+      duplicateQueue.current?.visibilityChanged()
+    }
+  }, [])
+
+  const checkAllDuplicates = useCallback(() => duplicateQueue.current?.checkAll(), [])
+
+  useEffect(() => () => duplicateControlController.current?.abort(), [])
+
   useEffect(() => {
+    setDuplicateCheckAllBusy(false)
+    setDuplicateCheckAllError(null)
+    setDuplicateQueueError(null)
+    setDuplicateScopeBusy(!!state.scanPaths.length)
     if (!state.scanPaths.length) return
     const paths = state.scanPaths
-    const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout>
-    const poll = async () => {
+    const submitted = new Set<string>()
+    let snapshot: VideoDuplicatesResult | null = null
+    let needsSnapshot = true
+    let needsScope = true
+    let disposed = false
+    let allRequested = false
+    let failures = 0
+    let retryAt = 0
+    let pollTimer: ReturnType<typeof setTimeout> | undefined
+    let submitTimer: ReturnType<typeof setTimeout> | undefined
+    let getController: AbortController | null = null
+    // Keep the lock until an aborted request settles as well.
+    let post: { controller: AbortController; ids: string[] | null; kind: 'scope' | 'visible' | 'all' } | null = null
+
+    const pendingIds = () => Array.from(visibleDuplicateIds.current.keys())
+      .filter(id => duplicateSelectionRef.current.allowed.has(id) && !submitted.has(id)).slice(0, 100)
+    const blocked = () => disposed || refreshingLibrary.current || duplicateControlPending.current
+
+    function scheduleSubmit() {
+      if (blocked() || post || submitTimer !== undefined || needsSnapshot || !snapshot?.generation) return
+      if (!needsScope && !allRequested && (snapshot.scope === 'all' || !pendingIds().length)) return
+      // Do not restart this timer on renders, polling, or additional registrations.
+      submitTimer = setTimeout(() => {
+        submitTimer = undefined
+        void submit()
+      }, Math.max(200, retryAt - Date.now()))
+    }
+
+    function refresh() {
+      if (disposed) return
+      needsSnapshot = true
+      clearTimeout(pollTimer)
+      getController?.abort()
+      getController = null
+      void poll()
+    }
+
+    async function poll() {
+      if (disposed) return
+      if (blocked()) {
+        pollTimer = setTimeout(() => void poll(), 1000)
+        return
+      }
+      const controller = new AbortController()
+      getController = controller
       const revision = libraryRevision.current
       const requestRevision = duplicateRequestRevision.current
+      const stale = () => disposed || controller.signal.aborted || revision !== libraryRevision.current || requestRevision !== duplicateRequestRevision.current
       let delay = 3000
       try {
-        if (refreshingLibrary.current || duplicateControlPending.current) return
         const data = await api.getVideoDuplicates(controller.signal)
-        if (controller.signal.aborted || revision !== libraryRevision.current || requestRevision !== duplicateRequestRevision.current) return
+        if (stale()) return
+        if (snapshot?.generation !== data.generation) {
+          needsScope = true
+          setDuplicateScopeBusy(true)
+          submitted.clear()
+          post?.controller.abort()
+          if (allRequested || post?.ids === null) {
+            allRequested = false
+            setDuplicateCheckAllBusy(false)
+            setDuplicateCheckAllError('资料库已更新，请重新点击“检查全部”')
+          }
+        }
+        snapshot = data
+        needsSnapshot = false
+        if (data.scope === 'visible') needsScope = true
         setDuplicateResult({ paths, data, error: null })
-        delay = data.running ? 3000 : 30000
+        delay = !data.generation || data.running ? 3000 : 30000
+        scheduleSubmit()
       } catch (error) {
-        if (controller.signal.aborted || revision !== libraryRevision.current || requestRevision !== duplicateRequestRevision.current) return
+        if (stale()) return
         setDuplicateResult(previous => ({
           paths,
           data: previous?.paths === paths ? previous.data : null,
@@ -167,50 +292,223 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }))
         delay = 30000
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(poll, delay)
+        if (!disposed && getController === controller) {
+          getController = null
+          pollTimer = setTimeout(() => void poll(), delay)
+        }
       }
     }
+
+    async function submit() {
+      if (blocked() || post || needsSnapshot || !snapshot?.generation) return
+      if (allRequested && snapshot.paused) {
+        allRequested = false
+        setDuplicateCheckAllBusy(false)
+        setDuplicateCheckAllError('检查已暂停，请先点击“继续检查”，再检查全部')
+      }
+      const kind = needsScope ? 'scope' : allRequested ? 'all' : 'visible'
+      const checkingAll = kind === 'all'
+      const selection = duplicateSelectionRef.current
+      // Read visibility and filter scope at send time, not at the batching event.
+      const ids = kind === 'scope' ? selection.ids : checkingAll ? null : pendingIds()
+      if (kind === 'visible' && (snapshot.scope === 'all' || !ids?.length)) return
+      if (checkingAll) allRequested = false
+      const generation = snapshot.generation
+      const revision = libraryRevision.current
+      const controller = new AbortController()
+      const request: { controller: AbortController; ids: string[] | null; kind: 'scope' | 'visible' | 'all' } = { controller, ids, kind }
+      post = request
+      const requestRevision = ++duplicateRequestRevision.current
+      getController?.abort()
+      getController = null
+      clearTimeout(pollTimer)
+      const stale = () => disposed || controller.signal.aborted || revision !== libraryRevision.current
+        || requestRevision !== duplicateRequestRevision.current || snapshot?.generation !== generation
+        || selection.key !== duplicateSelectionRef.current.key
+      try {
+        const result = kind === 'scope'
+          ? await api.setVideoDuplicatesScope({ generation, videoIds: selection.ids }, controller.signal)
+          : await api.checkVideoDuplicates(ids === null ? { generation, all: true } : { generation, videoIds: ids }, controller.signal)
+        if (stale()) return
+        if (kind === 'visible' && result.generation !== generation) throw new ApiError('资料库快照已失效', 409)
+        if (kind === 'scope') {
+          needsScope = false
+          setDuplicateScopeBusy(false)
+          const changedScope = result.generation !== generation
+          if (changedScope) submitted.clear()
+          snapshot = {
+            ...snapshot, generation: result.generation, scope: 'filtered',
+            ...(changedScope ? { groups: [], processed: 0, total: 0, failed: 0, running: false } : {}),
+          }
+          setDuplicateResult({ paths, data: snapshot, error: null })
+        } else if (checkingAll) {
+          snapshot = { ...snapshot, generation: result.generation, scope: 'all' }
+          setDuplicateCheckAllError(null)
+        } else {
+          ids!.forEach(id => submitted.add(id))
+        }
+        failures = 0
+        retryAt = 0
+        setDuplicateQueueError(null)
+      } catch (error) {
+        if (stale()) return
+        failures += 1
+        retryAt = Date.now() + Math.min(30000, 1000 * 2 ** Math.min(failures - 1, 5))
+        const conflict = error instanceof ApiError && error.status === 409
+        if (conflict) {
+          needsSnapshot = true
+          submitted.clear()
+        }
+        if (checkingAll) {
+          setDuplicateCheckAllError(conflict
+            ? '资料库已更新，请重新点击“检查全部”'
+            : `检查全部提交失败，请重试：${(error as Error).message}`)
+        } else {
+          setDuplicateQueueError(conflict
+            ? '资料库快照已失效，正在刷新并重试当前筛选范围'
+            : `${kind === 'scope' ? '查重范围更新' : '按需检查提交'}失败，将自动重试：${(error as Error).message}`)
+        }
+      } finally {
+        if (post === request) post = null
+        if (!disposed && revision === libraryRevision.current) {
+          if (checkingAll) setDuplicateCheckAllBusy(allRequested)
+          // Reconcile accepted-but-aborted POSTs without allowing older GETs to overwrite results.
+          ++duplicateRequestRevision.current
+          refresh()
+        } else {
+          // A failed library refresh can keep this effect alive with a new revision.
+          scheduleSubmit()
+        }
+      }
+    }
+
+    const actions = {
+      visibilityChanged() {
+        if (post?.kind === 'visible' && post.ids?.some(id => !visibleDuplicateIds.current.has(id))) post.controller.abort()
+        if (!needsScope && !allRequested && !pendingIds().length) {
+          clearTimeout(submitTimer)
+          submitTimer = undefined
+        }
+        scheduleSubmit()
+      },
+      refresh,
+      filterChanged() {
+        needsScope = true
+        setDuplicateScopeBusy(true)
+        submitted.clear()
+        allRequested = false
+        post?.controller.abort()
+        clearTimeout(submitTimer)
+        submitTimer = undefined
+        setDuplicateCheckAllBusy(false)
+        setDuplicateCheckAllError(null)
+        ++duplicateRequestRevision.current
+        refresh()
+      },
+      reset() {
+        needsSnapshot = true
+        needsScope = true
+        setDuplicateScopeBusy(true)
+        snapshot = null
+        submitted.clear()
+        allRequested = false
+        failures = 0
+        retryAt = 0
+        post?.controller.abort()
+        getController?.abort()
+        getController = null
+        clearTimeout(pollTimer)
+        clearTimeout(submitTimer)
+        submitTimer = undefined
+        setDuplicateCheckAllBusy(false)
+        setDuplicateCheckAllError(null)
+        setDuplicateQueueError(null)
+      },
+      checkAll() {
+        if (blocked() || !snapshot?.generation || allRequested || post?.ids === null) return
+        if (!needsSnapshot && snapshot.paused) {
+          setDuplicateCheckAllError('检查已暂停，请先点击“继续检查”，再检查全部')
+          return
+        }
+        allRequested = true
+        setDuplicateCheckAllBusy(true)
+        setDuplicateCheckAllError(null)
+        scheduleSubmit()
+      },
+    }
+    duplicateQueue.current = actions
     void poll()
-    return () => { controller.abort(); clearTimeout(timer) }
-  }, [state.scanPaths, duplicatePollRevision])
+    return () => {
+      disposed = true
+      getController?.abort()
+      post?.controller.abort()
+      clearTimeout(pollTimer)
+      clearTimeout(submitTimer)
+      if (duplicateQueue.current === actions) duplicateQueue.current = null
+    }
+  }, [state.scanPaths])
+
+  useEffect(() => {
+    duplicateQueue.current?.filterChanged()
+  }, [duplicateSelection.key])
 
   const setDuplicateScanPaused = useCallback(async (paused: boolean) => {
-    if (refreshingLibrary.current || duplicateControlPending.current || !duplicateScan) return
+    if (refreshingLibrary.current || duplicateControlPending.current || !duplicateScan?.generation) return
+    const selection = duplicateSelectionRef.current
+    if (!paused && (duplicateScopeBusy || !selection.ids.length)) return
     const revision = libraryRevision.current
     const paths = state.scanPaths
+    const controller = new AbortController()
+    duplicateControlController.current = controller
     // Invalidate older GETs and hold the POST lock even if the library refreshes.
     ++duplicateRequestRevision.current
     duplicateControlPending.current = true
     setDuplicateControlBusy(true)
     setDuplicateControlError(null)
+    if (!paused) duplicateQueue.current?.reset()
     try {
-      const result = await api.setVideoDuplicatesPaused(paused)
-      if (revision !== libraryRevision.current) return
-      setDuplicateResult(previous => previous?.paths === paths && previous.data ? {
-        ...previous,
-        data: {
-          ...previous.data,
-          paused: result.paused,
-          running: !result.paused && previous.data.processed < previous.data.total,
-        },
-        error: null,
-      } : previous)
+      const result: { paused: boolean; generation?: string } = paused
+        ? await api.setVideoDuplicatesPaused(true, controller.signal)
+        : await api.setVideoDuplicatesScope({ generation: duplicateScan.generation, videoIds: selection.ids, resume: true }, controller.signal)
+      if (controller.signal.aborted || revision !== libraryRevision.current) return
+      setDuplicateResult(previous => {
+        if (previous?.paths !== paths || !previous.data) return previous
+        const generation = result.generation ?? previous.data.generation
+        const changedScope = generation !== previous.data.generation
+        const data = changedScope
+          ? { ...previous.data, generation, groups: [], processed: 0, total: 0, failed: 0 }
+          : previous.data
+        return {
+          paths,
+          data: {
+            ...data,
+            scope: paused ? data.scope : 'filtered',
+            paused: result.paused,
+            running: !result.paused && data.processed < data.total,
+          },
+          error: null,
+        }
+      })
     } catch (error) {
-      if (revision === libraryRevision.current) {
+      if (!controller.signal.aborted && revision === libraryRevision.current) {
         setDuplicateControlError(`${paused ? '暂停' : '继续'}检查失败，请重试：${(error as Error).message}`)
       }
     } finally {
       duplicateControlPending.current = false
-      setDuplicateControlBusy(false)
-      // Reconcile immediately, including when a refresh invalidated the POST result.
-      setDuplicatePollRevision(value => value + 1)
+      duplicateControlController.current = null
+      if (!controller.signal.aborted) {
+        setDuplicateControlBusy(false)
+        // Reconcile immediately, including when a refresh invalidated the POST result.
+        duplicateQueue.current?.refresh()
+      }
     }
-  }, [duplicateScan, state.scanPaths])
+  }, [duplicateScan, duplicateScopeBusy, state.scanPaths])
 
   const refreshVideos = useCallback(async () => {
     const revision = ++libraryRevision.current
     ++faceRequestRevision.current
     refreshingLibrary.current = true
+    duplicateQueue.current?.reset()
     setDuplicateResult(null)
     setDuplicateControlError(null)
     try {
@@ -229,7 +527,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         },
       }))
     } catch (err) { console.error('Failed to load videos:', err) }
-    finally { if (revision === libraryRevision.current) refreshingLibrary.current = false }
+    finally {
+      if (revision === libraryRevision.current) {
+        refreshingLibrary.current = false
+        // Restart even on failure, when scanPaths retains its previous identity.
+        duplicateQueue.current?.refresh()
+      }
+    }
   }, [])
 
   const refreshTags = useCallback(async () => {
@@ -361,26 +665,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const deleteFaceCluster = useCallback(async (id: string) => { await api.deleteFaceCluster(id); await refreshFaces() }, [refreshFaces])
   const mergeFaceClusters = useCallback(async (sourceId: string, targetId: string) => { await api.mergeFaceClusters(sourceId, targetId); await refreshFaces() }, [refreshFaces])
 
-  const { filters } = state
-  const filtered = state.videos.filter(v => {
-    if (filters.searchQuery && !v.name.toLowerCase().includes(filters.searchQuery.toLowerCase())) return false
-    if (filters.selectedTagIds.length > 0 && !filters.selectedTagIds.some(tid => v.tagIds.includes(tid))) return false
-    if (filters.selectedPath && !v.path.startsWith(filters.selectedPath)) return false
-    if (filters.year && yearOf(v.lastModified) !== filters.year) return false
-    if (filters.resolution && v.meta.resolution !== filters.resolution) return false
-    if (filters.orientation && v.meta.orientation !== filters.orientation) return false
-    if (filters.rating !== null && v.meta.rating !== filters.rating) return false
-    if (filters.duration && v.meta.durationCategory !== filters.duration) return false
-    if (filters.country && v.meta.country !== filters.country) return false
-    if (filters.scene && v.meta.scene !== filters.scene) return false
-    if (filters.person && v.meta.person !== filters.person) return false
-    if (filters.faceClusterId) {
-      const cluster = state.faceClusters.find(c => c.id === filters.faceClusterId)
-      if (!cluster || !cluster.videoIds.includes(v.id)) return false
-    }
-    return true
-  })
-
   const { sortField, sortDirection } = state
   const filteredVideos = sortField === 'default' ? filtered : [...filtered].sort((a, b) => {
     let cmp = 0
@@ -421,7 +705,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   return (
     <AppContext.Provider value={{
       ...state, duplicatesByVideoId, duplicateScan, duplicateError,
-      duplicateControlBusy, duplicateControlError, setDuplicateScanPaused,
+      duplicateControlBusy, duplicateScopeBusy, duplicateControlError, setDuplicateScanPaused,
+      duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
+      registerVisibleDuplicateVideo, checkAllDuplicates,
       setFilter, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
       refreshVideos, refreshTags, addTag, updateTag, deleteTag,
       updateVideoTags, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,

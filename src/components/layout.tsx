@@ -4,6 +4,7 @@ import { RESOLUTION_OPTIONS, ORIENTATION_LABELS, DURATION_OPTIONS, DURATION_LABE
 import {
   Search, Grid3X3, List, Settings, Film, FolderOpen, Plus, RefreshCw,
   Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users, ChevronDown, X, Tag, Calendar,
+  Pause, Play, ScanSearch, LoaderCircle,
 } from 'lucide-react'
 import { Button } from './ui/button'
 import { cn } from '@/lib/utils'
@@ -300,6 +301,83 @@ function FilterChip({ label, onRemove }: { label: string; onRemove: () => void }
   )
 }
 
+function DuplicateControls() {
+  const {
+    scanPaths, duplicateScan, duplicateError, duplicateControlBusy, duplicateScopeBusy, duplicateControlError,
+    setDuplicateScanPaused, duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
+    checkAllDuplicates, filteredVideos,
+  } = useApp()
+
+  if (!scanPaths.length) return null
+
+  const progress = `${duplicateScan?.processed ?? 0}/${duplicateScan?.total ?? 0}`
+  const stateLabel = !duplicateScan?.generation ? '等待资料库快照'
+    : duplicateScan.paused ? '已暂停'
+    : duplicateScan.running ? '检查中'
+    : duplicateScan.scope === 'all' ? '队列已结束' : '空闲（未检查全库）'
+  const errors = [duplicateControlError, duplicateCheckAllError, duplicateQueueError,
+    duplicateError && `重复检查状态获取失败，将自动重试：${duplicateError}`].filter(Boolean).join('\n')
+  const description = [
+    `${duplicateScan?.scope === 'all' ? '全库' : '当前筛选范围按需'}重复检查：${stateLabel} · ${progress}`,
+    duplicateScan?.scope === 'all'
+      ? `手动全库检查，资料库共 ${duplicateScan.libraryTotal} 个视频。`
+      : `仅检查当前筛选结果内的同大小候选（${filteredVideos.length} 个视频），切换筛选会替换旧队列。`,
+    duplicateScan?.failed ? `${duplicateScan.failed} 个文件未能完成重复检查` : '',
+    !('IntersectionObserver' in window) ? '此浏览器仅支持手动检查全部' : '',
+    errors,
+  ].filter(Boolean).join('\n')
+  const pauseLabel = duplicateControlBusy ? '正在更新查重状态' : duplicateScan?.paused ? '开启检查（当前筛选）' : '暂停检查'
+  const buttonClass = 'flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-40'
+
+  return (
+    <div role="group" aria-label="视频查重" className="ml-auto flex shrink-0 items-center gap-0.5 rounded-lg border border-border bg-surface/50 p-0.5">
+      <span
+        role="status"
+        tabIndex={0}
+        aria-label={description}
+        title={description}
+        className={cn(
+          'whitespace-nowrap rounded px-1.5 text-[11px] tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary',
+          errors || duplicateScan?.failed ? 'text-amber-300' : duplicateScan?.running ? 'text-primary' : 'text-muted-foreground',
+        )}
+      >
+        {progress}
+        {!!duplicateScan?.failed && <span className="ml-1.5 text-amber-300">{duplicateScan.failed}</span>}
+      </span>
+      <button
+        type="button"
+        disabled={duplicateControlBusy || !duplicateScan?.generation || (duplicateScan.paused && (duplicateScopeBusy || !filteredVideos.length))}
+        aria-busy={duplicateControlBusy || (duplicateScan?.paused && duplicateScopeBusy)}
+        aria-label={pauseLabel}
+        title={duplicateControlError || (duplicateScan?.paused
+          ? duplicateScopeBusy ? '正在同步当前筛选范围' : filteredVideos.length ? `开启检查：仅在当前筛选的 ${filteredVideos.length} 个视频内按需查重` : '当前筛选没有视频可检查'
+          : '暂停检查：保留当前范围内的进度')}
+        onClick={() => void setDuplicateScanPaused(!duplicateScan?.paused)}
+        className={buttonClass}
+      >
+        {duplicateControlBusy || (duplicateScan?.paused && duplicateScopeBusy) ? <LoaderCircle aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
+          : duplicateScan?.paused ? <Play aria-hidden="true" className="h-3.5 w-3.5" />
+          : <Pause aria-hidden="true" className="h-3.5 w-3.5" />}
+      </button>
+      <button
+        type="button"
+        disabled={duplicateCheckAllBusy || duplicateControlBusy || duplicateScopeBusy || !duplicateScan?.generation || duplicateScan.paused}
+        aria-busy={duplicateCheckAllBusy}
+        aria-label={duplicateCheckAllBusy ? '正在提交全部' : '检查全部'}
+        title={duplicateCheckAllError || (duplicateScan?.paused
+          ? '检查全部：请先继续检查，不会自动解除暂停'
+          : '检查全部：手动提交全库重复检查，不受当前筛选条件限制')}
+        onClick={checkAllDuplicates}
+        className={buttonClass}
+      >
+        {duplicateCheckAllBusy ? <LoaderCircle aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
+          : <ScanSearch aria-hidden="true" className="h-3.5 w-3.5" />}
+      </button>
+      <span role="alert" className="sr-only">{errors}</span>
+    </div>
+  )
+}
+
 // --- Main area tabs ---
 export type MainTab = 'videos' | 'people' | 'tags' | 'settings'
 
@@ -310,44 +388,51 @@ export function MainTabs({ tab, onChange, showSettings, onCloseSettings }: {
   onCloseSettings: () => void
 }) {
   return (
-    <div className="flex h-11 shrink-0 items-center gap-1 border-b border-border bg-background px-4">
-      {(['videos', 'people', 'tags'] as const).map(t => (
-        <button
-          key={t}
-          onClick={() => onChange(t)}
-          className={cn(
-            "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm capitalize transition-smooth",
-            tab === t
-              ? "bg-surface font-medium text-foreground"
-              : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
-          )}
-        >
-          {t === 'videos' ? <Film className="h-3.5 w-3.5" /> : t === 'people' ? <Users className="h-3.5 w-3.5" /> : <Tag className="h-3.5 w-3.5" />}
-          {t}
-        </button>
-      ))}
-      {showSettings && (
-        <button
-          onClick={() => onChange('settings')}
-          className={cn(
-            "group flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm capitalize transition-smooth",
-            tab === 'settings'
-              ? "bg-surface font-medium text-foreground"
-              : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
-          )}
-        >
-          <Settings className="h-3.5 w-3.5" />
-          settings
-          <span
-            role="button"
-            title="Close settings"
-            onClick={e => { e.stopPropagation(); onCloseSettings() }}
-            className="ml-0.5 rounded p-0.5 text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
+    <div className="flex h-11 shrink-0 items-center gap-3 border-b border-border bg-background px-3 [container-type:inline-size]">
+      <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+        {(['videos', 'people', 'tags'] as const).map(t => (
+          <button
+            key={t}
+            title={t[0].toUpperCase() + t.slice(1)}
+            aria-label={t[0].toUpperCase() + t.slice(1)}
+            onClick={() => onChange(t)}
+            className={cn(
+              "flex min-w-0 items-center gap-1.5 rounded-md px-2 py-1.5 text-sm capitalize transition-smooth",
+              tab === t
+                ? "bg-surface font-medium text-foreground"
+                : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+            )}
           >
-            <X className="h-3 w-3" />
-          </span>
-        </button>
-      )}
+            {t === 'videos' ? <Film className="h-3.5 w-3.5 shrink-0" /> : t === 'people' ? <Users className="h-3.5 w-3.5 shrink-0" /> : <Tag className="h-3.5 w-3.5 shrink-0" />}
+            <span className="truncate [@container(max-width:480px)]:hidden">{t}</span>
+          </button>
+        ))}
+        {showSettings && (
+          <button
+            aria-label="Settings"
+            title="Settings"
+            onClick={() => onChange('settings')}
+            className={cn(
+              "group flex min-w-0 items-center gap-1.5 rounded-md px-2 py-1.5 text-sm capitalize transition-smooth",
+              tab === 'settings'
+                ? "bg-surface font-medium text-foreground"
+                : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+            )}
+          >
+            <Settings className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate [@container(max-width:480px)]:hidden">settings</span>
+            <span
+              role="button"
+              title="Close settings"
+              onClick={e => { e.stopPropagation(); onCloseSettings() }}
+              className="ml-0.5 shrink-0 rounded p-0.5 text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
+            >
+              <X className="h-3 w-3" />
+            </span>
+          </button>
+        )}
+      </div>
+      <DuplicateControls />
     </div>
   )
 }

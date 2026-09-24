@@ -19,11 +19,35 @@ interface VideoCardProps {
 const failedThumbUrls = new Set<string>()
 
 export function Thumbnail({ videoId, coverVersion, className }: { videoId: string; coverVersion?: number; className?: string }) {
+  const { registerVisibleDuplicateVideo } = useApp()
   const thumbnailUrl = getThumbnailUrl(videoId, coverVersion)
   const [inView, setInView] = useState(false)
   const [loaded, setLoaded] = useState(false)
   const [failed, setFailed] = useState(() => failedThumbUrls.has(thumbnailUrl))
   const containerRef = useRef<HTMLDivElement>(null)
+
+  // Check actual visibility even for failed images; without an observer, require manual checks.
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el || !('IntersectionObserver' in window)) return
+    let unregister: (() => void) | undefined
+    let disposed = false
+    const observer = new IntersectionObserver(([entry]) => {
+      if (disposed) return
+      if (entry.isIntersecting && entry.intersectionRatio > 0) {
+        if (!unregister) unregister = registerVisibleDuplicateVideo(videoId)
+      } else {
+        unregister?.()
+        unregister = undefined
+      }
+    }, { rootMargin: '0px', threshold: [0, 0.001] })
+    observer.observe(el)
+    return () => {
+      disposed = true
+      observer.disconnect()
+      unregister?.()
+    }
+  }, [videoId, registerVisibleDuplicateVideo])
 
   // Mount the <img> only near the viewport and unmount it when scrolled away,
   // so decoded bitmaps are freed instead of accumulating across the library.
@@ -53,7 +77,7 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
 
   if (failed) {
     return (
-      <div className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-surface to-background">
+      <div ref={containerRef} className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-surface to-background">
         <FileVideo className="h-10 w-10 text-muted-foreground/30" />
       </div>
     )

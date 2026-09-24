@@ -37,12 +37,21 @@ export interface VideoFile {
 
 export interface VideoDuplicatesResult {
   groups: string[][]
+  generation: string
+  scope: 'visible' | 'filtered' | 'all'
+  libraryTotal: number
   running: boolean
   paused: boolean
   processed: number
+  // Candidates in the submitted size groups, not necessarily the whole library.
   total: number
   failed: number
 }
+
+export type VideoDuplicatesCheckRequest = { generation: string } & (
+  | { videoIds: string[]; all?: never }
+  | { all: true; videoIds?: never }
+)
 
 export interface VideoShot {
   index: number

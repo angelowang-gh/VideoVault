@@ -400,15 +400,24 @@ interface DuplicateSnapshot {
 
 interface DuplicateRun {
   snapshot: DuplicateSnapshot
+  generation: string
+  bySize: Map<number, DuplicateFile[]>
+  scheduledSizes: Set<number>
+  pendingSizes: Set<number>
+  confirmed: Map<string, DuplicateFile[]>
   groups: DuplicateFile[][]
   processed: Set<string>
   failed: Set<string>
+  total: number
   done: boolean
   stream?: fs.ReadStream
   resume?: () => void
 }
 
 let duplicatePaused = process.env.VIDEOVAULT_DUPLICATES_PAUSED === '1'
+let duplicateCheckAll = false
+let duplicateAllowedIds: Set<string> | null = null
+const duplicateRequestedIds = new Set<string>()
 const DUPLICATE_SAMPLE_BYTES = 64 * 1024
 const duplicateHashes = new Map<string, { sample?: string; full?: string }>()
 let duplicatePathsKey = ''
@@ -451,7 +460,9 @@ function syncDuplicatePaths(scanPaths: string[]) {
   duplicatePathVersion++
   cancelDuplicateRun()
   duplicateSnapshotJob = null
-  duplicateHashes.clear()
+  duplicateRequestedIds.clear()
+  duplicateCheckAll = false
+  duplicateAllowedIds = null
 }
 
 async function validateDuplicateFile(file: DuplicateFile): Promise<void> {
@@ -608,15 +619,12 @@ function rejectDuplicateFile(run: DuplicateRun, file: DuplicateFile) {
 }
 
 async function detectDuplicates(run: DuplicateRun): Promise<void> {
-  const bySize = new Map<number, DuplicateFile[]>()
-  const confirmed = new Map<string, DuplicateFile[]>()
-  for (const file of run.snapshot.files) {
-    const group = bySize.get(file.size) || []
-    group.push(file)
-    bySize.set(file.size, group)
-  }
-  for (const files of bySize.values()) {
+  const confirmed = run.confirmed
+  while (run.pendingSizes.size) {
     await waitForDuplicateResume(run)
+    const size = run.pendingSizes.values().next().value!
+    run.pendingSizes.delete(size)
+    const files = run.bySize.get(size)!
     if (files.length < 2) {
       run.processed.add(files[0].path)
       continue
@@ -671,16 +679,39 @@ function startDuplicateWorker() {
     await detectDuplicates(run)
   })().catch(() => {
     if (duplicateRun !== run) return
-    run.groups = []
-    for (const file of run.snapshot.files) {
-      if (!run.processed.has(file.path)) rejectDuplicateFile(run, file)
+    for (const size of run.scheduledSizes) {
+      for (const file of run.bySize.get(size)!) {
+        if (!run.processed.has(file.path)) rejectDuplicateFile(run, file)
+      }
     }
+    run.pendingSizes.clear()
   }).finally(() => {
-    run.done = true
+    run.done = run.pendingSizes.size === 0
     duplicateWorker = null
     // A replacement waits for cancellation/handle cleanup, never overlaps a reader.
     startDuplicateWorker()
   })
+}
+
+function enqueueDuplicateFiles(run: DuplicateRun) {
+  for (const file of run.snapshot.files) {
+    if (duplicateAllowedIds && !duplicateAllowedIds.has(file.id)) continue
+    if ((!duplicateCheckAll && !duplicateRequestedIds.has(file.id)) || run.scheduledSizes.has(file.size)) continue
+    run.scheduledSizes.add(file.size)
+    run.pendingSizes.add(file.size)
+    run.total += run.bySize.get(file.size)!.length
+    run.done = false
+  }
+  if (duplicateCheckAll) {
+    for (const rejected of run.snapshot.rejected) {
+      if (!run.failed.has(rejected)) {
+        run.processed.add(rejected)
+        run.failed.add(rejected)
+        run.total++
+      }
+    }
+  }
+  startDuplicateWorker()
 }
 
 function scheduleDuplicateSnapshot(snapshot: DuplicateSnapshot): DuplicateRun {
@@ -690,11 +721,19 @@ function scheduleDuplicateSnapshot(snapshot: DuplicateSnapshot): DuplicateRun {
     for (const key of duplicateHashes.keys()) {
       if (!activeKeys.has(key)) duplicateHashes.delete(key)
     }
-    duplicateRun = {
-      snapshot, groups: [], processed: new Set(snapshot.rejected), failed: new Set(snapshot.rejected), done: false,
+    const bySize = new Map<number, DuplicateFile[]>()
+    for (const file of snapshot.files) {
+      if (duplicateAllowedIds && !duplicateAllowedIds.has(file.id)) continue
+      const group = bySize.get(file.size) || []
+      group.push(file)
+      bySize.set(file.size, group)
     }
+    duplicateRun = {
+      snapshot, generation: uuidv4(), bySize, scheduledSizes: new Set(), pendingSizes: new Set(),
+      confirmed: new Map(), groups: [], processed: new Set(), failed: new Set(), total: 0, done: true,
+    }
+    enqueueDuplicateFiles(duplicateRun)
   }
-  startDuplicateWorker()
   return duplicateRun
 }
 
@@ -708,12 +747,16 @@ app.get('/api/video-duplicates', async (_req, res) => {
     const version = duplicatePathVersion
     const snapshot = await getDuplicateSnapshot(data.scanPaths)
     if (version !== duplicatePathVersion) {
-      res.json({ success: true, data: { groups: [], running: !duplicatePaused, paused: duplicatePaused, processed: 0, total: 0, failed: 0 } })
+      res.json({ success: true, data: {
+        groups: [], running: false, paused: duplicatePaused, processed: 0, total: 0, failed: 0,
+        generation: '', scope: duplicateCheckAll ? 'all' : duplicateAllowedIds ? 'filtered' : 'visible', libraryTotal: 0,
+      } })
       return
     }
     const run = scheduleDuplicateSnapshot(snapshot)
+    const publishedGroups = run.groups
     const groups: string[][] = []
-    for (const group of run.groups) {
+    for (const group of publishedGroups) {
       const ids: string[] = []
       for (const file of group) {
         if (duplicateRun !== run) break
@@ -728,18 +771,25 @@ app.get('/api/video-duplicates', async (_req, res) => {
     }
     syncDuplicatePaths(loadData(true).scanPaths)
     if (duplicateRun !== run) {
-      res.json({ success: true, data: { groups: [], running: !duplicatePaused, paused: duplicatePaused, processed: 0, total: 0, failed: 0 } })
+      res.json({ success: true, data: {
+        groups: [], running: false, paused: duplicatePaused, processed: 0, total: 0, failed: 0,
+        generation: '', scope: duplicateCheckAll ? 'all' : duplicateAllowedIds ? 'filtered' : 'visible', libraryTotal: 0,
+      } })
       return
     }
     const failedIds = new Set(snapshot.files.filter(file => run.failed.has(file.path)).map(file => file.id))
     res.json({ success: true, data: {
       groups: groups.map(group => group.filter(id => !failedIds.has(id))).filter(group => group.length > 1)
         .sort((a, b) => compareStableIds(a[0], b[0])),
-      running: !run.done && !duplicatePaused,
+      // Validation yields to the worker; an older group view cannot signal completion.
+      running: (!run.done || run.groups !== publishedGroups) && !duplicatePaused,
       paused: duplicatePaused,
       processed: run.processed.size,
-      total: snapshot.files.length + snapshot.rejected.length,
+      total: run.total,
       failed: run.failed.size,
+      generation: run.generation,
+      scope: duplicateCheckAll ? 'all' : duplicateAllowedIds ? 'filtered' : 'visible',
+      libraryTotal: snapshot.files.length + snapshot.rejected.length,
     } })
   } catch {
     res.status(500).json({ success: false, error: 'Video duplicates could not be read' })
@@ -760,6 +810,90 @@ function isLocalControlRequest(req: express.Request): boolean {
     return false
   }
 }
+
+app.post('/api/video-duplicates/check', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store')
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Scan control is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const body = req.body
+  if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 2
+    || typeof body.generation !== 'string' || !body.generation.length || body.generation.length > 64
+    || !(body.all === true || (Array.isArray(body.videoIds) && body.videoIds.length > 0 && body.videoIds.length <= 100
+      && body.videoIds.every((id: unknown) => typeof id === 'string' && /^v_[a-z0-9]{1,16}$/.test(id))))) {
+    res.status(400).json({ success: false, error: 'Provide a generation and 1–100 video IDs, or all: true' })
+    return
+  }
+  syncDuplicatePaths(loadData(true).scanPaths)
+  let run = duplicateRun
+  if (!run || run.generation !== body.generation) {
+    res.status(409).json({ success: false, error: 'The video index changed; refresh before requesting checks' })
+    return
+  }
+  if (body.all === true) {
+    duplicateCheckAll = true
+    if (duplicateAllowedIds) {
+      duplicateAllowedIds = null
+      cancelDuplicateRun()
+      run = scheduleDuplicateSnapshot(run.snapshot)
+    }
+  } else {
+    const activeIds = new Set(run.snapshot.files.map(file => file.id))
+    for (const id of body.videoIds) {
+      if (activeIds.has(id) && (!duplicateAllowedIds || duplicateAllowedIds.has(id))) duplicateRequestedIds.add(id)
+    }
+  }
+  enqueueDuplicateFiles(run)
+  res.json({ success: true, data: { generation: run.generation } })
+})
+
+app.post('/api/video-duplicates/scope', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store')
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Scan control is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const body = req.body
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+    || Object.keys(body).length !== (body.resume === true ? 3 : 2)
+    || typeof body.generation !== 'string' || !body.generation.length || body.generation.length > 64
+    || !Array.isArray(body.videoIds) || body.videoIds.length > 100000
+    || !body.videoIds.every((id: unknown) => typeof id === 'string' && /^v_[a-z0-9]{1,16}$/.test(id))) {
+    res.status(400).json({ success: false, error: 'Provide a generation, up to 100000 video IDs and optional resume: true' })
+    return
+  }
+  syncDuplicatePaths(loadData(true).scanPaths)
+  let run = duplicateRun
+  if (!run || run.generation !== body.generation) {
+    res.status(409).json({ success: false, error: 'The video index changed; refresh before setting the check scope' })
+    return
+  }
+  const activeIds = new Set(run.snapshot.files.map(file => file.id))
+  const allowed = new Set<string>(body.videoIds.filter((id: string) => activeIds.has(id)))
+  if (!duplicateAllowedIds || allowed.size !== duplicateAllowedIds.size
+    || [...allowed].some(id => !duplicateAllowedIds!.has(id))) {
+    duplicateAllowedIds = allowed
+    duplicateCheckAll = false
+    duplicateRequestedIds.clear()
+    cancelDuplicateRun()
+    run = scheduleDuplicateSnapshot(run.snapshot)
+  }
+  if (body.resume === true) {
+    duplicatePaused = false
+    run.resume?.()
+    startDuplicateWorker()
+  }
+  res.json({ success: true, data: { generation: run.generation, paused: duplicatePaused } })
+})
 
 app.post('/api/video-duplicates/state', (req, res) => {
   res.setHeader('Cache-Control', 'no-store')

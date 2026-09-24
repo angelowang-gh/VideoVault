@@ -51,7 +51,10 @@ function groupByMonth(videos: VideoFile[]): MonthGroup[] {
 }
 
 export function VideoGrid() {
-  const { filteredVideos, viewMode, loading, filters, tags, setShowSettings, scanPaths, sortField, sortDirection, setSortField, setSortDirection, duplicateScan, duplicateError, duplicateControlBusy, duplicateControlError, setDuplicateScanPaused } = useApp()
+  const {
+    filteredVideos, viewMode, loading, filters, tags, setShowSettings, scanPaths,
+    sortField, sortDirection, setSortField, setSortDirection,
+  } = useApp()
   const [renderedCount, setRenderedCount] = useState(INITIAL_BATCH_SIZE)
   const [collapsedMonths, setCollapsedMonths] = useState<Set<string>>(new Set())
   const scrollContainerRef = useRef<HTMLDivElement>(null)
@@ -144,12 +147,11 @@ export function VideoGrid() {
     )
   }
 
-  // Empty state - no results
   if (filteredVideos.length === 0) {
     const activeFilterTags = tags.filter(t => filters.selectedTagIds.includes(t.id))
     return (
-      <div className="flex flex-1 items-center justify-center">
-        <div className="text-center max-w-sm animate-fade-in">
+      <div className="flex flex-1 flex-col p-3">
+        <div className="m-auto text-center max-w-sm animate-fade-in">
           <div className="mx-auto mb-4 h-16 w-16 rounded-2xl bg-surface flex items-center justify-center">
             <Film className="h-8 w-8 text-muted-foreground/40" />
           </div>
@@ -171,30 +173,6 @@ export function VideoGrid() {
       <span className="text-xs text-muted-foreground shrink-0">
         {filteredVideos.length} video{filteredVideos.length !== 1 ? 's' : ''}
       </span>
-      {duplicateScan?.paused ? (
-        <span role="status" className="text-xs text-muted-foreground">重复检查已暂停 {duplicateScan.processed}/{duplicateScan.total}</span>
-      ) : duplicateScan?.running ? (
-        <span role="status" className="text-xs text-muted-foreground">后台检查重复文件 {duplicateScan.processed}/{duplicateScan.total}</span>
-      ) : duplicateScan && duplicateScan.failed > 0 ? (
-        <span role="status" className="text-xs text-amber-300">{duplicateScan.failed} 个文件未能完成重复检查</span>
-      ) : null}
-      {duplicateScan && (duplicateScan.paused || duplicateScan.running) && (
-        <button
-          type="button"
-          disabled={duplicateControlBusy}
-          aria-busy={duplicateControlBusy}
-          onClick={() => void setDuplicateScanPaused(!duplicateScan.paused)}
-          className="rounded-md bg-primary/15 px-2 py-1 text-[11px] font-medium text-primary transition-smooth hover:bg-primary/25 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {duplicateScan.paused ? '继续检查' : '暂停检查'}
-        </button>
-      )}
-      {duplicateControlError && (
-        <span role="alert" className="text-xs text-amber-300">{duplicateControlError}</span>
-      )}
-      {duplicateError && (
-        <span role="status" className="text-xs text-amber-300" title={duplicateError}>重复检查状态获取失败，将自动重试</span>
-      )}
       <div className="flex items-center gap-1">
         <ArrowUpDown className="h-3 w-3 text-muted-foreground" />
         {SORT_OPTIONS.map(opt => (

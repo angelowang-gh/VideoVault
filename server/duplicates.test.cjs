@@ -28,6 +28,9 @@ const compiledServer = ts.transpileModule(fs.readFileSync(sourcePath, 'utf8'), {
 }).outputText
 const duplicateRoute = '/api/video-duplicates'
 const duplicateStateRoute = `${duplicateRoute}/state`
+const duplicateCheckRoute = `${duplicateRoute}/check`
+const duplicateScopeRoute = `${duplicateRoute}/scope`
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const revealRoute = id => `/api/videos/${encodeURIComponent(id)}/reveal`
 const sha256 = bytes => crypto.createHash('sha256').update(bytes).digest('hex')
 const normalizeGroups = groups => groups.map(group => [...group].sort()).sort((a, b) =>
@@ -48,8 +51,9 @@ async function until(check, message, timeout = 5000) {
 // retained; only scheduling and explicitly injected failures are controlled.
 function observeIO(root) {
   const io = {
-    reads: [], writes: [], hashes: [], opens: [], violations: [], holds: new Set(),
-    failReads: new Set(), afterRead: null, readOnly: false, activeReads: 0,
+    reads: [], writes: [], hashes: [], opens: [], metadata: [], violations: [], holds: new Set(),
+    metadataHolds: new Set(), failMetadata: new Set(), failReads: new Set(),
+    afterRead: null, readOnly: false, activeReads: 0, peakActiveReads: 0, peakOpenFiles: 0,
     get openFiles() { return [...descriptors.values()] },
   }
   const descriptors = new Map()
@@ -92,6 +96,7 @@ function observeIO(root) {
   }
   async function asyncRead(file, method, action) {
     io.activeReads++
+    io.peakActiveReads = Math.max(io.peakActiveReads, io.activeReads)
     try {
       const holds = beforeRead(file, method)
       await Promise.all(holds.map(hold => hold.wait))
@@ -109,6 +114,16 @@ function observeIO(root) {
   }
   const mutation = /^(?:write|append|truncate|ftruncate|mkdir|mkdtemp|rm|rmdir|unlink|rename|copyFile|cp|link|symlink|chmod|fchmod|chown|fchown|lchown|utimes|futimes|lutimes)/
   const metadata = /^(?:stat|lstat|fstat|readdir|access|exists|realpath|readlink)(?:Sync)?$/
+  function beforeMetadata(file, method) {
+    file = filePath(file)
+    io.metadata.push({ file, method })
+    if (/^(?:lstat|access)(?:Sync)?$/.test(method) && io.failMetadata.has(file)) {
+      throw Object.assign(new Error('Injected fixture metadata rejection'), { code: 'EACCES' })
+    }
+    const holds = [...io.metadataHolds].filter(hold => !hold.released && hold.predicate(file, method))
+    for (const hold of holds) hold.hits++
+    return holds
+  }
   function prepareOpen(file, flags) {
     filePath(file)
     if (typeof flags === 'string' ? /[wa+]/.test(flags)
@@ -121,6 +136,7 @@ function observeIO(root) {
     descriptors.set(fd, file)
     positions.set(fd, 0)
     if (isMedia(file)) io.opens.push({ file, fd })
+    io.peakOpenFiles = Math.max(io.peakOpenFiles, descriptors.size)
   }
   function wrapHandle(handle, file) {
     remember(handle.fd, file)
@@ -175,7 +191,10 @@ function observeIO(root) {
         if (mutation.test(String(key))) {
           write(file, String(key))
           if (/^(rename|copyFile|cp|link|symlink)$/.test(key)) write(args[0], String(key))
-        } else assert.match(String(key), metadata, `Uninstrumented promises method: ${String(key)}`)
+        } else {
+          assert.match(String(key), metadata, `Uninstrumented promises method: ${String(key)}`)
+          await Promise.all(beforeMetadata(file, String(key)).map(hold => hold.wait))
+        }
         return value.call(target, file, ...args)
       }
     },
@@ -250,7 +269,10 @@ function observeIO(root) {
         if (mutation.test(String(key))) {
           write(file, String(key))
           if (/^(rename|copyFile|cp|link|symlink)(Sync)?$/.test(key)) write(args[0], String(key))
-        } else assert.match(String(key), metadata, `Uninstrumented fs method: ${String(key)}`)
+        } else {
+          assert.match(String(key), metadata, `Uninstrumented fs method: ${String(key)}`)
+          assert.equal(beforeMetadata(file, String(key)).length, 0, 'metadata holds require asynchronous promises IO')
+        }
         return value.call(target, file, ...args)
       }
     },
@@ -277,17 +299,23 @@ function observeIO(root) {
       return hash
     },
   }
-  io.hold = predicate => {
+  function makeHold(collection, predicate) {
     let resume
     const hold = {
       predicate, hits: 0, released: false,
       wait: new Promise(resolve => { resume = resolve }),
-      release() { hold.released = true; resume(); io.holds.delete(hold) },
+      release() { hold.released = true; resume(); collection.delete(hold) },
     }
-    io.holds.add(hold)
+    collection.add(hold)
     return hold
   }
-  io.reset = () => { io.reads.length = 0; io.writes.length = 0; io.hashes.length = 0; io.opens.length = 0 }
+  io.hold = predicate => makeHold(io.holds, predicate)
+  io.holdMetadata = predicate => makeHold(io.metadataHolds, predicate)
+  io.reset = () => {
+    for (const entries of [io.reads, io.writes, io.hashes, io.opens, io.metadata]) entries.length = 0
+    io.peakActiveReads = io.activeReads
+    io.peakOpenFiles = descriptors.size
+  }
   return io
 }
 
@@ -362,7 +390,7 @@ async function startServer(root, { platform = 'win32', paused = false } = {}) {
   const harness = {
     io, launches, launcher, origin: `http://127.0.0.1:${port}`,
     request(method, route, body, { headers = {}, remoteAddress, rawBody } = {}) {
-      if ([duplicateRoute, duplicateStateRoute].includes(route)) requestedDuplicates = true
+      if ([duplicateRoute, duplicateStateRoute, duplicateCheckRoute, duplicateScopeRoute].includes(route.split('?')[0])) requestedDuplicates = true
       return new Promise((resolve, reject) => {
         const payload = rawBody === undefined ? (body === undefined ? undefined : JSON.stringify(body)) : rawBody
         const key = String(++requestNumber)
@@ -391,17 +419,19 @@ async function startServer(root, { platform = 'win32', paused = false } = {}) {
     },
     async stop() {
       io.afterRead = null
-      for (const hold of io.holds) hold.release()
+      for (const hold of [...io.holds, ...io.metadataHolds]) hold.release()
       for (const complete of launcher.pending.splice(0)) complete()
       try {
         if (requestedDuplicates) {
+          // Drain only already requested work. Never use fullSnapshot/check(all)
+          // here: cleanup must not silently expand a visible-only IO scope.
           const resumed = await harness.request('POST', duplicateStateRoute, { paused: false })
           assert.deepEqual(resumed, { status: 200, body: { success: true, data: { paused: false } } })
           await until(async () => {
             const response = await harness.request('GET', duplicateRoute)
             assert.equal(response.status, 200)
             return !response.body.data.running && !response.body.data.paused
-          }, 'unpaused duplicate worker to finish before fixture cleanup')
+          }, 'unpaused requested work to finish before fixture cleanup')
         }
         await until(() => io.activeReads === 0 && io.openFiles.length === 0,
           'all reads and cancelled-worker handles to close before fixture cleanup')
@@ -469,15 +499,49 @@ async function fixture(t, files = {}, options = {}) {
       assertDuplicateShape(data)
       return data
     },
+    async check(generation, selection, requestOptions) {
+      const response = await f.request('POST', duplicateCheckRoute, { generation, ...selection }, requestOptions)
+      assert.deepEqual(response, { status: 200, body: { success: true, data: { generation } } })
+    },
+    async setScope(generation, videoIds, resume = false, requestOptions) {
+      const data = await f.api('POST', duplicateScopeRoute,
+        { generation, videoIds, ...(resume ? { resume: true } : {}) }, 200, requestOptions)
+      assert.deepEqual(Object.keys(data).sort(), ['generation', 'paused'])
+      assert.match(data.generation, uuidPattern)
+      assert.equal(typeof data.paused, 'boolean')
+      return data
+    },
+    // Legacy full-library regressions explicitly opt in; snapshot()/finish()
+    // below remain native GET-only and never enqueue work for scope tests.
+    async fullSnapshot() {
+      const indexed = await until(async () => {
+        const data = await f.snapshot()
+        return data.generation && data
+      }, 'indexed duplicate generation')
+      if (indexed.scope === 'all') return indexed
+      await f.check(indexed.generation, { all: true })
+      const data = await f.snapshot()
+      assert.equal(data.generation, indexed.generation)
+      assert.equal(data.scope, 'all')
+      return data
+    },
     async setPaused(paused, requestOptions) {
       const response = await f.request('POST', duplicateStateRoute, { paused }, requestOptions)
       assert.deepEqual(response, { status: 200, body: { success: true, data: { paused } } })
     },
     async finish() {
+      // A completed response must already contain the final groups. Do not mask
+      // a stale-groups/final-progress race by polling for the expected groups.
       return until(async () => {
         const data = await f.snapshot()
+        return data.generation && !data.running && !data.paused && data
+      }, 'unpaused requested duplicate completion')
+    },
+    async finishAll() {
+      return until(async () => {
+        const data = await f.fullSnapshot()
         return !data.running && !data.paused && data
-      }, 'unpaused duplicate completion')
+      }, 'explicit full-library duplicate completion')
     },
     readData: () => JSON.parse(fs.readFileSync(f.dataFile, 'utf8')),
     async restart() { await server.stop(); server = await startServer(root, options) },
@@ -509,20 +573,28 @@ async function fixture(t, files = {}, options = {}) {
 }
 
 function assertDuplicateShape(data) {
-  assert.deepEqual(Object.keys(data).sort(), ['failed', 'groups', 'paused', 'processed', 'running', 'total'])
+  assert.deepEqual(Object.keys(data).sort(),
+    ['failed', 'generation', 'groups', 'libraryTotal', 'paused', 'processed', 'running', 'scope', 'total'])
+  assert.equal(typeof data.generation, 'string')
+  if (data.generation !== '') assert.match(data.generation, uuidPattern)
+  assert.ok(['visible', 'filtered', 'all'].includes(data.scope))
   assert.equal(typeof data.running, 'boolean')
   assert.equal(typeof data.paused, 'boolean')
   assert.equal(data.running && data.paused, false, 'paused workers are not reported as running')
-  for (const key of ['processed', 'total', 'failed']) assert.ok(Number.isInteger(data[key]) && data[key] >= 0, key)
+  for (const key of ['processed', 'total', 'failed', 'libraryTotal']) {
+    assert.ok(Number.isInteger(data[key]) && data[key] >= 0, key)
+  }
   assert.ok(data.processed <= data.total)
-  assert.ok(data.failed <= data.total)
-  if (!data.running && !data.paused) assert.equal(data.processed, data.total, 'completed jobs account for every candidate')
+  assert.ok(data.failed <= data.processed)
+  if (data.total === 0) assert.equal(data.running, false, 'an empty queue is never running')
+  if (!data.running && !data.paused) assert.equal(data.processed, data.total, 'completed jobs account for every queued file')
   assert.ok(Array.isArray(data.groups))
   const seen = new Set()
   for (const group of data.groups) {
     assert.ok(Array.isArray(group) && group.length >= 2)
     for (const id of group) {
       assert.equal(typeof id, 'string')
+      assert.match(id, /^v_[a-z0-9]{1,16}$/)
       assert.equal(seen.has(id), false, 'one active ID occurs once, including overlapping scan roots')
       seen.add(id)
     }
@@ -539,7 +611,67 @@ const sampleBytes = 64 * 1024
 const fullChunkBytes = 256 * 1024
 const readStarts = io => io.reads.filter(read => read.method !== 'bytes').length
 
-async function holdNextDuplicateRead(f, file, stage) {
+function assertNoMediaIO(io) {
+  assert.deepEqual(io.reads, [], 'no media read, including attempted/zero-byte reads')
+  assert.deepEqual(io.opens, [], 'no media handle is opened')
+  assert.deepEqual(io.hashes, [], 'no sample or full hash is created')
+}
+function assertIdleVisible(data, libraryTotal, paused = false) {
+  assertDuplicateShape(data)
+  assert.match(data.generation, uuidPattern)
+  assert.deepEqual(data, { generation: data.generation, scope: 'visible', libraryTotal,
+    groups: [], running: false, paused, processed: 0, total: 0, failed: 0 })
+}
+function assertIdleFiltered(data, libraryTotal, paused = false) {
+  assertDuplicateShape(data)
+  assert.match(data.generation, uuidPattern)
+  assert.deepEqual(data, { generation: data.generation, scope: 'filtered', libraryTotal,
+    groups: [], running: false, paused, processed: 0, total: 0, failed: 0 })
+}
+async function assertStaleDuplicateControls(f, generation, id) {
+  for (const [route, selection] of [
+    [duplicateCheckRoute, { videoIds: [id] }],
+    [duplicateCheckRoute, { all: true }],
+    [duplicateScopeRoute, { videoIds: [id] }],
+    [duplicateScopeRoute, { videoIds: [], resume: true }],
+  ]) {
+    const response = await f.request('POST', route, { generation, ...selection })
+    assert.equal(response.status, 409, `${route} must reject the obsolete generation`)
+    assert.equal(response.body.success, false)
+  }
+}
+function assertReadFiles(f, names) {
+  const expected = names.map(name => f.paths[name]).sort()
+  assert.deepEqual([...new Set(f.io.reads.map(read => read.file))].sort(), expected,
+    'real reads are limited to exactly the requested size buckets')
+  assert.deepEqual([...new Set(f.io.opens.map(open => open.file))].sort(), expected)
+}
+function assertSmallFileHashes(f, files) {
+  assertReadFiles(f, Object.keys(files))
+  assert.deepEqual(f.io.hashes.map(hash => [hash.algorithm, hash.bytes, hash.digest]).sort(),
+    Object.values(files).map(bytes => ['sha256', Buffer.byteLength(bytes), sha256(bytes)]).sort(),
+    'each small file has exactly one real, complete SHA256 confirmation')
+  for (const [name, bytes] of Object.entries(files)) {
+    assert.equal(f.io.opens.filter(open => open.file === f.paths[name]).length, 1)
+    assert.equal(f.io.reads.filter(read => read.file === f.paths[name]).reduce((sum, read) => sum + read.bytes, 0),
+      Buffer.byteLength(bytes), 'no completed file is reread')
+  }
+}
+const visibleBucket = {
+  'left/visible.mp4': 'A'.repeat(31),
+  'left/offscreen.mkv': 'A'.repeat(31),
+  'other/renamed.mov': 'A'.repeat(31),
+  'other/visible.mp4': 'B'.repeat(31), // Same basename and size are not proof.
+}
+const remainingBucket = {
+  'left/unrequested.mp4': 'C'.repeat(73),
+  'other/unrequested.webm': 'C'.repeat(73),
+}
+const scopedFiles = { ...visibleBucket, ...remainingBucket, 'left/singleton.mp4': 'unique' }
+const visibleCopies = Object.keys(visibleBucket).slice(0, 3)
+const remainingCopies = Object.keys(remainingBucket)
+
+async function holdNextDuplicateRead(f, file, stage, start = () => f.fullSnapshot()) {
   let hold
   f.io.afterRead = event => {
     if (event.file !== file || event.bytes !== (stage === 'sample' ? sampleBytes : fullChunkBytes)) return
@@ -549,7 +681,7 @@ async function holdNextDuplicateRead(f, file, stage) {
     hold = f.io.hold(candidate => candidate === file)
   }
   try {
-    await f.snapshot()
+    await start()
     await until(() => hold?.hits > 0, `held ${stage} read after a real first chunk`)
     return hold
   } catch (error) {
@@ -562,6 +694,7 @@ async function holdNextDuplicateRead(f, file, stage) {
 async function assertPausedStable(f, expected) {
   assert.equal(expected.paused, true)
   assert.equal(expected.running, false)
+  // Native polls never add work, even when used with visible-only queues.
   // HTTP round-trips give in-flight stream prefetch time to drain without sleeps.
   for (let i = 0; i < 4; i++) assert.deepEqual(await f.snapshot(), expected)
   await until(() => f.io.activeReads === 0, 'paused in-flight reads to settle')
@@ -592,10 +725,1275 @@ async function rejectReveal(f, id, status, requestOptions, body = {}) {
   assert.equal(f.launches.length, count, 'rejected reveal must not start a process')
 }
 
+// Demand-driven contract tests intentionally never call fullSnapshot/finishAll.
+test('startup, catalog access and repeated native GETs index metadata with zero binary IO', async t => {
+  const f = await fixture(t, scopedFiles)
+  assertNoMediaIO(f.io)
+  await f.readOnly(async () => {
+    const indexed = await f.snapshot()
+    assertIdleVisible(indexed, 7)
+    const polls = await Promise.all(Array.from({ length: 12 }, () => f.snapshot()))
+    for (const poll of polls) assert.deepEqual(poll, indexed)
+    for (let i = 0; i < 4; i++) {
+      assert.equal((await f.api('GET', '/api/videos')).total, 7)
+      await f.setPaused(false) // Resume without intent must not mean "scan all".
+      assert.deepEqual(await f.finish(), indexed)
+    }
+    assert.ok(f.io.metadata.some(entry => entry.method === 'readdir'), 'the fixture actually indexes the library')
+    assertNoMediaIO(f.io)
+  })
+  const oldIO = f.io
+  await f.restart()
+  assertNoMediaIO(oldIO) // Also verifies stop() never secretly opts into all.
+  assertNoMediaIO(f.io)
+})
+
+test('one visible ID hashes its entire size bucket across roots, never another bucket or singleton', async t => {
+  const f = await fixture(t, scopedFiles)
+  await f.readOnly(async () => {
+    const indexed = await f.snapshot()
+    assertIdleVisible(indexed, 7)
+    assertNoMediaIO(f.io)
+    await f.check(indexed.generation, { videoIds: [f.ids['left/visible.mp4']] })
+    const complete = await f.finish()
+    assert.equal(complete.generation, indexed.generation)
+    assert.equal(complete.scope, 'visible')
+    assert.equal(complete.libraryTotal, 7)
+    assert.equal(complete.total, 4)
+    assert.equal(complete.processed, 4)
+    assert.equal(complete.failed, 0)
+    assertGroups(f, complete, [visibleCopies])
+    assertSmallFileHashes(f, visibleBucket)
+    // The two unrequested copies are the same size as each other, but in a
+    // different byte-size bucket; neither their names nor cached metadata opt in.
+    const reads = [...f.io.reads]
+    const hashes = f.io.hashes.map(hash => ({ ...hash }))
+    for (let i = 0; i < 6; i++) assert.deepEqual(await f.snapshot(), complete)
+    assert.deepEqual(f.io.reads, reads)
+    assert.deepEqual(f.io.hashes, hashes)
+  })
+  const oldIO = f.io
+  const reads = [...oldIO.reads]
+  await f.restart()
+  assert.deepEqual(oldIO.reads, reads, 'cleanup must not read the unrequested duplicate bucket')
+  assertNoMediaIO(f.io)
+})
+
+test('unknown valid IDs are ignored and requesting a singleton counts it without hashing', async t => {
+  const f = await fixture(t, scopedFiles)
+  await f.readOnly(async () => {
+    const indexed = await f.snapshot()
+    await f.check(indexed.generation, { videoIds: ['v_unknown', 'v_unknown'] })
+    assert.deepEqual(await f.finish(), indexed)
+    await f.check(indexed.generation, { videoIds: [f.ids['left/singleton.mp4'], 'v_unknown'] })
+    const complete = await f.finish()
+    assert.deepEqual(complete, { ...indexed, processed: 1, total: 1 })
+    assertNoMediaIO(f.io)
+    for (let i = 0; i < 4; i++) assert.deepEqual(await f.snapshot(), complete)
+    assertNoMediaIO(f.io)
+  })
+})
+
+test('same-generation duplicate IDs and concurrent checks share one serial worker', async t => {
+  const f = await fixture(t, scopedFiles)
+  await f.readOnly(async () => {
+    const indexed = await f.snapshot()
+    const hold = f.io.hold(() => true)
+    try {
+      await f.check(indexed.generation, { videoIds: [f.ids['left/visible.mp4']] })
+      await until(() => hold.hits > 0, 'visible worker to reach held real IO')
+      const before = await f.snapshot()
+      assert.equal(before.running, true)
+      assert.equal(before.total, 4)
+      await Promise.all(Array.from({ length: 12 }, (_, i) => f.check(indexed.generation, {
+        videoIds: [f.ids[visibleCopies[i % visibleCopies.length]], f.ids['left/visible.mp4'], 'v_unknown'],
+      })))
+      for (const poll of await Promise.all(Array.from({ length: 6 }, () => f.snapshot()))) {
+        assert.deepEqual(poll, before)
+      }
+      assert.equal(hold.hits, 1)
+      assert.equal(f.io.activeReads, 1)
+      assert.equal(f.io.opens.length, 1)
+      assert.equal(f.io.hashes.length, 1)
+    } finally { hold.release() }
+    const result = await f.finish()
+    assertGroups(f, result, [visibleCopies])
+    assert.equal(result.total, 4)
+    assert.equal(f.io.peakActiveReads, 1)
+    assert.equal(f.io.peakOpenFiles, 1)
+    assertSmallFileHashes(f, visibleBucket)
+  })
+})
+
+test('completed visible work accepts a new bucket without losing groups or rereading cached files', async t => {
+  const f = await fixture(t, scopedFiles)
+  const indexed = await f.snapshot()
+  await f.readOnly(async () => {
+    await f.check(indexed.generation, { videoIds: [f.ids['left/visible.mp4']] })
+    assertGroups(f, await f.finish(), [visibleCopies])
+  })
+  await f.readOnly(async () => {
+    const previous = await f.snapshot()
+    await f.check(indexed.generation, { videoIds: [f.ids['other/renamed.mov'], f.ids['left/visible.mp4']] })
+    assert.deepEqual(await f.finish(), previous)
+    assertNoMediaIO(f.io)
+    const hold = f.io.hold(() => true)
+    try {
+      await f.check(indexed.generation, { videoIds: [f.ids[remainingCopies[0]]] })
+      await until(() => hold.hits > 0, 'new bucket after completed work')
+      const pending = await f.snapshot()
+      assert.equal(pending.generation, indexed.generation)
+      assert.equal(pending.scope, 'visible')
+      assert.equal(pending.total, 6)
+      assert.equal(pending.processed, 4)
+      assertGroups(f, pending, [visibleCopies])
+    } finally { hold.release() }
+    const complete = await f.finish()
+    assertGroups(f, complete, [visibleCopies, remainingCopies])
+    assert.equal(complete.processed, 6)
+    assert.equal(complete.total, 6)
+    assertSmallFileHashes(f, remainingBucket)
+    const reads = [...f.io.reads]
+    for (let i = 0; i < 4; i++) assert.deepEqual(await f.snapshot(), complete)
+    assert.deepEqual(f.io.reads, reads)
+  })
+})
+
+test('a bucket appended during active IO is drained without another worker or dropped work', async t => {
+  const f = await fixture(t, scopedFiles)
+  await f.readOnly(async () => {
+    const indexed = await f.snapshot()
+    const hold = f.io.hold(() => true)
+    try {
+      await f.check(indexed.generation, { videoIds: [f.ids['left/visible.mp4']] })
+      await until(() => hold.hits > 0, 'first bucket held while appending the queue')
+      await Promise.all(Array.from({ length: 6 }, () => f.check(indexed.generation, {
+        videoIds: [f.ids[remainingCopies[0]], f.ids[remainingCopies[1]]],
+      })))
+      const pending = await f.snapshot()
+      assert.equal(pending.generation, indexed.generation)
+      assert.equal(pending.total, 6)
+      assert.equal(pending.processed, 0)
+      assert.equal(pending.running, true)
+      assertGroups(f, pending, [])
+      assert.equal(hold.hits, 1, 'appending a different bucket cannot start a concurrent reader')
+      assert.equal(f.io.opens.length, 1)
+    } finally { hold.release() }
+    const result = await f.finish()
+    assertGroups(f, result, [visibleCopies, remainingCopies])
+    assert.equal(result.processed, 6)
+    assert.equal(result.total, 6)
+    assert.equal(f.io.peakActiveReads, 1)
+    assert.equal(f.io.peakOpenFiles, 1)
+    assertSmallFileHashes(f, { ...visibleBucket, ...remainingBucket })
+  })
+})
+
+test('visible requests enqueue while paused with zero IO and resume only that bucket', async t => {
+  const f = await fixture(t, scopedFiles, { paused: true })
+  assertNoMediaIO(f.io)
+  await f.readOnly(async () => {
+    const indexed = await f.snapshot()
+    assertIdleVisible(indexed, 7, true)
+    await f.check(indexed.generation, { videoIds: [f.ids['left/visible.mp4']] })
+    const queued = await f.snapshot()
+    assert.deepEqual(queued, { ...indexed, total: 4 })
+    await assertPausedStable(f, queued)
+    assertNoMediaIO(f.io)
+    await f.setPaused(false)
+    const complete = await f.finish()
+    assertGroups(f, complete, [visibleCopies])
+    assert.equal(complete.scope, 'visible')
+    assert.equal(complete.total, 4)
+    assertSmallFileHashes(f, visibleBucket)
+  })
+})
+
+test('manual all adds remaining buckets, respects pause and retains completed visible hashes', async t => {
+  const f = await fixture(t, scopedFiles)
+  const indexed = await f.snapshot()
+  await f.readOnly(async () => {
+    await f.check(indexed.generation, { videoIds: [f.ids['left/visible.mp4']] })
+    assertGroups(f, await f.finish(), [visibleCopies])
+    await f.setPaused(true)
+  })
+  await f.readOnly(async () => {
+    const before = await f.snapshot()
+    await f.check(indexed.generation, { all: true })
+    const queued = await f.snapshot()
+    assert.deepEqual(queued, { ...before, scope: 'all', total: 7 })
+    await Promise.all(Array.from({ length: 6 }, () => f.check(indexed.generation, { all: true })))
+    await f.check(indexed.generation, { videoIds: [f.ids[remainingCopies[0]]] })
+    await assertPausedStable(f, queued)
+    assertNoMediaIO(f.io)
+    await f.setPaused(false)
+    const complete = await f.finish()
+    assert.equal(complete.generation, indexed.generation)
+    assert.equal(complete.scope, 'all', 'a later visible request never downgrades manual all')
+    assert.equal(complete.total, 7)
+    assert.equal(complete.processed, 7)
+    assertGroups(f, complete, [visibleCopies, remainingCopies])
+    assertSmallFileHashes(f, remainingBucket)
+  })
+  await f.readOnly(async () => {
+    const complete = await f.snapshot()
+    await f.check(indexed.generation, { all: true })
+    assert.deepEqual(await f.finish(), complete)
+    assertNoMediaIO(f.io)
+  })
+})
+
+test('check uses the indexed snapshot, not a fresh directory traversal, and inherits only requested buckets', async t => {
+  const f = await fixture(t, scopedFiles, { paused: true })
+  const indexed = await f.snapshot()
+  const additions = {
+    'left/new-copy.mp4': visibleBucket['left/visible.mp4'],
+    'left/new-unrequested.mp4': 'D'.repeat(97),
+    'other/new-unrequested.mkv': 'D'.repeat(97),
+  }
+  for (const [name, bytes] of Object.entries(additions)) {
+    f.paths[name] = path.join(f.root, name)
+    fs.writeFileSync(f.paths[name], bytes)
+  }
+  await f.readOnly(async () => {
+    await f.check(indexed.generation, { videoIds: [f.ids['left/visible.mp4']] })
+    assert.equal(f.io.metadata.some(entry => /^readdir/.test(entry.method)), false,
+      'POST must use the already indexed snapshot even when disk contents have changed')
+    assertNoMediaIO(f.io)
+    const replacement = await f.snapshot()
+    assert.notEqual(replacement.generation, indexed.generation)
+    assert.equal(replacement.scope, 'visible')
+    assert.equal(replacement.total, 5, 'only the previously requested size bucket is inherited')
+    assert.equal(replacement.libraryTotal, 10)
+    assert.equal(replacement.paused, true)
+    assertNoMediaIO(f.io)
+    const stale = await f.request('POST', duplicateCheckRoute, { generation: indexed.generation, all: true })
+    assert.equal(stale.status, 409)
+    const catalog = await f.api('GET', '/api/videos')
+    f.ids['left/new-copy.mp4'] = catalog.videos.find(video => video.path === f.paths['left/new-copy.mp4']).id
+    await f.setPaused(false)
+    const complete = await f.finish()
+    assertGroups(f, complete, [[...visibleCopies, 'left/new-copy.mp4']])
+    assert.equal(complete.generation, replacement.generation)
+    assertSmallFileHashes(f, { ...visibleBucket, 'left/new-copy.mp4': additions['left/new-copy.mp4'] })
+  })
+})
+
+test('a new generation inherits visible intent and stat-keyed hashes without opting into other buckets', async t => {
+  const f = await fixture(t, scopedFiles)
+  const indexed = await f.snapshot()
+  await f.readOnly(async () => {
+    await f.check(indexed.generation, { videoIds: [f.ids['left/visible.mp4']] })
+    assertGroups(f, await f.finish(), [visibleCopies])
+  })
+  const name = 'left/new-copy.mp4'
+  f.paths[name] = path.join(f.root, name)
+  fs.writeFileSync(f.paths[name], visibleBucket['left/visible.mp4'])
+  const catalog = await f.api('GET', '/api/videos')
+  f.ids[name] = catalog.videos.find(video => video.path === f.paths[name]).id
+  await f.readOnly(async () => {
+    const complete = await f.finish() // GET only: previous explicit intent survives a metadata change.
+    assert.notEqual(complete.generation, indexed.generation)
+    assert.equal(complete.scope, 'visible')
+    assert.equal(complete.libraryTotal, 8)
+    assert.equal(complete.total, 5)
+    assertGroups(f, complete, [[...visibleCopies, name]])
+    assertSmallFileHashes(f, { [name]: visibleBucket['left/visible.mp4'] })
+    const response = await f.request('POST', duplicateCheckRoute, { generation: indexed.generation, all: true })
+    assert.equal(response.status, 409)
+    assert.deepEqual(await f.snapshot(), complete)
+  })
+})
+
+test('a vanished requested ID does not turn its offscreen bucket members into inherited intent', async t => {
+  const f = await fixture(t, scopedFiles)
+  const indexed = await f.snapshot()
+  await f.check(indexed.generation, { videoIds: [f.ids['left/visible.mp4']] })
+  assertGroups(f, await f.finish(), [visibleCopies])
+  fs.unlinkSync(f.paths['left/visible.mp4'])
+  await f.readOnly(async () => {
+    const replacement = await f.finish()
+    assert.notEqual(replacement.generation, indexed.generation)
+    assertIdleVisible(replacement, 6)
+    assertNoMediaIO(f.io)
+    await f.check(replacement.generation, { videoIds: [f.ids['left/offscreen.mkv']] })
+    const complete = await f.finish()
+    assertGroups(f, complete, [visibleCopies.slice(1)])
+    assert.equal(complete.total, 3)
+    assertNoMediaIO(f.io) // Still-valid stat keys survive the membership change.
+  })
+})
+
+test('manual all intent survives a metadata-only generation change without rereading completed files', async t => {
+  const f = await fixture(t, scopedFiles)
+  const indexed = await f.snapshot()
+  await f.check(indexed.generation, { all: true })
+  assertGroups(f, await f.finish(), [visibleCopies, remainingCopies])
+  const additions = { 'left/later.mp4': 'Z'.repeat(101), 'other/later.mkv': 'Z'.repeat(101) }
+  for (const [name, bytes] of Object.entries(additions)) {
+    f.paths[name] = path.join(f.root, name)
+    fs.writeFileSync(f.paths[name], bytes)
+  }
+  const catalog = await f.api('GET', '/api/videos')
+  for (const name of Object.keys(additions)) f.ids[name] = catalog.videos.find(video => video.path === f.paths[name]).id
+  await f.readOnly(async () => {
+    const complete = await f.finish()
+    assert.notEqual(complete.generation, indexed.generation)
+    assert.equal(complete.scope, 'all')
+    assert.equal(complete.total, 9)
+    assert.equal(complete.libraryTotal, 9)
+    assertGroups(f, complete, [visibleCopies, remainingCopies, Object.keys(additions)])
+    assertSmallFileHashes(f, additions)
+  })
+})
+
+for (const scope of ['visible', 'all']) {
+  test(`removing a root clears ${scope} intent, rejects the old generation and preserves retained stat-keyed hashes`, async t => {
+    const f = await fixture(t, scopedFiles)
+    const indexed = await f.snapshot()
+    await f.check(indexed.generation, scope === 'all' ? { all: true } : { videoIds: [f.ids['left/visible.mp4']] })
+    await f.finish()
+    await f.remove('other')
+    await f.readOnly(async () => {
+      // No intervening GET: the root mutation must invalidate POST immediately.
+      for (const selection of [{ all: true }, { videoIds: [f.ids['other/renamed.mov']] }]) {
+        const stale = await f.request('POST', duplicateCheckRoute, { generation: indexed.generation, ...selection })
+        assert.equal(stale.status, 409)
+      }
+      const replacement = await f.snapshot()
+      assert.notEqual(replacement.generation, indexed.generation)
+      assertIdleVisible(replacement, 4)
+      await f.check(replacement.generation, { videoIds: [f.ids['other/renamed.mov']] })
+      await f.setPaused(false)
+      assert.deepEqual(await f.finish(), replacement, 'a removed but syntactically valid ID is ignored')
+      assertNoMediaIO(f.io)
+      await f.check(replacement.generation, { videoIds: [f.ids['left/visible.mp4']] })
+      const complete = await f.finish()
+      assertGroups(f, complete, [['left/visible.mp4', 'left/offscreen.mkv']])
+      assert.equal(complete.total, 2)
+      assert.equal(complete.scope, 'visible')
+      assertNoMediaIO(f.io)
+      assert.deepEqual(f.io.violations, [])
+    })
+    await f.add('other')
+    await f.readOnly(async () => {
+      const readded = await f.snapshot()
+      assert.notEqual(readded.generation, indexed.generation, 'readding identical paths cannot resurrect a token')
+      assertIdleVisible(readded, 7)
+      assertNoMediaIO(f.io)
+    })
+  })
+}
+
+test('restart creates a new UUID, forgets intent and rejects old checks before and after indexing', async t => {
+  const f = await fixture(t, scopedFiles)
+  const indexed = await f.snapshot()
+  await f.check(indexed.generation, { all: true })
+  await f.finish()
+  await f.restart()
+  assertNoMediaIO(f.io)
+  await f.readOnly(async () => {
+    const body = { generation: indexed.generation, all: true }
+    assert.equal((await f.request('POST', duplicateCheckRoute, body)).status, 409)
+    assertNoMediaIO(f.io)
+    const replacement = await f.snapshot()
+    assertIdleVisible(replacement, 7)
+    assert.notEqual(replacement.generation, indexed.generation)
+    assert.equal((await f.request('POST', duplicateCheckRoute, body)).status, 409)
+    assert.deepEqual(await f.finish(), replacement)
+    assertNoMediaIO(f.io)
+  })
+})
+
+test('metadata rejections count only in explicit all progress, not idle or visible queues', async t => {
+  const f = await fixture(t, { ...pair, 'library/unreadable.mp4': 'rejected metadata' })
+  const rejected = f.paths['library/unreadable.mp4']
+  f.io.failMetadata.add(rejected)
+  await f.readOnly(async () => {
+    const indexed = await f.snapshot()
+    assertIdleVisible(indexed, indexed.libraryTotal)
+    assertNoMediaIO(f.io)
+    await f.check(indexed.generation, { videoIds: [f.ids['library/unreadable.mp4']] })
+    assert.deepEqual(await f.finish(), indexed)
+    assertNoMediaIO(f.io)
+    await f.check(indexed.generation, { videoIds: [f.ids['library/first.mp4']] })
+    const visible = await f.finish()
+    assert.equal(visible.total, 2)
+    assert.equal(visible.processed, 2)
+    assert.equal(visible.failed, 0)
+    assertGroups(f, visible, [Object.keys(pair)])
+    const reads = [...f.io.reads]
+    const hashes = f.io.hashes.map(hash => ({ ...hash }))
+    await f.check(indexed.generation, { all: true })
+    const all = await f.finish()
+    assert.equal(all.generation, indexed.generation)
+    assert.equal(all.scope, 'all')
+    assert.equal(all.total, 3)
+    assert.equal(all.processed, 3)
+    assert.equal(all.failed, 1)
+    assert.equal(all.libraryTotal, indexed.libraryTotal)
+    assertGroups(f, all, [Object.keys(pair)])
+    assert.deepEqual(f.io.reads, reads)
+    assert.deepEqual(f.io.hashes, hashes)
+    assertReadFiles(f, Object.keys(pair))
+  })
+})
+
+test('a root change during held metadata indexing returns the temporary empty generation without media IO', async t => {
+  const f = await fixture(t, pair)
+  const indexed = await f.snapshot()
+  const library = path.join(f.root, 'library')
+  const hold = f.io.holdMetadata((file, method) => file === library && method === 'readdir')
+  const pending = f.request('GET', duplicateRoute)
+  try {
+    await until(() => hold.hits > 0, 'metadata traversal held before root removal')
+    await f.remove('library')
+    const stale = await f.request('POST', duplicateCheckRoute, { generation: indexed.generation, all: true })
+    assert.equal(stale.status, 409)
+  } finally { hold.release() }
+  const response = await pending
+  assert.equal(response.status, 200)
+  assert.equal(response.body.success, true)
+  assertDuplicateShape(response.body.data)
+  assert.equal(response.body.data.generation, '')
+  assert.deepEqual(response.body.data.groups, [])
+  assert.equal(response.body.data.total, 0)
+  assert.equal(response.body.data.processed, 0)
+  assert.equal(response.body.data.running, false)
+  const replacement = await f.snapshot()
+  assertIdleVisible(replacement, 0)
+  assert.notEqual(replacement.generation, indexed.generation)
+  assertNoMediaIO(f.io)
+})
+
+test('check before any duplicate index returns 409 and never creates cold app data', async t => {
+  const f = await fixture(t)
+  await f.readOnly(async () => {
+    for (const selection of [{ all: true }, { videoIds: ['v_unknown'] }]) {
+      const response = await f.request('POST', duplicateCheckRoute, { generation: crypto.randomUUID(), ...selection })
+      assert.equal(response.status, 409)
+      assert.equal(response.body.success, false)
+    }
+    assertNoMediaIO(f.io)
+    assert.equal(f.io.metadata.some(entry => /^readdir/.test(entry.method)), false,
+      'check must not build a missing snapshot on behalf of the caller')
+  })
+  assert.equal(fs.existsSync(path.join(f.root, 'data')), false)
+})
+
+test('check rejects invalid bodies, stale generations, remote clients, media types and oversized input without IO', async t => {
+  const f = await fixture(t, scopedFiles)
+  await f.readOnly(async () => {
+    const indexed = await f.snapshot()
+    const generation = indexed.generation
+    const id = f.ids['left/visible.mp4']
+    const valid = { generation, videoIds: [id] }
+    const outside = path.resolve(f.root, '..', 'not-a-scanned-video.mp4')
+    const reject = async (status, body, options) => {
+      const response = await f.request('POST', duplicateCheckRoute, body, options)
+      assert.equal(response.status, status, `check rejection: ${JSON.stringify(response.body).slice(0, 300)}`)
+      assert.deepEqual(await f.snapshot(), indexed, 'invalid requests do not change intent, scope, progress or pause')
+      assertNoMediaIO(f.io)
+      assert.deepEqual(f.io.violations, [], 'input paths must be rejected before filesystem access')
+    }
+    for (const selection of [{ all: true }, { videoIds: [id] }]) {
+      await reject(409, { generation: crypto.randomUUID(), ...selection })
+    }
+    for (const body of [
+      {}, [], [valid], null,
+      { videoIds: [id] }, { all: true }, { generation },
+      { ...valid, generation: null }, { ...valid, generation: 1 }, { ...valid, generation: [] },
+      { generation, all: false }, { generation, all: 'true' }, { generation, all: 1 },
+      { ...valid, all: true }, { ...valid, all: false }, { generation, all: true, videoIds: [] },
+      { generation, videoIds: [] }, { generation, videoIds: id }, { generation, videoIds: null },
+      { generation, videoIds: {} }, { generation, videoIds: Array(101).fill(id) },
+      { ...valid, extra: true }, { ...valid, paused: false },
+      { generation, all: true, path: outside }, { ...valid, path: outside },
+      { generation, path: outside }, { generation, paths: [outside] },
+    ]) await reject(400, body)
+    for (const invalidId of [null, false, 1, {}, [], '', 'bad-id', 'v_', 'v_UPPER',
+      `v_${'a'.repeat(17)}`, 'v_bad.id', 'v_bad id', '视频', 'v_\u0000',
+      '../outside.mp4', '..\\outside.mp4', '/etc/passwd', 'C:\\Windows\\calc.exe',
+      outside, f.paths['left/visible.mp4'], 'file:///C:/Windows/calc.exe']) {
+      // A valid first ID must not be partially enqueued before validation fails.
+      await reject(400, { generation, videoIds: [id, invalidId] })
+    }
+    for (const origin of ['https://attacker.example', 'http://localhost.attacker.example',
+      'http://127.0.0.1.attacker.example', 'http://localhost@attacker.example',
+      'null', 'not a URL', `${f.origin}/`, 'file://localhost']) {
+      await reject(403, valid, { headers: { Origin: origin } })
+    }
+    for (const remoteAddress of ['192.0.2.15', '::ffff:192.0.2.15', '2001:db8::15']) {
+      await reject(403, valid, { remoteAddress, headers: { Origin: f.origin, Host: 'localhost',
+        'X-Forwarded-For': '127.0.0.1', 'X-Real-IP': '127.0.0.1' } })
+    }
+    for (const contentType of ['text/plain', 'application/x-www-form-urlencoded', '']) {
+      await reject(415, valid, { headers: { 'Content-Type': contentType } })
+    }
+    for (const rawBody of ['{"generation":', 'false', 'null', '']) {
+      await reject(400, undefined, { rawBody })
+    }
+    await reject(413, undefined, { rawBody: JSON.stringify({ ...valid, padding: 'x'.repeat(2 * 1024 * 1024) }) })
+    // Query paths cannot bypass the ID-only contract or turn an unknown ID into all.
+    for (const query of [`path=${encodeURIComponent(outside)}`, 'all=true']) {
+      const response = await f.request('POST', `${duplicateCheckRoute}?${query}`, { generation, videoIds: ['v_unknown'] })
+      assert.ok([200, 400].includes(response.status))
+      assert.deepEqual(await f.snapshot(), indexed)
+      assertNoMediaIO(f.io)
+    }
+    assert.deepEqual(f.launches, [])
+    assert.deepEqual(f.io.violations, [])
+  })
+})
+
+test('check accepts 100 valid IDs and local socket/origin guards without automatically resuming', async t => {
+  const f = await fixture(t, scopedFiles, { paused: true })
+  await f.readOnly(async () => {
+    const indexed = await f.snapshot()
+    const videoIds = [f.ids['left/visible.mp4'], ...Array.from({ length: 99 }, (_, i) => `v_unknown${i}`)]
+    for (const options of [
+      {},
+      { remoteAddress: '127.0.0.2', headers: { Origin: f.origin } },
+      { remoteAddress: '::ffff:127.0.0.1', headers: { Origin: 'http://localhost:5173' } },
+      { remoteAddress: '::1', headers: { Origin: 'https://[::1]:5173', 'Content-Type': 'application/json; charset=utf-8' } },
+    ]) {
+      await f.check(indexed.generation, { videoIds }, options)
+      assert.deepEqual(await f.snapshot(), { ...indexed, total: 4 })
+      assertNoMediaIO(f.io)
+    }
+    await f.check(indexed.generation, { all: true }, { headers: { Origin: f.origin } })
+    assert.deepEqual(await f.snapshot(), { ...indexed, scope: 'all', total: 7 })
+    assertNoMediaIO(f.io)
+    await f.setPaused(false)
+    assertGroups(f, await f.finish(), [visibleCopies, remainingCopies])
+    assertSmallFileHashes(f, { ...visibleBucket, ...remainingBucket })
+  })
+})
+
+test('rejected check cannot expand or restart an already active or paused queue', async t => {
+  const f = await fixture(t, scopedFiles)
+  await f.readOnly(async () => {
+    const indexed = await f.snapshot()
+    const hold = f.io.hold(() => true)
+    try {
+      await f.check(indexed.generation, { videoIds: [f.ids['left/visible.mp4']] })
+      await until(() => hold.hits > 0, 'one held worker during rejected checks')
+      for (const paused of [false, true]) {
+        await f.setPaused(paused)
+        const expected = await f.snapshot()
+        const reads = [...f.io.reads]
+        const opens = [...f.io.opens]
+        const hashes = f.io.hashes.map(hash => ({ ...hash }))
+        for (const [status, body, options] of [
+          [400, { generation: indexed.generation, all: true, videoIds: [f.ids[remainingCopies[0]]] }],
+          [400, { generation: indexed.generation, all: true, paused: false }],
+          [409, { generation: crypto.randomUUID(), all: true }],
+          [403, { generation: indexed.generation, all: true }, { headers: { Origin: 'https://attacker.example' } }],
+          [415, { generation: indexed.generation, all: true }, { headers: { 'Content-Type': 'text/plain' } }],
+        ]) {
+          assert.equal((await f.request('POST', duplicateCheckRoute, body, options)).status, status)
+          assert.deepEqual(await f.snapshot(), expected)
+          assert.deepEqual(f.io.reads, reads)
+          assert.deepEqual(f.io.opens, opens)
+          assert.deepEqual(f.io.hashes, hashes)
+        }
+      }
+      assert.equal(hold.hits, 1)
+      await f.setPaused(false)
+    } finally { hold.release() }
+    const complete = await f.finish()
+    assert.equal(complete.total, 4)
+    assert.equal(complete.scope, 'visible')
+    assertGroups(f, complete, [visibleCopies])
+    assertSmallFileHashes(f, visibleBucket)
+  })
+})
+
+// Filter bounds replace intent; none of these tests silently request all in a poll.
+for (const paused of [false, true]) {
+  for (const resume of [false, true]) {
+    test(`scope assignment is idle with zero media IO (paused=${paused}, resume=${resume})`, async t => {
+      const f = await fixture(t, scopedFiles, { paused })
+      const indexed = await f.snapshot()
+      await f.readOnly(async () => {
+        const videoIds = Object.values(f.ids)
+        const scoped = await f.setScope(indexed.generation, videoIds, resume)
+        assert.notEqual(scoped.generation, indexed.generation, 'even an all-ID range replaces an unbounded run')
+        assert.equal(scoped.paused, paused && !resume)
+        assert.equal(f.io.metadata.some(entry => /^readdir/.test(entry.method)), false,
+          'assigning a range uses cached metadata rather than walking directories')
+        const idle = await f.snapshot()
+        assert.equal(idle.generation, scoped.generation)
+        assertIdleFiltered(idle, 7, scoped.paused)
+        for (let i = 0; i < 4; i++) {
+          assert.deepEqual(await f.setScope(scoped.generation, [...videoIds].reverse().concat(videoIds)), scoped)
+          assert.deepEqual(await f.snapshot(), idle)
+        }
+        await assertStaleDuplicateControls(f, indexed.generation, videoIds[0])
+        assert.deepEqual(await f.snapshot(), idle, 'stale resume requests cannot change pause or bounds')
+        await f.setPaused(false)
+        assert.deepEqual(await f.finish(), { ...idle, paused: false })
+        assertNoMediaIO(f.io)
+      })
+    })
+  }
+}
+
+test('filtered checks exclude outside same-size copies and leave other allowed buckets demand-driven', async t => {
+  const f = await fixture(t, scopedFiles)
+  await f.readOnly(async () => {
+    const indexed = await f.snapshot()
+    const selectedBucket = ['left/visible.mp4', 'left/offscreen.mkv', 'other/visible.mp4']
+    const selected = [...selectedBucket, ...remainingCopies, 'left/singleton.mp4']
+    const scoped = await f.setScope(indexed.generation, selected.map(name => f.ids[name]), true)
+    assertIdleFiltered(await f.snapshot(), 7)
+    await f.check(scoped.generation, { videoIds: [f.ids['other/renamed.mov'], 'v_unknown'] })
+    assertIdleFiltered(await f.finish(), 7)
+    assertNoMediaIO(f.io)
+    await f.check(scoped.generation, { videoIds: [f.ids[selectedBucket[0]]] })
+    const complete = await f.finish()
+    assert.equal(complete.generation, scoped.generation)
+    assert.equal(complete.scope, 'filtered')
+    assert.equal(complete.libraryTotal, 7)
+    assert.equal(complete.total, 3)
+    assert.equal(complete.failed, 0)
+    assertGroups(f, complete, [selectedBucket.slice(0, 2)])
+    assertSmallFileHashes(f, Object.fromEntries(selectedBucket.map(name => [name, scopedFiles[name]])))
+    const reads = [...f.io.reads]
+    const hashes = f.io.hashes.map(hash => ({ ...hash }))
+    await f.check(scoped.generation, { videoIds: [f.ids['left/singleton.mp4']] })
+    assert.deepEqual(await f.finish(), { ...complete, total: 4, processed: 4 })
+    for (let i = 0; i < 4; i++) await f.snapshot()
+    await f.setPaused(false)
+    assert.deepEqual(f.io.reads, reads, 'resume and GET never expand into an unrequested allowed bucket')
+    assert.deepEqual(f.io.hashes, hashes)
+  })
+})
+
+test('scope compares exact active ID sets, ignores unknown IDs and treats an empty bound as distinct from unbounded', async t => {
+  const f = await fixture(t, scopedFiles, { paused: true })
+  await f.readOnly(async () => {
+    const indexed = await f.snapshot()
+    const id = f.ids['left/visible.mp4']
+    const single = await f.setScope(indexed.generation, [id, 'v_unknown', id])
+    await f.check(single.generation, { videoIds: [id] })
+    const queued = await f.snapshot()
+    assert.equal(queued.total, 1, 'an out-of-scope same-size copy cannot turn a selected singleton into a bucket')
+    assert.deepEqual(await f.setScope(single.generation, ['v_another', id]), single)
+    assert.deepEqual(await f.snapshot(), queued)
+    await f.setScope(single.generation, [id, 'v_unknown'], true)
+    const complete = await f.finish()
+    assert.equal(complete.processed, 1)
+    assertGroups(f, complete, [])
+    assertNoMediaIO(f.io)
+    const empty = await f.setScope(single.generation, ['v_unknown'])
+    assert.notEqual(empty.generation, single.generation)
+    assertIdleFiltered(await f.snapshot(), 7)
+    assert.deepEqual(await f.setScope(empty.generation, []), empty)
+    assert.deepEqual(await f.setScope(empty.generation, ['v_another', 'v_another'], true), empty)
+    await f.check(empty.generation, { videoIds: Object.values(f.ids) })
+    assertIdleFiltered(await f.finish(), 7)
+    assertNoMediaIO(f.io)
+  })
+})
+
+for (const previous of ['visible', 'all']) {
+  for (const resume of [false, true]) {
+    test(`empty scope cancels a paused ${previous} queue without outside IO (resume=${resume})`, async t => {
+      const f = await fixture(t, scopedFiles, { paused: true })
+      await f.readOnly(async () => {
+        const indexed = await f.snapshot()
+        await f.check(indexed.generation, previous === 'all'
+          ? { all: true } : { videoIds: [f.ids[visibleCopies[0]], f.ids[remainingCopies[0]]] })
+        assert.equal((await f.snapshot()).total, previous === 'all' ? 7 : 6)
+        const empty = await f.setScope(indexed.generation, [], resume)
+        assert.notEqual(empty.generation, indexed.generation)
+        assert.equal(empty.paused, !resume)
+        assertIdleFiltered(await f.snapshot(), 7, !resume)
+        await assertStaleDuplicateControls(f, indexed.generation, f.ids[visibleCopies[0]])
+        await f.check(empty.generation, { videoIds: Object.values(f.ids) })
+        await f.setPaused(false)
+        assertIdleFiltered(await f.finish(), 7)
+        assertNoMediaIO(f.io)
+        // A later nonempty range also starts idle; neither old visible nor all intent survives.
+        const next = await f.setScope(empty.generation, Object.values(f.ids), true)
+        assert.notEqual(next.generation, empty.generation)
+        assertIdleFiltered(await f.finish(), 7)
+        assertNoMediaIO(f.io)
+        await f.check(next.generation, { videoIds: [f.ids[remainingCopies[0]]] })
+        const complete = await f.finish()
+        assert.equal(complete.scope, 'filtered')
+        assert.equal(complete.total, 2)
+        assertGroups(f, complete, [remainingCopies])
+        assertSmallFileHashes(f, remainingBucket)
+      })
+    })
+  }
+}
+
+for (const stage of ['full', 'sample']) {
+  test(`same filtered range resumes its paused partial ${stage} hash without resetting work`, async t => {
+    const size = 2 * 1024 * 1024
+    const bytes = Buffer.alloc(size, 0x61)
+    const files = { 'library/a.mp4': bytes, 'library/b.mp4': bytes, 'library/c.mp4': bytes }
+    const f = await fixture(t, { ...files, 'library/outside.mp4': bytes })
+    const ordered = Object.keys(files).sort((a, b) => f.ids[a].localeCompare(f.ids[b]))
+    const target = f.paths[ordered.at(-1)]
+    await f.readOnly(async () => {
+      const indexed = await f.snapshot()
+      const ids = ordered.map(name => f.ids[name])
+      const scoped = await f.setScope(indexed.generation, ids, true)
+      const hold = await holdNextDuplicateRead(f, target, stage,
+        () => f.check(scoped.generation, { videoIds: [ids[0]] }))
+      try {
+        const progress = await f.snapshot()
+        assert.equal(progress.generation, scoped.generation)
+        assert.equal(progress.total, 3)
+        assert.equal(progress.processed, stage === 'full' ? 2 : 0)
+        assertGroups(f, progress, stage === 'full' ? [ordered.slice(0, -1)] : [])
+        const partial = f.io.hashes.at(-1)
+        assert.equal(partial.bytes, stage === 'full' ? fullChunkBytes : sampleBytes)
+        assert.equal(partial.digest, null)
+        const activeOpens = [...f.io.opens]
+        const activeHashes = f.io.hashes.map(hash => ({ ...hash }))
+        for (const response of await Promise.all(Array.from({ length: 4 }, () =>
+          f.setScope(scoped.generation, [...ids].reverse().concat(ids[0]), true)))) {
+          assert.deepEqual(response, scoped)
+        }
+        assert.deepEqual(await f.snapshot(), progress, 'same-range active resumes never replace the worker')
+        assert.deepEqual(f.io.opens, activeOpens)
+        assert.deepEqual(f.io.hashes, activeHashes)
+        const started = readStarts(f.io)
+        await f.setPaused(true)
+        hold.release()
+        const paused = await f.snapshot()
+        assert.deepEqual(paused, { ...progress, paused: true, running: false })
+        await assertPausedStable(f, paused)
+        assert.ok(readStarts(f.io) - started <= (stage === 'full' ? 2 : 0))
+        const reads = [...f.io.reads]
+        const opens = [...f.io.opens]
+        const hashes = f.io.hashes.map(hash => ({ ...hash }))
+        for (let i = 0; i < 3; i++) {
+          assert.deepEqual(await f.setScope(scoped.generation, [...ids].reverse().concat(ids[0], 'v_unknown')),
+            { generation: scoped.generation, paused: true })
+          assert.deepEqual(await f.snapshot(), paused, 'implicit scope updates preserve pause and progress')
+        }
+        assert.deepEqual(f.io.reads, reads)
+        assert.deepEqual(f.io.opens, opens)
+        assert.deepEqual(f.io.hashes, hashes)
+        assert.deepEqual(f.io.openFiles, [target])
+        assert.deepEqual(await f.setScope(scoped.generation, ids, true),
+          { generation: scoped.generation, paused: false })
+        const complete = await f.finish()
+        assert.equal(complete.generation, scoped.generation)
+        assert.equal(complete.total, 3)
+        assert.equal(complete.failed, 0)
+        assertGroups(f, complete, [ordered])
+        assert.equal(partial.digest, stage === 'full' ? sha256(bytes) : sha256(Buffer.alloc(sampleBytes * 3, 0x61)),
+          'the original hash object, including its partial bytes, is completed')
+        assertReadFiles(f, ordered)
+        assert.equal(f.io.hashes.length, 6)
+        assert.equal(f.io.peakOpenFiles, 1)
+        assert.equal(f.io.peakActiveReads, 1)
+        for (const name of ordered) {
+          assert.equal(f.io.opens.filter(open => open.file === f.paths[name]).length, 2)
+          assert.equal(f.io.reads.filter(read => read.file === f.paths[name]).reduce((sum, read) => sum + read.bytes, 0),
+            size + sampleBytes * 3, 'resume never restarts a sample or full stream')
+        }
+        const finalReads = [...f.io.reads]
+        assert.deepEqual(await f.setScope(scoped.generation, [...ids].reverse(), true), scoped)
+        assert.deepEqual(await f.finish(), complete)
+        assert.deepEqual(f.io.reads, finalReads)
+      } finally { hold.release() }
+    })
+  })
+
+  for (const paused of [false, true]) {
+    test(`new scope cancels ${paused ? 'paused' : 'active'} partial ${stage} IO and serializes replacement work`, async t => {
+      const bytes = Buffer.alloc(2 * 1024 * 1024, 0x61)
+      const oldFiles = { 'library/a.mp4': bytes, 'library/b.mp4': bytes, 'library/c.mp4': bytes }
+      const f = await fixture(t, { ...oldFiles, ...remainingBucket })
+      const ordered = Object.keys(oldFiles).sort((a, b) => f.ids[a].localeCompare(f.ids[b]))
+      const target = f.paths[ordered.at(-1)]
+      await f.readOnly(async () => {
+        const indexed = await f.snapshot()
+        const hold = await holdNextDuplicateRead(f, target, stage,
+          () => f.check(indexed.generation, { videoIds: [f.ids[ordered[0]]] }))
+        try {
+          const partial = f.io.hashes.at(-1)
+          assert.equal(partial.digest, null)
+          assert.equal(partial.bytes, stage === 'full' ? fullChunkBytes : sampleBytes)
+          if (paused) {
+            await f.setPaused(true)
+            hold.release()
+            await assertPausedStable(f, await f.snapshot())
+          }
+          const started = readStarts(f.io)
+          const otherReads = f.io.reads.filter(read => read.file !== target)
+          const oldOpens = [...f.io.opens]
+          // No resume flag: a changed range must never unpause a user-paused stream.
+          const scoped = await f.setScope(indexed.generation, remainingCopies.map(name => f.ids[name]))
+          assert.notEqual(scoped.generation, indexed.generation)
+          assert.equal(scoped.paused, paused)
+          assertIdleFiltered(await f.snapshot(), 5, paused)
+          await assertStaleDuplicateControls(f, indexed.generation, f.ids[ordered[0]])
+          await f.check(scoped.generation, { videoIds: [f.ids[remainingCopies[0]]] })
+          if (!paused) {
+            assert.deepEqual(f.io.opens, oldOpens,
+              'replacement cannot open a handle while the cancelled read is held')
+          }
+          hold.release()
+          await until(() => !f.io.openFiles.includes(target) && f.io.activeReads === 0,
+            'cancelled partial hash to close without a resume')
+          assert.equal(partial.digest, null, 'cancelled partial hashes cannot become confirmations')
+          assert.ok(readStarts(f.io) - started <= (paused ? 0 : 4),
+            'only bounded cancelled prefetch and the two new small files may be read')
+          for (const name of ordered.slice(0, -1)) {
+            assert.deepEqual(f.io.reads.filter(read => read.file === f.paths[name]),
+              otherReads.filter(read => read.file === f.paths[name]), 'old queued candidates never restart')
+          }
+          if (paused) {
+            const queued = await f.snapshot()
+            assert.equal(queued.total, 2)
+            assert.equal(queued.processed, 0)
+            await assertPausedStable(f, queued)
+            await f.setScope(scoped.generation, remainingCopies.map(name => f.ids[name]), true)
+          }
+          const complete = await f.finish()
+          assert.equal(complete.generation, scoped.generation)
+          assert.equal(complete.scope, 'filtered')
+          assert.equal(complete.total, 2)
+          assert.equal(complete.failed, 0)
+          assertGroups(f, complete, [remainingCopies])
+          assert.equal(f.io.peakOpenFiles, 1)
+          assert.equal(f.io.peakActiveReads, 1)
+          const reads = [...f.io.reads]
+          for (let i = 0; i < 4; i++) assert.deepEqual(await f.snapshot(), complete)
+          assert.deepEqual(f.io.reads, reads)
+        } finally { hold.release() }
+      })
+    })
+  }
+}
+
+test('changing a filtered range reuses the full cached index and valid hashes but resets visible intent', async t => {
+  const f = await fixture(t, scopedFiles)
+  const indexed = await f.snapshot()
+  const firstNames = visibleCopies.slice(0, 2)
+  const first = await f.setScope(indexed.generation, firstNames.map(name => f.ids[name]))
+  await f.check(first.generation, { videoIds: [f.ids[firstNames[0]]] })
+  assertGroups(f, await f.finish(), [firstNames])
+  await f.readOnly(async () => {
+    const expanded = await f.setScope(first.generation, visibleCopies.map(name => f.ids[name]), true)
+    assert.notEqual(expanded.generation, first.generation)
+    assert.equal(f.io.metadata.some(entry => /^readdir/.test(entry.method)), false)
+    assertIdleFiltered(await f.snapshot(), 7)
+    assertNoMediaIO(f.io)
+    await f.check(expanded.generation, { videoIds: [f.ids[visibleCopies[2]]] })
+    const complete = await f.finish()
+    assert.equal(complete.total, 3, 'the cached snapshot still includes formerly disallowed files')
+    assertGroups(f, complete, [visibleCopies])
+    assertSmallFileHashes(f, { [visibleCopies[2]]: scopedFiles[visibleCopies[2]] })
+  })
+  await f.readOnly(async () => {
+    const previous = await f.snapshot()
+    const names = visibleCopies.slice(1)
+    const shrunk = await f.setScope(previous.generation, names.map(name => f.ids[name]))
+    assert.notEqual(shrunk.generation, previous.generation)
+    assertIdleFiltered(await f.snapshot(), 7)
+    await f.check(shrunk.generation, { videoIds: [f.ids[names[0]]] })
+    const complete = await f.finish()
+    assertGroups(f, complete, [names])
+    assert.equal(complete.total, 2)
+    assertNoMediaIO(f.io)
+  })
+  await f.readOnly(async () => {
+    const previous = await f.snapshot()
+    const names = ['left/offscreen.mkv', 'other/visible.mp4']
+    const replaced = await f.setScope(previous.generation, names.map(name => f.ids[name]))
+    assert.notEqual(replaced.generation, previous.generation,
+      'different membership invalidates a range even when cardinality and every file size are unchanged')
+    assertIdleFiltered(await f.snapshot(), 7)
+    assertNoMediaIO(f.io)
+    await f.check(replaced.generation, { videoIds: [f.ids[names[0]]] })
+    const complete = await f.finish()
+    assert.equal(complete.total, 2)
+    assertGroups(f, complete, [])
+    assertSmallFileHashes(f, { [names[1]]: scopedFiles[names[1]] })
+  })
+})
+
+test('only explicit check all removes a filtered bound, rotates its generation and preserves cached hashes and pause', async t => {
+  const f = await fixture(t, scopedFiles)
+  const indexed = await f.snapshot()
+  const names = visibleCopies.slice(0, 2)
+  const scoped = await f.setScope(indexed.generation, names.map(name => f.ids[name]))
+  await f.check(scoped.generation, { videoIds: [f.ids[names[0]]] })
+  const filtered = await f.finish()
+  await f.setPaused(true)
+  await f.readOnly(async () => {
+    // Neither state resume nor out-of-range visible IDs implicitly mean all.
+    await f.setPaused(false)
+    await f.check(scoped.generation, { videoIds: Object.values(f.ids) })
+    assert.deepEqual(await f.finish(), filtered)
+    assertNoMediaIO(f.io)
+    await f.setPaused(true)
+    f.io.metadata.length = 0
+    const all = await f.api('POST', duplicateCheckRoute, { generation: scoped.generation, all: true })
+    assert.deepEqual(Object.keys(all), ['generation'])
+    assert.match(all.generation, uuidPattern)
+    assert.notEqual(all.generation, scoped.generation)
+    assert.equal(f.io.metadata.some(entry => /^readdir/.test(entry.method)), false)
+    const queued = await f.snapshot()
+    assert.deepEqual(queued, { generation: all.generation, scope: 'all', libraryTotal: 7,
+      groups: [], running: false, paused: true, processed: 0, total: 7, failed: 0 })
+    await assertStaleDuplicateControls(f, scoped.generation, f.ids[names[0]])
+    assert.deepEqual(await f.snapshot(), queued)
+    assertNoMediaIO(f.io)
+    await f.check(all.generation, { all: true }) // Already unbounded all keeps its token.
+    await f.check(all.generation, { videoIds: [f.ids[names[0]]] })
+    await f.setPaused(false)
+    const complete = await f.finish()
+    assert.equal(complete.generation, all.generation)
+    assert.equal(complete.scope, 'all')
+    assert.equal(complete.total, 7)
+    assertGroups(f, complete, [visibleCopies, remainingCopies])
+    assertSmallFileHashes(f, Object.fromEntries(Object.entries({ ...visibleBucket, ...remainingBucket })
+      .filter(([name]) => !names.includes(name))))
+  })
+  await f.readOnly(async () => {
+    const all = await f.snapshot()
+    const scopedAgain = await f.setScope(all.generation, names.map(name => f.ids[name]), true)
+    assert.notEqual(scopedAgain.generation, all.generation)
+    assertIdleFiltered(await f.finish(), 7)
+    await f.check(scopedAgain.generation, { videoIds: [f.ids[names[0]]] })
+    assertGroups(f, await f.finish(), [names])
+    assertNoMediaIO(f.io)
+  })
+})
+
+for (const paused of [false, true]) {
+  test(`empty scope cancels a ${paused ? 'paused' : 'running'} partial full-library stream before explicit resume`, async t => {
+    const bytes = Buffer.alloc(2 * 1024 * 1024, 0x61)
+    const files = { 'library/a.mp4': bytes, 'library/b.mp4': bytes, 'library/c.mp4': bytes }
+    const f = await fixture(t, { ...files, ...remainingBucket })
+    const ordered = Object.keys(files).sort((a, b) => f.ids[a].localeCompare(f.ids[b]))
+    const target = f.paths[ordered.at(-1)]
+    await f.readOnly(async () => {
+      const indexed = await f.snapshot()
+      const hold = await holdNextDuplicateRead(f, target, 'full',
+        () => f.check(indexed.generation, { all: true }))
+      try {
+        const partial = f.io.hashes.at(-1)
+        if (paused) {
+          await f.setPaused(true)
+          hold.release()
+          await assertPausedStable(f, await f.snapshot())
+        }
+        const started = readStarts(f.io)
+        const opens = [...f.io.opens]
+        const unrelated = f.io.reads.filter(read => read.file !== target)
+        const empty = await f.setScope(indexed.generation, [], true)
+        assert.notEqual(empty.generation, indexed.generation)
+        assert.equal(empty.paused, false)
+        assertIdleFiltered(await f.snapshot(), 5)
+        hold.release()
+        await until(() => f.io.activeReads === 0 && f.io.openFiles.length === 0, 'old full queue to close')
+        assert.ok(readStarts(f.io) - started <= (paused ? 0 : 1), 'cancellation permits only one bounded in-flight read')
+        assert.equal(partial.digest, null)
+        assert.deepEqual(f.io.opens, opens, 'resume:true must not reopen old queue entries')
+        assert.deepEqual(f.io.reads.filter(read => read.file !== target), unrelated)
+        const reads = [...f.io.reads]
+        await assertStaleDuplicateControls(f, indexed.generation, f.ids[ordered[0]])
+        await f.check(empty.generation, { videoIds: Object.values(f.ids) })
+        await f.setPaused(false)
+        for (let i = 0; i < 4; i++) assertIdleFiltered(await f.finish(), 5)
+        assert.deepEqual(f.io.reads, reads)
+        assert.equal(f.io.peakOpenFiles, 1)
+        assert.equal(f.io.peakActiveReads, 1)
+      } finally { hold.release() }
+    })
+  })
+}
+
+test('scope accepts 100000 IDs and more than 100 active files while check still limits requests to 100', async t => {
+  const files = Object.fromEntries(Array.from({ length: 102 }, (_, i) => [`library/copy-${i}.mp4`, 'same bytes']))
+  const f = await fixture(t, { ...files, 'library/outside.mp4': 'same bytes' }, { paused: true })
+  const indexed = await f.snapshot()
+  await f.readOnly(async () => {
+    const ids = Object.keys(files).map(name => f.ids[name])
+    const scoped = await f.setScope(indexed.generation,
+      [...ids, ...Array(100000 - ids.length).fill('v_unknown')])
+    assert.equal(scoped.paused, true)
+    assertIdleFiltered(await f.snapshot(), 103, true)
+    assert.equal((await f.request('POST', duplicateCheckRoute,
+      { generation: scoped.generation, videoIds: ids })).status, 400)
+    assert.equal((await f.request('POST', duplicateScopeRoute,
+      { generation: scoped.generation, videoIds: Array(100001).fill('v_a'), resume: true })).status, 400)
+    assertIdleFiltered(await f.snapshot(), 103, true)
+    assertNoMediaIO(f.io)
+    await f.check(scoped.generation, { videoIds: ids.slice(0, 100) })
+    const queued = await f.snapshot()
+    assert.equal(queued.total, 102, 'scope bounds, not the check batch limit, determine same-size candidates')
+    assert.equal(queued.paused, true)
+    assertNoMediaIO(f.io)
+    assert.deepEqual(await f.setScope(scoped.generation, [...ids].reverse(), true),
+      { generation: scoped.generation, paused: false })
+    const complete = await f.finish()
+    assert.equal(complete.total, 102)
+    assert.equal(complete.libraryTotal, 103)
+    assertGroups(f, complete, [Object.keys(files)])
+    assertSmallFileHashes(f, files)
+    assert.equal(f.io.peakOpenFiles, 1)
+  })
+})
+
+test('filtered metadata generations inherit only exact allowed IDs and requested buckets, with valid hashes cached', async t => {
+  const f = await fixture(t, scopedFiles)
+  const indexed = await f.snapshot()
+  const selected = visibleCopies.slice(0, 2)
+  const scoped = await f.setScope(indexed.generation, [...selected, ...remainingCopies].map(name => f.ids[name]))
+  await f.check(scoped.generation, { videoIds: [f.ids[selected[0]]] })
+  assertGroups(f, await f.finish(), [selected])
+  await f.setPaused(true)
+  const name = 'left/new-outside-copy.mp4'
+  f.paths[name] = path.join(f.root, name)
+  fs.writeFileSync(f.paths[name], scopedFiles[selected[0]])
+  const catalog = await f.api('GET', '/api/videos')
+  f.ids[name] = catalog.videos.find(video => video.path === f.paths[name]).id
+  await f.readOnly(async () => {
+    // POST still uses the original metadata snapshot, even though the catalog saw the addition.
+    assert.deepEqual(await f.setScope(scoped.generation, [...selected, ...remainingCopies].map(name => f.ids[name])),
+      { generation: scoped.generation, paused: true })
+    assert.equal(f.io.metadata.some(entry => /^readdir/.test(entry.method)), false)
+    const replacement = await f.snapshot()
+    assert.notEqual(replacement.generation, scoped.generation)
+    assert.deepEqual(replacement, { generation: replacement.generation, scope: 'filtered', libraryTotal: 8,
+      groups: [], running: false, paused: true, processed: 0, total: 2, failed: 0 })
+    await assertStaleDuplicateControls(f, scoped.generation, f.ids[selected[0]])
+    await f.check(replacement.generation, { videoIds: [f.ids[name]] })
+    assert.deepEqual(await f.snapshot(), replacement, 'new same-size files do not enter the old exact range')
+    assertNoMediaIO(f.io)
+    await f.setPaused(false)
+    const complete = await f.finish()
+    assert.equal(complete.generation, replacement.generation)
+    assert.equal(complete.total, 2)
+    assertGroups(f, complete, [selected])
+    assertNoMediaIO(f.io)
+  })
+  // Only the changed allowed file loses its stat-keyed confirmation.
+  const target = f.paths[selected[1]]
+  const before = fs.statSync(target)
+  const changed = 'Z'.repeat(Buffer.byteLength(scopedFiles[selected[1]]))
+  fs.writeFileSync(target, changed)
+  fs.utimesSync(target, before.atime, before.mtime)
+  await f.readOnly(async () => {
+    const complete = await f.finish()
+    assert.equal(complete.scope, 'filtered')
+    assert.equal(complete.total, 2)
+    assertGroups(f, complete, [])
+    assertSmallFileHashes(f, { [selected[1]]: changed })
+  })
+  const generation = (await f.snapshot()).generation
+  fs.unlinkSync(f.paths[selected[0]])
+  await f.readOnly(async () => {
+    const replacement = await f.finish()
+    assert.notEqual(replacement.generation, generation)
+    assertIdleFiltered(replacement, 7)
+    assertNoMediaIO(f.io)
+    await f.check(replacement.generation, { videoIds: [f.ids[selected[1]]] })
+    const complete = await f.finish()
+    assert.equal(complete.total, 1)
+    assertGroups(f, complete, [])
+    assertNoMediaIO(f.io)
+  })
+})
+
+for (const paused of [false, true]) {
+  test(`removing roots resets filtered bounds and intent to legacy visible idle (paused=${paused})`, async t => {
+    const f = await fixture(t, scopedFiles)
+    const indexed = await f.snapshot()
+    const scoped = await f.setScope(indexed.generation, visibleCopies.map(name => f.ids[name]))
+    await f.check(scoped.generation, { videoIds: [f.ids[visibleCopies[0]]] })
+    assertGroups(f, await f.finish(), [visibleCopies])
+    await f.setPaused(paused)
+    const { scanPaths: previousPaths, ...history } = f.readData()
+    await f.remove('other')
+    await f.readOnly(async () => {
+      await assertStaleDuplicateControls(f, scoped.generation, f.ids['other/renamed.mov'])
+      assert.equal(f.io.metadata.some(entry => /^readdir/.test(entry.method)), false)
+      const replacement = await f.snapshot()
+      assert.notEqual(replacement.generation, scoped.generation)
+      assertIdleVisible(replacement, 4, paused)
+      await f.check(replacement.generation, { videoIds: [f.ids['other/renamed.mov']] })
+      assert.deepEqual(await f.snapshot(), replacement)
+      await f.setPaused(false)
+      await f.check(replacement.generation, { videoIds: [f.ids[visibleCopies[0]]] })
+      const complete = await f.finish()
+      assert.equal(complete.scope, 'visible')
+      assert.equal(complete.total, 2)
+      assertGroups(f, complete, [visibleCopies.slice(0, 2)])
+      assertNoMediaIO(f.io)
+      const inactive = await f.setScope(replacement.generation, [f.ids['other/renamed.mov']], true)
+      assert.notEqual(inactive.generation, replacement.generation)
+      assertIdleFiltered(await f.finish(), 4)
+      assertNoMediaIO(f.io)
+    })
+    await f.add('other')
+    await f.readOnly(async () => {
+      assertIdleVisible(await f.snapshot(), 7)
+      assertNoMediaIO(f.io)
+      const { scanPaths: currentPaths, ...retained } = f.readData()
+      assert.deepEqual(retained, history, 'scope changes and root removal preserve historical app data')
+    })
+  })
+}
+
+test('a GET held while validating old groups cannot publish them after the scope generation changes', async t => {
+  const f = await fixture(t, scopedFiles)
+  const indexed = await f.snapshot()
+  await f.check(indexed.generation, { videoIds: [f.ids[visibleCopies[0]]] })
+  const complete = await f.finish()
+  assertGroups(f, complete, [visibleCopies])
+  await f.readOnly(async () => {
+    const groupIds = new Set(complete.groups.flat())
+    const hold = f.io.holdMetadata((file, method) => method === 'realpath'
+      && visibleCopies.some(name => f.paths[name] === file))
+    const pending = f.request('GET', duplicateRoute)
+    let scoped
+    try {
+      await until(() => hold.hits > 0, 'GET validating the old completed group')
+      scoped = await f.setScope(indexed.generation, remainingCopies.map(name => f.ids[name]), true)
+      assert.notEqual(scoped.generation, indexed.generation)
+    } finally { hold.release() }
+    const response = await pending
+    assert.equal(response.status, 200)
+    assert.equal(response.body.success, true)
+    const stale = response.body.data
+    assertDuplicateShape(stale)
+    assert.equal(stale.groups.flat().some(id => groupIds.has(id)), false)
+    assert.equal(stale.generation, '', 'an invalidated in-flight GET returns a temporary empty generation')
+    assert.deepEqual(stale.groups, [])
+    assert.equal(stale.total, 0)
+    assert.equal(stale.processed, 0)
+    assert.equal(stale.scope, 'filtered')
+    const idle = await f.snapshot()
+    assert.equal(idle.generation, scoped.generation)
+    assertIdleFiltered(idle, 7)
+    assertNoMediaIO(f.io)
+  })
+})
+
+test('scope before indexing and after restart rejects old generations without a metadata walk or data creation', async t => {
+  const f = await fixture(t)
+  const generation = crypto.randomUUID()
+  await f.readOnly(async () => {
+    await assertStaleDuplicateControls(f, generation, 'v_unknown')
+    assert.equal(f.io.metadata.some(entry => /^readdir/.test(entry.method)), false)
+    assertNoMediaIO(f.io)
+  })
+  assert.equal(fs.existsSync(path.join(f.root, 'data')), false)
+  const indexed = await f.snapshot()
+  const scoped = await f.setScope(indexed.generation, [], true)
+  assert.notEqual(scoped.generation, indexed.generation)
+  await f.restart()
+  await f.readOnly(async () => {
+    await assertStaleDuplicateControls(f, scoped.generation, 'v_unknown')
+    const replacement = await f.snapshot()
+    assertIdleVisible(replacement, 0)
+    assert.notEqual(replacement.generation, scoped.generation)
+    await assertStaleDuplicateControls(f, scoped.generation, 'v_unknown')
+    assert.deepEqual(await f.snapshot(), replacement)
+    assertNoMediaIO(f.io)
+  })
+  assert.equal(fs.existsSync(path.join(f.root, 'data')), false)
+})
+
+test('scope strictly validates IDs, fields, JSON and local guards without mutating a paused filtered queue', async t => {
+  const f = await fixture(t, scopedFiles, { paused: true })
+  const indexed = await f.snapshot()
+  const ids = visibleCopies.slice(0, 2).map(name => f.ids[name])
+  const scoped = await f.setScope(indexed.generation, ids)
+  await f.check(scoped.generation, { videoIds: [ids[0]] })
+  const expected = await f.snapshot()
+  await f.readOnly(async () => {
+    const generation = scoped.generation
+    const valid = { generation, videoIds: ids }
+    const outside = path.resolve(f.root, '..', 'not-a-scanned-video.mp4')
+    const reject = async (status, body, options) => {
+      const response = await f.request('POST', duplicateScopeRoute, body, options)
+      assert.equal(response.status, status, `scope rejection: ${JSON.stringify(response.body).slice(0, 300)}`)
+      assert.deepEqual(await f.snapshot(), expected, 'rejected scope cannot replace intent, reset progress or resume')
+      assertNoMediaIO(f.io)
+      assert.deepEqual(f.io.violations, [])
+    }
+    for (const body of [
+      {}, [], [valid], null, { generation }, { videoIds: ids },
+      { ...valid, generation: null }, { ...valid, generation: 1 }, { ...valid, generation: [] },
+      { ...valid, generation: '' }, { ...valid, generation: 'g'.repeat(65) },
+      { generation, all: true }, { generation, videoIds: null }, { generation, videoIds: ids[0] },
+      { generation, videoIds: {} }, { generation, path: outside }, { generation, paths: [outside] },
+      { ...valid, all: true }, { ...valid, all: false }, { ...valid, paused: false }, { ...valid, extra: true },
+      { ...valid, resume: false }, { ...valid, resume: 'true' }, { ...valid, resume: 1 },
+      { ...valid, resume: null }, { ...valid, resume: {} }, { ...valid, resume: [] },
+      { ...valid, resume: true, extra: true }, { ...valid, resume: true, paused: false },
+      { ...valid, path: outside }, { ...valid, resume: true, videoIds: Array(100001).fill('v_a') },
+    ]) await reject(400, body)
+    for (const invalidId of [null, false, 1, {}, [], '', 'bad-id', 'v_', 'v_UPPER',
+      `v_${'a'.repeat(17)}`, 'v_bad.id', 'v_bad id', '视频', 'v_\u0000',
+      '../outside.mp4', '..\\outside.mp4', '/etc/passwd', 'C:\\Windows\\calc.exe',
+      outside, f.paths[visibleCopies[0]], 'file:///C:/Windows/calc.exe']) {
+      await reject(400, { generation, videoIds: [f.ids[remainingCopies[0]], invalidId], resume: true })
+    }
+    await reject(409, { ...valid, generation: crypto.randomUUID(), resume: true })
+    await reject(409, { ...valid, generation: indexed.generation, resume: true })
+    for (const origin of ['https://attacker.example', 'http://localhost.attacker.example',
+      'http://127.0.0.1.attacker.example', 'http://localhost@attacker.example',
+      'null', 'not a URL', `${f.origin}/`, 'file://localhost']) {
+      await reject(403, { ...valid, resume: true }, { headers: { Origin: origin } })
+    }
+    for (const remoteAddress of ['192.0.2.15', '::ffff:192.0.2.15', '2001:db8::15']) {
+      await reject(403, { ...valid, resume: true }, { remoteAddress, headers: { Origin: f.origin,
+        Host: 'localhost', 'X-Forwarded-For': '127.0.0.1', 'X-Real-IP': '127.0.0.1' } })
+    }
+    for (const contentType of ['text/plain', 'application/x-www-form-urlencoded', '']) {
+      await reject(415, { ...valid, resume: true }, { headers: { 'Content-Type': contentType } })
+    }
+    for (const rawBody of ['{"generation":', 'false', 'null', '']) {
+      await reject(400, undefined, { rawBody })
+    }
+    await reject(413, undefined, { rawBody: JSON.stringify({ ...valid, padding: 'x'.repeat(2 * 1024 * 1024) }) })
+    // Valid loopback variants do not require an Origin, and never resume without the flag.
+    for (const options of [
+      {},
+      { remoteAddress: '127.0.0.2', headers: { Origin: f.origin } },
+      { remoteAddress: '::ffff:127.0.0.1', headers: { Origin: 'http://localhost:5173' } },
+      { remoteAddress: '::1', headers: { Origin: 'https://[::1]:5173', 'Content-Type': 'application/json; charset=utf-8' } },
+    ]) {
+      assert.deepEqual(await f.setScope(generation, [...ids].reverse(), false, options), scoped)
+      assert.deepEqual(await f.snapshot(), expected)
+      assertNoMediaIO(f.io)
+    }
+    const response = await f.request('POST', `${duplicateScopeRoute}?all=true&resume=true&path=${encodeURIComponent(outside)}`, valid)
+    assert.equal(response.status, 200)
+    assert.deepEqual(response.body.data, scoped, 'query parameters cannot broaden a bound or resume it')
+    assert.deepEqual(await f.snapshot(), expected)
+    assertNoMediaIO(f.io)
+    assert.deepEqual(f.launches, [])
+  })
+})
+
 test('cold empty duplicates return an empty completed snapshot without creating data', async t => {
   const f = await fixture(t)
   await f.readOnly(async () => {
-    assert.deepEqual(await f.finish(), { groups: [], running: false, paused: false, processed: 0, total: 0, failed: 0 })
+    const indexed = await f.finish()
+    assertIdleVisible(indexed, 0)
+    for (let i = 0; i < 4; i++) assert.deepEqual(await f.snapshot(), indexed)
+    await f.check(indexed.generation, { videoIds: ['v_unknown'] })
+    assert.deepEqual(await f.finish(), indexed)
+    await f.check(indexed.generation, { all: true })
+    assert.deepEqual(await f.finish(), { ...indexed, scope: 'all' })
+    assertNoMediaIO(f.io)
   })
   assert.equal(fs.existsSync(path.join(f.root, 'data')), false)
 })
@@ -604,9 +2002,10 @@ test('paused startup and repeated polls read no media; resume completes with rea
   const f = await fixture(t, { ...pair, 'library/singleton.mp4': 'one' }, { paused: true })
   assert.deepEqual(f.io.reads, [], 'startup and catalog access do not start binary IO')
   await f.readOnly(async () => {
-    const paused = await f.snapshot()
-    assert.deepEqual(paused, { groups: [], running: false, paused: true, processed: 0, total: 3, failed: 0 })
-    const polls = await Promise.all(Array.from({ length: 8 }, () => f.snapshot()))
+    const paused = await f.fullSnapshot()
+    assert.deepEqual(paused, { generation: paused.generation, scope: 'all', libraryTotal: 3,
+      groups: [], running: false, paused: true, processed: 0, total: 3, failed: 0 })
+    const polls = await Promise.all(Array.from({ length: 8 }, () => f.fullSnapshot()))
     for (const poll of polls) assert.deepEqual(poll, paused)
     assert.equal((await f.api('GET', '/api/videos')).total, 3)
     await assertPausedStable(f, paused)
@@ -614,7 +2013,7 @@ test('paused startup and repeated polls read no media; resume completes with rea
     assert.deepEqual(f.io.opens, [])
     assert.deepEqual(f.io.hashes, [])
     await f.setPaused(false)
-    const result = await f.finish()
+    const result = await f.finishAll()
     assertGroups(f, result, [Object.keys(pair)])
     assert.equal(result.processed, 3)
     assert.equal(result.failed, 0)
@@ -629,10 +2028,7 @@ test('cold pause/resume control is memory-only and never creates app data', asyn
   await f.readOnly(async () => {
     for (const paused of [true, true, false, false, true]) {
       await f.setPaused(paused)
-      if (paused) assert.deepEqual(await f.snapshot(), {
-        groups: [], running: false, paused: true, processed: 0, total: 0, failed: 0,
-      })
-      else assert.equal((await f.finish()).paused, false)
+      assertIdleVisible(await f.snapshot(), 0, paused)
     }
     assert.deepEqual(f.io.reads, [])
     assert.deepEqual(f.io.hashes, [])
@@ -647,10 +2043,10 @@ test('fixture restart drains a held paused worker before replacing its server', 
   const oldIO = f.io
   await f.readOnly(async () => {
     f.io.hold(() => true) // Intentionally leave both the IO hold and worker paused for stop().
-    await f.snapshot()
+    await f.fullSnapshot()
     await until(() => f.io.activeReads > 0, 'held worker before fixture restart')
     await f.setPaused(true)
-    assert.equal((await f.snapshot()).paused, true)
+    assert.equal((await f.fullSnapshot()).paused, true)
     assert.equal(f.io.openFiles.length, 1)
   })
   const before = diskState(f.root)
@@ -663,7 +2059,7 @@ test('fixture restart drains a held paused worker before replacing its server', 
   assert.deepEqual(oldIO.writes, [])
   assert.deepEqual(diskState(f.root), before, 'cleanup controls do not persist the paused state')
   const reads = [...oldIO.reads]
-  await f.readOnly(async () => { assertGroups(f, await f.finish(), [Object.keys(pair)]) })
+  await f.readOnly(async () => { assertGroups(f, await f.finishAll(), [Object.keys(pair)]) })
   assert.deepEqual(oldIO.reads, reads, 'the stopped server cannot leak reads into its replacement')
 })
 
@@ -672,9 +2068,9 @@ test('repeated and concurrent pause/resume requests retain one worker and comple
   await f.readOnly(async () => {
     const hold = f.io.hold(() => true)
     try {
-      const initial = await f.snapshot()
+      const initial = await f.fullSnapshot()
       await Promise.all(Array.from({ length: 6 }, () => f.setPaused(true)))
-      assert.deepEqual(await f.snapshot(), initial)
+      assert.deepEqual(await f.fullSnapshot(), initial)
       assert.equal(readStarts(f.io), 0)
       await Promise.all(Array.from({ length: 8 }, () => f.setPaused(false)))
       await until(() => hold.hits > 0, 'one resumed worker at held IO')
@@ -682,26 +2078,26 @@ test('repeated and concurrent pause/resume requests retain one worker and comple
       const reads = readStarts(f.io)
       const hashes = f.io.hashes.length
       const opens = f.io.opens.length
-      await Promise.all(Array.from({ length: 12 }, (_, i) => i % 3 === 0 ? f.snapshot() : f.setPaused(i % 2 === 0)))
+      await Promise.all(Array.from({ length: 12 }, (_, i) => i % 3 === 0 ? f.fullSnapshot() : f.setPaused(i % 2 === 0)))
       await Promise.all(Array.from({ length: 6 }, () => f.setPaused(true)))
-      const paused = await f.snapshot()
+      const paused = await f.fullSnapshot()
       assert.deepEqual(paused, initial)
       assert.equal(readStarts(f.io), reads, 'concurrent state changes do not spawn additional readers')
       assert.equal(f.io.hashes.length, hashes)
       assert.equal(f.io.opens.length, opens)
       await Promise.all(Array.from({ length: 6 }, () => f.setPaused(false)))
-      assert.equal((await f.snapshot()).running, true)
+      assert.equal((await f.fullSnapshot()).running, true)
       assert.equal(hold.hits, 1)
     } finally { hold.release() }
-    assertGroups(f, await f.finish(), [Object.keys(pair)])
+    assertGroups(f, await f.finishAll(), [Object.keys(pair)])
     assert.equal(f.io.opens.length, 2, 'each small copy is opened once, not once per resume')
     assert.equal(f.io.hashes.filter(hash => hash.algorithm === 'sha256' && hash.digest).length, 2)
   })
   await f.readOnly(async () => {
-    const completed = await f.finish()
+    const completed = await f.finishAll()
     for (const paused of [true, true, false, false]) {
       await f.setPaused(paused)
-      assert.deepEqual(await f.snapshot(), { ...completed, paused, running: false })
+      assert.deepEqual(await f.fullSnapshot(), { ...completed, paused, running: false })
     }
     assert.deepEqual(f.io.reads, [], 'completed hashes survive idempotent controls')
     assert.deepEqual(f.io.hashes, [])
@@ -719,7 +2115,7 @@ for (const stage of ['full', 'sample']) {
     await f.readOnly(async () => {
       const hold = await holdNextDuplicateRead(f, target, stage)
       try {
-        const progress = await f.snapshot()
+        const progress = await f.fullSnapshot()
         assert.equal(progress.running, true)
         assert.equal(progress.processed, stage === 'full' ? 2 : 0)
         assertGroups(f, progress, stage === 'full' ? [ordered.slice(0, -1)] : [])
@@ -732,7 +2128,7 @@ for (const stage of ['full', 'sample']) {
         const otherReads = f.io.reads.filter(read => read.file !== target)
         const started = readStarts(f.io)
         await f.setPaused(true)
-        const paused = await f.snapshot()
+        const paused = await f.fullSnapshot()
         assert.deepEqual(paused, { ...progress, paused: true, running: false })
         hold.release()
         await assertPausedStable(f, paused)
@@ -744,8 +2140,8 @@ for (const stage of ['full', 'sample']) {
         assert.deepEqual(f.io.openFiles, [target], 'the paused handle stays open for resume')
         assert.deepEqual(f.io.reads.filter(read => read.file !== target), otherReads)
         await f.setPaused(false)
-        assert.ok((await f.snapshot()).processed >= progress.processed, 'resume never resets confirmed progress')
-        const result = await f.finish()
+        assert.ok((await f.fullSnapshot()).processed >= progress.processed, 'resume never resets confirmed progress')
+        const result = await f.finishAll()
         assertGroups(f, result, [ordered])
         assert.equal(result.failed, 0)
         assert.equal(partial.digest, stage === 'full' ? sha256(bytes) : sha256(Buffer.alloc(sampleBytes * 3, 0x61)),
@@ -769,7 +2165,7 @@ test('different filenames and extensions form one group of three; same names/siz
     'library/unique.mp4': 'only one of this size',
   })
   await f.readOnly(async () => {
-    const result = await f.finish()
+    const result = await f.finishAll()
     assertGroups(f, result, [['library/first.mp4', 'library/renamed.mkv', 'other/third.mov']])
     assert.equal(result.failed, 0)
     assert.ok(f.io.hashes.some(hash => hash.algorithm === 'sha256' && hash.digest === sha256(pair['library/first.mp4'])),
@@ -782,7 +2178,7 @@ for (const count of [1, 3]) {
     const files = Object.fromEntries(Array.from({ length: count }, (_, i) => [`library/${i}.mp4`, 'a'.repeat(i + 1)]))
     const f = await fixture(t, files)
     await f.readOnly(async () => {
-      assertGroups(f, await f.finish(), [])
+      assertGroups(f, await f.finishAll(), [])
       assert.deepEqual(f.io.reads, [], 'size-only exclusions do not open/read video content')
       assert.deepEqual(f.io.hashes, [])
     })
@@ -792,7 +2188,7 @@ for (const count of [1, 3]) {
 test('zero-byte copies form a SHA256-confirmed group without a failing empty read stream', async t => {
   const f = await fixture(t, { 'library/a.mp4': '', 'library/b.mp4': '' })
   await f.readOnly(async () => {
-    const result = await f.finish()
+    const result = await f.finishAll()
     assertGroups(f, result, [['library/a.mp4', 'library/b.mp4']])
     assert.equal(result.failed, 0)
     assert.ok(f.io.hashes.some(hash => hash.algorithm === 'sha256' && hash.digest === sha256('')))
@@ -803,7 +2199,7 @@ test('sample mismatches avoid full reads and full SHA256 confirmation', async t 
   const size = 8 * 1024 * 1024
   const f = await fixture(t, { 'library/a.mp4': Buffer.alloc(size, 0x41), 'library/b.mp4': Buffer.alloc(size, 0x42) })
   await f.readOnly(async () => {
-    assertGroups(f, await f.finish(), [])
+    assertGroups(f, await f.finishAll(), [])
     for (const file of Object.values(f.paths)) {
       const bytes = f.io.reads.filter(read => read.file === file).reduce((sum, read) => sum + read.bytes, 0)
       assert.ok(bytes > 0 && bytes < size, 'sample prefilter reads less than the complete file')
@@ -819,7 +2215,7 @@ test('identical beginning/middle/end samples still require full SHA256 for unsam
   changed[size / 4 + 123] = 0x62
   const f = await fixture(t, { 'library/a.mp4': original, 'library/b.mp4': original, 'library/c.mp4': changed })
   await f.readOnly(async () => {
-    assertGroups(f, await f.finish(), [['library/a.mp4', 'library/b.mp4']])
+    assertGroups(f, await f.finishAll(), [['library/a.mp4', 'library/b.mp4']])
     const full = f.io.hashes.filter(hash => hash.algorithm === 'sha256' && hash.bytes === size)
     assert.ok(full.some(hash => hash.digest === sha256(original)))
     assert.ok(full.some(hash => hash.digest === sha256(changed)), 'the differing unsampled byte reaches full confirmation')
@@ -834,12 +2230,12 @@ test('pending requests stay responsive, publish only confirmed groups, and share
   await f.readOnly(async () => {
     const hold = f.io.hold(() => true)
     try {
-      const first = await f.snapshot()
+      const first = await f.fullSnapshot()
       assert.equal(first.running, true)
       assertGroups(f, first, [])
       await until(() => hold.hits > 0, 'held binary IO')
       const initialReads = f.io.reads.length
-      const snapshots = await Promise.all(Array.from({ length: 8 }, () => f.snapshot()))
+      const snapshots = await Promise.all(Array.from({ length: 8 }, () => f.fullSnapshot()))
       for (const result of snapshots) {
         assert.equal(result.running, true)
         assertGroups(f, result, [])
@@ -849,7 +2245,7 @@ test('pending requests stay responsive, publish only confirmed groups, and share
       assert.equal(f.io.reads.length, initialReads, 'polls do not start extra readers while the job is held')
       assert.equal((await f.api('GET', '/api/videos')).total, 2, 'unrelated HTTP is responsive')
     } finally { hold.release() }
-    const complete = await f.finish()
+    const complete = await f.finishAll()
     assertGroups(f, complete, [Object.keys(pair)])
     assert.equal(complete.failed, 0)
     assert.ok(complete.processed > 0)
@@ -863,9 +2259,9 @@ test('processed progress advances before a held final copy finishes, without exp
   await f.readOnly(async () => {
     const hold = f.io.hold(file => file === f.paths[last])
     try {
-      await f.snapshot()
+      await f.fullSnapshot()
       await until(() => hold.hits > 0, 'last copy to reach full read')
-      const progress = await f.snapshot()
+      const progress = await f.fullSnapshot()
       assert.equal(progress.running, true)
       assert.equal(progress.total, 3)
       assert.equal(progress.processed, 2)
@@ -873,17 +2269,17 @@ test('processed progress advances before a held final copy finishes, without exp
       assertGroups(f, progress, [ordered.slice(0, -1)])
       assert.equal(progress.groups.flat().includes(f.ids[last]), false, 'unread copy is not confirmed')
     } finally { hold.release() }
-    assertGroups(f, await f.finish(), [Object.keys(f.ids)])
+    assertGroups(f, await f.finishAll(), [Object.keys(f.ids)])
   })
 })
 
 test('completed repeated requests reuse in-memory hashes with zero binary reads and no saves', async t => {
   const f = await fixture(t, pair)
-  await f.readOnly(async () => { assertGroups(f, await f.finish(), [Object.keys(pair)]) })
+  await f.readOnly(async () => { assertGroups(f, await f.finishAll(), [Object.keys(pair)]) })
   await f.readOnly(async () => {
-    const first = await f.finish()
+    const first = await f.finishAll()
     assertGroups(f, first, [Object.keys(pair)])
-    for (let i = 0; i < 4; i++) assert.deepEqual(await f.snapshot(), first)
+    for (let i = 0; i < 4; i++) assert.deepEqual(await f.fullSnapshot(), first)
     assert.deepEqual(f.io.reads, [])
     assert.deepEqual(f.io.hashes, [])
   })
@@ -891,13 +2287,13 @@ test('completed repeated requests reuse in-memory hashes with zero binary reads 
 
 test('adding a candidate starts a new snapshot but reuses unchanged file hashes', async t => {
   const f = await fixture(t, pair)
-  await f.readOnly(async () => { assertGroups(f, await f.finish(), [Object.keys(pair)]) })
+  await f.readOnly(async () => { assertGroups(f, await f.finishAll(), [Object.keys(pair)]) })
   const file = path.join(f.root, 'library', 'third.mp4')
   fs.writeFileSync(file, pair['library/first.mp4'])
   const catalog = await f.api('GET', '/api/videos')
   f.ids['library/third.mp4'] = catalog.videos.find(video => video.path === file).id
   await f.readOnly(async () => {
-    assertGroups(f, await f.finish(), [[...Object.keys(pair), 'library/third.mp4']])
+    assertGroups(f, await f.finishAll(), [[...Object.keys(pair), 'library/third.mp4']])
     assert.ok(f.io.reads.some(read => read.file === file))
     for (const old of Object.values(f.paths)) assert.equal(f.io.reads.some(read => read.file === old), false,
       'unchanged candidates retain their confirmed hashes across snapshot changes')
@@ -906,7 +2302,7 @@ test('adding a candidate starts a new snapshot but reuses unchanged file hashes'
 
 test('same-size mutation with restored mtime invalidates cached groups through ctime', async t => {
   const f = await fixture(t, pair)
-  await f.readOnly(async () => { assertGroups(f, await f.finish(), [Object.keys(pair)]) })
+  await f.readOnly(async () => { assertGroups(f, await f.finishAll(), [Object.keys(pair)]) })
   const file = f.paths['library/renamed.mkv']
   const before = fs.statSync(file)
   // Poll the actual stat condition, not an assumed filesystem clock resolution.
@@ -919,32 +2315,32 @@ test('same-size mutation with restored mtime invalidates cached groups through c
   assert.equal(after.size, before.size)
   assert.equal(after.mtimeMs, before.mtimeMs)
   await f.readOnly(async () => {
-    const first = await f.snapshot()
+    const first = await f.fullSnapshot()
     assertGroups(f, first, [], 'stale confirmation must disappear immediately')
-    assertGroups(f, await f.finish(), [])
+    assertGroups(f, await f.finishAll(), [])
     assert.ok(f.io.reads.some(read => read.file === file), 'changed ctime forces content revalidation')
   })
 })
 
 test('deleting and restoring a video invalidates membership live without warming the catalog', async t => {
   const f = await fixture(t, pair)
-  await f.readOnly(async () => { assertGroups(f, await f.finish(), [Object.keys(pair)]) })
+  await f.readOnly(async () => { assertGroups(f, await f.finishAll(), [Object.keys(pair)]) })
   const file = f.paths['library/renamed.mkv']
   fs.unlinkSync(file)
-  await f.readOnly(async () => { assertGroups(f, await f.snapshot(), []); assertGroups(f, await f.finish(), []) })
+  await f.readOnly(async () => { assertGroups(f, await f.fullSnapshot(), []); assertGroups(f, await f.finishAll(), []) })
   fs.writeFileSync(file, pair['library/renamed.mkv'])
-  await f.readOnly(async () => { assertGroups(f, await f.finish(), [Object.keys(pair)]) })
+  await f.readOnly(async () => { assertGroups(f, await f.finishAll(), [Object.keys(pair)]) })
 })
 
 test('disappearing and restored configured directories are observed without a catalog refresh', async t => {
   const f = await fixture(t, pair)
-  await f.readOnly(async () => { assertGroups(f, await f.finish(), [Object.keys(pair)]) })
+  await f.readOnly(async () => { assertGroups(f, await f.finishAll(), [Object.keys(pair)]) })
   const library = path.join(f.root, 'library')
   const parked = path.join(f.root, 'temporarily-unconfigured')
   fs.renameSync(library, parked)
-  await f.readOnly(async () => { assertGroups(f, await f.snapshot(), []); assertGroups(f, await f.finish(), []) })
+  await f.readOnly(async () => { assertGroups(f, await f.fullSnapshot(), []); assertGroups(f, await f.finishAll(), []) })
   fs.renameSync(parked, library)
-  await f.readOnly(async () => { assertGroups(f, await f.finish(), [Object.keys(pair)]) })
+  await f.readOnly(async () => { assertGroups(f, await f.finishAll(), [Object.keys(pair)]) })
 })
 
 test('removed/readded directories preserve history; cold start, prefix siblings and overlap stay isolated', async t => {
@@ -965,18 +2361,18 @@ test('removed/readded directories preserve history; cold start, prefix siblings 
   await f.restart()
   const active = ['current/a.mp4', 'current/nested/b.mp4', 'current/nested/c.mp4']
   await f.readOnly(async () => {
-    assertGroups(f, await f.finish(), [active]) // First request on the cold app.
+    assertGroups(f, await f.finishAll(), [active]) // First request on the cold app.
     for (const hidden of ['current-extra/sibling.mp4', 'old/archived.mp4', 'gone/missing.mp4']) {
       assert.equal(f.io.reads.some(read => read.file === f.paths[hidden]), false)
     }
   })
   await f.remove('current')
-  await f.readOnly(async () => { assertGroups(f, await f.finish(), [active.slice(1)]) })
+  await f.readOnly(async () => { assertGroups(f, await f.finishAll(), [active.slice(1)]) })
   await f.remove('current/nested')
   await f.restart()
-  await f.readOnly(async () => { assertGroups(f, await f.finish(), []); assert.deepEqual(f.io.reads, []) })
+  await f.readOnly(async () => { assertGroups(f, await f.finishAll(), []); assert.deepEqual(f.io.reads, []) })
   await f.add('current')
-  await f.readOnly(async () => { assertGroups(f, await f.finish(), [active]) })
+  await f.readOnly(async () => { assertGroups(f, await f.finishAll(), [active]) })
   const { scanPaths: ignoredBefore, ...before } = data
   const { scanPaths: ignoredAfter, ...after } = f.readData()
   assert.deepEqual(after, before, 'duplicate visibility must never erase historical records')
@@ -988,7 +2384,7 @@ for (const stage of ['full', 'sample']) {
     const f = await fixture(t, { 'library/a.mp4': bytes, 'library/b.mp4': bytes, 'library/unreadable.mp4': bytes })
     f.io.failReads.add(f.paths['library/unreadable.mp4'])
     await f.readOnly(async () => {
-      const result = await f.finish()
+      const result = await f.finishAll()
       assertGroups(f, result, [['library/a.mp4', 'library/b.mp4']])
       assert.equal(result.failed, 1)
       assert.equal(result.running, false)
@@ -1007,7 +2403,7 @@ for (const stage of ['full', 'sample']) {
       try {
         await f.setPaused(true)
         hold.release()
-        const paused = await f.snapshot()
+        const paused = await f.fullSnapshot()
         assertGroups(f, paused, stage === 'full' ? [ordered.slice(0, -1)] : [])
         await assertPausedStable(f, paused)
         assert.deepEqual(f.io.openFiles, [target])
@@ -1015,19 +2411,20 @@ for (const stage of ['full', 'sample']) {
     })
     await f.remove('library') // The explicit scan-path edit, not control, is allowed to save.
     await f.readOnly(async () => {
-      const empty = await f.snapshot()
-      assert.deepEqual(empty, { groups: [], running: false, paused: true, processed: 0, total: 0, failed: 0 })
+      const empty = await f.fullSnapshot()
+      assert.deepEqual(empty, { generation: empty.generation, scope: 'all', libraryTotal: 0,
+        groups: [], running: false, paused: true, processed: 0, total: 0, failed: 0 })
       await until(() => f.io.openFiles.length === 0 && f.io.activeReads === 0,
         'cancelled paused worker to close without needing resume')
       await assertPausedStable(f, empty)
       await f.setPaused(false)
-      assertGroups(f, await f.finish(), [])
+      assertGroups(f, await f.finishAll(), [])
       assert.deepEqual(f.io.reads, [], 'cancelled roots never continue reading or publish old groups')
       assert.deepEqual(f.io.opens, [])
     })
     await f.add('library')
     await f.readOnly(async () => {
-      const result = await f.finish()
+      const result = await f.finishAll()
       assertGroups(f, result, [ordered])
       assert.equal(result.failed, 0, 'cancelled worker does not block a replacement')
     })
@@ -1046,7 +2443,7 @@ for (const stage of ['full', 'sample']) {
       try {
         await f.setPaused(true)
         hold.release()
-        await assertPausedStable(f, await f.snapshot())
+        await assertPausedStable(f, await f.fullSnapshot())
         assert.deepEqual(f.io.openFiles, [target])
       } finally { hold.release() }
     })
@@ -1059,15 +2456,16 @@ for (const stage of ['full', 'sample']) {
       return fs.statSync(target).ctimeMs !== before.ctimeMs
     }, 'paused fixture mutation to change ctime while preserving size/mtime')
     await f.readOnly(async () => {
-      const replacement = await f.snapshot()
-      assert.deepEqual(replacement, { groups: [], running: false, paused: true, processed: 0, total: 3, failed: 0 })
+      const replacement = await f.fullSnapshot()
+      assert.deepEqual(replacement, { generation: replacement.generation, scope: 'all', libraryTotal: 3,
+        groups: [], running: false, paused: true, processed: 0, total: 3, failed: 0 })
       await until(() => f.io.openFiles.length === 0 && f.io.activeReads === 0,
         'changed snapshot to cancel the paused handle before resume')
       await assertPausedStable(f, replacement)
       assert.deepEqual(f.io.reads, [], 'replacement stays paused after cancellation')
       await f.setPaused(false)
       const result = await until(async () => {
-        const snapshot = await f.snapshot()
+        const snapshot = await f.fullSnapshot()
         assert.equal(snapshot.groups.flat().includes(f.ids[name]), false, 'no poll may expose the old confirmation')
         return !snapshot.running && !snapshot.paused && snapshot
       }, 'replacement hashes to finish after paused mutation')
@@ -1080,7 +2478,7 @@ for (const stage of ['full', 'sample']) {
       }
     })
     await f.readOnly(async () => {
-      assertGroups(f, await f.finish(), [unchanged])
+      assertGroups(f, await f.finishAll(), [unchanged])
       assert.deepEqual(f.io.reads, [], 'only the new confirmation is cached')
     })
   })
@@ -1105,10 +2503,10 @@ test('mutation racing a full read cannot publish or cache an obsolete confirmati
     }
   }
   try {
-    const result = await f.finish()
+    const result = await f.finishAll()
     assert.equal(mutated, true, 'mutation occurred after real full-read bytes, before final stat validation')
     assertGroups(f, result, [['library/a.mp4', 'library/b.mp4']])
-    assertGroups(f, await f.finish(), [['library/a.mp4', 'library/b.mp4']])
+    assertGroups(f, await f.finishAll(), [['library/a.mp4', 'library/b.mp4']])
     assert.deepEqual(f.io.writes, [], 'only the fixture mutator writes; the backend remains read-only')
     assert.deepEqual(diskState(path.join(f.root, 'data')), dataBefore)
   } finally { f.io.afterRead = null }
@@ -1118,15 +2516,15 @@ test('removing a scan path while hashing cannot publish the obsolete active snap
   const f = await fixture(t, pair)
   const hold = f.io.hold(() => true)
   try {
-    assert.equal((await f.snapshot()).running, true)
+    assert.equal((await f.fullSnapshot()).running, true)
     await until(() => hold.hits > 0, 'held old-snapshot read')
     await f.remove('library')
-    const empty = await f.snapshot()
+    const empty = await f.fullSnapshot()
     assertGroups(f, empty, [])
   } finally { hold.release() }
-  await f.readOnly(async () => { assertGroups(f, await f.finish(), []) })
+  await f.readOnly(async () => { assertGroups(f, await f.finishAll(), []) })
   await f.add('library')
-  await f.readOnly(async () => { assertGroups(f, await f.finish(), [Object.keys(pair)]) })
+  await f.readOnly(async () => { assertGroups(f, await f.finishAll(), [Object.keys(pair)]) })
 })
 
 test('unauthorized and invalid state requests cannot pause or resume a worker', async t => {
@@ -1136,13 +2534,13 @@ test('unauthorized and invalid state requests cannot pause or resume a worker', 
     try {
       for (const paused of [true, false]) {
         await f.setPaused(paused)
-        const expected = await f.snapshot()
+        const expected = await f.fullSnapshot()
         if (!paused) await until(() => hold.hits > 0, 'running worker held during rejected controls')
         const started = readStarts(f.io)
         const reject = async (status, body = { paused: !paused }, options) => {
           const response = await f.request('POST', duplicateStateRoute, body, options)
           assert.equal(response.status, status, JSON.stringify({ body, options, response }))
-          assert.deepEqual(await f.snapshot(), expected, 'rejected control leaves the complete state unchanged')
+          assert.deepEqual(await f.fullSnapshot(), expected, 'rejected control leaves the complete state unchanged')
           assert.equal(readStarts(f.io), started, 'rejected controls never start another reader')
         }
         for (const origin of ['https://attacker.example', 'http://localhost.attacker.example',
@@ -1171,7 +2569,7 @@ test('unauthorized and invalid state requests cannot pause or resume a worker', 
       }
       assert.deepEqual(f.launches, [], 'scan controls never launch Explorer or another process')
     } finally { hold.release() }
-    assertGroups(f, await f.finish(), [Object.keys(pair)])
+    assertGroups(f, await f.finishAll(), [Object.keys(pair)])
   })
 })
 
@@ -1187,17 +2585,17 @@ test('state control accepts local sockets and local Origins without reading paus
         { remoteAddress: '::1', headers: { Origin: 'https://[::1]:5173' } },
       ]) {
         await f.setPaused(true, options)
-        assert.equal((await f.snapshot()).paused, true)
+        assert.equal((await f.fullSnapshot()).paused, true)
         await f.setPaused(false, options)
-        assert.equal((await f.snapshot()).paused, false)
+        assert.equal((await f.fullSnapshot()).paused, false)
       }
       await until(() => hold.hits > 0, 'single local-control worker')
       assert.equal(hold.hits, 1)
       await f.setPaused(true)
     } finally { hold.release() }
-    await assertPausedStable(f, await f.snapshot())
+    await assertPausedStable(f, await f.fullSnapshot())
     await f.setPaused(false)
-    assertGroups(f, await f.finish(), [Object.keys(pair)])
+    assertGroups(f, await f.finishAll(), [Object.keys(pair)])
   })
 })
 

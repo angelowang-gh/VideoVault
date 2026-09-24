@@ -1,23 +1,44 @@
-import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoCover, VideoShot, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult } from './types'
+import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoCover, VideoShot, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest } from './types'
 
 const BASE = '/api'
+
+export class ApiError extends Error {
+  constructor(message: string, public readonly status: number) {
+    super(message)
+    this.name = 'ApiError'
+  }
+}
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(BASE + url, {
     headers: { 'Content-Type': 'application/json' },
     ...options,
   })
-  const json: ApiResponse<T> = await res.json()
-  if (!json.success) throw new Error(json.error || 'Request failed')
+  const json: ApiResponse<T> = await res.json().catch(() => {
+    throw new ApiError(`Request failed (${res.status})`, res.status)
+  })
+  if (!res.ok || !json.success) throw new ApiError(json.error || 'Request failed', res.status)
   return json.data as T
 }
 
 export const api = {
   getVideos: () => request<ScanResult>('/videos'),
   getVideoDuplicates: (signal?: AbortSignal) => request<VideoDuplicatesResult>('/video-duplicates', { signal }),
-  setVideoDuplicatesPaused: (paused: boolean) => request<{ paused: boolean }>('/video-duplicates/state', {
+  checkVideoDuplicates: (input: VideoDuplicatesCheckRequest, signal?: AbortSignal) => request<{ generation: string }>('/video-duplicates/check', {
+    method: 'POST',
+    body: JSON.stringify(input),
+    signal,
+  }),
+  setVideoDuplicatesScope: (input: { generation: string; videoIds: string[]; resume?: true }, signal?: AbortSignal) =>
+    request<{ generation: string; paused: boolean }>('/video-duplicates/scope', {
+      method: 'POST',
+      body: JSON.stringify(input),
+      signal,
+    }),
+  setVideoDuplicatesPaused: (paused: boolean, signal?: AbortSignal) => request<{ paused: boolean }>('/video-duplicates/state', {
     method: 'POST',
     body: JSON.stringify({ paused }),
+    signal,
   }),
   revealVideoFile: (videoId: string) => request<null>(`/videos/${videoId}/reveal`, {
     method: 'POST',
