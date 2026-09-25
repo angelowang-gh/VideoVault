@@ -489,3 +489,262 @@ for (const conflict of ['HTTP 409', 'changed-generation response']) {
     assert.equal(f.checks.length, 3)
   })
 }
+
+function yearVideo(id, year, overrides = {}) {
+  return { ...video(id), lastModified: Date.UTC(year, 5, 15), ...overrides }
+}
+
+async function duplicateFixture(t, videos, groups = []) {
+  const f = await fixture(t, { videos, holdGets: true })
+  f.backend.snapshot.groups = groups
+  f.backend.releaseGets()
+  await f.flush()
+  await f.ready()
+  return f
+}
+
+test('year totals stay library-wide while duplicate counts count live member IDs, including unknown dates', async t => {
+  const f = await duplicateFixture(t, [
+    yearVideo('a', 2023), yearVideo('b', 2023), yearVideo('c', 2023),
+    yearVideo('unique-2023', 2023), yearVideo('survivor', 2023), yearVideo('singleton', 2023),
+    yearVideo('d', 2024), yearVideo('unique-2024', 2024),
+    { ...video('unknown-zero'), lastModified: 0 },
+    { ...video('unknown-invalid'), lastModified: Number.NaN },
+    { ...video('unknown-unique'), lastModified: 1e20 },
+  ], [
+    ['a', 'b', 'c', 'deleted'],
+    ['d', 'unknown-zero', 'unknown-invalid'],
+    ['survivor', 'deleted'], ['singleton'], ['deleted', 'stale'],
+  ])
+  const totals = { 2023: 6, 2024: 2, unknown: 3 }
+  const members = { 2023: 3, 2024: 1, unknown: 2 }
+  assert.equal(f.app.filters.duplicateYear, null)
+  assert.deepEqual(clone(f.app.yearCounts), totals)
+  assert.deepEqual(clone(f.app.yearDuplicateCounts), members, 'Count members, not groups or excess copies')
+  assert.equal(f.app.duplicateScopeCount, 11)
+  assert.equal(f.app.filteredVideos.length, 11, 'Duplicates do not restrict the default display')
+  assert.deepEqual(Object.keys(f.app.duplicatesByVideoId).sort(), ['a', 'b', 'c', 'd', 'unknown-invalid', 'unknown-zero'],
+    'A stale group needs at least two members still in the library')
+
+  f.app.setFilter('duplicateYear', 'unknown')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['unknown-zero', 'unknown-invalid'])
+  assert.deepEqual(clone(f.app.yearDuplicateCounts), members, 'Selecting a result year must not narrow the counts')
+  assert.deepEqual(clone(f.app.yearCounts), totals)
+  assert.equal(f.app.duplicateScopeCount, 11)
+
+  f.app.setFilter('duplicateYear', '2023')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['a', 'b', 'c'])
+  assert.deepEqual(clone(f.app.yearDuplicateCounts), members)
+})
+
+test('duplicate results AND with base filters, whose scope and counts include nonduplicates and other years', async t => {
+  const matching = { path: '/fixture/keep/file.mp4', tagIds: ['chosen'], meta: { ...video('template').meta, rating: 4 } }
+  const f = await duplicateFixture(t, [
+    yearVideo('keep-a', 2023, matching), yearVideo('keep-b', 2023, matching),
+    yearVideo('keep-unique', 2023, matching), yearVideo('keep-2024', 2024, matching),
+    yearVideo('skip-search', 2023, matching),
+    yearVideo('keep-other-path', 2023, { ...matching, path: '/fixture/other/file.mp4' }),
+    yearVideo('keep-other-tag', 2023, { ...matching, tagIds: [] }),
+    yearVideo('keep-other-rating', 2023, { ...matching, meta: { ...matching.meta, rating: 0 } }),
+  ], [
+    ['keep-a', 'skip-search'], ['keep-b', 'keep-other-path'],
+    ['keep-2024', 'keep-other-tag', 'keep-other-rating'],
+  ])
+  const totals = { 2023: 7, 2024: 1 }
+  f.app.setFilter('searchQuery', 'KEEP')
+  f.app.setFilter('selectedPath', '/fixture/keep/')
+  f.app.setFilter('selectedTagIds', ['chosen'])
+  f.app.setFilter('rating', 4)
+  f.app.setFilter('duplicateYear', '2023')
+  await f.advance(1000)
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['keep-a', 'keep-b'])
+  assert.deepEqual(clone(f.app.yearDuplicateCounts), { 2023: 2, 2024: 1 },
+    'A confirmed member still counts when its duplicate partner is outside the base filters')
+  assert.equal(f.app.duplicateScopeCount, 4)
+  assert.deepEqual(f.scopes.at(-1).input.videoIds, ['keep-2024', 'keep-a', 'keep-b', 'keep-unique'])
+  assert.deepEqual(clone(f.app.yearCounts), totals)
+
+  f.app.setFilter('year', '2024')
+  await f.advance(1000)
+  assert.equal(f.app.filters.duplicateYear, '2023', 'The generic API does not perform the UI-only result-filter clearing')
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), [])
+  assert.deepEqual(clone(f.app.yearDuplicateCounts), { 2024: 1 }, 'Ordinary year is part of the base count scope')
+  assert.equal(f.app.duplicateScopeCount, 1)
+  assert.deepEqual(f.scopes.at(-1).input.videoIds, ['keep-2024'])
+  assert.deepEqual(clone(f.app.yearCounts), totals)
+
+  f.app.setFilter('duplicateYear', '2024')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['keep-2024'])
+  f.app.clearFilters()
+  await f.advance(1000)
+  assert.equal(f.app.filters.duplicateYear, null)
+  assert.equal(f.app.filters.year, null)
+  assert.equal(f.app.filters.searchQuery, '')
+  assert.equal(f.app.filters.selectedPath, null)
+  assert.deepEqual(Array.from(f.app.filters.selectedTagIds), [])
+  assert.equal(f.app.filters.rating, null)
+  assert.equal(f.app.filteredVideos.length, 8)
+  assert.equal(f.app.duplicateScopeCount, 8)
+  assert.deepEqual(clone(f.app.yearDuplicateCounts), { 2023: 6, 2024: 1 })
+  assert.deepEqual(clone(f.app.yearCounts), totals)
+})
+
+test('duplicate-year display retains the selected sort field, direction, and default library order', async t => {
+  const f = await duplicateFixture(t, [
+    yearVideo('large', 2023, { size: 90 }), yearVideo('small', 2023, { size: 10 }),
+    yearVideo('medium', 2023, { size: 50 }), yearVideo('other-year', 2024, { size: 20 }),
+    yearVideo('unique', 2023, { size: 30 }),
+  ], [['large', 'small', 'medium', 'other-year']])
+  f.app.setSortField('size')
+  f.app.setSortDirection('asc')
+  f.app.setFilter('duplicateYear', '2023')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['small', 'medium', 'large'])
+  assert.equal(f.app.sortField, 'size')
+  assert.equal(f.app.sortDirection, 'asc')
+
+  f.app.setSortDirection('desc')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['large', 'medium', 'small'])
+  f.app.setFilter('duplicateYear', null)
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['large', 'medium', 'unique', 'other-year', 'small'])
+  assert.equal(f.app.sortField, 'size')
+  assert.equal(f.app.sortDirection, 'desc')
+
+  f.app.setFilter('duplicateYear', '2023')
+  f.app.setSortField('default')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['large', 'small', 'medium'])
+  assert.deepEqual(clone(f.app.yearDuplicateCounts), { 2023: 3, 2024: 1 })
+  assert.equal(f.app.duplicateScopeCount, 5)
+})
+
+test('switching or clearing only duplicateYear never changes scan scope, resets progress, or invalidates preview history', async t => {
+  const f = await duplicateFixture(t, [
+    yearVideo('a', 2023), yearVideo('b', 2023), yearVideo('c', 2024), yearVideo('unique', 2023),
+  ], [['a', 'b', 'c']])
+  Object.assign(f.backend.snapshot, { processed: 3, total: 4, failed: 1 })
+  f.preview('a')
+  await f.advance(200)
+  assertCheckedExactly(f.checks, ['a'])
+  assert.equal(f.app.duplicateScan.processed, 3, 'The post-check GET must load nonzero progress')
+  f.backend.checkPlans.push({ hold: true })
+  f.preview('b')
+  await f.advance(200)
+  assert.equal(f.checks.length, 2)
+  const held = f.checks[1]
+  const scan = clone(f.app.duplicateScan)
+  const posts = f.backend.calls.filter(call => call.kind !== 'get').length
+  const scopeCount = f.scopes.length
+
+  for (const { year, ids, clear } of [
+    { year: '2023', ids: ['a', 'b'] },
+    { year: '2024', ids: ['c'] },
+    { year: '2099', ids: [] },
+    { year: null, ids: ['a', 'b', 'c', 'unique'] },
+    { year: 'unknown', ids: [] },
+    { year: null, ids: ['a', 'b', 'c', 'unique'], clear: true },
+  ]) {
+    if (clear) f.app.clearFilters()
+    else f.app.setFilter('duplicateYear', year)
+    await f.flush()
+    assert.equal(f.app.filters.duplicateYear, year)
+    assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ids)
+    assert.equal(f.app.duplicateScopeBusy, false, 'Display-only changes must not request scope reconciliation')
+    assert.equal(held.signal.aborted, false, 'A result filter must not invalidate an in-flight check')
+    assert.deepEqual(clone(f.app.duplicateScan), scan, 'Generation, groups, and progress must survive result filtering')
+    assert.deepEqual(clone(f.app.yearDuplicateCounts), { 2023: 2, 2024: 1 })
+    assert.equal(f.app.duplicateScopeCount, 4)
+    await f.advance(1000)
+    assert.equal(f.backend.calls.filter(call => call.kind !== 'get').length, posts, 'No POST is caused by result filtering')
+  }
+
+  held.resolve()
+  await f.flush()
+  f.preview('a')
+  f.preview('b')
+  await f.advance(60000)
+  assertCheckedExactly(f.checks, ['a', 'b'])
+  assert.equal(f.scopes.length, scopeCount, 'No delayed scope POST is allowed after the held check settles')
+  assert.deepEqual(clone(f.app.duplicateScan), scan)
+  assert.equal(f.app.duplicateQueueError, null)
+})
+
+test('polling updates active duplicate-year results through empty, new, and stale groups without changing scope', async t => {
+  const f = await duplicateFixture(t, [
+    yearVideo('a', 2023), yearVideo('b', 2023), yearVideo('c', 2024), yearVideo('unique', 2023),
+  ])
+  f.app.setFilter('duplicateYear', '2023')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), [])
+  assert.deepEqual(clone(f.app.yearDuplicateCounts), {})
+  const scopeCount = f.scopes.length
+  const generation = f.app.duplicateScan.generation
+
+  for (const { groups, ids, counts } of [
+    { groups: [['a', 'b']], ids: ['a', 'b'], counts: { 2023: 2 } },
+    { groups: [], ids: [], counts: {} },
+    { groups: [['b', 'c', 'deleted'], ['a', 'stale'], ['unique']], ids: ['b'], counts: { 2023: 1, 2024: 1 } },
+  ]) {
+    f.backend.snapshot.groups = groups
+    await f.advance(30000)
+    assert.equal(f.app.filters.duplicateYear, '2023')
+    assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ids)
+    assert.deepEqual(clone(f.app.yearDuplicateCounts), counts)
+    assert.deepEqual(clone(f.app.yearCounts), { 2023: 3, 2024: 1 })
+    assert.equal(f.app.duplicateScopeCount, 4)
+    assert.equal(f.app.duplicateScan.generation, generation)
+    assert.equal(f.scopes.length, scopeCount)
+    assert.equal(f.checks.length, 0, 'Result filtering must not implicitly check all or preview unseen IDs')
+  }
+  assert.deepEqual(Object.keys(f.app.duplicatesByVideoId).sort(), ['b', 'c'])
+  f.app.setFilter('duplicateYear', '2024')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['c'])
+  assert.deepEqual(clone(f.app.yearDuplicateCounts), { 2023: 1, 2024: 1 })
+})
+
+test('pause/resume uses the full base scope even when duplicate-year display is empty', async t => {
+  const f = await duplicateFixture(t, [
+    yearVideo('keep-a', 2023), yearVideo('keep-b', 2023),
+    yearVideo('keep-unique', 2024), yearVideo('outside', 2023),
+  ], [['keep-a', 'keep-b']])
+  const baseIds = ['keep-a', 'keep-b', 'keep-unique']
+  const initialScopeCount = f.scopes.length
+  f.app.setFilter('searchQuery', 'keep')
+  await f.advance(1000)
+  f.preview('keep-unique')
+  await f.advance(200)
+  assertCheckedExactly(f.checks, ['keep-unique'])
+  f.app.setFilter('duplicateYear', '2099')
+  await f.advance(1000)
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), [])
+  assert.equal(f.app.duplicateScopeCount, 3)
+  assert.deepEqual(clone(f.app.yearDuplicateCounts), { 2023: 2 })
+
+  await f.app.setDuplicateScanPaused(true)
+  await f.flush()
+  assert.equal(f.app.duplicateScan.paused, true)
+  assert.equal(f.backend.calls.filter(call => call.kind === 'pause').length, 1)
+  f.backend.scopePlans.push({ result: { generation: 'g2', paused: false } })
+  await f.app.setDuplicateScanPaused(false)
+  await f.flush()
+  const resumes = f.scopes.filter(call => call.input.resume === true)
+  assert.equal(resumes.length, 1, 'An empty display must not prevent resuming a nonempty base scope')
+  assert.deepEqual(resumes[0].input, { generation: 'g1', videoIds: baseIds, resume: true })
+  await f.advance(1000)
+  assert.equal(f.app.duplicateScan.paused, false)
+  assert.equal(f.app.duplicateScan.generation, 'g2')
+  assert.equal(f.app.duplicateScopeBusy, false)
+  assert.equal(f.app.filters.duplicateYear, '2099')
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), [])
+  assert.equal(f.app.duplicateScopeCount, 3)
+  assertCheckedExactly(f.checks.filter(call => call.input.generation === 'g2'), ['keep-unique'])
+  for (const call of f.scopes.slice(initialScopeCount)) {
+    assert.deepEqual(call.input.videoIds, baseIds, 'Scope reconciliation must never use the empty displayed set')
+  }
+})

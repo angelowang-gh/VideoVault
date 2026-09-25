@@ -157,11 +157,13 @@ export function VideoGrid() {
           </div>
           <h3 className="text-base font-medium text-foreground mb-1">No videos found</h3>
           <p className="text-sm text-muted-foreground">
-            {filters.searchQuery
-              ? `No results for "${filters.searchQuery}"`
-              : activeFilterTags.length > 0
-                ? 'No videos match the selected tags'
-                : 'No videos found in the scanned folders'}
+            {filters.duplicateYear !== null
+              ? 'No confirmed duplicate videos match this year and the current filters.'
+              : filters.searchQuery
+                ? `No results for "${filters.searchQuery}"`
+                : activeFilterTags.length > 0
+                  ? 'No videos match the selected tags'
+                  : 'No videos found in the scanned folders'}
           </p>
         </div>
       </div>

@@ -7,6 +7,7 @@ export interface Filters {
   selectedTagIds: string[]
   selectedPath: string | null
   year: string | null
+  duplicateYear: string | null
   resolution: Resolution | null
   orientation: Orientation | null
   rating: Rating | null
@@ -82,6 +83,8 @@ interface AppContextType extends AppState {
   personCounts: Record<string, number>
   pathCounts: Record<string, number>
   yearCounts: Record<string, number>
+  yearDuplicateCounts: Record<string, number>
+  duplicateScopeCount: number
 }
 
 const defaultFilters: Filters = {
@@ -89,6 +92,7 @@ const defaultFilters: Filters = {
   selectedTagIds: [],
   selectedPath: null,
   year: null,
+  duplicateYear: null,
   resolution: null,
   orientation: null,
   rating: null,
@@ -678,8 +682,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const deleteFaceCluster = useCallback(async (id: string) => { await api.deleteFaceCluster(id); await refreshFaces() }, [refreshFaces])
   const mergeFaceClusters = useCallback(async (sourceId: string, targetId: string) => { await api.mergeFaceClusters(sourceId, targetId); await refreshFaces() }, [refreshFaces])
 
+  const yearDuplicateCounts = useMemo(() => {
+    const counts: Record<string, number> = {}
+    for (const video of filtered) {
+      if (!duplicatesByVideoId[video.id]) continue
+      const year = yearOf(video.lastModified)
+      counts[year] = (counts[year] || 0) + 1
+    }
+    return counts
+  }, [filtered, duplicatesByVideoId])
+
+  // Result-only filtering must not change the scan scope and invalidate its own results.
+  const displayed = filters.duplicateYear === null ? filtered : filtered.filter(video =>
+    yearOf(video.lastModified) === filters.duplicateYear && !!duplicatesByVideoId[video.id])
   const { sortField, sortDirection } = state
-  const filteredVideos = sortField === 'default' ? filtered : [...filtered].sort((a, b) => {
+  const filteredVideos = sortField === 'default' ? displayed : [...displayed].sort((a, b) => {
     let cmp = 0
     switch (sortField) {
       case 'duration': cmp = (a.meta.duration || 0) - (b.meta.duration || 0); break
@@ -728,6 +745,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
       filteredVideos, resolutionCounts, orientationCounts, ratingCounts,
       durationCounts, countryCounts, sceneCounts, personCounts, pathCounts, yearCounts,
+      yearDuplicateCounts, duplicateScopeCount: filtered.length,
     }}>
       {children}
     </AppContext.Provider>

@@ -177,64 +177,65 @@ export function VideoCard({ video }: VideoCardProps) {
   return (
     <div className="group relative rounded-lg border border-border bg-card overflow-hidden shadow-card hover:shadow-card-hover transition-smooth animate-fade-in">
       {/* Thumbnail */}
-      <a
-        href={playerUrl}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="relative block aspect-video bg-surface cursor-pointer overflow-hidden"
-      >
-        <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} className="group-hover:scale-105" />
+      <div className="relative aspect-video">
+        <a
+          href={playerUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="absolute inset-0 block bg-surface cursor-pointer overflow-hidden"
+        >
+          <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} className="group-hover:scale-105" />
 
-        {/* Play overlay */}
-        <div className="absolute inset-0 flex items-center justify-center bg-background/0 group-hover:bg-background/40 transition-smooth">
-          <div className="h-12 w-12 rounded-full gradient-primary flex items-center justify-center opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-smooth shadow-glow">
-            <Play className="h-5 w-5 text-primary-foreground ml-0.5" />
+          {/* Play overlay */}
+          <div className="absolute inset-0 flex items-center justify-center bg-background/0 group-hover:bg-background/40 transition-smooth">
+            <div className="h-12 w-12 rounded-full gradient-primary flex items-center justify-center opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-smooth shadow-glow">
+              <Play className="h-5 w-5 text-primary-foreground ml-0.5" />
+            </div>
           </div>
-        </div>
 
-        {/* Top badges row */}
-        <div className="absolute top-2 left-2 right-2 flex items-start justify-between pointer-events-none">
-          <div className="flex gap-1">
-            {video.meta.resolution && (
-              <span className="rounded-md bg-primary/90 px-1.5 py-0.5 text-[10px] font-bold text-primary-foreground backdrop-blur-sm">
-                {video.meta.resolution}
+          {/* Top badges row */}
+          <div className="absolute top-2 left-2 right-2 flex items-start justify-between pointer-events-none">
+            <div className="flex gap-1">
+              {video.meta.resolution && (
+                <span className="rounded-md bg-primary/90 px-1.5 py-0.5 text-[10px] font-bold text-primary-foreground backdrop-blur-sm">
+                  {video.meta.resolution}
+                </span>
+              )}
+              {video.meta.orientation && (
+                <span className="rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground backdrop-blur-sm flex items-center gap-0.5">
+                  {video.meta.orientation === 'portrait' ? (
+                    <Smartphone className="h-2.5 w-2.5" />
+                  ) : (
+                    <Monitor className="h-2.5 w-2.5" />
+                  )}
+                  {ORIENTATION_LABELS[video.meta.orientation]}
+                </span>
+              )}
+            </div>
+            {device ? (
+              <span
+                title={device}
+                className="inline-block max-w-[160px] truncate rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground backdrop-blur-sm"
+              >
+                {device}
+              </span>
+            ) : (
+              <span className="rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-muted-foreground backdrop-blur-sm">
+                {video.extension}
               </span>
             )}
-            {video.meta.orientation && (
-              <span className="rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground backdrop-blur-sm flex items-center gap-0.5">
-                {video.meta.orientation === 'portrait' ? (
-                  <Smartphone className="h-2.5 w-2.5" />
-                ) : (
-                  <Monitor className="h-2.5 w-2.5" />
-                )}
-                {ORIENTATION_LABELS[video.meta.orientation]}
-              </span>
-            )}
           </div>
-          {device ? (
-            <span
-              title={device}
-              className="inline-block max-w-[160px] truncate rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground backdrop-blur-sm"
-            >
-              {device}
-            </span>
-          ) : (
-            <span className="rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-muted-foreground backdrop-blur-sm">
-              {video.extension}
-            </span>
-          )}
-        </div>
-        {/* Duration badge bottom-right */}
-        {video.meta.durationCategory && (
-          <div className="absolute bottom-2 right-2 pointer-events-none">
-            <span className="rounded-md bg-background/85 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground backdrop-blur-sm flex items-center gap-0.5">
+        </a>
+        <div className="absolute bottom-2 left-2 right-2 flex items-end gap-2 pointer-events-none">
+          <DuplicateLinks video={video} className="min-w-0 w-fit pointer-events-auto" />
+          {video.meta.durationCategory && (
+            <span className="ml-auto shrink-0 rounded-md bg-background/85 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground backdrop-blur-sm flex items-center gap-0.5">
               <Timer className="h-2.5 w-2.5" />
               {DURATION_LABELS[video.meta.durationCategory]}
             </span>
-          </div>
-        )}
-      </a>
-      <DuplicateLinks video={video} className="absolute left-2 right-2 top-9" />
+          )}
+        </div>
+      </div>
 
       {/* Info */}
       <div className="p-2">

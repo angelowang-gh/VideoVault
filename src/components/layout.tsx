@@ -4,7 +4,7 @@ import { RESOLUTION_OPTIONS, ORIENTATION_LABELS, DURATION_OPTIONS, DURATION_LABE
 import {
   Search, Grid3X3, List, Settings, Film, FolderOpen, Plus, RefreshCw,
   Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users, ChevronDown, X, Tag, Calendar,
-  Pause, Play, ScanSearch, LoaderCircle,
+  Pause, Play, ScanSearch, LoaderCircle, Copy,
 } from 'lucide-react'
 import { Button } from './ui/button'
 import { cn } from '@/lib/utils'
@@ -70,7 +70,7 @@ export function Sidebar() {
     filters, setFilter, clearFilters,
     setShowSettings, videos, scanPaths, faceClusters,
     resolutionCounts, orientationCounts, ratingCounts,
-    durationCounts, countryCounts, sceneCounts, pathCounts, yearCounts,
+    durationCounts, countryCounts, sceneCounts, pathCounts, yearCounts, yearDuplicateCounts,
   } = useApp()
 
   const years = Object.keys(yearCounts).sort((a, b) => {
@@ -79,7 +79,7 @@ export function Sidebar() {
     return Number(b) - Number(a)
   })
   const hasActiveFilters = filters.selectedTagIds.length > 0 ||
-    filters.selectedPath || filters.year || filters.resolution || filters.orientation ||
+    filters.selectedPath || filters.year || filters.duplicateYear || filters.resolution || filters.orientation ||
     filters.rating !== null || filters.duration || filters.country ||
     filters.scene || filters.person || filters.faceClusterId
 
@@ -138,15 +138,42 @@ export function Sidebar() {
         )}
 
         <SidebarSection title="Year" icon={Calendar} defaultOpen={false}>
-          {years.map(year => (
-            <FilterItem
-              key={year}
-              label={year === 'unknown' ? 'Unknown Date' : year}
-              count={yearCounts[year]}
-              active={filters.year === year}
-              onClick={() => setFilter('year', filters.year === year ? null : year)}
-            />
-          ))}
+          {years.map(year => {
+            const label = year === 'unknown' ? 'Unknown Date' : year
+            const duplicateCount = yearDuplicateCounts[year] || 0
+            const duplicatesActive = filters.duplicateYear === year
+            return (
+              <div key={year} className={cn('flex items-center rounded-md',
+                filters.year === year || duplicatesActive ? 'bg-surface' : 'hover:bg-surface-hover')}>
+                <button
+                  type="button"
+                  aria-pressed={filters.year === year && filters.duplicateYear === null}
+                  onClick={() => {
+                    setFilter('year', filters.duplicateYear !== null ? year : filters.year === year ? null : year)
+                    setFilter('duplicateYear', null)
+                  }}
+                  className={cn('flex min-w-0 flex-1 items-center justify-between rounded-md py-1.5 pl-3 pr-1.5 text-left text-sm transition-smooth focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary',
+                    filters.year === year || duplicatesActive ? 'text-foreground' : 'text-muted-foreground hover:text-foreground')}
+                >
+                  <span className="truncate">{label}</span>
+                  <span className="ml-2 text-xs tabular-nums text-muted-foreground">{yearCounts[year]}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={duplicateCount === 0}
+                  aria-pressed={duplicatesActive}
+                  aria-label={`Show ${duplicateCount} confirmed duplicate videos from ${label}`}
+                  title={`${duplicateCount} confirmed duplicate videos from ${label} in the current filter scope. Includes all copies; unchecked videos are not counted.`}
+                  onClick={() => setFilter('duplicateYear', duplicatesActive ? null : year)}
+                  className={cn('mr-1 flex shrink-0 items-center gap-1 rounded px-1.5 py-1.5 text-xs tabular-nums transition-smooth focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-default disabled:text-muted-foreground/40',
+                    duplicatesActive ? 'bg-primary/15 text-primary underline' : 'text-amber-300 underline decoration-amber-300/40 underline-offset-2 hover:bg-surface-hover disabled:no-underline')}
+                >
+                  <Copy aria-hidden="true" className="h-3 w-3" />
+                  {duplicateCount}
+                </button>
+              </div>
+            )
+          })}
           {years.length === 0 && (
             <p className="px-3 py-2 text-xs text-muted-foreground">No videos available</p>
           )}
@@ -265,6 +292,9 @@ export function Sidebar() {
             {filters.year && (
               <FilterChip label={filters.year === 'unknown' ? 'Unknown Date' : `Year: ${filters.year}`} onRemove={() => setFilter('year', null)} />
             )}
+            {filters.duplicateYear && (
+              <FilterChip label={`Duplicates: ${filters.duplicateYear === 'unknown' ? 'Unknown Date' : filters.duplicateYear}`} onRemove={() => setFilter('duplicateYear', null)} />
+            )}
             {filters.resolution && <FilterChip label={filters.resolution} onRemove={() => setFilter('resolution', null)} />}
             {filters.orientation && <FilterChip label={ORIENTATION_LABELS[filters.orientation]} onRemove={() => setFilter('orientation', null)} />}
             {filters.duration && <FilterChip label={DURATION_LABELS[filters.duration]} onRemove={() => setFilter('duration', null)} />}
@@ -296,7 +326,7 @@ function FilterChip({ label, onRemove }: { label: string; onRemove: () => void }
   return (
     <span className="inline-flex items-center gap-1 rounded-full bg-surface px-2 py-0.5 text-xs text-foreground">
       {label}
-      <button onClick={onRemove} className="text-muted-foreground hover:text-foreground"><X className="h-3 w-3" /></button>
+      <button aria-label={`Remove ${label} filter`} onClick={onRemove} className="text-muted-foreground hover:text-foreground"><X className="h-3 w-3" /></button>
     </span>
   )
 }
@@ -305,7 +335,7 @@ function DuplicateControls() {
   const {
     scanPaths, duplicateScan, duplicateError, duplicateControlBusy, duplicateScopeBusy, duplicateControlError,
     setDuplicateScanPaused, duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
-    checkAllDuplicates, filteredVideos,
+    checkAllDuplicates, duplicateScopeCount,
   } = useApp()
 
   if (!scanPaths.length) return null
@@ -321,7 +351,7 @@ function DuplicateControls() {
     `${duplicateScan?.scope === 'all' ? '全库' : '当前筛选范围按需'}重复检查：${stateLabel} · ${progress}`,
     duplicateScan?.scope === 'all'
       ? `手动全库检查，资料库共 ${duplicateScan.libraryTotal} 个视频。`
-      : `仅检查当前筛选结果内的同大小候选（${filteredVideos.length} 个视频），切换筛选会替换旧队列。`,
+      : `仅检查当前筛选范围内的同大小候选（${duplicateScopeCount} 个视频），重复结果筛选不会缩小查重范围。`,
     duplicateScan?.failed ? `${duplicateScan.failed} 个文件未能完成重复检查` : '',
     !('IntersectionObserver' in window) ? '此浏览器仅支持手动检查全部' : '',
     errors,
@@ -346,11 +376,11 @@ function DuplicateControls() {
       </span>
       <button
         type="button"
-        disabled={duplicateControlBusy || !duplicateScan?.generation || (duplicateScan.paused && (duplicateScopeBusy || !filteredVideos.length))}
+        disabled={duplicateControlBusy || !duplicateScan?.generation || (duplicateScan.paused && (duplicateScopeBusy || !duplicateScopeCount))}
         aria-busy={duplicateControlBusy || (duplicateScan?.paused && duplicateScopeBusy)}
         aria-label={pauseLabel}
         title={duplicateControlError || (duplicateScan?.paused
-          ? duplicateScopeBusy ? '正在同步当前筛选范围' : filteredVideos.length ? `开启检查：仅在当前筛选的 ${filteredVideos.length} 个视频内按需查重` : '当前筛选没有视频可检查'
+          ? duplicateScopeBusy ? '正在同步当前筛选范围' : duplicateScopeCount ? `开启检查：仅在当前筛选的 ${duplicateScopeCount} 个视频内按需查重` : '当前筛选没有视频可检查'
           : '暂停检查：保留当前范围内的进度')}
         onClick={() => void setDuplicateScanPaused(!duplicateScan?.paused)}
         className={buttonClass}
