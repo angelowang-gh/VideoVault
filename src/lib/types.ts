@@ -24,6 +24,8 @@ export interface VideoMeta {
   person: string
 }
 
+export type VideoClassification = Pick<VideoMeta, 'resolution' | 'orientation' | 'durationCategory' | 'rating' | 'country' | 'scene' | 'person'>
+
 export interface VideoFile {
   id: string
   name: string

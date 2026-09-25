@@ -1,8 +1,8 @@
 import { useState, useEffect, useRef, useId } from 'react'
 import { useApp } from '@/lib/store'
 import { formatFileSize } from '@/lib/utils'
-import type { VideoFile } from '@/lib/types'
-import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
+import type { VideoFile, VideoClassification } from '@/lib/types'
+import { RESOLUTION_OPTIONS, ORIENTATION_OPTIONS, DURATION_OPTIONS, ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2 } from 'lucide-react'
 import { TagBadge, ColorPicker, getTagColorStyle } from './tag-badge'
 import { Button } from './ui/button'
@@ -444,16 +444,32 @@ export function VideoListItem({ video }: VideoCardProps) {
 }
 
 function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => void }) {
-  const { tags, addTag, updateTag, updateVideoTags } = useApp()
+  const { tags, countries, scenes, persons, faceClusters, duplicatesByVideoId, addTag, updateTag, updateVideoClassification } = useApp()
   const titleId = useId()
   const nameId = useId()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const submitting = useRef(false)
   const [selectedIds, setSelectedIds] = useState(video.tagIds)
+  const [metaDraft, setMetaDraft] = useState<Partial<VideoClassification>>({})
+  const [tagQuery, setTagQuery] = useState('')
   const [editor, setEditor] = useState<{ id: string | null; name: string; color: string } | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const changed = selectedIds.length !== video.tagIds.length || selectedIds.some(id => !video.tagIds.includes(id))
+  const metaPatch = Object.fromEntries(Object.entries(metaDraft).filter(([key, value]) => value !== video.meta[key as keyof VideoClassification])) as Partial<VideoClassification>
+  const changed = selectedIds.length !== video.tagIds.length || selectedIds.some(id => !video.tagIds.includes(id)) || Object.keys(metaPatch).length > 0
+  const currentMeta = { ...video.meta, ...metaDraft }
+  const filteredTags = tags.filter(tag => tag.name.toLocaleLowerCase().includes(tagQuery.trim().toLocaleLowerCase()))
+  const fields: Array<{ key: keyof VideoClassification; label: string; options: string[]; labels?: Record<string, string> }> = [
+    { key: 'country', label: 'Country', options: countries },
+    { key: 'scene', label: 'Scene', options: scenes },
+    { key: 'person', label: 'Person (text label)', options: [...new Set([...persons, ...faceClusters.map(cluster => cluster.name)])] },
+    { key: 'resolution', label: 'Resolution', options: RESOLUTION_OPTIONS },
+    { key: 'orientation', label: 'Orientation', options: ORIENTATION_OPTIONS, labels: ORIENTATION_LABELS },
+    { key: 'durationCategory', label: 'Duration category', options: DURATION_OPTIONS, labels: DURATION_LABELS },
+    { key: 'rating', label: 'Rating', options: ['0', '1', '2', '3', '4', '5'], labels: { '0': 'Unrated', '1': '1 star', '2': '2 stars', '3': '3 stars', '4': '4 stars', '5': '5 stars' } },
+  ]
+  const modifiedYear = new Date(video.lastModified).getFullYear()
+  const duplicateCount = duplicatesByVideoId[video.id]?.length ?? 0
 
   useEffect(() => {
     const dialog = dialogRef.current!
@@ -478,6 +494,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
       if (editor.id === null) {
         const tag = await addTag(editor.name.trim(), editor.color)
         setSelectedIds(ids => [...ids, tag.id])
+        setTagQuery('')
       } else {
         await updateTag(editor.id, editor.name.trim(), editor.color)
       }
@@ -496,10 +513,10 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
     setBusy(true)
     setError('')
     try {
-      await updateVideoTags(video.id, selectedIds)
+      await updateVideoClassification(video.id, selectedIds, metaPatch)
       onClose()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save video tags. Please try again.')
+      setError(err instanceof Error ? err.message : 'Failed to save video details. Please try again.')
     } finally {
       submitting.current = false
       setBusy(false)
@@ -513,34 +530,79 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
       onCancel={event => { event.preventDefault(); event.stopPropagation(); close() }}
       onKeyDown={event => event.stopPropagation()}
       onClick={event => { event.stopPropagation(); if (event.target === event.currentTarget) close() }}
-      className="m-auto w-[calc(100%-2rem)] max-w-xl overflow-hidden rounded-xl border border-border bg-card p-0 text-foreground shadow-card-hover backdrop:bg-black/70"
+      className="m-auto w-[calc(100%-2rem)] max-w-3xl overflow-hidden rounded-xl border border-border bg-card p-0 text-foreground shadow-card-hover backdrop:bg-black/70"
     >
-      <div className="flex max-h-[85dvh] flex-col">
-        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-border p-4 sm:p-5">
+      <div className="flex max-h-[90dvh] flex-col">
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-border p-3 sm:px-4">
           <div className="min-w-0">
-            <h2 id={titleId} className="flex items-center gap-2 text-base font-semibold">
-              <Tag className="h-4 w-4 text-primary" />Assign tags
+            <h2 id={titleId} className="flex items-center gap-2 text-sm font-semibold">
+              <Tag className="h-4 w-4 text-primary" />Assign tags & categories
             </h2>
-            <p className="mt-1 break-all text-xs text-muted-foreground">{video.name}</p>
+            <p className="mt-1 truncate text-[11px] text-muted-foreground" title={video.name}>{video.name}</p>
           </div>
-          <Button variant="ghost" size="icon" aria-label="Close tag dialog" disabled={busy} onClick={close}>
+          <Button variant="ghost" size="icon" className="h-7 w-7" aria-label="Close tag dialog" disabled={busy} onClick={close}>
             <X className="h-4 w-4" />
           </Button>
         </div>
 
-        <div className="min-h-0 overflow-y-auto p-4 sm:p-5 scrollbar-thin">
-          <p className="mb-4 text-xs text-muted-foreground">Select tags for this video, then save to confirm your changes.</p>
-          <div className="mb-3 flex items-center justify-between gap-2">
-            <h3 className="text-sm font-medium">Available tags <span className="text-muted-foreground">({tags.length})</span></h3>
-            <Button variant="outline" size="sm" disabled={busy || editor !== null} onClick={() => { setEditor({ id: null, name: '', color: 'blue' }); setError('') }}>
-              <Plus className="mr-1 h-3.5 w-3.5" />New tag
+        <div className="min-h-0 space-y-3 overflow-y-auto p-3 sm:p-4 scrollbar-thin">
+          <fieldset disabled={busy || editor !== null} className="min-w-0">
+            <legend className="mb-2 text-xs font-medium">Video categories</legend>
+            <div className="grid grid-cols-2 gap-x-3 gap-y-2 sm:grid-cols-3">
+              {fields.map(field => {
+                const value = String(currentMeta[field.key] ?? '')
+                const options = [...new Set([...field.options, ...(value ? [value] : [])])]
+                const optionalLabel = ['country', 'scene', 'person'].includes(field.key)
+                return (
+                  <label key={field.key} className="min-w-0 space-y-1">
+                    <span className="block text-[11px] text-muted-foreground">{field.label}</span>
+                    <select
+                      value={value}
+                      onChange={event => setMetaDraft(draft => ({ ...draft, [field.key]: field.key === 'rating' ? Number(event.target.value) : event.target.value }))}
+                      className="h-8 w-full min-w-0 rounded-md border border-border bg-surface px-2 text-xs text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                    >
+                      {field.key !== 'rating' && <option value="" disabled={!optionalLabel}>{optionalLabel ? 'None' : 'Not detected'}</option>}
+                      {options.filter(Boolean).map(option => <option key={option} value={option}>{field.labels?.[option] ?? option}</option>)}
+                    </select>
+                  </label>
+                )
+              })}
+            </div>
+            <p className="mt-2 text-[10px] leading-relaxed text-muted-foreground">Categories determine where this video appears in filters. Source files and face albums stay unchanged.</p>
+          </fieldset>
+
+          <details className="rounded-md border border-border px-2.5 py-2 text-[11px] text-muted-foreground">
+            <summary className="cursor-pointer">File properties (read-only)</summary>
+            <dl className="mt-2 space-y-1">
+              <div><dt className="inline font-medium">Folder: </dt><dd className="inline break-all">{video.path.replace(/[\\/][^\\/]*$/, '')}</dd></div>
+              <div><dt className="inline font-medium">Modified year: </dt><dd className="inline">{video.lastModified && Number.isFinite(modifiedYear) ? modifiedYear : 'Unknown Date'}</dd></div>
+              <div><dt className="inline font-medium">Duplicates: </dt><dd className="inline">{duplicateCount > 1 ? `${duplicateCount} confirmed copies` : 'No confirmed result'}</dd></div>
+            </dl>
+          </details>
+
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-medium">Tags <span className="text-muted-foreground">({tags.length})</span></h3>
+            <Button variant="outline" size="sm" className="h-7 px-2 text-[11px]" disabled={busy || editor !== null} onClick={() => { setEditor({ id: null, name: '', color: 'blue' }); setError('') }}>
+              <Plus className="mr-1 h-3 w-3" />New tag
             </Button>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="search"
+              aria-label="Search tags"
+              placeholder="Search tags…"
+              value={tagQuery}
+              disabled={busy}
+              onChange={event => setTagQuery(event.target.value)}
+              className="h-8 min-w-0 flex-1 rounded-md border border-border bg-surface px-2.5 text-xs focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+            />
+            <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">{filteredTags.length}/{tags.length}</span>
           </div>
 
           {editor && (
-            <form onSubmit={event => { event.preventDefault(); void saveTag() }} className="mb-4 rounded-lg border border-primary/30 bg-surface p-3">
-              <fieldset disabled={busy} className="min-w-0 space-y-3">
-                <legend className="mb-2 text-sm font-medium">{editor.id === null ? 'Create a custom tag' : 'Edit tag'}</legend>
+            <form onSubmit={event => { event.preventDefault(); void saveTag() }} className="rounded-md border border-primary/30 bg-surface p-2.5">
+              <fieldset disabled={busy} className="min-w-0 space-y-2">
+                <legend className="mb-2 text-xs font-medium">{editor.id === null ? 'Create a custom tag' : 'Edit tag'}</legend>
                 <div>
                   <label htmlFor={nameId} className="mb-1 block text-xs text-muted-foreground">Tag name</label>
                   <input
@@ -548,16 +610,16 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
                     value={editor.name}
                     onChange={event => setEditor({ ...editor, name: event.target.value })}
                     autoFocus
-                    className="h-9 w-full rounded-lg border border-border bg-background px-3 text-sm focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                    className="h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
                   />
                 </div>
                 <div role="group" aria-label="Tag color">
                   <p className="mb-2 text-xs text-muted-foreground">Color</p>
                   <ColorPicker value={editor.color} onChange={color => setEditor({ ...editor, color })} />
                 </div>
-                <p className="text-xs leading-relaxed text-muted-foreground">
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
                   {editor.id === null
-                    ? 'Creating saves the tag to your library and selects it here. Save tags below to apply it to this video.'
+                    ? 'Creating saves the tag to your library and selects it here. Use Save changes below to apply it to this video.'
                     : 'Name and color changes are saved to the library immediately and affect every video using this tag.'}
                 </p>
                 <div className="flex gap-2">
@@ -571,38 +633,38 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
             </form>
           )}
 
-          <fieldset disabled={busy || editor !== null} className="min-w-0 space-y-2">
+          <fieldset disabled={busy || editor !== null} className="grid min-w-0 grid-cols-[repeat(auto-fill,minmax(min(100%,130px),1fr))] gap-1.5 sm:grid-cols-[repeat(auto-fill,minmax(150px,1fr))]">
             <legend className="sr-only">Tags for this video</legend>
-            {tags.map(tag => (
-              <div key={tag.id} className={cn('flex items-center gap-2 rounded-lg border p-2', selectedIds.includes(tag.id) ? 'border-primary/40 bg-primary/5' : 'border-border bg-surface')}>
-                <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 p-1">
+            {filteredTags.map(tag => (
+              <div key={tag.id} className={cn('flex min-w-0 items-center rounded-md border px-1', selectedIds.includes(tag.id) ? 'border-primary/40 bg-primary/5' : 'border-border bg-surface')}>
+                <label className="flex h-7 min-w-0 flex-1 cursor-pointer items-center gap-1.5 px-1">
                   <input
                     type="checkbox"
                     checked={selectedIds.includes(tag.id)}
                     onChange={() => setSelectedIds(ids => ids.includes(tag.id) ? ids.filter(id => id !== tag.id) : [...ids, tag.id])}
-                    className="h-4 w-4 shrink-0 accent-primary"
+                    className="h-3 w-3 shrink-0 accent-primary"
                   />
-                  <span className="min-w-0 truncate rounded-full border px-3 py-1 text-sm font-medium" style={getTagColorStyle(tag.color)} title={tag.name}>
+                  <span className="min-w-0 truncate rounded border px-1.5 py-0.5 text-[11px] font-medium" style={getTagColorStyle(tag.color)} title={tag.name}>
                     {tag.name}
                   </span>
                 </label>
-                <Button variant="ghost" size="icon" aria-label={`Edit tag ${tag.name}`} title="Edit tag name and color" onClick={() => { setEditor({ ...tag }); setError('') }}>
-                  <Pencil className="h-3.5 w-3.5" />
+                <Button variant="ghost" size="icon" className="h-6 w-6 shrink-0" aria-label={`Edit tag ${tag.name}`} title="Edit tag name and color" onClick={() => { setEditor({ ...tag }); setError('') }}>
+                  <Pencil className="h-3 w-3" />
                 </Button>
               </div>
             ))}
-            {tags.length === 0 && <p className="rounded-lg border border-dashed border-border p-6 text-center text-sm text-muted-foreground">No tags yet. Create your first custom tag above.</p>}
+            {filteredTags.length === 0 && <p className="col-span-full rounded-md border border-dashed border-border p-4 text-center text-xs text-muted-foreground">{tags.length === 0 ? 'No tags yet. Create your first custom tag above.' : 'No matching tags. Try another search.'}</p>}
           </fieldset>
         </div>
 
-        <div className="shrink-0 space-y-3 border-t border-border p-4 sm:px-5">
-          {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <span className="text-xs text-muted-foreground" aria-live="polite">{selectedIds.length} selected</span>
+        <div className="shrink-0 space-y-2 border-t border-border px-3 py-2 sm:px-4">
+          {error && <p role="alert" className="break-words text-xs text-destructive">{error}</p>}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-muted-foreground" aria-live="polite">{selectedIds.length} selected</span>
             <div className="flex gap-2">
-              <Button variant="ghost" size="sm" disabled={busy} onClick={close}>Cancel</Button>
-              <Button size="sm" disabled={busy || editor !== null || !changed} onClick={() => void saveSelection()}>
-                {busy && !editor && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}Save tags
+              <Button variant="ghost" size="sm" className="h-8 px-3 text-xs" disabled={busy} onClick={close}>Cancel</Button>
+              <Button size="sm" className="h-8 px-3 text-xs" disabled={busy || editor !== null || !changed} onClick={() => void saveSelection()}>
+                {busy && !editor && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}Save changes
               </Button>
             </div>
           </div>

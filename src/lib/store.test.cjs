@@ -34,6 +34,8 @@ const sameDeps = (a, b) => a !== undefined && b !== undefined
 // comparison and cleanup before replacement/unmount. No DOM or child effects.
 function createHooks() {
   const slots = []
+  const stateUpdates = []
+  const commits = []
   let cursor = 0
   let component
   let dirty = false
@@ -59,6 +61,8 @@ function createHooks() {
       entry.set ??= update => {
         if (!mounted) return
         const next = typeof update === 'function' ? update(entry.value) : update
+        // Record setter boundaries as batching could otherwise hide split writes.
+        stateUpdates.push({ previous: entry.value, next, functional: typeof update === 'function' })
         if (!Object.is(next, entry.value)) {
           entry.value = next
           dirty = true
@@ -94,11 +98,12 @@ function createHooks() {
     assert.ok(element.type.context, 'AppProvider must return its context provider')
     contextValue = element.props.value
     element.type.context.value = contextValue
+    commits.push(contextValue)
     for (const { entry } of effects) entry.cleanup?.()
     for (const { entry, effect } of effects) entry.cleanup = effect()
   }
   return {
-    react,
+    react, stateUpdates, commits,
     get value() { return contextValue },
     mount(provider) { component = provider; render() },
     async flush() {
@@ -173,6 +178,7 @@ function createApi(videos, clock, holdGets, tags) {
   const backend = {
     calls: [], checkPlans: [], scopePlans: [], holdGets, activePosts: 0, peakPosts: 0,
     tags: clone(tags), tagGets: 0, createTagPlans: [], updateTagPlans: [], videoTagPlans: [],
+    classificationPlans: [],
     snapshot: {
       groups: [], generation: 'g1', scope: 'filtered', libraryTotal: videos.length,
       running: false, paused: false, processed: 0, total: 0, failed: 0,
@@ -231,8 +237,12 @@ function createApi(videos, clock, holdGets, tags) {
       result => { backend.tags = backend.tags.map(tag => tag.id === id ? clone(result) : tag) }),
     updateVideoTags: (videoId, tagIds) => request('updateVideoTags', { videoId, tagIds }, null, backend.videoTagPlans.shift(),
       () => ({ id: videoId, tagIds })),
+    updateVideoClassification: (videoId, tagIds, meta) => request('updateVideoClassification', { videoId, tagIds, meta },
+      null, backend.classificationPlans.shift(),
+      () => assert.fail('Classification tests must supply an authoritative server response')),
     getCountries: async () => [], getScenes: async () => [], getPersons: async () => [],
-    updateVideoMeta: async (id, patch) => ({ ...videos.find(item => item.id === id).meta, ...patch }),
+    updateVideoMeta: (id, patch) => request('updateVideoMeta', { id, patch }, null, null,
+      () => ({ ...videos.find(item => item.id === id).meta, ...patch })),
     getVideoDuplicates: signal => request('get', {}, signal, { hold: backend.holdGets }, () => backend.snapshot),
     checkVideoDuplicates: (input, signal) => request('check', input, signal, backend.checkPlans.shift(),
       () => ({ generation: backend.snapshot.generation })),
@@ -288,7 +298,7 @@ async function fixture(t, { videos = [video('a'), video('b'), video('c')], tags 
   hooks.mount(exports.AppProvider)
   await hooks.flush()
   return {
-    backend, clock,
+    backend, clock, stateUpdates: hooks.stateUpdates, commits: hooks.commits,
     get app() { return hooks.value },
     get checks() { return backend.calls.filter(call => call.kind === 'check') },
     get scopes() { return backend.calls.filter(call => call.kind === 'scope') },
@@ -955,3 +965,225 @@ for (const operation of [
     assert.equal(f.backend.tagGets, tagGets, 'Neither failure nor retry may trigger a tag refresh')
   })
 }
+
+async function classificationFixture(t) {
+  const meta = {
+    rating: 1, country: 'Japan', scene: 'Daily', person: 'Before',
+    resolution: '720p', orientation: 'landscape', durationCategory: '1-5min',
+    width: 1280, height: 720, duration: 90, device: 'Fixture camera',
+    cover: { version: 1, shotIndex: 2, shotVersion: 3 },
+  }
+  const f = await fixture(t, {
+    tags: [
+      { id: 'shared', name: 'Shared', color: '#123456' },
+      { id: 'other', name: 'Other', color: '#654321' },
+    ],
+    videos: [
+      { ...video('a'), tagIds: ['shared', 'other'], meta: clone(meta) },
+      { ...video('b'), tagIds: ['shared'], meta: clone(meta) },
+      { ...video('c'), tagIds: ['other'] },
+    ],
+  })
+  f.app.setFilter('selectedTagIds', ['shared'])
+  await f.ready()
+  f.stateUpdates.length = 0
+  f.commits.length = 0
+  return f
+}
+
+function classificationSnapshot(app) {
+  return clone({
+    videos: app.videos, tags: app.tags, filters: app.filters,
+    filteredIds: Array.from(app.filteredVideos, item => item.id),
+    counts: {
+      country: app.countryCounts, scene: app.sceneCounts, rating: app.ratingCounts,
+      resolution: app.resolutionCounts, orientation: app.orientationCounts,
+      duration: app.durationCounts, person: app.personCounts,
+    },
+  })
+}
+
+function classificationCalls(f) {
+  assert.equal(f.backend.calls.filter(call => ['updateVideoTags', 'updateVideoMeta'].includes(call.kind)).length, 0,
+    'Classification must not fall back to separate tag or metadata requests')
+  return f.backend.calls.filter(call => call.kind === 'updateVideoClassification')
+}
+
+test('classification saves atomically from the authoritative response and recomputes counts and selected-tag results', async t => {
+  const f = await classificationFixture(t)
+  const before = classificationSnapshot(f.app)
+  const { videos, tags, filters } = f.app
+  const tagGets = f.backend.tagGets
+  const tagIds = Object.freeze(['other', 'other'])
+  const meta = Object.freeze({ country: 'Requested country', scene: 'Requested scene', rating: 4 })
+  const response = {
+    id: 'a', tagIds: ['other'],
+    meta: {
+      rating: 5, country: 'France', scene: 'Travel', person: 'Server person',
+      resolution: '4K', orientation: 'portrait', durationCategory: '10-30min',
+      width: 2160, height: 3840, duration: 900,
+      cover: { version: 4, shotIndex: 5, shotVersion: 6 },
+      // No device: a full response must replace, not merge with, stale metadata.
+    },
+  }
+  assert.deepEqual(before.filteredIds, ['a', 'b'])
+  assert.deepEqual(before.counts, {
+    country: { Japan: 2 }, scene: { Daily: 2 },
+    rating: { 0: 1, 1: 2, 2: 0, 3: 0, 4: 0, 5: 0 },
+    resolution: { '720p': 2 }, orientation: { landscape: 2 },
+    duration: { '1-5min': 2 }, person: { Before: 2 },
+  })
+  f.backend.classificationPlans.push({ hold: true })
+  const pending = f.app.updateVideoClassification('a', tagIds, meta)
+  await f.advance(30000)
+  const calls = classificationCalls(f)
+  assert.equal(calls.length, 1, 'Exactly one classification request per save')
+  assert.equal(calls[0].settled, false)
+  assert.deepEqual(calls[0].input, { videoId: 'a', tagIds: ['other', 'other'], meta },
+    'Forward only the sparse edited metadata, not a stale full-video snapshot')
+  assert.deepEqual(classificationSnapshot(f.app), before, 'Neither tags nor metadata may change while the response is held')
+  assert.equal(f.app.videos, videos)
+  assert.equal(f.app.tags, tags)
+  assert.equal(f.app.filters, filters)
+  assert.equal(f.stateUpdates.filter(update => update.previous?.videos).length, 0)
+  for (const commit of f.commits) assert.deepEqual(classificationSnapshot(commit), before)
+  const commitStart = f.commits.length
+
+  calls[0].resolve(response)
+  await pending
+  await f.flush()
+  const expected = {
+    ...before,
+    videos: [{ ...before.videos[0], tagIds: response.tagIds, meta: response.meta }, ...before.videos.slice(1)],
+    filteredIds: ['b'],
+    counts: {
+      country: { Japan: 1, France: 1 }, scene: { Daily: 1, Travel: 1 },
+      rating: { 0: 1, 1: 1, 2: 0, 3: 0, 4: 0, 5: 1 },
+      resolution: { '720p': 1, '4K': 1 }, orientation: { landscape: 1, portrait: 1 },
+      duration: { '1-5min': 1, '10-30min': 1 }, person: { Before: 1, 'Server person': 1 },
+    },
+  }
+  assert.deepEqual(classificationSnapshot(f.app), expected,
+    'Counts stay library-wide even though the saved video leaves the selected-tag results')
+  assert.ok(f.commits.length > commitStart, 'The successful response must become visible')
+  for (const commit of f.commits.slice(commitStart)) {
+    assert.deepEqual(classificationSnapshot(commit), expected, 'No committed render may contain a partial classification')
+  }
+  const updates = f.stateUpdates.filter(update => update.previous?.videos)
+  assert.equal(updates.length, 1, 'Batching must not conceal separate tag and metadata state updates')
+  assert.equal(updates[0].functional, true)
+  assert.equal(updates[0].previous.videos, videos)
+  assert.equal(updates[0].next.videos, f.app.videos)
+  assert.notEqual(f.app.videos, videos)
+  assert.notEqual(f.app.videos[0], videos[0])
+  assert.equal(f.app.videos[1], videos[1])
+  assert.equal(f.app.videos[2], videos[2])
+  assert.deepEqual(clone(videos), before.videos, 'Do not mutate any previous video or nested metadata')
+  assert.equal(f.app.tags, tags)
+  assert.equal(f.app.filters, filters)
+  assert.equal(f.app.filters.selectedTagIds, filters.selectedTagIds)
+  assert.equal(f.backend.tagGets, tagGets)
+  assert.equal(classificationCalls(f).length, 1)
+})
+
+test('overlapping classification saves preserve intervening video, filter, and display changes', async t => {
+  const f = await classificationFixture(t)
+  const original = f.app.videos
+  const tags = f.app.tags
+  const save = f.app.updateVideoClassification
+  f.backend.classificationPlans.push({ hold: true }, { hold: true })
+  const first = save('a', ['shared'], {})
+  const second = save('b', ['other'], { country: 'Canada' })
+  f.app.setFilter('selectedTagIds', ['other'])
+  f.app.setViewMode('list')
+  await f.flush()
+  const filters = f.app.filters
+  const calls = classificationCalls(f)
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls[0].input, { videoId: 'a', tagIds: ['shared'], meta: {} }, 'Tag-only edits keep metadata sparse')
+  assert.deepEqual(calls[1].input, { videoId: 'b', tagIds: ['other'], meta: { country: 'Canada' } })
+  assert.equal(f.app.videos, original)
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['a', 'c'])
+  f.stateUpdates.length = 0
+
+  const secondResponse = { id: 'b', tagIds: ['other'], meta: { ...clone(original[1].meta), country: 'Canada' } }
+  calls[1].resolve(secondResponse)
+  await second
+  await f.flush()
+  const savedB = f.app.videos[1]
+  assert.deepEqual(clone(savedB), { ...clone(original[1]), tagIds: secondResponse.tagIds, meta: secondResponse.meta })
+  assert.equal(f.app.videos[0], original[0], 'The first request is still pending')
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['a', 'b', 'c'])
+
+  const firstResponse = { id: 'a', tagIds: ['shared'], meta: { ...clone(original[0].meta), duration: 123, person: 'Server refreshed' } }
+  calls[0].resolve(firstResponse)
+  await first
+  await f.flush()
+  assert.deepEqual(clone(f.app.videos[0]), { ...clone(original[0]), tagIds: firstResponse.tagIds, meta: firstResponse.meta })
+  assert.equal(f.app.videos[1], savedB, 'The later response must not overwrite another completed save')
+  assert.equal(f.app.videos[2], original[2])
+  assert.equal(f.app.tags, tags)
+  assert.equal(f.app.filters, filters, 'Use current state, not the filters captured when the request started')
+  assert.equal(f.app.viewMode, 'list')
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['b', 'c'])
+  const updates = f.stateUpdates.filter(update => update.previous?.videos)
+  assert.equal(updates.length, 2)
+  assert.ok(updates.every(update => update.functional), 'Each response uses one functional update')
+  assert.equal(classificationCalls(f).length, 2)
+})
+
+test('classification rejection preserves state and counts, and retry accepts empty tags and sparse cleared metadata', async t => {
+  const f = await classificationFixture(t)
+  const before = classificationSnapshot(f.app)
+  const { videos, tags, filters } = f.app
+  const tagGets = f.backend.tagGets
+  const meta = { rating: 0, country: '' }
+  const failure = new ApiError('Classification unavailable', 503)
+  f.backend.classificationPlans.push({ hold: true }, { hold: true })
+  const pending = f.app.updateVideoClassification('a', [], meta)
+  await f.flush()
+  const calls = classificationCalls(f)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].input, { videoId: 'a', tagIds: [], meta })
+  assert.deepEqual(classificationSnapshot(f.app), before)
+  const rejected = assert.rejects(pending, error => error === failure, 'Propagate the original API rejection')
+  calls[0].reject(failure)
+  await rejected
+  await f.advance(30000)
+  assert.deepEqual(classificationSnapshot(f.app), before)
+  assert.equal(f.app.videos, videos)
+  assert.equal(f.app.tags, tags)
+  assert.equal(f.app.filters, filters)
+  assert.equal(f.stateUpdates.filter(update => update.previous?.videos).length, 0)
+  assert.equal(classificationCalls(f).length, 1, 'A failed classification must not automatically resubmit')
+
+  const retry = f.app.updateVideoClassification('a', [], meta)
+  await f.flush()
+  assert.deepEqual(classificationSnapshot(f.app), before, 'Retry also waits for its response')
+  const retriedCalls = classificationCalls(f)
+  assert.equal(retriedCalls.length, 2)
+  assert.deepEqual(retriedCalls[1].input, calls[0].input)
+  const response = { id: 'a', tagIds: [], meta: { ...before.videos[0].meta, rating: 0, country: '' } }
+  retriedCalls[1].resolve(response)
+  await retry
+  await f.flush()
+  assert.deepEqual(classificationSnapshot(f.app), {
+    ...before,
+    videos: [{ ...before.videos[0], tagIds: [], meta: response.meta }, ...before.videos.slice(1)],
+    filteredIds: ['b'],
+    counts: {
+      ...before.counts, country: { Japan: 1 },
+      rating: { 0: 2, 1: 1, 2: 0, 3: 0, 4: 0, 5: 0 },
+    },
+  })
+  const updates = f.stateUpdates.filter(update => update.previous?.videos)
+  assert.equal(updates.length, 1)
+  assert.equal(updates[0].functional, true)
+  assert.equal(f.app.videos[1], videos[1])
+  assert.equal(f.app.videos[2], videos[2])
+  assert.deepEqual(clone(videos), before.videos)
+  assert.equal(f.app.tags, tags)
+  assert.equal(f.app.filters, filters)
+  assert.equal(f.backend.tagGets, tagGets)
+  assert.equal(classificationCalls(f).length, 2)
+})

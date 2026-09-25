@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react'
 import { api, ApiError } from './api'
-import type { VideoFile, Tag, VideoMeta, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult } from './types'
+import type { VideoFile, Tag, VideoMeta, VideoClassification, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult } from './types'
 
 export interface Filters {
   searchQuery: string
@@ -60,6 +60,7 @@ interface AppContextType extends AppState {
   updateTag: (id: string, name: string, color: string) => Promise<void>
   deleteTag: (id: string) => Promise<void>
   updateVideoTags: (videoId: string, tagIds: string[]) => Promise<void>
+  updateVideoClassification: (videoId: string, tagIds: string[], meta: Partial<VideoClassification>) => Promise<void>
   updateVideoMeta: (videoId: string, meta: Partial<VideoMeta>) => Promise<void>
   setVideoCover: (videoId: string, shotIndex: number, shotVersion: number) => Promise<void>
   confirmPersonName: (videoId: string, confirmation: PersonNameConfirmation) => Promise<PersonNameConfirmationResult>
@@ -632,6 +633,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, tagIds } : v) }))
   }, [])
 
+  const updateVideoClassification = useCallback(async (videoId: string, tagIds: string[], meta: Partial<VideoClassification>) => {
+    const updated = await api.updateVideoClassification(videoId, tagIds, meta)
+    setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, tagIds: updated.tagIds, meta: updated.meta } : v) }))
+  }, [])
+
   const updateVideoMeta = useCallback(async (videoId: string, meta: Partial<VideoMeta>) => {
     const updated = await api.updateVideoMeta(videoId, meta)
     setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, meta: updated } : v) }))
@@ -747,7 +753,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       registerVisibleDuplicateVideo, checkAllDuplicates,
       setFilter, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
       refreshVideos, refreshTags, addTag, updateTag, deleteTag,
-      updateVideoTags, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,
+      updateVideoTags, updateVideoClassification, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,
       addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons,
       refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
       filteredVideos, resolutionCounts, orientationCounts, ratingCounts,

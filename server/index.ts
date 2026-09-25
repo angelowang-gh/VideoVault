@@ -1088,6 +1088,56 @@ app.put('/api/videos/:id/tags', (req, res) => {
   res.json({ success: true, data: { id, tagIds } })
 })
 
+app.put('/api/videos/:id/classification', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Video editing is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const body = req.body
+  const { id } = req.params
+  if (!/^v_[a-z0-9]{1,16}$/.test(id) || !body || typeof body !== 'object' || Array.isArray(body)
+    || Object.keys(body).length !== 2 || !Array.isArray(body.tagIds)
+    || body.tagIds.some((tagId: unknown) => typeof tagId !== 'string')
+    || !body.meta || typeof body.meta !== 'object' || Array.isArray(body.meta)) {
+    res.status(400).json({ success: false, error: 'Valid tagIds and classification metadata are required' })
+    return
+  }
+  const choices: Record<string, readonly string[]> = {
+    resolution: ['4K', '2K', '1080p', '720p', '480p', 'other'],
+    orientation: ['landscape', 'portrait', 'square'],
+    durationCategory: ['<1min', '1-5min', '5-10min', '10-30min', '30-60min', '>60min'],
+  }
+  for (const [key, value] of Object.entries(body.meta)) {
+    const valid = Object.hasOwn(choices, key) ? typeof value === 'string' && choices[key].includes(value)
+      : key === 'rating' ? typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 5
+      : ['country', 'scene', 'person'].includes(key) && typeof value === 'string'
+    if (!valid) {
+      res.status(400).json({ success: false, error: `Invalid classification field: ${key}` })
+      return
+    }
+  }
+  const data = loadData()
+  if (!findVideo(data, id)) {
+    res.status(404).json({ success: false, error: 'Video is no longer in the loaded folders. Refresh the library.' })
+    return
+  }
+  const knownTags = new Set(data.tags.map(tag => tag.id))
+  if (body.tagIds.some((tagId: string) => !knownTags.has(tagId))) {
+    res.status(400).json({ success: false, error: 'A selected tag no longer exists. Reopen the editor.' })
+    return
+  }
+  const tagIds = [...new Set<string>(body.tagIds)]
+  const meta = { ...(data.videoMeta[id] || defaultMeta), ...body.meta }
+  data.videoTags[id] = tagIds
+  data.videoMeta[id] = meta
+  saveData(data)
+  res.json({ success: true, data: { id, tagIds, meta } })
+})
+
 // --- Video meta (resolution, rating, country, scene) ---
 app.put('/api/videos/:id/meta', (req, res) => {
   const { id } = req.params

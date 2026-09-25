@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoCover, VideoShot, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest } from './types'
+import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest } from './types'
 
 const BASE = '/api'
 
@@ -49,6 +49,12 @@ export const api = {
     request<{ id: string; tagIds: string[] }>(`/videos/${videoId}/tags`, {
       method: 'PUT',
       body: JSON.stringify({ tagIds }),
+    }),
+
+  updateVideoClassification: (videoId: string, tagIds: string[], meta: Partial<VideoClassification>) =>
+    request<{ id: string; tagIds: string[]; meta: VideoMeta }>(`/videos/${videoId}/classification`, {
+      method: 'PUT',
+      body: JSON.stringify({ tagIds, meta }),
     }),
 
   updateVideoMeta: (videoId: string, meta: Partial<VideoMeta>) =>

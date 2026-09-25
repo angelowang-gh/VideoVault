@@ -34,6 +34,17 @@ const detectedFace = value => ({
 })
 
 async function startServer(tempRoot) {
+  const dataWrites = []
+  // Observe real persistence without replacing it or mutating the shared fs module.
+  const observedFs = Object.assign({}, fs, {
+    writeFileSync(file, ...args) {
+      const result = fs.writeFileSync(file, ...args)
+      if (file === path.join(tempRoot, 'data', 'app-data.json')) {
+        dataWrites.push(fs.readFileSync(file, 'utf8'))
+      }
+      return result
+    },
+  })
   let capturedApp
   const wrappedExpress = Object.assign(function (...args) {
     assert.equal(capturedApp, undefined, 'the entry point should create one app')
@@ -45,7 +56,8 @@ async function startServer(tempRoot) {
   const isolatedProcess = Object.create(process, { cwd: { value: () => tempRoot } })
   const module = { exports: {} }
   vm.runInNewContext(compiledServer, {
-    require: id => id === 'express' ? wrappedExpress : projectRequire(id),
+    require: id => id === 'express' ? wrappedExpress
+      : id === 'fs' || id === 'node:fs' ? observedFs : projectRequire(id),
     module,
     exports: module.exports,
     __filename: sourcePath,
@@ -74,6 +86,7 @@ async function startServer(tempRoot) {
   }
   const port = server.address().port
   return {
+    dataWrites,
     async stop() {
       if (!server.listening) return
       await new Promise((resolve, reject) => {
@@ -81,18 +94,21 @@ async function startServer(tempRoot) {
         server.closeAllConnections()
       })
     },
-    request(method, route, body) {
+    request(method, route, body, options = {}) {
       return new Promise((resolve, reject) => {
-        const payload = body === undefined ? undefined : JSON.stringify(body)
+        const payload = options.rawBody ?? (body === undefined ? undefined : JSON.stringify(body))
         const req = http.request({
           hostname: '127.0.0.1',
           port,
           path: route,
           method,
           agent: false,
-          headers: payload === undefined ? {} : {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(payload),
+          headers: {
+            ...(payload === undefined ? {} : {
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(payload),
+            }),
+            ...options.headers,
           },
         }, res => {
           const chunks = []
@@ -216,6 +232,7 @@ async function fixture(t, clusterSeeds) {
   return {
     api, dirs, files, ids, readData, dataFile,
     request: (...args) => server.request(...args),
+    dataWrites: () => [...server.dataWrites],
     diskState: () => ({
       json: fs.readFileSync(dataFile, 'utf8'),
       thumbnails: fs.readdirSync(facesDir).sort().map(name => [
@@ -845,4 +862,251 @@ test('removing a folder invalidates an already offered merge in either direction
   assert.deepEqual(f.diskState(), afterRemoval)
   await f.api('POST', '/api/scan-paths', { path: f.dirs.current })
   assert.deepEqual(suggestionPairs(await mergeSuggestions(f)), [['nested-person', 'parent-person', 0.1]])
+})
+
+async function classificationFixture(t) {
+  const f = await fixture(t)
+  const data = f.readData()
+  for (const [key, id] of Object.entries(f.ids)) {
+    if (key === 'incoming') continue // Also exercise videos with no stored metadata.
+    data.videoTags[id] = [data.tags[0].id]
+    data.videoMeta[id] = {
+      width: 1920, height: 1080, duration: 123.5, device: 'Fixture camera',
+      cover: { version: 7, shotIndex: 2, shotVersion: 4 },
+      resolution: '1080p', orientation: 'landscape', durationCategory: '1-5min',
+      rating: 3, country: 'Japan', scene: 'Travel', person: `Original ${key}`,
+    }
+  }
+  fs.writeFileSync(f.dataFile, JSON.stringify(data, null, 2))
+  await f.restart()
+  return f
+}
+
+function assertClassificationSaved(f, before, id, tagIds, meta, writesBefore) {
+  const expected = JSON.parse(before.json)
+  expected.videoTags[id] = tagIds
+  expected.videoMeta[id] = meta
+  const writes = f.dataWrites().slice(writesBefore)
+  assert.equal(writes.length, 1, 'combined tags and metadata must persist in exactly one data write')
+  assert.deepEqual(JSON.parse(writes[0]), expected, 'the sole write must contain both changes')
+  assert.deepEqual(f.readData(), expected, 'faces, clusters, lists and unrelated video records must be preserved')
+  assert.deepEqual(f.diskState().thumbnails, before.thumbnails)
+}
+
+async function rejectClassification(f, body, { status = 400, id = f.ids.current, ...options } = {}) {
+  const before = f.diskState()
+  const writesBefore = f.dataWrites()
+  const response = await f.request('PUT', `/api/videos/${encodeURIComponent(id)}/classification`, body, options)
+  const label = `${id}: ${options.rawBody ?? JSON.stringify(body)} ${JSON.stringify(options.headers ?? {})}`
+  assert.equal(response.status, status, label)
+  // Express's JSON parser returns HTML for malformed JSON, before reaching the route.
+  if (!Buffer.isBuffer(response.body)) assert.equal(response.body.success, false, label)
+  assert.deepEqual(f.diskState(), before, `rejected classification must preserve all disk bytes: ${label}`)
+  assert.deepEqual(f.dataWrites(), writesBefore, `rejected classification must not call persistence: ${label}`)
+}
+
+test('classification saves deduplicated tags and sparse metadata together and reloads them without changing history', async t => {
+  const f = await classificationFixture(t)
+  const before = f.diskState()
+  const data = JSON.parse(before.json)
+  const tagIds = [data.tags[2].id, data.tags[1].id]
+  const patch = { resolution: '4K', rating: 5, scene: 'New custom scene' }
+  const meta = { ...data.videoMeta[f.ids.current], ...patch }
+  const mediaBefore = Object.values(f.files).filter(file => fs.existsSync(file))
+    .map(file => [file, fs.readFileSync(file)])
+  const writesBefore = f.dataWrites().length
+  // This is the first request after restart: membership must not need catalog warming.
+  const result = await f.api('PUT', `/api/videos/${f.ids.current}/classification`, {
+    tagIds: [tagIds[0], tagIds[1], tagIds[0]], meta: patch,
+  })
+  assert.deepEqual(result, { id: f.ids.current, tagIds, meta })
+  assertClassificationSaved(f, before, f.ids.current, tagIds, meta, writesBefore)
+  for (const [file, bytes] of mediaBefore) assert.deepEqual(fs.readFileSync(file), bytes)
+  const saved = f.diskState()
+  await f.restart()
+  const { videos } = await f.api('GET', '/api/videos')
+  const current = videos.find(video => video.id === f.ids.current)
+  assert.deepEqual(current.tagIds, tagIds)
+  assert.deepEqual(current.meta, meta)
+  assert.deepEqual(videos.find(video => video.id === f.ids.nested).meta, data.videoMeta[f.ids.nested])
+  assert.deepEqual(f.diskState(), saved)
+  assert.deepEqual(f.dataWrites(), [], 'reloading and listing must not rewrite classification')
+})
+
+test('classification clears labels, rating and tags while retaining technical metadata and every face record', async t => {
+  const f = await classificationFixture(t)
+  const before = f.diskState()
+  const patch = { country: '', scene: '', person: '', rating: 0 }
+  const meta = { ...JSON.parse(before.json).videoMeta[f.ids.current], ...patch }
+  const writesBefore = f.dataWrites().length
+  assert.deepEqual(await f.api('PUT', `/api/videos/${f.ids.current}/classification`, { tagIds: [], meta: patch }), {
+    id: f.ids.current, tagIds: [], meta,
+  })
+  assertClassificationSaved(f, before, f.ids.current, [], meta, writesBefore)
+  const saved = f.diskState()
+  await f.restart()
+  const { videos } = await f.api('GET', '/api/videos')
+  assert.deepEqual(videos.find(video => video.id === f.ids.current).tagIds, [])
+  assert.deepEqual(videos.find(video => video.id === f.ids.current).meta, meta)
+  assert.deepEqual(f.diskState(), saved)
+})
+
+test('classification rejects invalid metadata before saving tags and rejects unknown tags before saving metadata', async t => {
+  const f = await classificationFixture(t)
+  const before = f.diskState()
+  const data = JSON.parse(before.json)
+  const tagIds = [data.tags[1].id]
+  await rejectClassification(f, { tagIds, meta: { country: 'Must not persist', rating: 6 } })
+  await rejectClassification(f, {
+    tagIds: [...tagIds, 'missing-tag'], meta: { country: 'Must not persist', rating: 5 },
+  })
+  await rejectClassification(f, { tagIds: [''], meta: { scene: 'Must not persist' } })
+  await f.restart()
+  const { videos } = await f.api('GET', '/api/videos')
+  const current = videos.find(video => video.id === f.ids.current)
+  assert.deepEqual(current.tagIds, data.videoTags[f.ids.current])
+  assert.deepEqual(current.meta, data.videoMeta[f.ids.current])
+  assert.deepEqual(f.diskState(), before)
+  // A later successful tag-only edit must not pick up metadata from a rejected request.
+  const writesBefore = f.dataWrites().length
+  await f.api('PUT', `/api/videos/${f.ids.current}/classification`, { tagIds, meta: {} })
+  assertClassificationSaved(f, before, f.ids.current, tagIds, current.meta, writesBefore)
+})
+
+test('classification rejects malformed bodies, wrong field types, extra fields and prototype keys without writes', async t => {
+  const f = await classificationFixture(t)
+  const tagId = f.readData().tags[1].id
+  const valid = { tagIds: [tagId], meta: {} }
+  const bodies = [
+    null, false, 1, 'text', [], [valid], {}, { tagIds: [] }, { meta: {} },
+    { tags: [tagId], meta: {} }, { tagIds: [], metadata: {} },
+    ...[null, false, 1, tagId, {}].map(tagIds => ({ tagIds, meta: {} })),
+    ...[null, false, 1, '', [], ['rating']].map(meta => ({ tagIds: [tagId], meta })),
+    ...[null, false, 1, {}, []].map(value => ({ tagIds: [tagId, value], meta: {} })),
+    ...['unknown', 'path', 'name', 'size', 'extension', 'lastModified', 'faces', 'faceClusters', 'id']
+      .map(key => ({ ...valid, [key]: 'not allowed' })),
+    JSON.parse('{"tagIds":[],"meta":{},"__proto__":{"polluted":true}}'),
+    JSON.parse('{"tagIds":[],"__proto__":{"meta":{}}}'),
+  ]
+  for (const body of bodies) await rejectClassification(f, body)
+  for (const rawBody of ['{', '{"tagIds":[],"meta":{},}', '{"tagIds":[],"meta":{}} trailing']) {
+    await rejectClassification(f, undefined, { rawBody })
+  }
+  for (const id of ['video1', 'v_', 'V_abc', 'v_UPPER', 'v_a-b', 'v_a_b', 'v_abcdefghijklmnopq', '__proto__', 'v_a/b']) {
+    await rejectClassification(f, valid, { id })
+  }
+})
+
+test('classification validates every metadata enum, rating and string type and forbids file and face properties', async t => {
+  const f = await classificationFixture(t)
+  const tagIds = [f.readData().tags[1].id]
+  const invalidValues = {
+    resolution: ['', '4k', '2k', '2160p', '8K'],
+    orientation: ['', 'Landscape', 'diagonal'],
+    durationCategory: ['', '1min', '1-5 min', '60min'],
+    rating: [-1, 6, 2.5, '3', 'NaN', 'Infinity'],
+    country: [], scene: [], person: [],
+  }
+  for (const [field, values] of Object.entries(invalidValues)) {
+    for (const value of [...values, null, false, [], {}]) {
+      await rejectClassification(f, { tagIds, meta: { [field]: value } })
+    }
+    if (field !== 'rating') await rejectClassification(f, { tagIds, meta: { [field]: 1 } })
+  }
+  const forbidden = {
+    unknown: 'value', width: 3840, height: 2160, duration: 42, device: 'Replacement camera',
+    cover: { version: 8, shotIndex: 0, shotVersion: 1 },
+    path: f.files.old, name: 'renamed.mp4', size: 1, extension: 'mkv', lastModified: 1,
+    tagIds, faces: [], faceIds: [], faceClusters: {}, clusterId: 'mixed', faceProcessed: true,
+    constructor: {}, prototype: {}, toString: 'not a classification',
+  }
+  for (const [field, value] of Object.entries(forbidden)) {
+    await rejectClassification(f, { tagIds, meta: { country: 'Must not persist', [field]: value } })
+  }
+  await rejectClassification(f, { tagIds, meta: JSON.parse('{"__proto__":{"polluted":true}}') })
+  await rejectClassification(f, undefined, {
+    rawBody: JSON.stringify({ tagIds, meta: { rating: '__overflow__' } }).replace('"__overflow__"', '1e400'),
+  })
+})
+
+test('classification accepts every documented enum and integer rating plus custom labels and empty sparse metadata', async t => {
+  const f = await classificationFixture(t)
+  const resolutions = ['4K', '2K', '1080p', '720p', '480p', 'other']
+  const orientations = ['landscape', 'portrait', 'square']
+  const durations = ['<1min', '1-5min', '5-10min', '10-30min', '30-60min', '>60min']
+  for (let rating = 0; rating <= 5; rating++) {
+    const before = f.diskState()
+    const patch = {
+      resolution: resolutions[rating], orientation: orientations[rating % 3],
+      durationCategory: durations[rating], rating,
+      country: 'Custom country', scene: 'Custom scene', person: 'Custom person',
+    }
+    const meta = { ...JSON.parse(before.json).videoMeta[f.ids.current], ...patch }
+    const writesBefore = f.dataWrites().length
+    assert.deepEqual(await f.api('PUT', `/api/videos/${f.ids.current}/classification`, { tagIds: [], meta: patch }), {
+      id: f.ids.current, tagIds: [], meta,
+    })
+    assertClassificationSaved(f, before, f.ids.current, [], meta, writesBefore)
+  }
+  const before = f.diskState()
+  assert.equal(JSON.parse(before.json).videoMeta[f.ids.incoming], undefined)
+  const writesBefore = f.dataWrites().length
+  const meta = { rating: 0, country: '', scene: '', person: '' }
+  assert.deepEqual(await f.api('PUT', `/api/videos/${f.ids.incoming}/classification`, { tagIds: [], meta: {} }), {
+    id: f.ids.incoming, tagIds: [], meta,
+  })
+  assertClassificationSaved(f, before, f.ids.incoming, [], meta, writesBefore)
+})
+
+test('classification rejects unloaded, deleted, prefix-sibling and unknown videos while retaining historical records', async t => {
+  const f = await classificationFixture(t)
+  const body = { tagIds: [f.readData().tags[1].id], meta: { rating: 5, person: 'Must not persist' } }
+  for (const id of [f.ids.old, f.ids.sibling, f.ids.missing, f.ids.gone, 'v_unknown']) {
+    await rejectClassification(f, body, { id, status: 404 })
+  }
+  await f.api('GET', '/api/videos') // Previously visible videos must also be checked live at save time.
+  fs.unlinkSync(f.files.current)
+  await rejectClassification(f, body, { status: 404 })
+  fs.writeFileSync(f.files.current, '')
+  const beforeRemoval = f.readData()
+  await f.api('DELETE', '/api/scan-paths', { path: f.dirs.current })
+  assertRetainedData(beforeRemoval, f.readData())
+  for (const id of [f.ids.current, f.ids.nested]) await rejectClassification(f, body, { id, status: 404 })
+  await f.restart()
+  await rejectClassification(f, body, { status: 404 })
+  await f.api('POST', '/api/scan-paths', { path: f.dirs.current })
+  const { videos } = await f.api('GET', '/api/videos')
+  const current = videos.find(video => video.id === f.ids.current)
+  assert.deepEqual(current.tagIds, beforeRemoval.videoTags[f.ids.current])
+  assert.deepEqual(current.meta, beforeRemoval.videoMeta[f.ids.current])
+  assert.deepEqual(f.readData(), beforeRemoval)
+})
+
+test('classification requires JSON and rejects foreign or malformed origins while accepting local origins', async t => {
+  const f = await classificationFixture(t)
+  const body = { tagIds: [f.readData().tags[1].id], meta: { rating: 5 } }
+  for (const origin of [
+    'https://example.com', 'http://localhost.example.com', 'http://127.0.0.1.example.com',
+    'null', 'not-an-origin', 'file://localhost', 'http://localhost:5173/',
+  ]) {
+    await rejectClassification(f, body, { status: 403, headers: { Origin: origin } })
+  }
+  await rejectClassification(f, body, {
+    status: 403, headers: { Origin: 'https://example.com', 'Content-Type': 'text/plain' },
+  })
+  for (const contentType of ['text/plain', 'application/x-www-form-urlencoded', 'text/json', 'application/octet-stream']) {
+    await rejectClassification(f, body, { status: 415, headers: { 'Content-Type': contentType } })
+  }
+  await rejectClassification(f, undefined, { status: 415 })
+  for (const origin of ['http://localhost:5173', 'https://127.0.0.1:8080', 'http://[::1]:5173']) {
+    const before = f.diskState()
+    const meta = { ...JSON.parse(before.json).videoMeta[f.ids.current], ...body.meta }
+    const writesBefore = f.dataWrites().length
+    const result = await f.request('PUT', `/api/videos/${f.ids.current}/classification`, body, {
+      headers: { Origin: origin, 'Content-Type': 'application/json; charset=utf-8' },
+    })
+    assert.equal(result.status, 200, origin)
+    assert.deepEqual(result.body, { success: true, data: { id: f.ids.current, tagIds: body.tagIds, meta } })
+    assertClassificationSaved(f, before, f.ids.current, body.tagIds, meta, writesBefore)
+  }
 })
