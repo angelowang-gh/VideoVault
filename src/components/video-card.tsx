@@ -1,10 +1,11 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useId } from 'react'
 import { useApp } from '@/lib/store'
 import { formatFileSize } from '@/lib/utils'
 import type { VideoFile } from '@/lib/types'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
-import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen } from 'lucide-react'
-import { TagBadge } from './tag-badge'
+import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2 } from 'lucide-react'
+import { TagBadge, ColorPicker, getTagColorStyle } from './tag-badge'
+import { Button } from './ui/button'
 import { cn } from '@/lib/utils'
 import { api, getThumbnailUrl } from '@/lib/api'
 import { maybeProcessFaces } from '@/lib/thumbnail'
@@ -167,7 +168,7 @@ function DuplicateLinks({ video, className }: VideoCardProps & { className?: str
 
 export function VideoCard({ video }: VideoCardProps) {
   const { tags } = useApp()
-  const [showTagMenu, setShowTagMenu] = useState(false)
+  const [showTagDialog, setShowTagDialog] = useState(false)
   const [showShots, setShowShots] = useState(false)
   const device = useVideoDevice(video)
   const videoTags = tags.filter(t => video.tagIds.includes(t.id))
@@ -251,13 +252,17 @@ export function VideoCard({ video }: VideoCardProps) {
           </a>
           <div className="relative">
             <button
-              onClick={() => setShowTagMenu(!showTagMenu)}
+              type="button"
+              aria-label={`Edit tags for ${video.name}`}
+              title="Edit video tags"
+              aria-haspopup="dialog"
+              onClick={() => setShowTagDialog(true)}
               className="rounded-md p-1 text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth"
             >
               <Tag className="h-3.5 w-3.5" />
             </button>
-            {showTagMenu && (
-              <TagDropdown video={video} onClose={() => setShowTagMenu(false)} />
+            {showTagDialog && (
+              <VideoTagsDialog video={video} onClose={() => setShowTagDialog(false)} />
             )}
           </div>
         </div>
@@ -324,7 +329,7 @@ export function VideoCard({ video }: VideoCardProps) {
 
 export function VideoListItem({ video }: VideoCardProps) {
   const { tags } = useApp()
-  const [showTagMenu, setShowTagMenu] = useState(false)
+  const [showTagDialog, setShowTagDialog] = useState(false)
   const [showShots, setShowShots] = useState(false)
   const device = useVideoDevice(video)
   const videoTags = tags.filter(t => video.tagIds.includes(t.id))
@@ -419,13 +424,17 @@ export function VideoListItem({ video }: VideoCardProps) {
       {/* Actions */}
       <div className="relative shrink-0">
         <button
-          onClick={() => setShowTagMenu(!showTagMenu)}
+          type="button"
+          aria-label={`Edit tags for ${video.name}`}
+          title="Edit video tags"
+          aria-haspopup="dialog"
+          onClick={() => setShowTagDialog(true)}
           className="rounded-md p-2 text-muted-foreground hover:bg-surface hover:text-foreground transition-smooth"
         >
           <Tag className="h-4 w-4" />
         </button>
-        {showTagMenu && (
-          <TagDropdown video={video} onClose={() => setShowTagMenu(false)} />
+        {showTagDialog && (
+          <VideoTagsDialog video={video} onClose={() => setShowTagDialog(false)} />
         )}
       </div>
 
@@ -434,44 +443,171 @@ export function VideoListItem({ video }: VideoCardProps) {
   )
 }
 
-function TagDropdown({ video, onClose }: { video: VideoFile; onClose: () => void }) {
-  const { tags, updateVideoTags } = useApp()
+function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => void }) {
+  const { tags, addTag, updateTag, updateVideoTags } = useApp()
+  const titleId = useId()
+  const nameId = useId()
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const submitting = useRef(false)
+  const [selectedIds, setSelectedIds] = useState(video.tagIds)
+  const [editor, setEditor] = useState<{ id: string | null; name: string; color: string } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const changed = selectedIds.length !== video.tagIds.length || selectedIds.some(id => !video.tagIds.includes(id))
 
-  const handleToggleTag = async (tagId: string) => {
-    const newTagIds = video.tagIds.includes(tagId)
-      ? video.tagIds.filter(id => id !== tagId)
-      : [...video.tagIds, tagId]
-    await updateVideoTags(video.id, newTagIds)
+  useEffect(() => {
+    const dialog = dialogRef.current!
+    const opener = document.activeElement as HTMLElement | null
+    dialog.showModal()
+    return () => {
+      dialog.close()
+      opener?.focus()
+    }
+  }, [])
+
+  const close = () => {
+    if (!submitting.current) onClose()
+  }
+
+  const saveTag = async () => {
+    if (submitting.current || !editor?.name.trim()) return
+    submitting.current = true
+    setBusy(true)
+    setError('')
+    try {
+      if (editor.id === null) {
+        const tag = await addTag(editor.name.trim(), editor.color)
+        setSelectedIds(ids => [...ids, tag.id])
+      } else {
+        await updateTag(editor.id, editor.name.trim(), editor.color)
+      }
+      setEditor(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save tag. Please try again.')
+    } finally {
+      submitting.current = false
+      setBusy(false)
+    }
+  }
+
+  const saveSelection = async () => {
+    if (submitting.current || editor || !changed) return
+    submitting.current = true
+    setBusy(true)
+    setError('')
+    try {
+      await updateVideoTags(video.id, selectedIds)
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save video tags. Please try again.')
+    } finally {
+      submitting.current = false
+      setBusy(false)
+    }
   }
 
   return (
-    <>
-      <div className="fixed inset-0 z-40" onClick={onClose} />
-      <div className="absolute right-0 top-full z-50 mt-1 w-48 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
-        <p className="px-2 py-1.5 text-xs font-medium text-muted-foreground">Assign Tags</p>
-        {tags.map(tag => (
-          <button
-            key={tag.id}
-            onClick={() => handleToggleTag(tag.id)}
-            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-surface-hover transition-smooth"
-          >
-            <div className={cn(
-              "h-4 w-4 rounded border-2 flex items-center justify-center transition-smooth",
-              video.tagIds.includes(tag.id) ? "border-primary bg-primary" : "border-muted-foreground"
-            )}>
-              {video.tagIds.includes(tag.id) && (
-                <svg className="h-3 w-3 text-primary-foreground" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-                </svg>
-              )}
+    <dialog
+      ref={dialogRef}
+      aria-labelledby={titleId}
+      onCancel={event => { event.preventDefault(); event.stopPropagation(); close() }}
+      onKeyDown={event => event.stopPropagation()}
+      onClick={event => { event.stopPropagation(); if (event.target === event.currentTarget) close() }}
+      className="m-auto w-[calc(100%-2rem)] max-w-xl overflow-hidden rounded-xl border border-border bg-card p-0 text-foreground shadow-card-hover backdrop:bg-black/70"
+    >
+      <div className="flex max-h-[85dvh] flex-col">
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-border p-4 sm:p-5">
+          <div className="min-w-0">
+            <h2 id={titleId} className="flex items-center gap-2 text-base font-semibold">
+              <Tag className="h-4 w-4 text-primary" />Assign tags
+            </h2>
+            <p className="mt-1 break-all text-xs text-muted-foreground">{video.name}</p>
+          </div>
+          <Button variant="ghost" size="icon" aria-label="Close tag dialog" disabled={busy} onClick={close}>
+            <X className="h-4 w-4" />
+          </Button>
+        </div>
+
+        <div className="min-h-0 overflow-y-auto p-4 sm:p-5 scrollbar-thin">
+          <p className="mb-4 text-xs text-muted-foreground">Select tags for this video, then save to confirm your changes.</p>
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h3 className="text-sm font-medium">Available tags <span className="text-muted-foreground">({tags.length})</span></h3>
+            <Button variant="outline" size="sm" disabled={busy || editor !== null} onClick={() => { setEditor({ id: null, name: '', color: 'blue' }); setError('') }}>
+              <Plus className="mr-1 h-3.5 w-3.5" />New tag
+            </Button>
+          </div>
+
+          {editor && (
+            <form onSubmit={event => { event.preventDefault(); void saveTag() }} className="mb-4 rounded-lg border border-primary/30 bg-surface p-3">
+              <fieldset disabled={busy} className="min-w-0 space-y-3">
+                <legend className="mb-2 text-sm font-medium">{editor.id === null ? 'Create a custom tag' : 'Edit tag'}</legend>
+                <div>
+                  <label htmlFor={nameId} className="mb-1 block text-xs text-muted-foreground">Tag name</label>
+                  <input
+                    id={nameId}
+                    value={editor.name}
+                    onChange={event => setEditor({ ...editor, name: event.target.value })}
+                    autoFocus
+                    className="h-9 w-full rounded-lg border border-border bg-background px-3 text-sm focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                  />
+                </div>
+                <div role="group" aria-label="Tag color">
+                  <p className="mb-2 text-xs text-muted-foreground">Color</p>
+                  <ColorPicker value={editor.color} onChange={color => setEditor({ ...editor, color })} />
+                </div>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {editor.id === null
+                    ? 'Creating saves the tag to your library and selects it here. Save tags below to apply it to this video.'
+                    : 'Name and color changes are saved to the library immediately and affect every video using this tag.'}
+                </p>
+                <div className="flex gap-2">
+                  <Button type="submit" size="sm" disabled={busy || !editor.name.trim()}>
+                    {busy && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}
+                    {editor.id === null ? 'Create tag' : 'Save tag changes'}
+                  </Button>
+                  <Button type="button" variant="ghost" size="sm" onClick={() => { setEditor(null); setError('') }}>Cancel edit</Button>
+                </div>
+              </fieldset>
+            </form>
+          )}
+
+          <fieldset disabled={busy || editor !== null} className="min-w-0 space-y-2">
+            <legend className="sr-only">Tags for this video</legend>
+            {tags.map(tag => (
+              <div key={tag.id} className={cn('flex items-center gap-2 rounded-lg border p-2', selectedIds.includes(tag.id) ? 'border-primary/40 bg-primary/5' : 'border-border bg-surface')}>
+                <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 p-1">
+                  <input
+                    type="checkbox"
+                    checked={selectedIds.includes(tag.id)}
+                    onChange={() => setSelectedIds(ids => ids.includes(tag.id) ? ids.filter(id => id !== tag.id) : [...ids, tag.id])}
+                    className="h-4 w-4 shrink-0 accent-primary"
+                  />
+                  <span className="min-w-0 truncate rounded-full border px-3 py-1 text-sm font-medium" style={getTagColorStyle(tag.color)} title={tag.name}>
+                    {tag.name}
+                  </span>
+                </label>
+                <Button variant="ghost" size="icon" aria-label={`Edit tag ${tag.name}`} title="Edit tag name and color" onClick={() => { setEditor({ ...tag }); setError('') }}>
+                  <Pencil className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            ))}
+            {tags.length === 0 && <p className="rounded-lg border border-dashed border-border p-6 text-center text-sm text-muted-foreground">No tags yet. Create your first custom tag above.</p>}
+          </fieldset>
+        </div>
+
+        <div className="shrink-0 space-y-3 border-t border-border p-4 sm:px-5">
+          {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs text-muted-foreground" aria-live="polite">{selectedIds.length} selected</span>
+            <div className="flex gap-2">
+              <Button variant="ghost" size="sm" disabled={busy} onClick={close}>Cancel</Button>
+              <Button size="sm" disabled={busy || editor !== null || !changed} onClick={() => void saveSelection()}>
+                {busy && !editor && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}Save tags
+              </Button>
             </div>
-            <TagBadge name={tag.name} color={tag.color} size="sm" />
-          </button>
-        ))}
-        {tags.length === 0 && (
-          <p className="px-2 py-3 text-xs text-muted-foreground text-center">No tags created yet</p>
-        )}
+          </div>
+        </div>
       </div>
-    </>
+    </dialog>
   )
 }

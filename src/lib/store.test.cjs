@@ -169,16 +169,18 @@ function video(id, name = id) {
   }
 }
 
-function createApi(videos, clock, holdGets) {
+function createApi(videos, clock, holdGets, tags) {
   const backend = {
     calls: [], checkPlans: [], scopePlans: [], holdGets, activePosts: 0, peakPosts: 0,
+    tags: clone(tags), tagGets: 0, createTagPlans: [], updateTagPlans: [], videoTagPlans: [],
     snapshot: {
       groups: [], generation: 'g1', scope: 'filtered', libraryTotal: videos.length,
       running: false, paused: false, processed: 0, total: 0, failed: 0,
     },
   }
   function request(kind, input, signal, plan, defaultResult, accept = () => {}) {
-    const isPost = kind !== 'get'
+    // Only duplicate-control requests participate in the serial-POST assertion.
+    const isPost = ['check', 'scope', 'pause'].includes(kind)
     let resolvePromise
     let rejectPromise
     const promise = new Promise((resolve, reject) => { resolvePromise = resolve; rejectPromise = reject })
@@ -220,7 +222,16 @@ function createApi(videos, clock, holdGets) {
     getVideos: async () => ({ videos }),
     getScanPaths: async () => ['/fixture'],
     getFaces: async () => ({ clusters: [], processedVideoIds: [] }),
-    getTags: async () => [], getCountries: async () => [], getScenes: async () => [], getPersons: async () => [],
+    getTags: async () => { backend.tagGets++; return clone(backend.tags) },
+    createTag: (name, color) => request('createTag', { name, color }, null, backend.createTagPlans.shift(),
+      () => ({ id: `server-tag-${backend.tags.length + 1}`, name, color }),
+      result => { backend.tags.push(clone(result)) }),
+    updateTag: (id, name, color) => request('updateTag', { id, name, color }, null, backend.updateTagPlans.shift(),
+      () => ({ id, name, color }),
+      result => { backend.tags = backend.tags.map(tag => tag.id === id ? clone(result) : tag) }),
+    updateVideoTags: (videoId, tagIds) => request('updateVideoTags', { videoId, tagIds }, null, backend.videoTagPlans.shift(),
+      () => ({ id: videoId, tagIds })),
+    getCountries: async () => [], getScenes: async () => [], getPersons: async () => [],
     updateVideoMeta: async (id, patch) => ({ ...videos.find(item => item.id === id).meta, ...patch }),
     getVideoDuplicates: signal => request('get', {}, signal, { hold: backend.holdGets }, () => backend.snapshot),
     checkVideoDuplicates: (input, signal) => request('check', input, signal, backend.checkPlans.shift(),
@@ -244,10 +255,10 @@ function createApi(videos, clock, holdGets) {
   return backend
 }
 
-async function fixture(t, { videos = [video('a'), video('b'), video('c')], holdGets = false } = {}) {
+async function fixture(t, { videos = [video('a'), video('b'), video('c')], tags = [], holdGets = false } = {}) {
   const hooks = createHooks()
   const clock = createClock(() => hooks.flush())
-  const backend = createApi(videos, clock, holdGets)
+  const backend = createApi(videos, clock, holdGets, tags)
   const errors = []
   const exports = {}
   const sandbox = {
@@ -748,3 +759,199 @@ test('pause/resume uses the full base scope even when duplicate-year display is 
     assert.deepEqual(call.input.videoIds, baseIds, 'Scope reconciliation must never use the empty displayed set')
   }
 })
+
+async function tagFixture(t) {
+  const f = await fixture(t, {
+    tags: [
+      { id: 'shared', name: 'Original', color: '#123456' },
+      { id: 'other', name: 'Other', color: '#654321' },
+    ],
+    videos: [
+      { ...video('a'), tagIds: ['shared', 'other'] },
+      { ...video('b'), tagIds: ['shared'] },
+      { ...video('c'), tagIds: ['other'] },
+    ],
+  })
+  f.app.setFilter('selectedTagIds', ['shared'])
+  await f.ready()
+  return f
+}
+
+function tagState(f) {
+  return clone({
+    tags: f.app.tags, videos: f.app.videos, filters: f.app.filters,
+    filteredIds: Array.from(f.app.filteredVideos, item => item.id),
+  })
+}
+
+test('addTag returns the server Tag and appends it without assigning any video', async t => {
+  const f = await tagFixture(t)
+  const before = tagState(f)
+  const videos = f.app.videos
+  const filters = f.app.filters
+  const tagGets = f.backend.tagGets
+  const serverTag = { id: 'server-created-42', name: 'Server name', color: '#ABCDEF' }
+  f.backend.createTagPlans.push({ hold: true })
+  const pending = f.app.addTag('Requested name', '#abcdef')
+  await f.flush()
+  assert.deepEqual(tagState(f), before, 'Creation must wait for the server response')
+  const call = f.backend.calls.find(call => call.kind === 'createTag')
+  assert.deepEqual(call.input, { name: 'Requested name', color: '#abcdef' })
+  call.resolve(serverTag)
+  const created = await pending
+  await f.flush()
+  assert.deepEqual(created, serverTag, 'Return the authoritative server ID, name, and color')
+  assert.equal(f.app.tags.at(-1), created, 'Store the returned Tag itself')
+  assert.deepEqual(tagState(f), { ...before, tags: [...before.tags, serverTag] })
+  assert.equal(f.app.videos, videos)
+  assert.equal(f.app.filters, filters)
+  assert.equal(f.backend.tagGets, tagGets, 'Creation must not refresh the tag list')
+  assert.equal(f.backend.calls.filter(call => call.kind === 'updateVideoTags').length, 0)
+})
+
+test('overlapping addTag responses append to current state without losing intervening changes', async t => {
+  const f = await tagFixture(t)
+  const before = tagState(f)
+  const tagGets = f.backend.tagGets
+  const firstTag = { id: 'server-first', name: 'First', color: '#111111' }
+  const secondTag = { id: 'server-second', name: 'Second', color: '#222222' }
+  f.backend.createTagPlans.push({ hold: true }, { hold: true })
+  const addTag = f.app.addTag
+  const first = addTag(firstTag.name, firstTag.color)
+  const second = addTag(secondTag.name, secondTag.color)
+  f.app.setViewMode('list')
+  await f.flush()
+  assert.deepEqual(tagState(f), before)
+  const calls = f.backend.calls.filter(call => call.kind === 'createTag')
+  assert.equal(calls.length, 2)
+  calls[1].resolve(secondTag)
+  assert.deepEqual(await second, secondTag)
+  await f.flush()
+  assert.deepEqual(tagState(f), { ...before, tags: [...before.tags, secondTag] })
+  calls[0].resolve(firstTag)
+  assert.deepEqual(await first, firstTag)
+  await f.flush()
+  assert.deepEqual(tagState(f), { ...before, tags: [...before.tags, secondTag, firstTag] })
+  assert.equal(f.app.viewMode, 'list')
+  assert.equal(f.backend.tagGets, tagGets)
+})
+
+test('updateTag uses the rename/color response while preserving IDs, assignments, and filter selection', async t => {
+  const f = await tagFixture(t)
+  const before = tagState(f)
+  const videos = f.app.videos
+  const filters = f.app.filters
+  const otherTag = f.app.tags[1]
+  const tagGets = f.backend.tagGets
+  const serverTag = { id: 'shared', name: 'Server rename', color: '#AABBCC' }
+  f.backend.updateTagPlans.push({ hold: true })
+  const pending = f.app.updateTag('shared', 'Requested rename', '#aabbcc')
+  await f.flush()
+  assert.deepEqual(tagState(f), before, 'Editing must wait for the server response')
+  const call = f.backend.calls.find(call => call.kind === 'updateTag')
+  assert.deepEqual(call.input, { id: 'shared', name: 'Requested rename', color: '#aabbcc' })
+  call.resolve(serverTag)
+  await pending
+  await f.flush()
+  assert.deepEqual(tagState(f), { ...before, tags: [serverTag, before.tags[1]] })
+  assert.deepEqual(Array.from(f.app.tags, tag => tag.id), before.tags.map(tag => tag.id))
+  assert.equal(f.app.tags[1], otherTag, 'An unrelated tag must not be replaced')
+  assert.equal(f.app.videos, videos)
+  assert.equal(f.app.filters, filters)
+  assert.equal(f.backend.tagGets, tagGets, 'Editing must not issue a refreshTags GET')
+  assert.equal(f.backend.calls.filter(call => call.kind === 'updateVideoTags').length, 0)
+})
+
+test('updateVideoTags waits for PUT and changes only the selected video tagIds', async t => {
+  const f = await tagFixture(t)
+  const before = tagState(f)
+  const videos = f.app.videos
+  const tags = f.app.tags
+  const filters = f.app.filters
+  const tagGets = f.backend.tagGets
+  f.backend.videoTagPlans.push({ hold: true })
+  const pending = f.app.updateVideoTags('a', ['other'])
+  await f.flush()
+  assert.deepEqual(tagState(f), before, 'Assignments must not change before PUT succeeds')
+  const call = f.backend.calls.find(call => call.kind === 'updateVideoTags')
+  assert.deepEqual(call.input, { videoId: 'a', tagIds: ['other'] })
+  call.resolve()
+  await pending
+  await f.flush()
+  assert.deepEqual(tagState(f), {
+    ...before,
+    videos: before.videos.map(item => item.id === 'a' ? { ...item, tagIds: ['other'] } : item),
+    filteredIds: ['b'],
+  })
+  assert.notEqual(f.app.videos[0], videos[0])
+  assert.equal(f.app.videos[1], videos[1], 'A video sharing the removed tag must remain untouched')
+  assert.equal(f.app.videos[2], videos[2], 'A video sharing the retained tag must remain untouched')
+  assert.equal(f.app.tags, tags)
+  assert.equal(f.app.filters, filters)
+  assert.equal(f.backend.tagGets, tagGets)
+})
+
+for (const operation of [
+  {
+    name: 'createTag', plans: 'createTagPlans',
+    invoke: app => app.addTag('Retry created', '#112233'),
+    input: { name: 'Retry created', color: '#112233' },
+    response: { id: 'server-retry', name: 'Retry created', color: '#112233' },
+    expected: (before, tag) => ({ ...before, tags: [...before.tags, tag] }),
+  },
+  {
+    name: 'updateTag', plans: 'updateTagPlans',
+    invoke: app => app.updateTag('shared', 'Retry renamed', '#334455'),
+    input: { id: 'shared', name: 'Retry renamed', color: '#334455' },
+    response: { id: 'shared', name: 'Retry renamed', color: '#334455' },
+    expected: (before, tag) => ({ ...before, tags: [tag, before.tags[1]] }),
+  },
+  {
+    name: 'updateVideoTags', plans: 'videoTagPlans',
+    invoke: app => app.updateVideoTags('a', []),
+    input: { videoId: 'a', tagIds: [] },
+    response: { id: 'a', tagIds: [] },
+    expected: before => ({
+      ...before,
+      videos: before.videos.map(item => item.id === 'a' ? { ...item, tagIds: [] } : item),
+      filteredIds: ['b'],
+    }),
+  },
+]) {
+  test(`${operation.name} propagates failure without state mutation and allows a successful retry`, async t => {
+    const f = await tagFixture(t)
+    const before = tagState(f)
+    const tags = f.app.tags
+    const videos = f.app.videos
+    const filters = f.app.filters
+    const tagGets = f.backend.tagGets
+    const failure = new ApiError(`${operation.name} unavailable`, 503)
+    f.backend[operation.plans].push({ hold: true }, { hold: true })
+    const pending = operation.invoke(f.app)
+    await f.flush()
+    assert.deepEqual(tagState(f), before, 'A pending request must leave state unchanged')
+    const failedCall = f.backend.calls.find(call => call.kind === operation.name)
+    assert.deepEqual(failedCall.input, operation.input)
+    const rejected = assert.rejects(pending, error => error === failure, 'Propagate the original API error')
+    failedCall.reject(failure)
+    await rejected
+    await f.flush()
+    assert.deepEqual(tagState(f), before, 'A rejected request must leave state unchanged')
+    assert.equal(f.app.tags, tags)
+    assert.equal(f.app.videos, videos)
+    assert.equal(f.app.filters, filters)
+
+    const retry = operation.invoke(f.app)
+    await f.flush()
+    assert.deepEqual(tagState(f), before, 'Retry must also wait for server success')
+    const calls = f.backend.calls.filter(call => call.kind === operation.name)
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[1].input, operation.input)
+    calls[1].resolve(operation.response)
+    const result = await retry
+    await f.flush()
+    if (operation.name === 'createTag') assert.deepEqual(result, operation.response)
+    assert.deepEqual(tagState(f), operation.expected(before, operation.response))
+    assert.equal(f.backend.tagGets, tagGets, 'Neither failure nor retry may trigger a tag refresh')
+  })
+}

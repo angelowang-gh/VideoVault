@@ -89,6 +89,9 @@ export function ColorPicker({ value, onChange }: ColorPickerProps) {
       {TAG_COLORS.map(c => (
         <button
           key={c.name}
+          type="button"
+          aria-label={c.name}
+          aria-pressed={value === c.name}
           onClick={() => onChange(c.name)}
           className={cn(
             "h-6 w-6 rounded-full border-2 transition-smooth",

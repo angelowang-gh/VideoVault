@@ -56,7 +56,7 @@ interface AppContextType extends AppState {
   setShowSettings: (show: boolean) => void
   refreshVideos: () => Promise<void>
   refreshTags: () => Promise<void>
-  addTag: (name: string, color: string) => Promise<void>
+  addTag: (name: string, color: string) => Promise<Tag>
   updateTag: (id: string, name: string, color: string) => Promise<void>
   deleteTag: (id: string) => Promise<void>
   updateVideoTags: (videoId: string, tagIds: string[]) => Promise<void>
@@ -616,8 +616,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const setSortDirection = useCallback((dir: SortDirection) => { setState(s => ({ ...s, sortDirection: dir })) }, [])
   const setShowSettings = useCallback((show: boolean) => { setState(s => ({ ...s, showSettings: show })) }, [])
 
-  const addTag = useCallback(async (name: string, color: string) => { await api.createTag(name, color); await refreshTags() }, [refreshTags])
-  const updateTag = useCallback(async (id: string, name: string, color: string) => { await api.updateTag(id, name, color); await refreshTags() }, [refreshTags])
+  const addTag = useCallback(async (name: string, color: string) => {
+    const tag = await api.createTag(name, color)
+    setState(s => ({ ...s, tags: [...s.tags, tag] }))
+    return tag
+  }, [])
+  const updateTag = useCallback(async (id: string, name: string, color: string) => {
+    const tag = await api.updateTag(id, name, color)
+    setState(s => ({ ...s, tags: s.tags.map(t => t.id === id ? tag : t) }))
+  }, [])
   const deleteTag = useCallback(async (id: string) => { await api.deleteTag(id); await refreshTags(); await refreshVideos() }, [refreshTags, refreshVideos])
 
   const updateVideoTags = useCallback(async (videoId: string, tagIds: string[]) => {

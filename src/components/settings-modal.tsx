@@ -4,7 +4,7 @@ import { X, FolderPlus, Trash2, Plus, Tag, FolderOpen, Globe, Clapperboard, User
 import { Button } from './ui/button'
 import { TagBadge, ColorPicker } from './tag-badge'
 import { toast } from './ui/toast'
-import type { FaceClusterInfo } from '@/lib/types'
+import type { FaceClusterInfo, Tag as VideoTag } from '@/lib/types'
 
 export function SettingsPanel() {
   const {
@@ -158,8 +158,8 @@ function TagManagementSection({
   onUpdate,
   onDelete,
 }: {
-  tags: Array<{ id: string; name: string; color: string }>
-  onAdd: (name: string, color: string) => Promise<void>
+  tags: VideoTag[]
+  onAdd: (name: string, color: string) => Promise<VideoTag>
   onUpdate: (id: string, name: string, color: string) => Promise<void>
   onDelete: (id: string) => Promise<void>
 }) {
