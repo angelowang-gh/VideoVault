@@ -3,6 +3,7 @@ import { useApp } from '@/lib/store'
 import { X, FolderPlus, Trash2, Plus, Tag, FolderOpen, Globe, Clapperboard, Users, ScanFace, GitMerge } from 'lucide-react'
 import { Button } from './ui/button'
 import { TagBadge, ColorPicker } from './tag-badge'
+import { RenameMergeConfirmDialog, findSameNameClusters } from './person-rename-merge'
 import { toast } from './ui/toast'
 import type { FaceClusterInfo, Tag as VideoTag } from '@/lib/types'
 
@@ -293,11 +294,20 @@ function FaceManagementSection({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [mergeId, setMergeId] = useState<string | null>(null)
   const [mergeTarget, setMergeTarget] = useState('')
+  const [renameConflict, setRenameConflict] = useState<{ source: FaceClusterInfo; name: string; targets: FaceClusterInfo[] } | null>(null)
 
   const handleRename = async (id: string) => {
-    if (!editName.trim()) return
+    const name = editName.trim()
+    if (!name) return
+    const duplicates = findSameNameClusters(clusters, id, name)
+    if (duplicates.length > 0) {
+      const source = clusters.find(c => c.id === id)
+      if (!source) return
+      setRenameConflict({ source, name, targets: duplicates })
+      return
+    }
     try {
-      await onRename(id, editName.trim())
+      await onRename(id, name)
       setEditId(null)
       toast('Person renamed', 'success')
     } catch (err) {
@@ -422,6 +432,26 @@ function FaceManagementSection({
           </div>
         )}
       </div>
+      {renameConflict && (
+        <RenameMergeConfirmDialog
+          source={renameConflict.source}
+          targets={renameConflict.targets}
+          newName={renameConflict.name}
+          onClose={() => setRenameConflict(null)}
+          onRenameOnly={async () => {
+            await onRename(renameConflict.source.id, renameConflict.name)
+            setRenameConflict(null)
+            setEditId(null)
+            toast('Person renamed', 'success')
+          }}
+          onMerge={async target => {
+            await onMerge(renameConflict.source.id, target.id)
+            setRenameConflict(null)
+            setEditId(null)
+            toast('People merged', 'success')
+          }}
+        />
+      )}
     </section>
   )
 }

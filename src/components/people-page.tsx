@@ -4,6 +4,7 @@ import { api } from '@/lib/api'
 import { Pencil, Check, X, Users, Film, Merge, RefreshCw } from 'lucide-react'
 import { Button } from './ui/button'
 import { cn } from '@/lib/utils'
+import { RenameMergeConfirmDialog, findSameNameClusters } from './person-rename-merge'
 import type { FaceClusterInfo, FaceMergePerson, FaceMergeSuggestion, FaceMergeSuggestionsResult } from '@/lib/types'
 
 export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) => void }) {
@@ -253,8 +254,9 @@ function PersonCard({ cluster, editMode, editing, onStartEdit, onStopEdit, onOpe
   onStopEdit: () => void
   onOpen: () => void
 }) {
-  const { renameFaceCluster } = useApp()
+  const { faceClusters, renameFaceCluster, mergeFaceClusters } = useApp()
   const [draft, setDraft] = useState(cluster.name)
+  const [conflict, setConflict] = useState<{ name: string; targets: FaceClusterInfo[] } | null>(null)
 
   const startEdit = () => {
     setDraft(cluster.name)
@@ -263,9 +265,17 @@ function PersonCard({ cluster, editMode, editing, onStartEdit, onStopEdit, onOpe
 
   const commit = async () => {
     const name = draft.trim()
-    if (name && name !== cluster.name) {
-      await renameFaceCluster(cluster.id, name)
+    if (!name || name === cluster.name) {
+      onStopEdit()
+      return
     }
+    const duplicates = findSameNameClusters(faceClusters, cluster.id, name)
+    if (duplicates.length > 0) {
+      setConflict({ name, targets: duplicates })
+      onStopEdit()
+      return
+    }
+    await renameFaceCluster(cluster.id, name)
     onStopEdit()
   }
 
@@ -336,6 +346,22 @@ function PersonCard({ cluster, editMode, editing, onStartEdit, onStopEdit, onOpe
         <span className="mx-1">·</span>
         {cluster.faceCount} faces
       </div>
+      {conflict && (
+        <RenameMergeConfirmDialog
+          source={cluster}
+          targets={conflict.targets}
+          newName={conflict.name}
+          onClose={() => setConflict(null)}
+          onRenameOnly={async () => {
+            await renameFaceCluster(cluster.id, conflict.name)
+            setConflict(null)
+          }}
+          onMerge={async target => {
+            await mergeFaceClusters(cluster.id, target.id)
+            setConflict(null)
+          }}
+        />
+      )}
     </div>
   )
 }
