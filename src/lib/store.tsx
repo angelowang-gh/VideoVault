@@ -74,6 +74,7 @@ interface AppContextType extends AppState {
   batchUpdateTags: (videoIds: string[], mode: 'add' | 'replace', tagIds: string[]) => Promise<void>
   saveProgress: (videoId: string, position: number, duration: number) => Promise<void>
   setVideoWatched: (videoId: string, watched: boolean) => Promise<void>
+  clearWatchHistory: () => Promise<number>
   setSelectionMode: (on: boolean) => void
   setSelectedVideoIds: (ids: string[]) => void
   continueCount: number
@@ -731,6 +732,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     applyWatchState(videoId, watch)
   }, [applyWatchState])
 
+  const clearWatchHistory = useCallback(async () => {
+    const { cleared } = await api.clearWatchHistory()
+    setState(s => ({ ...s, videos: s.videos.map(v => ({ ...v, watch: null })) }))
+    return cleared
+  }, [])
+
   const reloadFolders = useCallback(async (scanPaths: string[]) => {
     setState(s => ({
       ...s,
@@ -822,7 +829,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       refreshVideos, refreshTags, addTag, updateTag, deleteTag,
       updateVideoTags, updateVideoClassification, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,
       batchUpdateTags, setSelectionMode, setSelectedVideoIds,
-      saveProgress, setVideoWatched, continueCount, recentCount,
+      saveProgress, setVideoWatched, clearWatchHistory, continueCount, recentCount,
       addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons,
       refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
       filteredVideos, resolutionCounts, orientationCounts, ratingCounts,

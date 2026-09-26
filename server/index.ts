@@ -1324,6 +1324,25 @@ app.put('/api/videos/:id/watched', (req, res) => {
   res.json({ success: true, data: state })
 })
 
+// Clear the entire play history: every position, watched flag and timestamp.
+app.post('/api/watch-state/clear', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Watch state changes are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const data = loadData()
+  const cleared = Object.keys(data.watchState).length
+  if (cleared > 0) {
+    data.watchState = {}
+    saveData(data)
+  }
+  res.json({ success: true, data: { cleared } })
+})
+
 // --- Countries & Scenes lists ---
 app.get('/api/countries', (_req, res) => {
   const data = loadData()

@@ -208,7 +208,27 @@ test('manual watched toggle overrides progress, and unwatching clears the record
   const cleared = await f.api('PUT', `/api/videos/${f.id}/watched`, { watched: false })
   assert.equal(cleared, null, 'unwatching removes the watch record')
   const listed = await f.api('GET', '/api/videos')
-  assert.equal(listed.videos.find(v => v.id === f.id).watch, null)
+  assert.deepEqual(listed.videos.find(v => v.id === f.id).watch, null)
+})
+
+test('clearing the watch history wipes every record in exactly one save', async t => {
+  const f = await fixture(t)
+  await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 100, duration: 600 })
+  await f.api('PUT', `/api/videos/${f.id}/watched`, { watched: true })
+  f.server.resetIO()
+
+  const result = await f.api('POST', '/api/watch-state/clear', {})
+  assert.equal(result.cleared, 1, 'both writes targeted the same video, so one record is counted')
+  assert.deepEqual(f.server.writes, [f.dataFile], 'clearing saves exactly once')
+
+  const listed = await f.api('GET', '/api/videos')
+  assert.deepEqual(listed.videos.find(v => v.id === f.id).watch, null)
+
+  // Clearing an already-empty history reports zero without saving again.
+  f.server.resetIO()
+  const second = await f.api('POST', '/api/watch-state/clear', {})
+  assert.equal(second.cleared, 0)
+  assert.deepEqual(f.server.writes, [], 'clearing an empty history must not save')
 })
 
 test('progress requests are validated and rejected bodies never save', async t => {

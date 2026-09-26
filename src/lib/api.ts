@@ -96,6 +96,9 @@ export const api = {
       body: JSON.stringify({ watched }),
     }),
 
+  clearWatchHistory: () =>
+    request<{ cleared: number }>('/watch-state/clear', { method: 'POST', body: JSON.stringify({}) }),
+
   getVideoDevice: (videoId: string) =>
     request<{ device: string | null }>(`/videos/${videoId}/device`),
 

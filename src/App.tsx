@@ -5,6 +5,7 @@ import { Sidebar, TopBar, MainTabs, type MainTab } from '@/components/layout'
 import { VideoGrid } from '@/components/video-grid'
 import { PeoplePage } from '@/components/people-page'
 import { TagsPage } from '@/components/tags-page'
+import { HistoryPage } from '@/components/history-page'
 import { VideoPlayerPage } from '@/components/video-player'
 import { SettingsPanel } from '@/components/settings-modal'
 import { ToastContainer, toast } from '@/components/ui/toast'
@@ -72,6 +73,8 @@ function MainPage() {
               setTab('videos')
             }}
           />
+        ) : tab === 'history' ? (
+          <HistoryPage />
         ) : (
           <SettingsPanel />
         )}

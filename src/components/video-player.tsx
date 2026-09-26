@@ -108,6 +108,7 @@ export function VideoPlayerPage() {
 
   const videoRef = useRef<HTMLVideoElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
+  const surfaceClickTimer = useRef<number | null>(null)
 
   // Random recommendations shown after playback ends
   const [recommendList, setRecommendList] = useState<VideoFile[]>([])
@@ -198,6 +199,55 @@ export function VideoPlayerPage() {
     setResumeInfo(null)
     videoRef.current?.play().catch(() => {})
   }
+
+  // Video-site convention: single click toggles playback, double click toggles
+  // fullscreen. The pending timer tells the second click of a double-click apart
+  // from two separate single clicks.
+  const togglePlayback = () => {
+    const el = videoRef.current
+    if (!el) return
+    if (el.paused) el.play().catch(() => {})
+    else el.pause()
+  }
+
+  const toggleFullscreen = () => {
+    const container = containerRef.current
+    if (!container) return
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
+    else container.requestFullscreen().catch(() => {})
+  }
+
+  const handleSurfaceClick = () => {
+    if (resumeInfo || showRecommend) return
+    const el = videoRef.current
+    if (!el) return
+    if (surfaceClickTimer.current !== null) {
+      window.clearTimeout(surfaceClickTimer.current)
+      surfaceClickTimer.current = null
+      return
+    }
+    // Chromium already toggles playback natively on the surface click (observed:
+    // paused flips within ~20ms, long before this timer). Only fall back to our
+    // own toggle when the state is unchanged since the click, e.g. on Firefox.
+    const wasPaused = el.paused
+    surfaceClickTimer.current = window.setTimeout(() => {
+      surfaceClickTimer.current = null
+      const target = videoRef.current
+      if (target && target.paused === wasPaused) togglePlayback()
+    }, 250)
+  }
+
+  const handleSurfaceDoubleClick = () => {
+    if (surfaceClickTimer.current !== null) {
+      window.clearTimeout(surfaceClickTimer.current)
+      surfaceClickTimer.current = null
+    }
+    toggleFullscreen()
+  }
+
+  useEffect(() => () => {
+    if (surfaceClickTimer.current !== null) window.clearTimeout(surfaceClickTimer.current)
+  }, [videoId])
 
   // Marking unwatched stops and rewinds the player, so later pagehide saves
   // (guarded by currentTime > 0) cannot resurrect the cleared progress.
@@ -377,6 +427,8 @@ export function VideoPlayerPage() {
             controls
             autoPlay
             style={videoStyle}
+            onClick={handleSurfaceClick}
+            onDoubleClick={handleSurfaceDoubleClick}
             onLoadedMetadata={e => {
               const v = e.currentTarget
               if (v.videoWidth && v.videoHeight) setNaturalAspect(v.videoWidth / v.videoHeight)
