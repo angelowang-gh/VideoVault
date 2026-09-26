@@ -1,19 +1,17 @@
 import { useMemo, useRef, useState } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
-import { X, FolderPlus, Trash2, Plus, Tag, FolderOpen, Globe, Clapperboard, Users, ScanFace, GitMerge, BarChart3, DatabaseBackup, Download, Upload, Loader2 } from 'lucide-react'
+import { X, FolderPlus, Trash2, Plus, FolderOpen, Globe, Clapperboard, Users, ScanFace, GitMerge, BarChart3, DatabaseBackup, Download, Upload, Loader2 } from 'lucide-react'
 import { Button } from './ui/button'
-import { TagBadge, ColorPicker } from './tag-badge'
 import { RenameMergeConfirmDialog, findSameNameClusters } from './person-rename-merge'
 import { useConfirm } from './ui/confirm'
 import { formatFileSize } from '@/lib/utils'
 import { toast } from './ui/toast'
-import type { FaceClusterInfo, Tag as VideoTag } from '@/lib/types'
+import type { FaceClusterInfo } from '@/lib/types'
 
 export function SettingsPanel() {
   const {
     scanPaths, addScanPath, removeScanPath,
-    tags, addTag, updateTag, deleteTag,
     countries, updateCountries,
     scenes, updateScenes,
     persons, updatePersons,
@@ -34,14 +32,6 @@ export function SettingsPanel() {
             scanPaths={scanPaths}
             onAdd={addScanPath}
             onRemove={removeScanPath}
-          />
-
-          {/* Tag Management */}
-          <TagManagementSection
-            tags={tags}
-            onAdd={addTag}
-            onUpdate={updateTag}
-            onDelete={deleteTag}
           />
 
           {/* Face Recognition People */}
@@ -322,130 +312,6 @@ function ScanPathsSection({
   )
 }
 
-function TagManagementSection({
-  tags,
-  onAdd,
-  onUpdate,
-  onDelete,
-}: {
-  tags: VideoTag[]
-  onAdd: (name: string, color: string) => Promise<VideoTag>
-  onUpdate: (id: string, name: string, color: string) => Promise<void>
-  onDelete: (id: string) => Promise<void>
-}) {
-  const [showCreate, setShowCreate] = useState(false)
-  const [newName, setNewName] = useState('')
-  const [newColor, setNewColor] = useState('blue')
-  const [editId, setEditId] = useState<string | null>(null)
-  const [editName, setEditName] = useState('')
-  const [editColor, setEditColor] = useState('')
-
-  const handleCreate = async () => {
-    if (!newName.trim()) return
-    await onAdd(newName.trim(), newColor)
-    setNewName('')
-    setNewColor('blue')
-    setShowCreate(false)
-    toast('Tag created', 'success')
-  }
-
-  const handleUpdate = async (id: string) => {
-    if (!editName.trim()) return
-    await onUpdate(id, editName.trim(), editColor)
-    setEditId(null)
-    toast('Tag updated', 'success')
-  }
-
-  const startEdit = (tag: { id: string; name: string; color: string }) => {
-    setEditId(tag.id)
-    setEditName(tag.name)
-    setEditColor(tag.color)
-  }
-
-  return (
-    <section>
-      <div className="flex items-center justify-between mb-4">
-        <div className="flex items-center gap-2">
-          <Tag className="h-5 w-5 text-primary" />
-          <h3 className="text-sm font-semibold text-foreground">Tags</h3>
-        </div>
-        <Button variant="outline" size="sm" onClick={() => setShowCreate(!showCreate)}>
-          <Plus className="h-3.5 w-3.5 mr-1" />
-          New Tag
-        </Button>
-      </div>
-
-      {/* Create form */}
-      {showCreate && (
-        <div className="mb-4 rounded-lg border border-border bg-surface p-4 space-y-3 animate-fade-in">
-          <input
-            type="text"
-            placeholder="Tag name"
-            value={newName}
-            onChange={e => setNewName(e.target.value)}
-            onKeyDown={e => e.key === 'Enter' && handleCreate()}
-            autoFocus
-            className="h-9 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
-          />
-          <ColorPicker value={newColor} onChange={setNewColor} />
-          <div className="flex gap-2">
-            <Button size="sm" onClick={handleCreate} disabled={!newName.trim()}>Create</Button>
-            <Button variant="ghost" size="sm" onClick={() => setShowCreate(false)}>Cancel</Button>
-          </div>
-        </div>
-      )}
-
-      {/* Tag list */}
-      <div className="space-y-2">
-        {tags.map(tag => (
-          <div key={tag.id} className="rounded-lg border border-border bg-surface p-3">
-            {editId === tag.id ? (
-              <div className="space-y-3 animate-fade-in">
-                <input
-                  type="text"
-                  value={editName}
-                  onChange={e => setEditName(e.target.value)}
-                  onKeyDown={e => e.key === 'Enter' && handleUpdate(tag.id)}
-                  autoFocus
-                  className="h-9 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
-                />
-                <ColorPicker value={editColor} onChange={setEditColor} />
-                <div className="flex gap-2">
-                  <Button size="sm" onClick={() => handleUpdate(tag.id)}>Save</Button>
-                  <Button variant="ghost" size="sm" onClick={() => setEditId(null)}>Cancel</Button>
-                </div>
-              </div>
-            ) : (
-              <div className="flex items-center justify-between">
-                <TagBadge name={tag.name} color={tag.color} size="md" />
-                <div className="flex gap-1">
-                  <button
-                    onClick={() => startEdit(tag)}
-                    className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth"
-                  >
-                    Edit
-                  </button>
-                  <button
-                    onClick={() => { onDelete(tag.id); toast('Tag deleted', 'info') }}
-                    className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth"
-                  >
-                    Delete
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        ))}
-        {tags.length === 0 && (
-          <div className="rounded-lg border border-dashed border-border px-6 py-6 text-center">
-            <Tag className="h-8 w-8 text-muted-foreground/30 mx-auto mb-2" />
-            <p className="text-sm text-muted-foreground">No tags yet</p>
-          </div>
-        )}
-      </div>
-    </section>
-  )
-}
 
 function FaceManagementSection({
   clusters,

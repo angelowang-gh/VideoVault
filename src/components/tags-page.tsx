@@ -1,7 +1,9 @@
 import { useState } from 'react'
 import { useApp } from '@/lib/store'
-import { ChevronDown, ChevronRight, Film, Tags } from 'lucide-react'
-import { TagBadge } from './tag-badge'
+import { ChevronDown, ChevronRight, Film, Pencil, Plus, Tags, Trash2 } from 'lucide-react'
+import { TagBadge, ColorPicker } from './tag-badge'
+import { Button } from './ui/button'
+import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
 import type { Tag } from '@/lib/types'
 
@@ -38,13 +40,21 @@ function groupTagsAlphabetically(tags: TagWithCount[]): TagGroup[] {
     })
 }
 
-// Full-page tag browser: alphabetical collapsible groups, click-through to the
-// filtered video grid. Video counts are derived from the currently loaded
-// folder videos (state.videos only contains active scan paths), so tag data is
-// isolated per folder exactly like the person clusters on the People page.
+// Full-page tag browser with inline editing: alphabetical collapsible groups,
+// create/edit/delete in place, click-through to the filtered video grid.
+// Video counts are derived from the currently loaded folder videos
+// (state.videos only contains active scan paths), so tag data is isolated per
+// folder exactly like the person clusters on the People page.
 export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void }) {
-  const { tags, videos } = useApp()
+  const { tags, videos, addTag, updateTag, deleteTag } = useApp()
   const [collapsedLetters, setCollapsedLetters] = useState<Set<string>>(new Set())
+  const [showCreate, setShowCreate] = useState(false)
+  const [newName, setNewName] = useState('')
+  const [newColor, setNewColor] = useState('blue')
+  const [editId, setEditId] = useState<string | null>(null)
+  const [editName, setEditName] = useState('')
+  const [editColor, setEditColor] = useState('')
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
 
   const tagCounts: Record<string, number> = {}
   for (const v of videos) {
@@ -64,6 +74,106 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
     })
   }
 
+  const handleCreate = async () => {
+    if (!newName.trim()) return
+    await addTag(newName.trim(), newColor)
+    setNewName('')
+    setNewColor('blue')
+    setShowCreate(false)
+    toast('Tag created', 'success')
+  }
+
+  const handleUpdate = async (id: string) => {
+    if (!editName.trim()) return
+    await updateTag(id, editName.trim(), editColor)
+    setEditId(null)
+    toast('Tag updated', 'success')
+  }
+
+  const handleDelete = async (id: string) => {
+    await deleteTag(id)
+    setConfirmDeleteId(null)
+    toast('Tag deleted', 'info')
+  }
+
+  const startEdit = (tag: Tag) => {
+    setEditId(tag.id)
+    setEditName(tag.name)
+    setEditColor(tag.color)
+    setConfirmDeleteId(null)
+  }
+
+  const renderTagCard = ({ tag, count }: TagWithCount) => {
+    if (editId === tag.id) {
+      return (
+        <div key={tag.id} className="space-y-2.5 rounded-lg border border-primary/50 bg-surface p-3 animate-fade-in">
+          <input
+            type="text"
+            value={editName}
+            onChange={e => setEditName(e.target.value)}
+            onKeyDown={e => e.key === 'Enter' && handleUpdate(tag.id)}
+            onClick={e => e.stopPropagation()}
+            autoFocus
+            className="h-8 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
+          />
+          <ColorPicker value={editColor} onChange={setEditColor} />
+          <div className="flex gap-2">
+            <Button size="sm" onClick={() => handleUpdate(tag.id)}>Save</Button>
+            <Button variant="ghost" size="sm" onClick={() => setEditId(null)}>Cancel</Button>
+          </div>
+        </div>
+      )
+    }
+    return (
+      <div
+        key={tag.id}
+        onClick={() => onSelectTag(tag.id)}
+        className={cn(
+          "group flex cursor-pointer items-center gap-2 rounded-lg border border-border bg-surface p-3 transition-smooth hover:border-primary/50 hover:shadow-card-hover",
+          count === 0 && "opacity-50"
+        )}
+      >
+        <TagBadge name={tag.name} color={tag.color} size="md" />
+        <span className="ml-auto flex shrink-0 items-center gap-0.5">
+          {/* Editing actions reserve space but only surface on hover so the
+              click-through cards stay uncluttered. */}
+          {confirmDeleteId === tag.id ? (
+            <button
+              type="button"
+              onClick={e => { e.stopPropagation(); handleDelete(tag.id) }}
+              className="rounded-md px-1.5 py-1 text-xs font-medium text-destructive hover:bg-destructive/10 transition-smooth"
+            >
+              Confirm?
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                title="Edit tag"
+                onClick={e => { e.stopPropagation(); startEdit(tag) }}
+                className="rounded-md p-1.5 text-muted-foreground opacity-0 hover:bg-surface-hover hover:text-foreground transition-smooth group-hover:opacity-100 focus-visible:opacity-100"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                title="Delete tag"
+                onClick={e => { e.stopPropagation(); setConfirmDeleteId(tag.id) }}
+                className="rounded-md p-1.5 text-muted-foreground opacity-0 hover:bg-destructive/10 hover:text-destructive transition-smooth group-hover:opacity-100 focus-visible:opacity-100"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </>
+          )}
+          <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+            <Film className="h-3 w-3" />
+            {count}
+          </span>
+        </span>
+      </div>
+    )
+  }
+
   return (
     <div className="flex flex-1 min-h-0 flex-col">
       <div className="flex h-14 shrink-0 items-center justify-between border-b border-border px-6">
@@ -72,14 +182,36 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
           <h2 className="text-sm font-semibold text-foreground">Tags</h2>
           <span className="text-xs text-muted-foreground">{tags.length}</span>
         </div>
+        <Button variant="outline" size="sm" onClick={() => setShowCreate(!showCreate)}>
+          <Plus className="h-3.5 w-3.5 mr-1" />
+          New Tag
+        </Button>
       </div>
 
       <div className="flex-1 overflow-y-auto scrollbar-thin p-6">
+        {showCreate && (
+          <div className="mb-4 rounded-lg border border-border bg-surface p-4 space-y-3 animate-fade-in">
+            <input
+              type="text"
+              placeholder="Tag name"
+              value={newName}
+              onChange={e => setNewName(e.target.value)}
+              onKeyDown={e => e.key === 'Enter' && handleCreate()}
+              autoFocus
+              className="h-9 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
+            />
+            <ColorPicker value={newColor} onChange={setNewColor} />
+            <div className="flex gap-2">
+              <Button size="sm" onClick={handleCreate} disabled={!newName.trim()}>Create</Button>
+              <Button variant="ghost" size="sm" onClick={() => setShowCreate(false)}>Cancel</Button>
+            </div>
+          </div>
+        )}
         {tags.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-muted-foreground">
             <Tags className="h-8 w-8" />
             <p className="text-sm">No tags yet</p>
-            <p className="text-xs">Create tags in Settings or from a video card</p>
+            <p className="text-xs">Create tags with the New Tag button or from a video card</p>
           </div>
         ) : (
           <div className="space-y-4">
@@ -113,22 +245,7 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
                       className="grid gap-3 p-4"
                       style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))' }}
                     >
-                      {group.tags.map(({ tag, count }) => (
-                        <div
-                          key={tag.id}
-                          onClick={() => onSelectTag(tag.id)}
-                          className={cn(
-                            "group flex cursor-pointer items-center gap-2.5 rounded-lg border border-border bg-surface p-3 transition-smooth hover:border-primary/50 hover:shadow-card-hover",
-                            count === 0 && "opacity-50"
-                          )}
-                        >
-                          <TagBadge name={tag.name} color={tag.color} size="md" />
-                          <span className="ml-auto flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
-                            <Film className="h-3 w-3" />
-                            {count}
-                          </span>
-                        </div>
-                      ))}
+                      {group.tags.map(renderTagCard)}
                     </div>
                   )}
                 </section>
