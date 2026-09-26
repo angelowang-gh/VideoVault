@@ -21,6 +21,16 @@ export function formatDuration(seconds: number): string {
   return `${m}:${s.toString().padStart(2, '0')}`
 }
 
+// Fisher-Yates: every permutation is equally likely, unlike sort(() => Math.random() - 0.5).
+export function shuffle<T>(list: T[]): T[] {
+  const result = [...list]
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[result[i], result[j]] = [result[j], result[i]]
+  }
+  return result
+}
+
 export const TAG_COLORS = [
   { name: 'red', var: '--tag-red' },
   { name: 'orange', var: '--tag-orange' },

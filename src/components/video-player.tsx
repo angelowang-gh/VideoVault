@@ -1,6 +1,6 @@
 import { useApp } from '@/lib/store'
 import { api, getVideoStreamUrl } from '@/lib/api'
-import { formatFileSize, formatDuration } from '@/lib/utils'
+import { formatFileSize, formatDuration, shuffle } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import type { Rating, VideoFile, FaceClusterInfo } from '@/lib/types'
 import { useParams, useNavigate } from 'react-router-dom'
@@ -388,7 +388,6 @@ export function VideoPlayerPage() {
               if (el && duration > 0) saveProgress(video.id, duration, duration).catch(() => {})
               // Unwatched videos first, then everything else; 15 picks in total.
               const pool = videos.filter(v => v.id !== video.id)
-              const shuffle = (list: VideoFile[]) => [...list].sort(() => Math.random() - 0.5)
               const unwatched = shuffle(pool.filter(v => !v.watch?.watched))
               const watched = shuffle(pool.filter(v => v.watch?.watched))
               setRecommendList([...unwatched, ...watched].slice(0, 15))
