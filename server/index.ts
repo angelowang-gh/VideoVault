@@ -164,7 +164,7 @@ function backupDataFile(): string | null {
   const backupPath = `${DATA_FILE}.bak-${stamp}`
   fs.copyFileSync(DATA_FILE, backupPath)
   const backups = fs.readdirSync(DATA_DIR)
-    .filter(name => /^app-data\.json\.bak-\d{4}-\d{2}-\d{2}T/.test(name))
+    .filter(name => /^app-data\.json\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/.test(name))
     .sort()
   while (backups.length > DATA_BACKUP_KEEP) {
     try { fs.unlinkSync(path.join(DATA_DIR, backups.shift()!)) } catch { /* already gone */ }
