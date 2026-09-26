@@ -12,6 +12,16 @@ const app = express()
 const PORT = 3001
 
 app.use(cors())
+// The import endpoint receives full app-data payloads (~1.7MB today and growing);
+// parse it before the global 2MB json limit applies. body-parser skips when
+// req._body is already set, so the global parser below stays a no-op for it.
+app.use('/api/app-data/import', (req, res, next) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Data import is only available to local clients' })
+    return
+  }
+  next()
+}, express.json({ limit: '32mb' }))
 app.use(express.json({ limit: '2mb' }))
 
 // Data file path
@@ -142,6 +152,24 @@ function loadData(readOnly = false): AppData {
 function saveData(data: AppData) {
   ensureDataDir()
   fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2), 'utf-8')
+}
+
+// Keep the newest DATA_BACKUP_KEEP timestamped copies of app-data.json.
+const DATA_BACKUP_KEEP = 5
+
+function backupDataFile(): string | null {
+  if (!fs.existsSync(DATA_FILE)) return null
+  ensureDataDir()
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+  const backupPath = `${DATA_FILE}.bak-${stamp}`
+  fs.copyFileSync(DATA_FILE, backupPath)
+  const backups = fs.readdirSync(DATA_DIR)
+    .filter(name => /^app-data\.json\.bak-\d{4}-\d{2}-\d{2}T/.test(name))
+    .sort()
+  while (backups.length > DATA_BACKUP_KEEP) {
+    try { fs.unlinkSync(path.join(DATA_DIR, backups.shift()!)) } catch { /* already gone */ }
+  }
+  return backupPath
 }
 
 // --- Helpers ---
@@ -2522,6 +2550,85 @@ app.post('/api/face-clusters/merge', (req, res) => {
   delete data.faceClusters[sourceId]
   saveData(data)
   res.json({ success: true, data: target })
+})
+
+// --- App data export / import (manual backup for disaster recovery) ---
+
+// Structural gate for imports: a file missing core keys is rejected instead of
+// silently replacing live data with defaults. Optional sections are normalized.
+function validateImportedAppData(raw: unknown): { data: AppData } | { error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { error: '导入内容必须是一个 JSON 对象' }
+  }
+  const value = raw as Record<string, unknown>
+  const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+  if (!Array.isArray(value.tags)) return { error: '缺少 tags 数组' }
+  if (value.tags.some(t => !isRecord(t) || typeof t.id !== 'string' || typeof t.name !== 'string')) {
+    return { error: 'tags 条目必须包含字符串 id 与 name' }
+  }
+  if (!isRecord(value.videoTags)) return { error: '缺少 videoTags 对象' }
+  if (!isRecord(value.videoMeta)) return { error: '缺少 videoMeta 对象' }
+  if (!Array.isArray(value.scanPaths) || value.scanPaths.some(p => typeof p !== 'string')) {
+    return { error: 'scanPaths 必须是字符串数组' }
+  }
+  const data: AppData = {
+    tags: (value.tags as Array<{ id: string; name: string; color?: string }>).map(t => ({
+      id: t.id,
+      name: t.name,
+      color: typeof t.color === 'string' ? t.color : 'blue',
+    })),
+    videoTags: value.videoTags as AppData['videoTags'],
+    videoMeta: value.videoMeta as AppData['videoMeta'],
+    countries: Array.isArray(value.countries) ? (value.countries as string[]) : DEFAULT_COUNTRIES,
+    scenes: Array.isArray(value.scenes) ? (value.scenes as string[]) : DEFAULT_SCENES,
+    persons: Array.isArray(value.persons) ? (value.persons as string[]) : DEFAULT_PERSONS,
+    scanPaths: value.scanPaths as string[],
+    faceProcessed: isRecord(value.faceProcessed) ? (value.faceProcessed as AppData['faceProcessed']) : {},
+    faces: isRecord(value.faces) ? (value.faces as AppData['faces']) : {},
+    faceClusters: isRecord(value.faceClusters) ? (value.faceClusters as AppData['faceClusters']) : {},
+    watchState: isRecord(value.watchState) ? (value.watchState as AppData['watchState']) : {},
+  }
+  return { data }
+}
+
+app.get('/api/app-data/export', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Data export is only available to local clients' })
+    return
+  }
+  const data = loadData(true)
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+  res.setHeader('Content-Type', 'application/json; charset=utf-8')
+  res.setHeader('Content-Disposition', `attachment; filename="app-data-${stamp}.json"`)
+  res.send(JSON.stringify(data, null, 2))
+})
+
+app.post('/api/app-data/import', (req, res) => {
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON file is required' })
+    return
+  }
+  const result = validateImportedAppData(req.body)
+  if ('error' in result) {
+    res.status(400).json({ success: false, error: result.error })
+    return
+  }
+  // The pre-import backup means a bad import is always recoverable.
+  const backupPath = backupDataFile()
+  saveData(result.data)
+  const data = result.data
+  res.json({
+    success: true,
+    data: {
+      counts: {
+        tags: data.tags.length,
+        videos: Object.keys(data.videoMeta).length,
+        faces: Object.keys(data.faces).length,
+        watchRecords: Object.keys(data.watchState).length,
+      },
+      backup: backupPath ? path.basename(backupPath) : null,
+    },
+  })
 })
 
 app.listen(PORT, () => {
