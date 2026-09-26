@@ -110,9 +110,16 @@ export interface AppData {
   scanPaths: string[]
 }
 
+export interface VideoMigration {
+  videoId: string
+  oldId: string
+  name: string
+}
+
 export interface ScanResult {
   videos: VideoFile[]
   total: number
+  migrations?: VideoMigration[]
 }
 
 export interface FaceClusterInfo {

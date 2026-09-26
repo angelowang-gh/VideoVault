@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react'
 import { api, ApiError } from './api'
-import type { VideoFile, Tag, VideoMeta, VideoClassification, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, WatchState } from './types'
+import type { VideoFile, Tag, VideoMeta, VideoClassification, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, WatchState, VideoMigration } from './types'
 
 export type WatchFilter = 'continue' | 'recent'
 
@@ -38,6 +38,7 @@ interface AppState {
   showSettings: boolean
   selectionMode: boolean
   selectedVideoIds: string[]
+  lastScanMigrations: VideoMigration[]
 }
 
 interface AppContextType extends AppState {
@@ -153,6 +154,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     showSettings: false,
     selectionMode: false,
     selectedVideoIds: [],
+    lastScanMigrations: [],
   })
 
   const { filters } = state
@@ -564,6 +566,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         scanPaths,
         faceClusters: faces.clusters,
         faceProcessedIds: faces.processedVideoIds,
+        // Exposed so the UI can notify about moved/renamed files; set on every scan.
+        lastScanMigrations: result.migrations ?? [],
         filters: {
           ...s.filters,
           selectedPath: scanPaths.includes(s.filters.selectedPath ?? '') ? s.filters.selectedPath : null,

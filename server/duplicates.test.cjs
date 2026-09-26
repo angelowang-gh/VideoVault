@@ -73,6 +73,8 @@ function observeIO(root) {
   const isMedia = file => /\.(mp4|mkv|mov|webm)$/i.test(file)
   function write(file, method) {
     file = filePath(file)
+    // The scan snapshot is derived cache for move detection, not user data.
+    if (file === path.join(root, 'data', 'library-snapshot.json')) return
     io.writes.push({ file, method })
     assert.equal(io.readOnly, false, `${method} must not occur during duplicate/reveal requests`)
   }
@@ -547,12 +549,14 @@ async function fixture(t, files = {}, options = {}) {
     async restart() { await server.stop(); server = await startServer(root, options) },
     async readOnly(action) {
       server.io.reset()
-      const before = diskState(root)
+      // The scan snapshot is a derived cache; it legitimately follows disk changes.
+      const relevant = entries => entries.filter(entry => entry.path.split(path.sep).join('/') !== 'data/library-snapshot.json')
+      const before = relevant(diskState(root))
       server.io.readOnly = true
       try { return await action() } finally {
         server.io.readOnly = false
         assert.deepEqual(server.io.writes, [], 'feature requests must make zero writes, even identical saves')
-        assert.deepEqual(diskState(root), before, 'all source/data bytes and mtimes must remain stable')
+        assert.deepEqual(relevant(diskState(root)), before, 'all source/data bytes and mtimes must remain stable')
       }
     },
     async add(relative) { return f.api('POST', '/api/scan-paths', { path: path.join(root, relative) }) },

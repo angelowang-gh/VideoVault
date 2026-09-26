@@ -323,6 +323,9 @@ async function fixture(t, { filename = 'clip.mp4', persons = [], person = '', em
   fs.unlinkSync(f.files.missing)
   fs.rmSync(f.dirs.gone, { recursive: true })
   await f.restart()
+  // Warm the library snapshot so later listings remain byte-stable read operations.
+  await api('GET', '/api/videos')
+  server.resetIO()
   return f
 }
 

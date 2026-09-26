@@ -151,6 +151,8 @@ async function fixture(t) {
   }
   server = await startServer(root)
   await api('POST', '/api/scan-paths', { path: library })
+  // Warm the library snapshot so later listings remain write-free.
+  await api('GET', '/api/videos')
   // Two tags for assignment scenarios.
   const red = await api('POST', '/api/tags', { name: 'Favorite', color: 'red' })
   const blue = await api('POST', '/api/tags', { name: 'Watch Later', color: 'blue' })

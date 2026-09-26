@@ -7,13 +7,20 @@ import { PeoplePage } from '@/components/people-page'
 import { TagsPage } from '@/components/tags-page'
 import { VideoPlayerPage } from '@/components/video-player'
 import { SettingsPanel } from '@/components/settings-modal'
-import { ToastContainer } from '@/components/ui/toast'
+import { ToastContainer, toast } from '@/components/ui/toast'
 import { setDimensionFlushCallback, setFaceContext } from '@/lib/thumbnail'
 
 function MainPage() {
-  const { showSettings, setShowSettings, batchUpdateMeta, faceProcessedIds, refreshFaces, setFilter } = useApp()
+  const { showSettings, setShowSettings, batchUpdateMeta, faceProcessedIds, refreshFaces, setFilter, lastScanMigrations } = useApp()
   const [tab, setTab] = useState<MainTab>('videos')
   const prevTab = useRef<MainTab>('videos')
+
+  // Files that were moved or renamed kept their metadata; tell the user once per scan.
+  useEffect(() => {
+    if (lastScanMigrations.length > 0) {
+      toast(`检测到 ${lastScanMigrations.length} 个文件被移动或重命名，已自动迁移其标签、评分与观看进度`, 'success')
+    }
+  }, [lastScanMigrations])
 
   // Opening settings (from sidebar / top bar / empty state) switches to the settings tab
   useEffect(() => {

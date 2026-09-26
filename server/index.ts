@@ -17,6 +17,7 @@ app.use(express.json({ limit: '2mb' }))
 // Data file path
 const DATA_DIR = path.join(process.cwd(), 'data')
 const DATA_FILE = path.join(DATA_DIR, 'app-data.json')
+const SNAPSHOT_FILE = path.join(DATA_DIR, 'library-snapshot.json')
 const THUMB_DIR = path.join(DATA_DIR, 'thumbnails')
 const FACES_DIR = path.join(DATA_DIR, 'faces')
 const SHOTS_DIR = path.join(DATA_DIR, 'shots')
@@ -1010,8 +1011,22 @@ app.get('/api/videos', (_req, res) => {
     return true
   })
 
+  const migrations = reconcileLibrary(data, unique)
+  if (migrations.length) {
+    saveData(data)
+    // The scan projected each video before the migration moved tags, meta and
+    // watch state onto the new ids; re-project the affected entries.
+    const migratedIds = new Set(migrations.map(m => m.videoId))
+    for (const video of unique) {
+      if (!migratedIds.has(video.id)) continue
+      video.tagIds = data.videoTags[video.id] || []
+      video.meta = data.videoMeta[video.id] || { ...defaultMeta }
+      video.watch = data.watchState[video.id] ?? null
+    }
+  }
+
   unique.sort((a, b) => b.lastModified - a.lastModified)
-  res.json({ success: true, data: { videos: unique, total: unique.length } })
+  res.json({ success: true, data: { videos: unique, total: unique.length, migrations } })
 })
 
 // --- Scan paths ---
@@ -1045,6 +1060,9 @@ app.delete('/api/scan-paths', (req, res) => {
   const data = loadData()
   data.scanPaths = data.scanPaths.filter(p => p !== scanPath)
   saveData(data)
+  // Files under a removed path stay on disk unlisted; they must not pose as
+  // "vanished" candidates when identical files show up elsewhere later.
+  pruneLibrarySnapshot(path.resolve(scanPath))
   syncDuplicatePaths(data.scanPaths)
   res.json({ success: true, data: data.scanPaths })
 })
@@ -1677,12 +1695,147 @@ function getCoverPath(videoId: string): string {
 function findVideo(data: AppData, videoId: string): VideoInfo | null {
   for (const scanPath of data.scanPaths) {
     if (fs.existsSync(scanPath)) {
-      const videos = scanDirectory(scanPath, data.videoTags, data.videoMeta)
+      const videos = scanDirectory(scanPath, data.videoTags, data.videoMeta, data.watchState)
       const found = videos.find(v => v.id === videoId)
       if (found) return found
     }
   }
   return null
+}
+
+// --- Library snapshot: tracks the last scan so moves and renames can be detected ---
+
+interface LibrarySnapshotEntry {
+  path: string
+  name: string
+  size: number
+}
+
+type LibrarySnapshot = Record<string, LibrarySnapshotEntry>
+
+function loadLibrarySnapshot(): LibrarySnapshot {
+  try {
+    if (fs.existsSync(SNAPSHOT_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(SNAPSHOT_FILE, 'utf8'))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+    }
+  } catch { /* a corrupt snapshot is rebuilt from the next scan */ }
+  return {}
+}
+
+function nameSimilarity(a: string, b: string): number {
+  if (a === b) return 1
+  if (!a.length || !b.length) return 0
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= a.length; i++) {
+    const curr = [i]
+    for (let j = 1; j <= b.length; j++) {
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+    }
+    prev = curr
+  }
+  return 1 - prev[b.length] / Math.max(a.length, b.length)
+}
+
+function migrateVideoData(data: AppData, oldId: string, newId: string) {
+  const meta = data.videoMeta[oldId]
+  if (meta) data.videoMeta[newId] = { ...(data.videoMeta[newId] || { ...defaultMeta }), ...meta }
+  delete data.videoMeta[oldId]
+  const oldTags = data.videoTags[oldId]
+  if (oldTags) data.videoTags[newId] = [...new Set([...(data.videoTags[newId] || []), ...oldTags])]
+  delete data.videoTags[oldId]
+  const watch = data.watchState[oldId]
+  if (watch) data.watchState[newId] = watch
+  delete data.watchState[oldId]
+  if (data.faceProcessed[oldId]) data.faceProcessed[newId] = true
+  delete data.faceProcessed[oldId]
+  for (const face of Object.values(data.faces)) {
+    if (face.videoId === oldId) face.videoId = newId
+  }
+  // Thumbnail and screenshot caches are keyed by the path-derived id; move them
+  // so covers keep working without regeneration.
+  for (const suffix of ['.jpg', '.cover.jpg']) {
+    const from = path.join(THUMB_DIR, `${oldId}${suffix}`)
+    const to = path.join(THUMB_DIR, `${newId}${suffix}`)
+    if (fs.existsSync(from) && !fs.existsSync(to)) {
+      try { fs.renameSync(from, to) } catch { /* keep the cache under the old id */ }
+    }
+  }
+  const fromDir = path.join(SHOTS_DIR, oldId)
+  const toDir = path.join(SHOTS_DIR, newId)
+  if (fs.existsSync(fromDir) && !fs.existsSync(toDir)) {
+    try { fs.renameSync(fromDir, toDir) } catch { /* keep the cache under the old id */ }
+  }
+}
+
+// Match re-appeared files against vanished ones (moves and renames) and carry
+// their labels, ratings, covers, watch state and face records over. Only unique,
+// confident matches migrate: equal size is required and the file name must agree,
+// because duplicate files of the same size exist legitimately.
+function reconcileLibrary(data: AppData, current: VideoInfo[]): Array<{ videoId: string; oldId: string; name: string }> {
+  const snapshot = loadLibrarySnapshot()
+  const currentIds = new Set(current.map(v => v.id))
+  const disappeared = Object.keys(snapshot).filter(id => !currentIds.has(id))
+  const added = current.filter(v => !snapshot[v.id])
+  const migrations: Array<{ videoId: string; oldId: string; name: string }> = []
+
+  if (disappeared.length && added.length) {
+    const norm = (s: string) => s.trim().toLowerCase()
+    const candidates = new Map<string, Array<{ oldId: string; score: number; sameName: boolean }>>()
+    for (const addedVideo of added) {
+      for (const oldId of disappeared) {
+        const entry = snapshot[oldId]
+        if (entry.size !== addedVideo.size) continue
+        const nameA = norm(entry.name)
+        const nameB = norm(addedVideo.name)
+        const sameName = nameA === nameB
+        const similarity = nameSimilarity(nameA, nameB)
+        if (!sameName && similarity < 0.5) continue
+        let score = sameName ? 2 : similarity
+        const oldDuration = data.videoMeta[oldId]?.duration
+        const newDuration = addedVideo.meta.duration
+        if (oldDuration && newDuration && Math.abs(oldDuration - newDuration) < 2) score += 1
+        const list = candidates.get(addedVideo.id) ?? []
+        list.push({ oldId, score, sameName })
+        candidates.set(addedVideo.id, list)
+      }
+    }
+    const claimed = new Set<string>()
+    for (const [newId, list] of candidates) {
+      list.sort((a, b) => b.score - a.score)
+      const best = list[0]
+      // A tie means two vanished files could equally be this one; stay hands-off.
+      if (list.length > 1 && list[1].score === best.score) continue
+      if (claimed.has(best.oldId)) continue
+      claimed.add(best.oldId)
+      migrateVideoData(data, best.oldId, newId)
+      migrations.push({ videoId: newId, oldId: best.oldId, name: current.find(v => v.id === newId)?.name ?? '' })
+    }
+  }
+
+  // Rebuild from the fresh scan; ids, paths and sizes may all have changed.
+  // mtimes are intentionally excluded so touching files never rewrites the snapshot.
+  const nextSnapshot: LibrarySnapshot = {}
+  for (const video of current) {
+    nextSnapshot[video.id] = { path: video.path, name: video.name, size: video.size }
+  }
+  if (JSON.stringify(nextSnapshot) !== JSON.stringify(snapshot)) {
+    ensureDataDir()
+    fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(nextSnapshot, null, 2), 'utf-8')
+  }
+  return migrations
+}
+
+function pruneLibrarySnapshot(scanPath: string) {
+  const snapshot = loadLibrarySnapshot()
+  const prefix = scanPath.endsWith(path.sep) ? scanPath : scanPath + path.sep
+  const pruned = Object.fromEntries(
+    Object.entries(snapshot).filter(([, entry]) => !entry.path.startsWith(prefix)),
+  )
+  if (Object.keys(pruned).length !== Object.keys(snapshot).length) {
+    ensureDataDir()
+    fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(pruned, null, 2), 'utf-8')
+  }
 }
 
 // On-demand server-side thumbnail generation with ffmpeg.
