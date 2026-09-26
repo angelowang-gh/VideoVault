@@ -1180,6 +1180,49 @@ app.post('/api/videos/batch-meta', (req, res) => {
   res.json({ success: true })
 })
 
+// Batch tag assignment for the multi-select tooling: union into or replace each video's tags.
+app.post('/api/videos/batch-tags', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Video editing is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const body = req.body ?? {}
+  const { videoIds, mode, tagIds } = body
+  const validId = (id: unknown) => typeof id === 'string' && /^v_[a-z0-9]{1,16}$/.test(id)
+  if (!Array.isArray(videoIds) || videoIds.length === 0 || videoIds.length > 5000 || !videoIds.every(validId)) {
+    res.status(400).json({ success: false, error: 'A non-empty videoIds array is required' })
+    return
+  }
+  if (mode !== 'add' && mode !== 'replace') {
+    res.status(400).json({ success: false, error: 'mode must be "add" or "replace"' })
+    return
+  }
+  if (!Array.isArray(tagIds) || tagIds.length > 100 || !tagIds.every((t: unknown) => typeof t === 'string')) {
+    res.status(400).json({ success: false, error: 'tagIds must be an array of tag ids' })
+    return
+  }
+  const data = loadData()
+  const knownTags = new Set(data.tags.map(tag => tag.id))
+  if (tagIds.some((tagId: string) => !knownTags.has(tagId))) {
+    res.status(400).json({ success: false, error: 'A selected tag no longer exists. Reopen the editor.' })
+    return
+  }
+  const updated: Record<string, string[]> = {}
+  const uniqueTagIds = [...new Set<string>(tagIds)]
+  for (const videoId of new Set<string>(videoIds)) {
+    const current = mode === 'add' ? new Set(data.videoTags[videoId] || []) : new Set<string>()
+    for (const tagId of uniqueTagIds) current.add(tagId)
+    data.videoTags[videoId] = [...current]
+    updated[videoId] = [...current]
+  }
+  saveData(data)
+  res.json({ success: true, data: { updated } })
+})
+
 // --- Watch state (progress + watched) ---
 
 // Near the end counts as finished, so slightly inaccurate browser durations still complete.

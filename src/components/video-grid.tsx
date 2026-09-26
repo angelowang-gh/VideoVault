@@ -4,7 +4,8 @@ import { useApp } from '@/lib/store'
 import { SORT_OPTIONS } from '@/lib/types'
 import type { SortField, VideoFile } from '@/lib/types'
 import { VideoCard, VideoListItem } from './video-card'
-import { Film, FolderPlus, ArrowUpDown, ArrowUp, ArrowDown, Calendar, ChevronDown, ChevronRight } from 'lucide-react'
+import { BatchActionBar } from './batch-bar'
+import { Film, FolderPlus, ArrowUpDown, ArrowUp, ArrowDown, Calendar, ChevronDown, ChevronRight, CheckSquare, Square } from 'lucide-react'
 import { Button } from './ui/button'
 import { cn } from '@/lib/utils'
 
@@ -54,11 +55,13 @@ export function VideoGrid() {
   const {
     filteredVideos, viewMode, loading, filters, tags, setShowSettings, scanPaths,
     sortField, sortDirection, setSortField, setSortDirection,
+    selectionMode, selectedVideoIds, setSelectedVideoIds,
   } = useApp()
   const [renderedCount, setRenderedCount] = useState(INITIAL_BATCH_SIZE)
   const [collapsedMonths, setCollapsedMonths] = useState<Set<string>>(new Set())
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const loadMoreRef = useRef<HTMLDivElement>(null)
+  const anchorIdRef = useRef<string | null>(null)
   const filteredVideoIds = filteredVideos.map(video => video.id).join('|')
 
   // Display order: month groups newest-first; within a month the active sort applies.
@@ -68,6 +71,56 @@ export function VideoGrid() {
   const renderedGroups = groupByMonth(renderedVideos)
   const fullCountMap = new Map(fullGroups.map(g => [g.key, g.videos.length]))
   const hasMore = renderedCount < displayVideos.length
+
+  const handleSelectClick = (id: string, shift: boolean) => {
+    // Shift selects the visible range from the last clicked card (month-group order).
+    if (shift && anchorIdRef.current && anchorIdRef.current !== id) {
+      const order = displayVideos.map(v => v.id)
+      const a = order.indexOf(anchorIdRef.current)
+      const b = order.indexOf(id)
+      if (a >= 0 && b >= 0) {
+        const [from, to] = a < b ? [a, b] : [b, a]
+        const merged = new Set([...selectedVideoIds, ...order.slice(from, to + 1)])
+        setSelectedVideoIds([...merged])
+        return
+      }
+    }
+    setSelectedVideoIds(
+      selectedVideoIds.includes(id)
+        ? selectedVideoIds.filter(x => x !== id)
+        : [...selectedVideoIds, id],
+    )
+    anchorIdRef.current = id
+  }
+
+  const renderVideo = (video: VideoFile) => {
+    const card = viewMode === 'list'
+      ? <VideoListItem key={video.id} video={video} />
+      : <VideoCard key={video.id} video={video} />
+    if (!selectionMode) return card
+    const selected = selectedVideoIds.includes(video.id)
+    return (
+      <div key={video.id} className={cn('relative rounded-lg', selected && 'ring-2 ring-primary ring-offset-2 ring-offset-background')}>
+        {card}
+        <div
+          role="checkbox"
+          aria-checked={selected}
+          aria-label={`Select ${video.name}`}
+          tabIndex={0}
+          onClick={e => { e.preventDefault(); handleSelectClick(video.id, e.shiftKey) }}
+          onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleSelectClick(video.id, e.shiftKey) } }}
+          className="absolute inset-0 z-30 cursor-pointer transition-smooth"
+        >
+          <span className={cn(
+            'absolute left-2 top-2 flex h-6 w-6 items-center justify-center rounded-md border-2 transition-smooth',
+            selected ? 'border-primary bg-primary text-primary-foreground' : 'border-border bg-background/80 text-transparent hover:border-primary',
+          )}>
+            <CheckSquare className="h-4 w-4" />
+          </span>
+        </div>
+      </div>
+    )
+  }
 
   const toggleMonth = (key: string) => {
     setCollapsedMonths(prev => {
@@ -175,6 +228,24 @@ export function VideoGrid() {
       <span className="text-xs text-muted-foreground shrink-0">
         {filteredVideos.length} video{filteredVideos.length !== 1 ? 's' : ''}
       </span>
+      {selectionMode && (
+        <span className="flex items-center gap-1">
+          <button
+            onClick={() => setSelectedVideoIds(displayVideos.map(v => v.id))}
+            className="flex items-center gap-1 rounded-md bg-primary/15 px-2 py-1 text-[11px] font-medium text-primary transition-smooth hover:bg-primary/25"
+          >
+            <CheckSquare className="h-3 w-3" />
+            全选 {displayVideos.length} 个
+          </button>
+          <button
+            onClick={() => setSelectedVideoIds([])}
+            className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
+          >
+            <Square className="h-3 w-3" />
+            清除
+          </button>
+        </span>
+      )}
       <div className="flex items-center gap-1">
         <ArrowUpDown className="h-3 w-3 text-muted-foreground" />
         {SORT_OPTIONS.map(opt => (
@@ -235,8 +306,9 @@ export function VideoGrid() {
     return (
       <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-y-auto scrollbar-thin p-3">
         {sortBar}
-        {renderMonthGroups('space-y-1.5', video => <VideoListItem key={video.id} video={video} />)}
+        {renderMonthGroups('space-y-1.5', renderVideo)}
         {hasMore && <div ref={loadMoreRef} className="h-px" aria-hidden="true" />}
+        <BatchActionBar />
       </div>
     )
   }
@@ -244,8 +316,9 @@ export function VideoGrid() {
   return (
     <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-y-auto scrollbar-thin p-3">
       {sortBar}
-      {renderMonthGroups('grid grid-cols-[repeat(auto-fill,minmax(min(100%,320px),1fr))] gap-3', video => <VideoCard key={video.id} video={video} />)}
+      {renderMonthGroups('grid grid-cols-[repeat(auto-fill,minmax(min(100%,320px),1fr))] gap-3', renderVideo)}
       {hasMore && <div ref={loadMoreRef} className="h-px" aria-hidden="true" />}
+      <BatchActionBar />
     </div>
   )
 }

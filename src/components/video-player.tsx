@@ -6,69 +6,13 @@ import type { Rating, VideoFile, FaceClusterInfo } from '@/lib/types'
 import { useParams, useNavigate } from 'react-router-dom'
 import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling, Circle, CircleCheck } from 'lucide-react'
 import { Button } from './ui/button'
+import { useConfirm } from './ui/confirm'
 import { TagBadge } from './tag-badge'
 import { Thumbnail } from './video-card'
 import { PersonNameSuggestionsDialog } from './person-name-suggestions'
-import { useState, useRef, useEffect, useCallback, useMemo } from 'react'
+import { useState, useRef, useEffect, useMemo } from 'react'
 import type { CSSProperties } from 'react'
 import { cn } from '@/lib/utils'
-
-/* ── Confirmation dialog ── */
-function ConfirmDialog({
-  open,
-  message,
-  onConfirm,
-  onCancel,
-}: {
-  open: boolean
-  message: string
-  onConfirm: () => void
-  onCancel: () => void
-}) {
-  if (!open) return null
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm animate-fade-in">
-      <div className="w-full max-w-sm rounded-xl border border-border bg-card p-6 shadow-card-hover animate-scale-in">
-        <p className="text-sm text-foreground mb-6">{message}</p>
-        <div className="flex justify-end gap-3">
-          <Button variant="ghost" size="sm" onClick={onCancel}>Cancel</Button>
-          <Button size="sm" onClick={onConfirm}>Confirm</Button>
-        </div>
-      </div>
-    </div>
-  )
-}
-
-function useConfirm() {
-  const [state, setState] = useState<{ message: string; resolve: (v: boolean) => void } | null>(null)
-
-  const confirm = useCallback((message: string) => {
-    return new Promise<boolean>(resolve => {
-      setState({ message, resolve })
-    })
-  }, [])
-
-  const handleConfirm = useCallback(() => {
-    state?.resolve(true)
-    setState(null)
-  }, [state])
-
-  const handleCancel = useCallback(() => {
-    state?.resolve(false)
-    setState(null)
-  }, [state])
-
-  const dialog = (
-    <ConfirmDialog
-      open={!!state}
-      message={state?.message || ''}
-      onConfirm={handleConfirm}
-      onCancel={handleCancel}
-    />
-  )
-
-  return { confirm, dialog }
-}
 
 /* ── Aspect ratio / display fit ── */
 type FitMode = 'contain' | 'cover' | 'fill'

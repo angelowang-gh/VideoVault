@@ -69,6 +69,12 @@ export const api = {
       body: JSON.stringify({ updates }),
     }),
 
+  batchUpdateTags: (videoIds: string[], mode: 'add' | 'replace', tagIds: string[]) =>
+    request<{ updated: Record<string, string[]> }>('/videos/batch-tags', {
+      method: 'POST',
+      body: JSON.stringify({ videoIds, mode, tagIds }),
+    }),
+
   saveProgress: (videoId: string, position: number, duration: number) =>
     request<WatchState>(`/videos/${videoId}/progress`, {
       method: 'PUT',

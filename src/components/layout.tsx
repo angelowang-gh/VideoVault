@@ -4,7 +4,7 @@ import { RESOLUTION_OPTIONS, ORIENTATION_LABELS, DURATION_OPTIONS, DURATION_LABE
 import {
   Search, Grid3X3, List, Settings, Film, FolderOpen, Plus, RefreshCw,
   Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users, ChevronDown, X, Tag, Calendar,
-  Pause, Play, ScanSearch, LoaderCircle, Copy, History, Clock,
+  Pause, Play, ScanSearch, LoaderCircle, Copy, History, Clock, CheckSquare,
 } from 'lucide-react'
 import { Button } from './ui/button'
 import { cn } from '@/lib/utils'
@@ -512,7 +512,7 @@ export function MainTabs({ tab, onChange, showSettings, onCloseSettings }: {
 
 // --- TopBar ---
 export function TopBar() {
-  const { filters, setFilter, viewMode, setViewMode, refreshVideos, setShowSettings } = useApp()
+  const { filters, setFilter, viewMode, setViewMode, refreshVideos, setShowSettings, selectionMode, setSelectionMode, setSelectedVideoIds } = useApp()
   const [isRefreshing, setIsRefreshing] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
 
@@ -542,6 +542,16 @@ export function TopBar() {
       <div className="flex items-center gap-2">
         <Button variant="ghost" size="icon" onClick={handleRefresh} title="Refresh">
           <RefreshCw className={cn("h-4 w-4", isRefreshing && "animate-spin")} />
+        </Button>
+        <Button
+          variant={selectionMode ? "default" : "ghost"}
+          size="sm"
+          title="批量多选，对选中视频统一设置标签、评分、国家、场景或人物"
+          aria-pressed={selectionMode}
+          onClick={() => { if (selectionMode) setSelectedVideoIds([]); setSelectionMode(!selectionMode) }}
+        >
+          <CheckSquare className="h-4 w-4" />
+          多选
         </Button>
         <div className="flex rounded-lg border border-border bg-surface p-0.5">
           <button onClick={() => setViewMode('grid')} className={cn("rounded-md p-1.5 transition-smooth", viewMode === 'grid' ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground")}>

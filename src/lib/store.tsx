@@ -36,6 +36,8 @@ interface AppState {
   sortDirection: SortDirection
   viewMode: 'grid' | 'list'
   showSettings: boolean
+  selectionMode: boolean
+  selectedVideoIds: string[]
 }
 
 interface AppContextType extends AppState {
@@ -68,8 +70,11 @@ interface AppContextType extends AppState {
   setVideoCover: (videoId: string, shotIndex: number, shotVersion: number) => Promise<void>
   confirmPersonName: (videoId: string, confirmation: PersonNameConfirmation) => Promise<PersonNameConfirmationResult>
   batchUpdateMeta: (updates: Record<string, Partial<VideoMeta>>) => Promise<void>
+  batchUpdateTags: (videoIds: string[], mode: 'add' | 'replace', tagIds: string[]) => Promise<void>
   saveProgress: (videoId: string, position: number, duration: number) => Promise<void>
   setVideoWatched: (videoId: string, watched: boolean) => Promise<void>
+  setSelectionMode: (on: boolean) => void
+  setSelectedVideoIds: (ids: string[]) => void
   continueCount: number
   recentCount: number
   addScanPath: (path: string) => Promise<void>
@@ -146,6 +151,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     sortDirection: 'desc' as SortDirection,
     viewMode: 'grid',
     showSettings: false,
+    selectionMode: false,
+    selectedVideoIds: [],
   })
 
   const { filters } = state
@@ -690,6 +697,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }))
   }, [])
 
+  const batchUpdateTags = useCallback(async (videoIds: string[], mode: 'add' | 'replace', tagIds: string[]) => {
+    const result = await api.batchUpdateTags(videoIds, mode, tagIds)
+    setState(s => ({
+      ...s,
+      videos: s.videos.map(v => { const t = result.updated[v.id]; return t ? { ...v, tagIds: t } : v }),
+    }))
+  }, [])
+
+  const setSelectionMode = useCallback((on: boolean) => {
+    setState(s => ({ ...s, selectionMode: on, selectedVideoIds: on ? s.selectedVideoIds : [] }))
+  }, [])
+
+  const setSelectedVideoIds = useCallback((ids: string[]) => {
+    setState(s => ({ ...s, selectedVideoIds: ids }))
+  }, [])
+
   const applyWatchState = useCallback((videoId: string, watch: WatchState | null) => {
     setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, watch } : v) }))
   }, [])
@@ -794,6 +817,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setFilter, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
       refreshVideos, refreshTags, addTag, updateTag, deleteTag,
       updateVideoTags, updateVideoClassification, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,
+      batchUpdateTags, setSelectionMode, setSelectedVideoIds,
       saveProgress, setVideoWatched, continueCount, recentCount,
       addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons,
       refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
