@@ -1,9 +1,11 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useApp } from '@/lib/store'
-import { X, FolderPlus, Trash2, Plus, Tag, FolderOpen, Globe, Clapperboard, Users, ScanFace, GitMerge, BarChart3 } from 'lucide-react'
+import { api } from '@/lib/api'
+import { X, FolderPlus, Trash2, Plus, Tag, FolderOpen, Globe, Clapperboard, Users, ScanFace, GitMerge, BarChart3, DatabaseBackup, Download, Upload, Loader2 } from 'lucide-react'
 import { Button } from './ui/button'
 import { TagBadge, ColorPicker } from './tag-badge'
 import { RenameMergeConfirmDialog, findSameNameClusters } from './person-rename-merge'
+import { useConfirm } from './ui/confirm'
 import { formatFileSize } from '@/lib/utils'
 import { toast } from './ui/toast'
 import type { FaceClusterInfo, Tag as VideoTag } from '@/lib/types'
@@ -23,6 +25,9 @@ export function SettingsPanel() {
       <div className="flex-1 overflow-y-auto scrollbar-thin p-6 space-y-8">
           {/* Library overview */}
           <StatsSection />
+
+          {/* Backup & restore */}
+          <BackupSection />
 
           {/* Scan Paths */}
           <ScanPathsSection
@@ -166,6 +171,75 @@ function StatTile({ label, value, sub }: { label: string; value: string; sub?: s
       <p className="mt-1 text-lg font-semibold text-foreground">{value}</p>
       {sub && <p className="mt-0.5 text-[10px] text-muted-foreground">{sub}</p>}
     </div>
+  )
+}
+
+function BackupSection() {
+  const { refreshVideos, refreshTags, refreshCountries, refreshScenes, refreshPersons, refreshFaces } = useApp()
+  const { confirm, dialog } = useConfirm()
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const [busy, setBusy] = useState<'export' | 'import' | null>(null)
+
+  const handleExport = async () => {
+    setBusy('export')
+    try {
+      const result = await api.exportAppData()
+      toast(`已导出 ${result.filename}（${formatFileSize(result.size)}），包含标签、评分、人脸聚类、观看进度与扫描路径`, 'success')
+    } catch (err) {
+      toast(`导出失败：${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const handleImportFile = async (file: File) => {
+    const ok = await confirm(`用「${file.name}」覆盖当前全部数据？\n导入会整体替换标签、评分、人脸聚类、观看进度与扫描路径；导入前会自动备份当前数据到 data/ 目录。`)
+    if (!ok) return
+    setBusy('import')
+    try {
+      const result = await api.importAppData(file)
+      await Promise.all([refreshVideos(), refreshTags(), refreshCountries(), refreshScenes(), refreshPersons(), refreshFaces()])
+      const counts = result.counts
+      toast(`导入成功：${counts.tags} 个标签 · ${counts.videos} 条视频元数据 · ${counts.faces} 张人脸 · ${counts.watchRecords} 条观看记录${result.backup ? `（原数据已备份为 ${result.backup}）` : ''}`, 'success')
+    } catch (err) {
+      toast(`导入失败：${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <section>
+      <div className="flex items-center gap-2 mb-2">
+        <DatabaseBackup className="h-5 w-5 text-primary" />
+        <h3 className="text-sm font-semibold text-foreground">备份与恢复</h3>
+      </div>
+      <p className="text-xs leading-relaxed text-muted-foreground mb-3">
+        导出包含全部数据的 JSON 文件（标签、评分、人脸聚类、观看进度、扫描路径）；导入会用所选文件整体替换当前数据，导入前自动备份到 data/ 目录并保留最近 5 份。缩略图、截图与人脸图片缓存不受影响。
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Button variant="outline" size="sm" disabled={busy !== null} onClick={handleExport}>
+          {busy === 'export' ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Download className="mr-1 h-3.5 w-3.5" />}
+          导出 app-data.json
+        </Button>
+        <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => fileInputRef.current?.click()}>
+          {busy === 'import' ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Upload className="mr-1 h-3.5 w-3.5" />}
+          导入备份
+        </Button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".json,application/json"
+          className="hidden"
+          onChange={e => {
+            const file = e.target.files?.[0]
+            e.target.value = ''
+            if (file) void handleImportFile(file)
+          }}
+        />
+      </div>
+      {dialog}
+    </section>
   )
 }
 

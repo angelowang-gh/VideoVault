@@ -99,6 +99,36 @@ export const api = {
   clearWatchHistory: () =>
     request<{ cleared: number }>('/watch-state/clear', { method: 'POST', body: JSON.stringify({}) }),
 
+  // Downloads the full app-data through a temporary object URL.
+  exportAppData: async (): Promise<{ filename: string; size: number }> => {
+    const res = await fetch(`${BASE}/app-data/export`)
+    if (!res.ok) throw new ApiError(`导出失败（HTTP ${res.status}）`, res.status)
+    const disposition = res.headers.get('Content-Disposition') || ''
+    const match = /filename="([^"]+)"/.exec(disposition)
+    const blob = await res.blob()
+    const url = URL.createObjectURL(blob)
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = match?.[1] ?? 'app-data.json'
+    anchor.click()
+    URL.revokeObjectURL(url)
+    return { filename: anchor.download, size: blob.size }
+  },
+
+  // Client-side JSON sanity only; the server validates the structure before replacing.
+  importAppData: async (file: File): Promise<{ counts: { tags: number; videos: number; faces: number; watchRecords: number }; backup: string | null }> => {
+    let payload: unknown
+    try {
+      payload = JSON.parse(await file.text())
+    } catch {
+      throw new ApiError('文件不是有效的 JSON', 400)
+    }
+    return request<{ counts: { tags: number; videos: number; faces: number; watchRecords: number }; backup: string | null }>('/app-data/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
   getVideoDevice: (videoId: string) =>
     request<{ device: string | null }>(`/videos/${videoId}/device`),
 

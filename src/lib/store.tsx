@@ -84,6 +84,9 @@ interface AppContextType extends AppState {
   updateCountries: (list: string[]) => Promise<void>
   updateScenes: (list: string[]) => Promise<void>
   updatePersons: (list: string[]) => Promise<void>
+  refreshCountries: () => Promise<void>
+  refreshScenes: () => Promise<void>
+  refreshPersons: () => Promise<void>
   refreshFaces: () => Promise<void>
   renameFaceCluster: (id: string, name: string) => Promise<void>
   deleteFaceCluster: (id: string) => Promise<void>
@@ -831,6 +834,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       batchUpdateTags, setSelectionMode, setSelectedVideoIds,
       saveProgress, setVideoWatched, clearWatchHistory, continueCount, recentCount,
       addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons,
+      refreshCountries, refreshScenes, refreshPersons,
       refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
       filteredVideos, resolutionCounts, orientationCounts, ratingCounts,
       durationCounts, countryCounts, sceneCounts, personCounts, pathCounts, yearCounts,
