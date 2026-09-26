@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useId } from 'react'
 import { useApp } from '@/lib/store'
 import { formatFileSize, formatDuration } from '@/lib/utils'
-import type { VideoFile, VideoClassification } from '@/lib/types'
+import type { VideoFile, VideoClassification, VideoShot } from '@/lib/types'
 import { RESOLUTION_OPTIONS, ORIENTATION_OPTIONS, DURATION_OPTIONS, ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2, CircleCheck } from 'lucide-react'
 import { TagBadge, ColorPicker, getTagColorStyle } from './tag-badge'
@@ -33,6 +33,25 @@ function WatchProgressBar({ video }: { video: VideoFile }) {
 // Cache failures by URL so a newly selected cover can still load.
 const failedThumbUrls = new Set<string>()
 
+// --- Hover shot preview (video-site style browsing) ---
+
+// One shots list per video per session; null marks "no shots" so hovering a
+// video without screenshots never re-requests. Shot bitmaps themselves are
+// cached by the browser (server sends max-age=7d for /api/shots images).
+const shotsListCache = new Map<string, VideoShot[] | null>()
+
+const PREVIEW_HOVER_DELAY_MS = 600
+const PREVIEW_STEP_MS = 500
+
+function preloadShot(url: string): Promise<void> {
+  return new Promise(resolve => {
+    const img = new Image()
+    img.onload = () => resolve()
+    img.onerror = () => resolve()
+    img.src = url
+  })
+}
+
 export function Thumbnail({ videoId, coverVersion, className }: { videoId: string; coverVersion?: number; className?: string }) {
   const { registerVisibleDuplicateVideo } = useApp()
   const thumbnailUrl = getThumbnailUrl(videoId, coverVersion)
@@ -40,6 +59,66 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
   const [loaded, setLoaded] = useState(false)
   const [failed, setFailed] = useState(() => failedThumbUrls.has(thumbnailUrl))
   const containerRef = useRef<HTMLDivElement>(null)
+  // previewGen invalidates any in-flight loop on leave/unmount; the timer ref
+  // is the one pending shot swap.
+  const previewGen = useRef(0)
+  const previewTimer = useRef<number | null>(null)
+  const [preview, setPreview] = useState<{ url: string; idx: number; total: number } | null>(null)
+
+  const clearPreviewTimer = () => {
+    if (previewTimer.current !== null) {
+      window.clearTimeout(previewTimer.current)
+      previewTimer.current = null
+    }
+  }
+
+  const stopPreview = () => {
+    previewGen.current++
+    clearPreviewTimer()
+    setPreview(null)
+  }
+
+  const startPreview = async () => {
+    const gen = previewGen.current
+    let shots = shotsListCache.get(videoId)
+    if (shots === undefined) {
+      try {
+        const fetched = (await api.getVideoShots(videoId)).shots
+        shots = fetched.length > 0 ? fetched : null
+      } catch {
+        shots = null
+      }
+      shotsListCache.set(videoId, shots)
+    }
+    if (!shots || previewGen.current !== gen) return
+    await preloadShot(shots[0].url)
+    if (previewGen.current !== gen) return
+    setPreview({ url: shots[0].url, idx: 0, total: shots.length })
+    let idx = 0
+    const tick = () => {
+      idx = (idx + 1) % shots!.length
+      void preloadShot(shots![idx].url).then(() => {
+        if (previewGen.current !== gen) return
+        setPreview({ url: shots![idx].url, idx, total: shots!.length })
+        previewTimer.current = window.setTimeout(tick, PREVIEW_STEP_MS)
+      })
+    }
+    previewTimer.current = window.setTimeout(tick, PREVIEW_STEP_MS)
+  }
+
+  const handleMouseEnter = () => {
+    if (failed) return
+    previewTimer.current = window.setTimeout(() => { void startPreview() }, PREVIEW_HOVER_DELAY_MS)
+  }
+
+  // Unmount or a failed thumbnail must not leave a loop running.
+  useEffect(() => () => {
+    previewGen.current++
+    clearPreviewTimer()
+  }, [])
+  useEffect(() => {
+    if (failed) stopPreview()
+  }, [failed])
 
   // Check actual visibility even for failed images; without an observer, require manual checks.
   useEffect(() => {
@@ -99,7 +178,15 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
   }
 
   return (
-    <div ref={containerRef} className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-surface to-background">
+    <div
+      ref={containerRef}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={stopPreview}
+      className={cn(
+        "absolute inset-0 flex items-center justify-center bg-gradient-to-br from-surface to-background",
+        preview && "preview-active",
+      )}
+    >
       {inView && (
         <img
           src={thumbnailUrl}
@@ -112,6 +199,19 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
             className,
           )}
         />
+      )}
+      {preview && (
+        <img
+          key={preview.url}
+          src={preview.url}
+          alt=""
+          className={cn("absolute inset-0 h-full w-full object-cover", className)}
+        />
+      )}
+      {preview && (
+        <div className="absolute inset-x-0 bottom-0 z-20 h-[3px] bg-black/40">
+          <div className="h-full bg-amber-400" style={{ width: `${((preview.idx + 1) / preview.total) * 100}%` }} />
+        </div>
       )}
       {(!inView || !loaded) && <div className="h-6 w-6 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />}
     </div>
@@ -201,8 +301,8 @@ export function VideoCard({ video }: VideoCardProps) {
         >
           <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} className="group-hover:scale-105" />
 
-          {/* Play overlay */}
-          <div className="absolute inset-0 flex items-center justify-center bg-background/0 group-hover:bg-background/40 transition-smooth">
+          {/* Play overlay — decorative only so hover reaches the thumbnail below for shot preview */}
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-background/0 group-hover:bg-background/40 group-has-[.preview-active]:bg-background/10 transition-smooth">
             <div className="h-12 w-12 rounded-full gradient-primary flex items-center justify-center opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-smooth shadow-glow">
               <Play className="h-5 w-5 text-primary-foreground ml-0.5" />
             </div>
@@ -369,7 +469,7 @@ export function VideoListItem({ video }: VideoCardProps) {
         className="relative block h-16 w-28 shrink-0 rounded-lg bg-surface overflow-hidden cursor-pointer"
       >
         <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} />
-        <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-smooth bg-background/30">
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-smooth bg-background/30">
           <div className="h-8 w-8 rounded-full gradient-primary flex items-center justify-center shadow-glow">
             <Play className="h-3.5 w-3.5 text-primary-foreground ml-0.5" />
           </div>

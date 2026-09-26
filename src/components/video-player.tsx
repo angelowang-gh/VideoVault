@@ -493,7 +493,7 @@ export function VideoPlayerPage() {
                   >
                     <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-border bg-surface">
                       <Thumbnail key={`${v.id}:${v.meta.cover?.version ?? 0}`} videoId={v.id} coverVersion={v.meta.cover?.version} className="group-hover:scale-105" />
-                      <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-smooth bg-background/30">
+                      <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-smooth bg-background/30">
                         <div className="h-8 w-8 rounded-full gradient-primary flex items-center justify-center shadow-glow">
                           <Play className="h-3.5 w-3.5 text-primary-foreground ml-0.5" />
                         </div>
@@ -648,11 +648,11 @@ function NavThumb({ video, active, onClick }: { video: VideoFile; active: boolea
     >
       <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} className="object-contain group-hover:scale-105" />
       {active && (
-        <span className="absolute left-1 top-1 z-10 rounded bg-primary px-1.5 py-0.5 text-[10px] font-bold text-primary-foreground">
+        <span className="pointer-events-none absolute left-1 top-1 z-10 rounded bg-primary px-1.5 py-0.5 text-[10px] font-bold text-primary-foreground">
           正在播放
         </span>
       )}
-      <div className="absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-background/95 via-background/60 to-transparent px-1.5 pb-1 pt-4">
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-background/95 via-background/60 to-transparent px-1.5 pb-1 pt-4">
         <p className={cn(
           "truncate text-[10px] leading-tight",
           active ? "font-medium text-primary" : "text-foreground"
