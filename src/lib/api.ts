@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest } from './types'
+import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest } from './types'
 
 const BASE = '/api'
 
@@ -67,6 +67,27 @@ export const api = {
     request<void>('/videos/batch-meta', {
       method: 'POST',
       body: JSON.stringify({ updates }),
+    }),
+
+  saveProgress: (videoId: string, position: number, duration: number) =>
+    request<WatchState>(`/videos/${videoId}/progress`, {
+      method: 'PUT',
+      body: JSON.stringify({ position, duration }),
+    }),
+
+  // Sent on page hide, where a regular request may be dropped.
+  saveProgressKeepalive: (videoId: string, position: number, duration: number) =>
+    fetch(`${BASE}/videos/${videoId}/progress`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ position, duration }),
+      keepalive: true,
+    }),
+
+  setVideoWatched: (videoId: string, watched: boolean) =>
+    request<WatchState | null>(`/videos/${videoId}/watched`, {
+      method: 'PUT',
+      body: JSON.stringify({ watched }),
     }),
 
   getVideoDevice: (videoId: string) =>

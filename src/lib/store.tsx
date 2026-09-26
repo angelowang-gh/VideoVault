@@ -1,6 +1,8 @@
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react'
 import { api, ApiError } from './api'
-import type { VideoFile, Tag, VideoMeta, VideoClassification, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult } from './types'
+import type { VideoFile, Tag, VideoMeta, VideoClassification, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, WatchState } from './types'
+
+export type WatchFilter = 'continue' | 'recent'
 
 export interface Filters {
   searchQuery: string
@@ -8,6 +10,7 @@ export interface Filters {
   selectedPath: string | null
   year: string | null
   duplicateYear: string | null
+  watchFilter: WatchFilter | null
   resolution: Resolution | null
   orientation: Orientation | null
   rating: Rating | null
@@ -65,6 +68,10 @@ interface AppContextType extends AppState {
   setVideoCover: (videoId: string, shotIndex: number, shotVersion: number) => Promise<void>
   confirmPersonName: (videoId: string, confirmation: PersonNameConfirmation) => Promise<PersonNameConfirmationResult>
   batchUpdateMeta: (updates: Record<string, Partial<VideoMeta>>) => Promise<void>
+  saveProgress: (videoId: string, position: number, duration: number) => Promise<void>
+  setVideoWatched: (videoId: string, watched: boolean) => Promise<void>
+  continueCount: number
+  recentCount: number
   addScanPath: (path: string) => Promise<void>
   removeScanPath: (path: string) => Promise<void>
   updateCountries: (list: string[]) => Promise<void>
@@ -94,6 +101,7 @@ const defaultFilters: Filters = {
   selectedPath: null,
   year: null,
   duplicateYear: null,
+  watchFilter: null,
   resolution: null,
   orientation: null,
   rating: null,
@@ -107,6 +115,17 @@ const defaultFilters: Filters = {
 function yearOf(timestamp: number): string {
   const year = new Date(timestamp).getFullYear()
   return timestamp && Number.isFinite(year) ? String(year) : 'unknown'
+}
+
+// Mirrors the server rule: near the end counts as finished.
+function isWatchIncomplete(position: number, duration: number): boolean {
+  if (!(duration > 0)) return true
+  return position / duration < 0.95 && duration - position > 5
+}
+
+export function isInProgress(video: VideoFile): boolean {
+  const w = video.watch
+  return !!w && !w.watched && w.position >= 15 && isWatchIncomplete(w.position, w.duration)
 }
 
 const AppContext = createContext<AppContextType | null>(null)
@@ -671,6 +690,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }))
   }, [])
 
+  const applyWatchState = useCallback((videoId: string, watch: WatchState | null) => {
+    setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, watch } : v) }))
+  }, [])
+
+  const saveProgress = useCallback(async (videoId: string, position: number, duration: number) => {
+    const watch = await api.saveProgress(videoId, position, duration)
+    applyWatchState(videoId, watch)
+  }, [applyWatchState])
+
+  const setVideoWatched = useCallback(async (videoId: string, watched: boolean) => {
+    const watch = await api.setVideoWatched(videoId, watched)
+    applyWatchState(videoId, watch)
+  }, [applyWatchState])
+
   const reloadFolders = useCallback(async (scanPaths: string[]) => {
     setState(s => ({
       ...s,
@@ -706,10 +739,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [filtered, duplicatesByVideoId])
 
   // Result-only filtering must not change the scan scope and invalidate its own results.
-  const displayed = filters.duplicateYear === null ? filtered : filtered.filter(video =>
+  const duplicateViewed = filters.duplicateYear === null ? filtered : filtered.filter(video =>
     yearOf(video.lastModified) === filters.duplicateYear && !!duplicatesByVideoId[video.id])
+  // Watch views are recency-based; the user's sort field does not apply inside them.
+  const displayed = filters.watchFilter === null ? duplicateViewed : duplicateViewed
+    .filter(video => filters.watchFilter === 'continue' ? isInProgress(video) : !!video.watch)
+    .sort((a, b) => (b.watch?.lastPlayedAt ?? 0) - (a.watch?.lastPlayedAt ?? 0))
   const { sortField, sortDirection } = state
-  const filteredVideos = sortField === 'default' ? displayed : [...displayed].sort((a, b) => {
+  const filteredVideos = filters.watchFilter !== null ? displayed : sortField === 'default' ? displayed : [...displayed].sort((a, b) => {
     let cmp = 0
     switch (sortField) {
       case 'duration': cmp = (a.meta.duration || 0) - (b.meta.duration || 0); break
@@ -745,6 +782,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }
 
+  const continueCount = state.videos.filter(isInProgress).length
+  const recentCount = state.videos.filter(v => v.watch !== null).length
+
   return (
     <AppContext.Provider value={{
       ...state, duplicatesByVideoId, duplicateScan, duplicateError,
@@ -754,6 +794,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setFilter, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
       refreshVideos, refreshTags, addTag, updateTag, deleteTag,
       updateVideoTags, updateVideoClassification, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,
+      saveProgress, setVideoWatched, continueCount, recentCount,
       addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons,
       refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
       filteredVideos, resolutionCounts, orientationCounts, ratingCounts,

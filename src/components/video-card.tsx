@@ -1,9 +1,9 @@
 import { useState, useEffect, useRef, useId } from 'react'
 import { useApp } from '@/lib/store'
-import { formatFileSize } from '@/lib/utils'
+import { formatFileSize, formatDuration } from '@/lib/utils'
 import type { VideoFile, VideoClassification } from '@/lib/types'
 import { RESOLUTION_OPTIONS, ORIENTATION_OPTIONS, DURATION_OPTIONS, ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
-import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2 } from 'lucide-react'
+import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2, CircleCheck } from 'lucide-react'
 import { TagBadge, ColorPicker, getTagColorStyle } from './tag-badge'
 import { Button } from './ui/button'
 import { cn } from '@/lib/utils'
@@ -14,6 +14,20 @@ import { ShotsModal } from './shots-modal'
 
 interface VideoCardProps {
   video: VideoFile
+}
+
+// Thin progress line for a video left mid-way; hidden once finished.
+function WatchProgressBar({ video }: { video: VideoFile }) {
+  const watch = video.watch
+  if (!watch || watch.watched || watch.position <= 0) return null
+  const pct = watch.duration > 0
+    ? Math.min(100, Math.max(2, (watch.position / watch.duration) * 100))
+    : 8
+  return (
+    <div title={`上次看到 ${formatDuration(watch.position)}`} className="absolute inset-x-0 bottom-0 z-10 h-[3px] bg-black/50">
+      <div className="h-full bg-primary" style={{ width: `${pct}%` }} />
+    </div>
+  )
 }
 
 // Cache failures by URL so a newly selected cover can still load.
@@ -194,6 +208,9 @@ export function VideoCard({ video }: VideoCardProps) {
             </div>
           </div>
 
+          {/* Watch progress */}
+          <WatchProgressBar video={video} />
+
           {/* Top badges row */}
           <div className="absolute top-2 left-2 right-2 flex items-start justify-between pointer-events-none">
             <div className="flex gap-1">
@@ -210,6 +227,12 @@ export function VideoCard({ video }: VideoCardProps) {
                     <Monitor className="h-2.5 w-2.5" />
                   )}
                   {ORIENTATION_LABELS[video.meta.orientation]}
+                </span>
+              )}
+              {video.watch?.watched && (
+                <span title="已看完" className="flex items-center gap-0.5 rounded-md bg-primary/90 px-1.5 py-0.5 text-[10px] font-bold text-primary-foreground backdrop-blur-sm">
+                  <CircleCheck className="h-2.5 w-2.5" />
+                  已看
                 </span>
               )}
             </div>
@@ -366,6 +389,13 @@ export function VideoListItem({ video }: VideoCardProps) {
         >
           {device || video.extension}
         </div>
+        {video.watch?.watched && (
+          <div title="已看完" className="absolute bottom-1 left-1 z-10 flex items-center gap-0.5 rounded bg-primary/90 px-1 py-0.5 text-[8px] font-bold text-primary-foreground backdrop-blur-sm">
+            <CircleCheck className="h-2 w-2" />
+            已看
+          </div>
+        )}
+        <WatchProgressBar video={video} />
       </a>
 
       {/* Info */}

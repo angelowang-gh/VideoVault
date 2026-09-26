@@ -4,7 +4,7 @@ import { RESOLUTION_OPTIONS, ORIENTATION_LABELS, DURATION_OPTIONS, DURATION_LABE
 import {
   Search, Grid3X3, List, Settings, Film, FolderOpen, Plus, RefreshCw,
   Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users, ChevronDown, X, Tag, Calendar,
-  Pause, Play, ScanSearch, LoaderCircle, Copy,
+  Pause, Play, ScanSearch, LoaderCircle, Copy, History, Clock,
 } from 'lucide-react'
 import { Button } from './ui/button'
 import { cn } from '@/lib/utils'
@@ -71,6 +71,7 @@ export function Sidebar() {
     setShowSettings, videos, scanPaths, faceClusters,
     resolutionCounts, orientationCounts, ratingCounts,
     durationCounts, countryCounts, sceneCounts, pathCounts, yearCounts, yearDuplicateCounts,
+    continueCount, recentCount,
   } = useApp()
 
   const years = Object.keys(yearCounts).sort((a, b) => {
@@ -79,7 +80,7 @@ export function Sidebar() {
     return Number(b) - Number(a)
   })
   const hasActiveFilters = filters.selectedTagIds.length > 0 ||
-    filters.selectedPath || filters.year || filters.duplicateYear || filters.resolution || filters.orientation ||
+    filters.selectedPath || filters.year || filters.duplicateYear || filters.watchFilter || filters.resolution || filters.orientation ||
     filters.rating !== null || filters.duration || filters.country ||
     filters.scene || filters.person || filters.faceClusterId
 
@@ -98,7 +99,7 @@ export function Sidebar() {
 
       <div className="mx-4 h-px bg-border" />
 
-      {/* All Videos + Clear */}
+      {/* All Videos + watch views + Clear */}
       <nav className="flex flex-col gap-1 px-3 pt-3 pb-1">
         <button
           onClick={clearFilters}
@@ -115,6 +116,42 @@ export function Sidebar() {
           </span>
           <span className="text-xs text-muted-foreground">{videos.length}</span>
         </button>
+        {continueCount > 0 && (
+          <button
+            onClick={() => setFilter('watchFilter', filters.watchFilter === 'continue' ? null : 'continue')}
+            title="上次没看完的视频，按最近播放排序"
+            className={cn(
+              "flex items-center justify-between rounded-lg px-3 py-2 text-sm transition-smooth",
+              filters.watchFilter === 'continue'
+                ? "bg-surface text-foreground"
+                : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+            )}
+          >
+            <span className="flex items-center gap-2">
+              <History className="h-4 w-4" />
+              继续观看
+            </span>
+            <span className="text-xs text-muted-foreground">{continueCount}</span>
+          </button>
+        )}
+        {recentCount > 0 && (
+          <button
+            onClick={() => setFilter('watchFilter', filters.watchFilter === 'recent' ? null : 'recent')}
+            title="最近播放过的视频（含已看完）"
+            className={cn(
+              "flex items-center justify-between rounded-lg px-3 py-2 text-sm transition-smooth",
+              filters.watchFilter === 'recent'
+                ? "bg-surface text-foreground"
+                : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+            )}
+          >
+            <span className="flex items-center gap-2">
+              <Clock className="h-4 w-4" />
+              最近播放
+            </span>
+            <span className="text-xs text-muted-foreground">{recentCount}</span>
+          </button>
+        )}
       </nav>
 
       {/* Scrollable filters */}
@@ -294,6 +331,12 @@ export function Sidebar() {
             )}
             {filters.duplicateYear && (
               <FilterChip label={`Duplicates: ${filters.duplicateYear === 'unknown' ? 'Unknown Date' : filters.duplicateYear}`} onRemove={() => setFilter('duplicateYear', null)} />
+            )}
+            {filters.watchFilter === 'continue' && (
+              <FilterChip label="继续观看" onRemove={() => setFilter('watchFilter', null)} />
+            )}
+            {filters.watchFilter === 'recent' && (
+              <FilterChip label="最近播放" onRemove={() => setFilter('watchFilter', null)} />
             )}
             {filters.resolution && <FilterChip label={filters.resolution} onRemove={() => setFilter('resolution', null)} />}
             {filters.orientation && <FilterChip label={ORIENTATION_LABELS[filters.orientation]} onRemove={() => setFilter('orientation', null)} />}

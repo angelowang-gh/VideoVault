@@ -1,10 +1,10 @@
 import { useApp } from '@/lib/store'
-import { getVideoStreamUrl } from '@/lib/api'
-import { formatFileSize } from '@/lib/utils'
+import { api, getVideoStreamUrl } from '@/lib/api'
+import { formatFileSize, formatDuration } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import type { Rating, VideoFile, FaceClusterInfo } from '@/lib/types'
 import { useParams, useNavigate } from 'react-router-dom'
-import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling } from 'lucide-react'
+import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling, Circle, CircleCheck } from 'lucide-react'
 import { Button } from './ui/button'
 import { TagBadge } from './tag-badge'
 import { Thumbnail } from './video-card'
@@ -151,7 +151,7 @@ function RatioMenu({
 export function VideoPlayerPage() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
-  const { videos, filteredVideos, tags, updateVideoTags, updateVideoMeta, countries, scenes, persons, updateCountries, updateScenes, updatePersons, faceClusters, loading } = useApp()
+  const { videos, filteredVideos, tags, updateVideoTags, updateVideoMeta, countries, scenes, persons, updateCountries, updateScenes, updatePersons, faceClusters, loading, saveProgress, setVideoWatched } = useApp()
   const video = videos.find(v => v.id === id)
   const { confirm, dialog } = useConfirm()
 
@@ -175,11 +175,101 @@ export function VideoPlayerPage() {
   const [naturalAspect, setNaturalAspect] = useState(16 / 9)
   const [containerSize, setContainerSize] = useState<{ w: number; h: number } | null>(null)
 
+  // Resume prompt: pause on load when the video was previously left mid-way.
+  const [resumeInfo, setResumeInfo] = useState<{ position: number; duration: number } | null>(null)
+  const resumePendingRef = useRef(false)
+  const videosRef = useRef(videos)
+  videosRef.current = videos
+  const videoId = video?.id
+
   useEffect(() => {
     setShowRecommend(false)
     setRecommendList([])
     setNaturalAspect(16 / 9)
   }, [id])
+
+  useEffect(() => {
+    if (!videoId) return
+    const watch = videosRef.current.find(v => v.id === videoId)?.watch
+    if (watch && !watch.watched && watch.position >= 15) {
+      resumePendingRef.current = true
+      setResumeInfo({ position: watch.position, duration: watch.duration })
+      videoRef.current?.pause()
+    } else {
+      resumePendingRef.current = false
+      setResumeInfo(null)
+    }
+    // Runs once per video; the saved position must not reopen after dismissal.
+  }, [videoId])
+
+  // Periodically persist playback progress; keepalive covers tab close and route changes.
+  useEffect(() => {
+    const currentId = videoId
+    const el = videoRef.current
+    if (!el || !currentId) return
+    let lastSaved = 0
+    const save = (mode: 'throttled' | 'now' | 'keepalive') => {
+      // Never overwrite the stored position while the resume prompt is pending.
+      if (resumePendingRef.current) return
+      if (!el.duration || Number.isNaN(el.duration) || el.currentTime <= 0) return
+      if (mode === 'throttled' && Date.now() - lastSaved < 4500) return
+      lastSaved = Date.now()
+      if (mode === 'keepalive') {
+        api.saveProgressKeepalive(currentId, el.currentTime, el.duration)
+      } else {
+        saveProgress(currentId, el.currentTime, el.duration).catch(() => {})
+      }
+    }
+    const timer = setInterval(() => {
+      if (!el.paused && !el.ended) save('throttled')
+    }, 5000)
+    const onPause = () => save('now')
+    const onHide = () => save('keepalive')
+    const onVisibility = () => { if (document.hidden) save('now') }
+    el.addEventListener('pause', onPause)
+    window.addEventListener('pagehide', onHide)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      clearInterval(timer)
+      el.removeEventListener('pause', onPause)
+      window.removeEventListener('pagehide', onHide)
+      document.removeEventListener('visibilitychange', onVisibility)
+      onHide()
+    }
+  }, [videoId, saveProgress])
+
+  const resumePlayback = () => {
+    const el = videoRef.current
+    const position = resumeInfo?.position ?? 0
+    resumePendingRef.current = false
+    setResumeInfo(null)
+    if (!el) return
+    const seek = () => { el.currentTime = position; el.play().catch(() => {}) }
+    if (el.readyState >= 1) seek()
+    else el.addEventListener('loadedmetadata', seek, { once: true })
+  }
+
+  const startFromBeginning = () => {
+    resumePendingRef.current = false
+    setResumeInfo(null)
+    videoRef.current?.play().catch(() => {})
+  }
+
+  // Marking unwatched stops and rewinds the player, so later pagehide saves
+  // (guarded by currentTime > 0) cannot resurrect the cleared progress.
+  const handleToggleWatched = async () => {
+    if (!video) return
+    const nextWatched = !video.watch?.watched
+    if (!nextWatched) {
+      const el = videoRef.current
+      if (el) {
+        el.pause()
+        try { el.currentTime = 0 } catch { /* metadata not ready yet */ }
+      }
+      setShowRecommend(false)
+    }
+    await setVideoWatched(video.id, nextWatched)
+  }
 
   useEffect(() => {
     const el = containerRef.current
@@ -349,9 +439,15 @@ export function VideoPlayerPage() {
             }}
             src={getVideoStreamUrl(video.id)}
             onEnded={() => {
+              const el = videoRef.current
+              const duration = el?.duration && !Number.isNaN(el.duration) ? el.duration : 0
+              if (el && duration > 0) saveProgress(video.id, duration, duration).catch(() => {})
+              // Unwatched videos first, then everything else; 15 picks in total.
               const pool = videos.filter(v => v.id !== video.id)
-              const shuffled = [...pool].sort(() => Math.random() - 0.5)
-              setRecommendList(shuffled.slice(0, 15))
+              const shuffle = (list: VideoFile[]) => [...list].sort(() => Math.random() - 0.5)
+              const unwatched = shuffle(pool.filter(v => !v.watch?.watched))
+              const watched = shuffle(pool.filter(v => v.watch?.watched))
+              setRecommendList([...unwatched, ...watched].slice(0, 15))
               setShowRecommend(true)
             }}
           >
@@ -363,11 +459,28 @@ export function VideoPlayerPage() {
             <RatioMenu fitMode={fitMode} aspectRatio={aspectRatio} onFitMode={setFitMode} onAspectRatio={setAspectRatio} />
           </div>
 
+          {/* Resume prompt */}
+          {resumeInfo && !showRecommend && (
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/70 backdrop-blur-sm animate-fade-in">
+              <div className="mx-4 w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-card-hover animate-scale-in">
+                <h3 className="text-sm font-semibold text-foreground">继续上次播放？</h3>
+                <p className="mt-2 text-sm text-muted-foreground">
+                  上次看到 {formatDuration(resumeInfo.position)}
+                  {resumeInfo.duration > 0 ? `（总时长 ${formatDuration(resumeInfo.duration)}）` : ''}。
+                </p>
+                <div className="mt-4 flex justify-end gap-2">
+                  <Button variant="outline" size="sm" onClick={startFromBeginning}>从头开始</Button>
+                  <Button size="sm" onClick={resumePlayback}>继续播放</Button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Recommendations after playback ends */}
           {showRecommend && (
             <div className="absolute inset-0 z-20 overflow-y-auto scrollbar-thin bg-background/95 backdrop-blur-sm p-5 animate-fade-in">
               <div className="mb-4 flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-foreground">播放完成 · 为你随机推荐</h3>
+                <h3 className="text-sm font-semibold text-foreground">播放完成 · 为你推荐（未看过的优先）</h3>
                 <button
                   onClick={() => setShowRecommend(false)}
                   className="rounded-md p-1.5 text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth"
@@ -420,6 +533,25 @@ export function VideoPlayerPage() {
       <div className="flex shrink-0 items-start justify-between gap-4 border-t border-border px-5 py-3">
         {/* Rating + Country + Scene + Person row */}
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-6 gap-y-2">
+          {/* Watched toggle */}
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-muted-foreground">Watched:</span>
+            <button
+              onClick={handleToggleWatched}
+              title={video.watch?.watched ? '标记为未看（清除进度）' : '标记为已看'}
+              className="flex items-center gap-1 transition-smooth hover:scale-110"
+            >
+              {video.watch?.watched ? (
+                <CircleCheck className="h-4 w-4 text-primary" />
+              ) : (
+                <Circle className="h-4 w-4 text-muted-foreground/60 hover:text-primary" />
+              )}
+              <span className={cn('text-xs', video.watch?.watched ? 'text-primary' : 'text-muted-foreground')}>
+                {video.watch?.watched ? '已看' : '未看'}
+              </span>
+            </button>
+          </div>
+
           {/* Star Rating */}
           <div className="flex items-center gap-2">
             <span className="text-xs text-muted-foreground">Rating:</span>

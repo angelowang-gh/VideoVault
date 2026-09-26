@@ -1,0 +1,250 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const http = require('node:http')
+const { createRequire } = require('node:module')
+const os = require('node:os')
+const path = require('node:path')
+const { test } = require('node:test')
+const vm = require('node:vm')
+
+const projectRoot = path.resolve(__dirname, '..')
+const projectRequire = createRequire(path.join(projectRoot, 'package.json'))
+const ts = projectRequire('typescript')
+const express = projectRequire('express')
+const sourcePath = path.join(__dirname, 'index.ts')
+// Compile the actual routes without importing the production port-3001 listener.
+const compiledServer = ts.transpileModule(fs.readFileSync(sourcePath, 'utf8'), {
+  fileName: sourcePath,
+  compilerOptions: {
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2022,
+    esModuleInterop: true,
+  },
+}).outputText
+
+// Mirrors the server's generateVideoId: the fixture must derive real ids from real paths.
+function generateVideoId(filePath) {
+  let hash = 0
+  for (let i = 0; i < filePath.length; i++) {
+    const char = filePath.charCodeAt(i)
+    hash = ((hash << 5) - hash) + char
+    hash = hash & hash
+  }
+  return 'v_' + Math.abs(hash).toString(36)
+}
+
+async function startServer(tempRoot) {
+  let capturedApp
+  const writes = []
+  const observedFs = Object.create(fs)
+  for (const method of ['writeFileSync', 'writeFile']) {
+    observedFs[method] = (...args) => {
+      const file = typeof args[0] === 'string' ? path.resolve(args[0]) : args[0]
+      assert.equal(typeof file, 'string', 'fixture saves should use a file path')
+      const relative = path.relative(tempRoot, file)
+      assert.ok(relative && !relative.startsWith('..') && !path.isAbsolute(relative),
+        'the isolated server must never write outside its temporary fixture')
+      writes.push(file)
+      return fs[method](...args)
+    }
+  }
+  const wrappedExpress = Object.assign(function (...args) {
+    assert.equal(capturedApp, undefined)
+    capturedApp = express(...args)
+    capturedApp.listen = () => capturedApp
+    return capturedApp
+  }, express)
+  const isolatedProcess = Object.create(process, { cwd: { value: () => tempRoot } })
+  const module = { exports: {} }
+  vm.runInNewContext(compiledServer, {
+    require: id => {
+      if (id === 'express') return wrappedExpress
+      if (id === 'fs' || id === 'node:fs') return observedFs
+      return projectRequire(id)
+    },
+    module,
+    exports: module.exports,
+    __filename: sourcePath,
+    __dirname,
+    process: isolatedProcess,
+    Buffer,
+    TextDecoder,
+    TextEncoder,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    setImmediate,
+    clearImmediate,
+  }, { filename: sourcePath, timeout: 10000 })
+  assert.equal(typeof capturedApp, 'function')
+  const server = http.createServer(capturedApp)
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  const port = server.address().port
+  return {
+    writes,
+    resetIO() { writes.length = 0 },
+    async stop() {
+      if (!server.listening) return
+      await new Promise((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve())
+        server.closeAllConnections()
+      })
+    },
+    request(method, route, body) {
+      return new Promise((resolve, reject) => {
+        const payload = body === undefined ? undefined : JSON.stringify(body)
+        const req = http.request({
+          hostname: '127.0.0.1', port, path: route, method, agent: false,
+          headers: payload === undefined ? {} : {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload),
+          },
+        }, res => {
+          const chunks = []
+          res.on('data', chunk => chunks.push(chunk))
+          res.on('error', reject)
+          res.on('end', () => {
+            try {
+              resolve({
+                status: res.statusCode,
+                body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+              })
+            } catch (error) { reject(error) }
+          })
+        })
+        req.on('error', reject)
+        req.setTimeout(5000, () => req.destroy(new Error(`${method} ${route} timed out`)))
+        req.end(payload)
+      })
+    },
+  }
+}
+
+async function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-watch-state-'))
+  let server
+  t.after(async () => {
+    try { await server?.stop() } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+  const library = path.join(root, 'library')
+  fs.mkdirSync(library)
+  const videoPath = path.join(library, 'clip.mp4')
+  fs.writeFileSync(videoPath, Buffer.alloc(1024, 1))
+  const id = generateVideoId(videoPath)
+  const api = async (method, route, body, status = 200) => {
+    const response = await server.request(method, route, body)
+    assert.equal(response.status, status, `${method} ${route}: ${JSON.stringify(response.body)}`)
+    assert.equal(response.body.success, status < 400)
+    return response.body.data
+  }
+  server = await startServer(root)
+  const f = {
+    root, id, api, videoPath, library, server,
+    dataFile: path.join(root, 'data', 'app-data.json'),
+    async restart() {
+      await server.stop()
+      server = await startServer(root)
+      f.server = server
+    },
+  }
+  await api('POST', '/api/scan-paths', { path: library })
+  return f
+}
+
+function assertWatchShape(watch, { position, duration, watched }) {
+  assert.equal(typeof watch.lastPlayedAt, 'number')
+  assert.ok(watch.lastPlayedAt > 0)
+  assert.deepEqual(
+    { position: watch.position, duration: watch.duration, watched: watch.watched },
+    { position, duration, watched },
+  )
+}
+
+test('progress is persisted, returned by the video list, and survives a restart', async t => {
+  const f = await fixture(t)
+  const dataFile = f.dataFile
+  f.server.resetIO()
+
+  const watch = await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 120, duration: 600 })
+  assertWatchShape(watch, { position: 120, duration: 600, watched: false })
+  assert.deepEqual(f.server.writes, [dataFile], 'progress must save exactly once')
+
+  const listed = await f.api('GET', '/api/videos')
+  assertWatchShape(listed.videos.find(v => v.id === f.id).watch, { position: 120, duration: 600, watched: false })
+
+  await f.restart()
+  const relisted = await f.api('GET', '/api/videos')
+  assertWatchShape(relisted.videos.find(v => v.id === f.id).watch, { position: 120, duration: 600, watched: false })
+})
+
+test('reaching about 95 percent marks the video watched, and the flag sticks while rewatching', async t => {
+  const f = await fixture(t)
+  const finished = await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 596, duration: 600 })
+  assert.equal(finished.watched, true, '5 seconds before the end counts as finished')
+  const ninetyFive = await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 571, duration: 600 })
+  assert.equal(ninetyFive.watched, true, '95 percent counts as finished')
+
+  const mid = await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 100, duration: 600 })
+  assert.equal(mid.watched, true, 'an auto-confirmed watch must not be revoked by replaying earlier parts')
+})
+
+test('manual watched toggle overrides progress, and unwatching clears the record', async t => {
+  const f = await fixture(t)
+  const marked = await f.api('PUT', `/api/videos/${f.id}/watched`, { watched: true })
+  assertWatchShape(marked, { position: 0, duration: 0, watched: true })
+
+  const progress = await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 60, duration: 600 })
+  assert.equal(progress.watched, true, 'manual watched stays confirmed')
+
+  const cleared = await f.api('PUT', `/api/videos/${f.id}/watched`, { watched: false })
+  assert.equal(cleared, null, 'unwatching removes the watch record')
+  const listed = await f.api('GET', '/api/videos')
+  assert.equal(listed.videos.find(v => v.id === f.id).watch, null)
+})
+
+test('progress requests are validated and rejected bodies never save', async t => {
+  const f = await fixture(t)
+  const dataFile = f.dataFile
+  // One accepted request creates the data file so byte comparison is possible.
+  await f.api('PUT', `/api/videos/${f.id}/watched`, { watched: true })
+  const before = fs.readFileSync(dataFile, 'utf8')
+  f.server.resetIO()
+
+  const invalidProgressBodies = [
+    { position: -1, duration: 600 },
+    { position: '120', duration: 600 },
+    { duration: 600 },
+    { position: 120, duration: 0 },
+    { position: 120, duration: -5 },
+  ]
+  for (const body of invalidProgressBodies) {
+    await f.api('PUT', `/api/videos/${f.id}/progress`, body, 400)
+  }
+  await f.api('PUT', '/api/videos/not-an-id/progress', { position: 120, duration: 600 }, 400)
+  await f.api('PUT', `/api/videos/${f.id}/watched`, {}, 400)
+  await f.api('PUT', `/api/videos/${f.id}/watched`, { watched: 'yes' }, 400)
+  assert.deepEqual(f.server.writes, [], 'rejected requests must not save')
+  assert.equal(fs.readFileSync(dataFile, 'utf8'), before, 'rejected requests must not change stored data')
+})
+
+test('cold startup creates no data files until something is written', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-watch-cold-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
+  const server = await startServer(root)
+  try {
+    assert.deepEqual(fs.readdirSync(root), [], 'module load must not create the data directory')
+    const response = await server.request('GET', '/api/videos')
+    assert.equal(response.status, 200)
+  } finally {
+    await server.stop()
+  }
+})

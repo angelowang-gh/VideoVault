@@ -9,6 +9,13 @@ export interface VideoCover {
   shotVersion: number
 }
 
+export interface WatchState {
+  position: number
+  duration: number
+  watched: boolean
+  lastPlayedAt: number
+}
+
 export interface VideoMeta {
   cover?: VideoCover
   width?: number
@@ -35,6 +42,7 @@ export interface VideoFile {
   lastModified: number
   tagIds: string[]
   meta: VideoMeta
+  watch: WatchState | null
 }
 
 export interface VideoDuplicatesResult {

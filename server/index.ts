@@ -81,6 +81,7 @@ interface AppData {
   faceProcessed: Record<string, boolean>
   faces: Record<string, FaceRecord>
   faceClusters: Record<string, FaceCluster>
+  watchState: Record<string, WatchState>
 }
 
 function ensureDataDir() {
@@ -111,6 +112,7 @@ function loadData(readOnly = false): AppData {
     if (!data.faceProcessed) data.faceProcessed = {}
     if (!data.faces) data.faces = {}
     if (!data.faceClusters) data.faceClusters = {}
+    if (!data.watchState) data.watchState = {}
     return data
   }
   const defaultData: AppData = {
@@ -130,6 +132,7 @@ function loadData(readOnly = false): AppData {
     faceProcessed: {},
     faces: {},
     faceClusters: {},
+    watchState: {},
   }
   if (!readOnly) saveData(defaultData)
   return defaultData
@@ -211,6 +214,13 @@ function saveFaceThumb(faceId: string, dataUrl: string): boolean {
 
 const defaultMeta: VideoMeta = { rating: 0, country: '', scene: '', person: '' }
 
+interface WatchState {
+  position: number
+  duration: number
+  watched: boolean
+  lastPlayedAt: number
+}
+
 interface VideoInfo {
   id: string
   name: string
@@ -220,9 +230,15 @@ interface VideoInfo {
   lastModified: number
   tagIds: string[]
   meta: VideoMeta
+  watch: WatchState | null
 }
 
-function scanDirectory(dirPath: string, videoTags: Record<string, string[]>, videoMeta: Record<string, VideoMeta>): VideoInfo[] {
+function scanDirectory(
+  dirPath: string,
+  videoTags: Record<string, string[]>,
+  videoMeta: Record<string, VideoMeta>,
+  watchState?: Record<string, WatchState>,
+): VideoInfo[] {
   const videos: VideoInfo[] = []
 
   function walk(dir: string) {
@@ -246,6 +262,7 @@ function scanDirectory(dirPath: string, videoTags: Record<string, string[]>, vid
               lastModified: stat.mtimeMs,
               tagIds: videoTags[id] || [],
               meta: videoMeta[id] || { ...defaultMeta },
+              watch: watchState?.[id] ?? null,
             })
           }
         }
@@ -981,7 +998,7 @@ app.get('/api/videos', (_req, res) => {
 
   for (const scanPath of data.scanPaths) {
     if (fs.existsSync(scanPath)) {
-      const videos = scanDirectory(scanPath, data.videoTags, data.videoMeta)
+      const videos = scanDirectory(scanPath, data.videoTags, data.videoMeta, data.watchState)
       allVideos.push(...videos)
     }
   }
@@ -1161,6 +1178,89 @@ app.post('/api/videos/batch-meta', (req, res) => {
   }
   saveData(data)
   res.json({ success: true })
+})
+
+// --- Watch state (progress + watched) ---
+
+// Near the end counts as finished, so slightly inaccurate browser durations still complete.
+function isWatchComplete(position: number, duration: number): boolean {
+  if (!(duration > 0)) return false
+  return position / duration >= 0.95 || duration - position <= 5
+}
+
+app.put('/api/videos/:id/progress', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Progress updates are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { id } = req.params
+  if (!/^v_[a-z0-9]{1,16}$/.test(id)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const body = req.body ?? {}
+  const { position, duration } = body
+  if (!Number.isFinite(position) || position < 0 || position > 2592000
+    || (duration !== undefined && (!Number.isFinite(duration) || duration <= 0 || duration > 2592000))) {
+    res.status(400).json({ success: false, error: 'Valid position and optional duration are required' })
+    return
+  }
+  const data = loadData()
+  const previous = data.watchState[id]
+  const safeDuration = duration ?? previous?.duration ?? 0
+  const watched = (Number.isFinite(safeDuration) && isWatchComplete(position, safeDuration)) || previous?.watched === true
+  const state: WatchState = {
+    position,
+    duration: safeDuration,
+    watched,
+    lastPlayedAt: Date.now(),
+  }
+  data.watchState[id] = state
+  saveData(data)
+  res.json({ success: true, data: state })
+})
+
+app.put('/api/videos/:id/watched', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Watch state changes are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { id } = req.params
+  if (!/^v_[a-z0-9]{1,16}$/.test(id)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const { watched } = req.body ?? {}
+  if (typeof watched !== 'boolean') {
+    res.status(400).json({ success: false, error: 'watched boolean is required' })
+    return
+  }
+  const data = loadData()
+  if (!watched) {
+    // Marking unwatched clears progress and removes the video from history views.
+    delete data.watchState[id]
+    saveData(data)
+    res.json({ success: true, data: null })
+    return
+  }
+  const previous = data.watchState[id]
+  const state: WatchState = {
+    position: previous?.position ?? 0,
+    duration: previous?.duration ?? 0,
+    watched: true,
+    lastPlayedAt: previous?.lastPlayedAt ?? Date.now(),
+  }
+  data.watchState[id] = state
+  saveData(data)
+  res.json({ success: true, data: state })
 })
 
 // --- Countries & Scenes lists ---
