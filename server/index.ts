@@ -2631,6 +2631,30 @@ app.post('/api/app-data/import', (req, res) => {
   })
 })
 
+// --- Production static hosting ---
+// `npm start` builds the client (tsc -b && vite build) and serves dist/ from
+// Express so daily use does not need the vite dev server on :5173. In dev the
+// client comes from vite itself and dist may not exist — skip static hosting
+// entirely in that case.
+const DIST_DIR = path.join(process.cwd(), 'dist')
+const servingDist = fs.existsSync(path.join(DIST_DIR, 'index.html'))
+if (servingDist) {
+  // Vite content-hashes files under assets/, so they are safe to cache forever.
+  app.use('/assets', express.static(path.join(DIST_DIR, 'assets'), { maxAge: '365d', immutable: true }))
+  app.use(express.static(DIST_DIR, { index: false }))
+  // Unmatched API paths must stay JSON for API clients, not fall into the SPA.
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ success: false, error: 'Not found' })
+  })
+  // SPA fallback: client-side routes like /video/:id all return index.html.
+  app.get('*', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-cache')
+    res.sendFile(path.join(DIST_DIR, 'index.html'))
+  })
+}
+
 app.listen(PORT, () => {
-  console.log(`VideoVault API server running at http://localhost:${PORT}`)
+  console.log(servingDist
+    ? `VideoVault running at http://localhost:${PORT} (production, serving dist/)`
+    : `VideoVault API server running at http://localhost:${PORT}`)
 })
