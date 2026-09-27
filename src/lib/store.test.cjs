@@ -613,6 +613,108 @@ test('duplicate results AND with base filters, whose scope and counts include no
   assert.deepEqual(clone(f.app.yearCounts), totals)
 })
 
+const tagFixtureTags = [
+  { id: 't-trip', name: 'Japan Trip', color: 'red' },
+  { id: 't-family', name: 'Family', color: 'blue' },
+]
+
+function taggedVideo(id, name, tagIds, meta = {}) {
+  return { ...video(id, name), tagIds, meta: { ...video(id).meta, ...meta } }
+}
+
+test('search matches tags, person, country and scene, not just the filename', async t => {
+  const f = await fixture(t, {
+    tags: tagFixtureTags,
+    videos: [
+      video('by-name', 'GOPR7381.MP4'),
+      taggedVideo('by-tag', 'unlabeled.mp4', ['t-trip']),
+      taggedVideo('by-person', 'unlabeled.mp4', [], { person: 'Alice' }),
+      taggedVideo('by-country', 'unlabeled.mp4', [], { country: 'France' }),
+      taggedVideo('by-scene', 'unlabeled.mp4', [], { scene: 'Travel' }),
+      video('unrelated'),
+    ],
+  })
+  await f.ready()
+
+  f.app.setFilter('searchQuery', 'GOPR7381')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['by-name'], 'filenames still match')
+
+  f.app.setFilter('searchQuery', 'japan trip')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['by-tag'], 'tag names match')
+
+  f.app.setFilter('searchQuery', 'alice')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['by-person'], 'person metadata matches')
+
+  f.app.setFilter('searchQuery', 'france')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['by-country'], 'country metadata matches')
+
+  f.app.setFilter('searchQuery', 'travel')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['by-scene'], 'scene metadata matches')
+})
+
+test('person filter selects exactly the labeled videos and reports per-person counts', async t => {
+  const f = await fixture(t, {
+    videos: [
+      taggedVideo('alice-a', 'a.mp4', [], { person: 'Alice' }),
+      taggedVideo('alice-b', 'b.mp4', [], { person: 'Alice' }),
+      taggedVideo('bob', 'c.mp4', [], { person: 'Bob' }),
+      video('unlabeled'),
+    ],
+  })
+  await f.ready()
+  assert.deepEqual(clone(f.app.personCounts), { Alice: 2, Bob: 1 })
+
+  f.app.setFilter('person', 'Alice')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['alice-a', 'alice-b'])
+
+  f.app.setFilter('person', 'Bob')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['bob'])
+
+  f.app.setFilter('person', null)
+  await f.flush()
+  assert.equal(f.app.filteredVideos.length, 4)
+})
+
+test('multi-tag selection supports any and all match modes', async t => {
+  const f = await fixture(t, {
+    tags: tagFixtureTags,
+    videos: [
+      taggedVideo('both', 'both.mp4', ['t-trip', 't-family']),
+      taggedVideo('only-trip', 'trip.mp4', ['t-trip']),
+      taggedVideo('only-family', 'family.mp4', ['t-family']),
+      video('none'),
+    ],
+  })
+  await f.ready()
+  assert.deepEqual(clone(f.app.tagCounts), { 't-trip': 2, 't-family': 2 })
+
+  f.app.setFilter('selectedTagIds', ['t-trip', 't-family'])
+  await f.flush()
+  assert.equal(f.app.filters.tagMatch, 'any', 'matching starts in the inclusive mode')
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id).sort(), ['both', 'only-family', 'only-trip'])
+
+  f.app.setFilter('tagMatch', 'all')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['both'])
+
+  f.app.setFilter('selectedTagIds', ['t-family'])
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['both', 'only-family'],
+    'a single tag matches the same way in either mode')
+
+  f.app.clearFilters()
+  await f.flush()
+  assert.equal(f.app.filters.tagMatch, 'any', 'clearing filters resets the match mode')
+  assert.equal(f.app.filteredVideos.length, 4)
+})
+
 test('duplicate-year display retains the selected sort field, direction, and default library order', async t => {
   const f = await duplicateFixture(t, [
     yearVideo('large', 2023, { size: 90 }), yearVideo('small', 2023, { size: 10 }),

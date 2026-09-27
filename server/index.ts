@@ -1350,6 +1350,202 @@ app.post('/api/videos/batch-tags', (req, res) => {
   res.json({ success: true, data: { updated } })
 })
 
+// --- Batch file management (delete to recycle bin, move between folders) ---
+
+// Shared validation for the file-mutating batch endpoints: every id must
+// resolve to a real file inside the loaded folders.
+function resolveVideosForFileOps(res: express.Response, videoIds: unknown): VideoInfo[] | null {
+  const validId = (id: unknown) => typeof id === 'string' && /^v_[a-z0-9]{1,16}$/.test(id)
+  if (!Array.isArray(videoIds) || videoIds.length === 0 || videoIds.length > 5000 || !videoIds.every(validId)) {
+    res.status(400).json({ success: false, error: 'A non-empty videoIds array is required' })
+    return null
+  }
+  const data = loadData(true)
+  const videos: VideoInfo[] = []
+  for (const videoId of new Set<string>(videoIds as string[])) {
+    const video = findVideo(data, videoId)
+    const root = video && data.scanPaths
+      .map(scanPath => path.resolve(scanPath))
+      .find(scanPath => isInsideVideoRoot(path.resolve(video.path), scanPath))
+    if (!video || !root || !fs.existsSync(video.path)) {
+      res.status(404).json({ success: false, error: `Video ${videoId} is missing or outside loaded folders` })
+      return null
+    }
+    videos.push(video)
+  }
+  return videos
+}
+
+// PowerShell's VisualBasic FileIO is the only reliable per-file way into the
+// recycle bin; "in use" errors surface as dialogs the local user can dismiss.
+function deleteToRecycleBin(paths: string[]): Promise<void> {
+  const list = paths.map(p => `'${p.replace(/'/g, "''")}'`).join(',')
+  const script = [
+    'Add-Type -AssemblyName Microsoft.VisualBasic',
+    `foreach ($p in @(${list})) {`,
+    '  if (Test-Path -LiteralPath $p) {',
+    '    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin, [Microsoft.VisualBasic.FileIO.UICancelOption]::DoNothing)',
+    '  }',
+    '}',
+  ].join('\r\n')
+  return new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true })
+    const timer = setTimeout(() => {
+      child.kill()
+      reject(new Error('recycle-bin request timed out'))
+    }, 120000)
+    let stderr = ''
+    child.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
+    child.once('error', err => { clearTimeout(timer); reject(err) })
+    child.once('close', code => {
+      clearTimeout(timer)
+      if (code === 0) resolve()
+      else reject(new Error(`recycle-bin command failed (${code}): ${stderr.trim().slice(0, 300)}`))
+    })
+  })
+}
+
+// Remove every trace of deleted videos: metadata, tags, watch history, face
+// records and caches, and the library snapshot entry so a future same-size
+// file never adopts the deleted video's identity.
+function purgeVideoData(data: AppData, videoId: string) {
+  delete data.videoMeta[videoId]
+  delete data.videoTags[videoId]
+  delete data.watchState[videoId]
+  delete data.faceProcessed[videoId]
+  const removedFaces = Object.entries(data.faces)
+    .filter(([, face]) => face && face.videoId === videoId)
+    .map(([faceId]) => faceId)
+  for (const faceId of removedFaces) {
+    delete data.faces[faceId]
+    try { fs.rmSync(getFaceThumbPath(faceId), { force: true }) } catch { /* best effort */ }
+  }
+  for (const cluster of Object.values(data.faceClusters)) {
+    if (cluster) cluster.faceIds = cluster.faceIds.filter(id => !removedFaces.includes(id))
+  }
+  for (const suffix of ['.jpg', '.cover.jpg']) {
+    try { fs.rmSync(path.join(THUMB_DIR, `${videoId}${suffix}`), { force: true }) } catch { /* best effort */ }
+  }
+  try { fs.rmSync(path.join(SHOTS_DIR, videoId), { recursive: true, force: true }) } catch { /* best effort */ }
+}
+
+// Cross-device renames fail, so a move falls back to copy + verify + unlink.
+function moveVideoFile(from: string, to: string) {
+  try {
+    fs.renameSync(from, to)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err
+    fs.copyFileSync(from, to)
+    if (fs.statSync(from).size !== fs.statSync(to).size) {
+      try { fs.rmSync(to, { force: true }) } catch { /* best effort */ }
+      throw new Error('cross-drive copy could not be verified')
+    }
+    fs.rmSync(from, { force: true })
+  }
+}
+
+app.post('/api/videos/batch-delete', async (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Deleting videos is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const videos = resolveVideosForFileOps(res, (req.body ?? {}).videoIds)
+  if (!videos) return
+  if (process.platform !== 'win32') {
+    res.status(501).json({ success: false, error: 'Recycle bin deletion is only supported on Windows' })
+    return
+  }
+  try {
+    await deleteToRecycleBin(videos.map(video => path.resolve(video.path)))
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Recycle bin deletion failed' })
+    return
+  }
+  const data = loadData()
+  const deleted: string[] = []
+  const kept: Array<{ id: string; error: string }> = []
+  const snapshot = loadLibrarySnapshot()
+  let snapshotChanged = false
+  for (const video of videos) {
+    if (fs.existsSync(video.path)) {
+      kept.push({ id: video.id, error: 'file still exists (locked or cancelled)' })
+      continue
+    }
+    deleted.push(video.id)
+    purgeVideoData(data, video.id)
+    if (snapshot[video.id]) { delete snapshot[video.id]; snapshotChanged = true }
+  }
+  saveData(data)
+  if (snapshotChanged) {
+    ensureDataDir()
+    fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(snapshot, null, 2), 'utf-8')
+  }
+  res.json({ success: true, data: { deleted, kept } })
+})
+
+app.post('/api/videos/batch-move', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Moving videos is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const body = req.body ?? {}
+  const videos = resolveVideosForFileOps(res, body.videoIds)
+  if (!videos) return
+  const { targetPath } = body
+  if (typeof targetPath !== 'string' || !targetPath.trim()) {
+    res.status(400).json({ success: false, error: 'A targetPath is required' })
+    return
+  }
+  const target = path.resolve(targetPath.trim())
+  if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+    res.status(400).json({ success: false, error: 'Target folder does not exist' })
+    return
+  }
+  const data = loadData()
+  if (!data.scanPaths.some(scanPath => isInsideVideoRoot(target, path.resolve(scanPath)) || path.resolve(scanPath) === target)) {
+    res.status(400).json({ success: false, error: 'Target folder is not inside the loaded folders' })
+    return
+  }
+  const moved: Array<{ oldId: string; newId: string; name: string; path: string }> = []
+  const failed: Array<{ id: string; error: string }> = []
+  const snapshot = loadLibrarySnapshot()
+  let snapshotChanged = false
+  for (const video of videos) {
+    const source = path.resolve(video.path)
+    const destination = path.join(target, video.name)
+    try {
+      if (source === destination) throw new Error('already in the target folder')
+      if (fs.existsSync(destination)) throw new Error('a file with the same name exists in the target folder')
+      moveVideoFile(source, destination)
+    } catch (err) {
+      failed.push({ id: video.id, error: err instanceof Error ? err.message : 'move failed' })
+      continue
+    }
+    const newId = generateVideoId(destination)
+    migrateVideoData(data, video.id, newId)
+    if (snapshot[video.id]) {
+      delete snapshot[video.id]
+      snapshot[newId] = { path: destination, name: video.name, size: fs.statSync(destination).size }
+      snapshotChanged = true
+    }
+    moved.push({ oldId: video.id, newId, name: video.name, path: destination })
+  }
+  if (moved.length > 0) saveData(data)
+  if (snapshotChanged) {
+    ensureDataDir()
+    fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(snapshot, null, 2), 'utf-8')
+  }
+  res.json({ success: true, data: { moved, failed } })
+})
+
 // --- Watch state (progress + watched) ---
 
 // Near the end counts as finished, so slightly inaccurate browser durations still complete.

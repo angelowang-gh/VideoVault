@@ -1,17 +1,20 @@
 import { useState } from 'react'
 import { useApp } from '@/lib/store'
-import { CheckSquare, Tag, Star, X, Loader2 } from 'lucide-react'
+import { CheckSquare, Tag, Star, X, Loader2, FolderInput, Trash2 } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
+import { toast } from './ui/toast'
 import type { VideoClassification } from '@/lib/types'
 
 export function BatchActionBar() {
   const {
     selectionMode, selectedVideoIds, setSelectedVideoIds, setSelectionMode,
     batchUpdateMeta, batchUpdateTags, tags, countries, scenes, persons,
+    scanPaths, deleteVideos, moveVideos,
   } = useApp()
   const { confirm, dialog } = useConfirm()
   const [showTagDialog, setShowTagDialog] = useState(false)
+  const [showMoveDialog, setShowMoveDialog] = useState(false)
   const [busy, setBusy] = useState(false)
 
   if (!selectionMode) return null
@@ -27,6 +30,17 @@ export function BatchActionBar() {
     const ok = await confirm(`将 ${count} 个视频的${label}修改为「${value || '清除'}」？\n这会覆盖每个视频已有的设置。`)
     if (!ok) return
     await batchUpdateMeta(Object.fromEntries(selectedVideoIds.map(id => [id, { [field]: value }])))
+    setSelectedVideoIds([])
+    setSelectionMode(false)
+  })
+
+  const applyDelete = () => guard(async () => {
+    const ok = await confirm(`将 ${count} 个视频移入系统回收站？\n文件会从磁盘删除（可在回收站还原），它们的评分、标签、观看记录和截图缓存也会一并清除。`)
+    if (!ok) return
+    const deleted = await deleteVideos(selectedVideoIds)
+    const skipped = count - deleted.length
+    if (skipped > 0) toast(`${skipped} 个视频未能删除（文件被占用或操作被取消）`, 'error')
+    else toast(`已将 ${deleted.length} 个视频移入回收站`, 'success')
     setSelectedVideoIds([])
     setSelectionMode(false)
   })
@@ -73,6 +87,14 @@ export function BatchActionBar() {
           <MetaSelect label="国家" options={countries} disabled={busy || count === 0} onPick={v => applyMeta('country', v, '国家')} />
           <MetaSelect label="场景" options={scenes} disabled={busy || count === 0} onPick={v => applyMeta('scene', v, '场景')} />
           <MetaSelect label="人物" options={persons} disabled={busy || count === 0} onPick={v => applyMeta('person', v, '人物')} />
+          <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={() => setShowMoveDialog(true)}>
+            <FolderInput className="h-3.5 w-3.5 mr-1" />
+            移动…
+          </Button>
+          <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={applyDelete} className="text-destructive hover:text-destructive">
+            <Trash2 className="h-3.5 w-3.5 mr-1" />
+            删除
+          </Button>
           {busy && <Loader2 className="h-4 w-4 animate-spin text-primary" />}
           <span className="mx-1 h-5 w-px bg-border" />
           <button onClick={exit} className="flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground">
@@ -96,8 +118,90 @@ export function BatchActionBar() {
           })}
         />
       )}
+      {showMoveDialog && (
+        <BatchMoveDialog
+          count={count}
+          scanPaths={scanPaths}
+          busy={busy}
+          onClose={() => setShowMoveDialog(false)}
+          onSubmit={async targetPath => guard(async () => {
+            let moved: Array<{ oldId: string; newId: string; name: string }>
+            try {
+              moved = await moveVideos(selectedVideoIds, targetPath)
+            } catch (err) {
+              toast(err instanceof Error ? err.message : '移动失败', 'error')
+              return
+            }
+            const failed = count - moved.length
+            if (failed > 0) toast(`${failed} 个视频未能移动（已在目标文件夹或存在同名文件）`, 'error')
+            toast(`已移动 ${moved.length} 个视频到「${targetPath.split(/[/\\]/).filter(Boolean).pop() || targetPath}」`, 'success')
+            setShowMoveDialog(false)
+            setSelectedVideoIds([])
+            setSelectionMode(false)
+          })}
+        />
+      )}
       {dialog}
     </>
+  )
+}
+
+function BatchMoveDialog({ count, scanPaths, busy, onClose, onSubmit }: {
+  count: number
+  scanPaths: string[]
+  busy: boolean
+  onClose: () => void
+  onSubmit: (targetPath: string) => Promise<void>
+}) {
+  const { confirm, dialog } = useConfirm()
+  const [target, setTarget] = useState('')
+
+  const submit = async () => {
+    if (!target) return
+    const label = target.split(/[/\\]/).filter(Boolean).pop() || target
+    const ok = await confirm(`将 ${count} 个视频移动到「${label}」？\n同名文件冲突或已在目标文件夹的视频会被跳过。`)
+    if (!ok) return
+    await onSubmit(target)
+  }
+
+  return (
+    <dialog
+      open
+      aria-labelledby="batch-move-title"
+      onCancel={e => { e.preventDefault(); if (!busy) onClose() }}
+      onClick={e => { if (e.target === e.currentTarget && !busy) onClose() }}
+      className="m-auto max-h-[85dvh] w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-xl border border-border bg-card p-0 text-foreground shadow-card-hover backdrop:bg-black/70"
+    >
+      <div className="p-5" onClick={e => e.stopPropagation()}>
+        <h3 id="batch-move-title" className="text-base font-semibold">移动到文件夹</h3>
+        <p className="mt-1 text-xs text-muted-foreground">对已选的 {count} 个视频生效；评分、标签和观看记录会跟着走。</p>
+        <div className="mt-4 max-h-64 space-y-1.5 overflow-y-auto scrollbar-thin">
+          {scanPaths.map(sp => {
+            const label = sp.split(/[/\\]/).filter(Boolean).pop() || sp
+            return (
+              <label key={sp} className="flex cursor-pointer items-center gap-2 rounded-lg border border-border p-2.5 text-sm hover:border-primary">
+                <input
+                  type="radio"
+                  name="move-target"
+                  checked={target === sp}
+                  onChange={() => setTarget(sp)}
+                  className="accent-primary"
+                />
+                <span className="min-w-0 truncate" title={sp}>{label}</span>
+              </label>
+            )
+          })}
+          {scanPaths.length === 0 && (
+            <p className="rounded-lg border border-dashed border-border p-3 text-sm text-muted-foreground">还没有加载任何文件夹。</p>
+          )}
+        </div>
+        <div className="mt-5 flex justify-end gap-2">
+          <Button variant="outline" disabled={busy} onClick={onClose}>取消</Button>
+          <Button disabled={busy || !target} onClick={submit}>{busy ? '正在移动…' : '移动'}</Button>
+        </div>
+      </div>
+      {dialog}
+    </dialog>
   )
 }
 

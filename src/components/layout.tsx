@@ -7,6 +7,7 @@ import {
   Pause, Play, ScanSearch, LoaderCircle, Copy, History, Clock, CheckSquare,
 } from 'lucide-react'
 import { Button } from './ui/button'
+import { getTagColorStyle } from './tag-badge'
 import { cn } from '@/lib/utils'
 
 // --- Collapsible sidebar section ---
@@ -68,9 +69,9 @@ function StarRating({ value, size = 14 }: { value: number; size?: number }) {
 export function Sidebar() {
   const {
     filters, setFilter, clearFilters,
-    setShowSettings, videos, scanPaths, faceClusters,
+    setShowSettings, videos, scanPaths, faceClusters, tags, tagCounts,
     resolutionCounts, orientationCounts, ratingCounts,
-    durationCounts, countryCounts, sceneCounts, pathCounts, yearCounts, yearDuplicateCounts,
+    durationCounts, countryCounts, sceneCounts, personCounts, pathCounts, yearCounts, yearDuplicateCounts,
     continueCount, recentCount,
   } = useApp()
 
@@ -169,6 +170,50 @@ export function Sidebar() {
                   active={filters.selectedPath === sp}
                   onClick={() => setFilter('selectedPath', filters.selectedPath === sp ? null : sp)}
                 />
+              )
+            })}
+          </SidebarSection>
+        )}
+
+        {/* Tags: multi-select with an any/all match switch */}
+        {tags.length > 0 && (
+          <SidebarSection title="Tags" icon={Tag} defaultOpen={false}>
+            {filters.selectedTagIds.length >= 2 && (
+              <div className="mb-1 flex items-center justify-between rounded-md bg-surface/60 px-3 py-1.5 text-xs text-muted-foreground">
+                <span>匹配方式</span>
+                <span className="flex overflow-hidden rounded border border-border">
+                  {(['any', 'all'] as const).map(mode => (
+                    <button
+                      key={mode}
+                      type="button"
+                      aria-pressed={filters.tagMatch === mode}
+                      onClick={() => setFilter('tagMatch', mode)}
+                      className={cn('px-2 py-0.5 transition-smooth',
+                        filters.tagMatch === mode ? 'bg-primary text-primary-foreground' : 'hover:bg-surface-hover')}
+                    >
+                      {mode === 'any' ? '任意' : '全部'}
+                    </button>
+                  ))}
+                </span>
+              </div>
+            )}
+            {tags.map(tag => {
+              const active = filters.selectedTagIds.includes(tag.id)
+              return (
+                <div key={tag.id} className={cn('flex items-center rounded-md', active ? 'bg-surface' : 'hover:bg-surface-hover')}>
+                  <span className="ml-3 h-2 w-2 shrink-0 rounded-full" style={getTagColorStyle(tag.color)} />
+                  <button
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setFilter('selectedTagIds',
+                      active ? filters.selectedTagIds.filter(id => id !== tag.id) : [...filters.selectedTagIds, tag.id])}
+                    className={cn('flex min-w-0 flex-1 items-center justify-between rounded-md py-1.5 pl-2 pr-3 text-left text-sm transition-smooth',
+                      active ? 'text-foreground' : 'text-muted-foreground hover:text-foreground')}
+                  >
+                    <span className="truncate">{tag.name}</span>
+                    <span className="ml-2 text-xs text-muted-foreground">{tagCounts[tag.id] || 0}</span>
+                  </button>
+                </div>
               )
             })}
           </SidebarSection>
@@ -313,6 +358,24 @@ export function Sidebar() {
             <p className="px-3 py-2 text-xs text-muted-foreground">No scenes assigned</p>
           )}
         </SidebarSection>
+
+        {/* Person (the metadata label, not the face clusters on the People tab) */}
+        <SidebarSection title="Person" icon={Users} defaultOpen={false}>
+          {Object.entries(personCounts)
+            .sort((a, b) => b[1] - a[1])
+            .map(([p, count]) => (
+              <FilterItem
+                key={p}
+                label={p}
+                count={count}
+                active={filters.person === p}
+                onClick={() => setFilter('person', filters.person === p ? null : p)}
+              />
+            ))}
+          {Object.keys(personCounts).length === 0 && (
+            <p className="px-3 py-2 text-xs text-muted-foreground">No persons assigned</p>
+          )}
+        </SidebarSection>
       </div>
 
       {/* Active filter chips */}
@@ -344,6 +407,17 @@ export function Sidebar() {
             {filters.rating !== null && <FilterChip label={`${filters.rating} star`} onRemove={() => setFilter('rating', null)} />}
             {filters.country && <FilterChip label={filters.country} onRemove={() => setFilter('country', null)} />}
             {filters.scene && <FilterChip label={filters.scene} onRemove={() => setFilter('scene', null)} />}
+            {filters.person && <FilterChip label={filters.person} onRemove={() => setFilter('person', null)} />}
+            {filters.selectedTagIds.length > 0 && filters.selectedTagIds.map(tagId => {
+              const tag = tags.find(t => t.id === tagId)
+              return tag ? (
+                <FilterChip
+                  key={tagId}
+                  label={`${filters.selectedTagIds.length >= 2 && filters.tagMatch === 'all' ? '全部: ' : ''}${tag.name}`}
+                  onRemove={() => setFilter('selectedTagIds', filters.selectedTagIds.filter(id => id !== tagId))}
+                />
+              ) : null
+            })}
             {filters.faceClusterId && (
               <FilterChip
                 label={faceClusters.find(c => c.id === filters.faceClusterId)?.name || 'Person'}

@@ -7,6 +7,7 @@ export type WatchFilter = 'continue' | 'recent'
 export interface Filters {
   searchQuery: string
   selectedTagIds: string[]
+  tagMatch: 'any' | 'all'
   selectedPath: string | null
   year: string | null
   duplicateYear: string | null
@@ -72,6 +73,8 @@ interface AppContextType extends AppState {
   confirmPersonName: (videoId: string, confirmation: PersonNameConfirmation) => Promise<PersonNameConfirmationResult>
   batchUpdateMeta: (updates: Record<string, Partial<VideoMeta>>) => Promise<void>
   batchUpdateTags: (videoIds: string[], mode: 'add' | 'replace', tagIds: string[]) => Promise<void>
+  deleteVideos: (videoIds: string[]) => Promise<string[]>
+  moveVideos: (videoIds: string[], targetPath: string) => Promise<Array<{ oldId: string; newId: string; name: string }>>
   saveProgress: (videoId: string, position: number, duration: number) => Promise<void>
   setVideoWatched: (videoId: string, watched: boolean) => Promise<void>
   clearWatchHistory: () => Promise<number>
@@ -99,6 +102,7 @@ interface AppContextType extends AppState {
   countryCounts: Record<string, number>
   sceneCounts: Record<string, number>
   personCounts: Record<string, number>
+  tagCounts: Record<string, number>
   pathCounts: Record<string, number>
   yearCounts: Record<string, number>
   yearDuplicateCounts: Record<string, number>
@@ -108,6 +112,7 @@ interface AppContextType extends AppState {
 const defaultFilters: Filters = {
   searchQuery: '',
   selectedTagIds: [],
+  tagMatch: 'any',
   selectedPath: null,
   year: null,
   duplicateYear: null,
@@ -162,24 +167,47 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   })
 
   const { filters } = state
-  const filtered = useMemo(() => state.videos.filter(v => {
-    if (filters.searchQuery && !v.name.toLowerCase().includes(filters.searchQuery.toLowerCase())) return false
-    if (filters.selectedTagIds.length > 0 && !filters.selectedTagIds.some(tid => v.tagIds.includes(tid))) return false
-    if (filters.selectedPath && !v.path.startsWith(filters.selectedPath)) return false
-    if (filters.year && yearOf(v.lastModified) !== filters.year) return false
-    if (filters.resolution && v.meta.resolution !== filters.resolution) return false
-    if (filters.orientation && v.meta.orientation !== filters.orientation) return false
-    if (filters.rating !== null && v.meta.rating !== filters.rating) return false
-    if (filters.duration && v.meta.durationCategory !== filters.duration) return false
-    if (filters.country && v.meta.country !== filters.country) return false
-    if (filters.scene && v.meta.scene !== filters.scene) return false
-    if (filters.person && v.meta.person !== filters.person) return false
-    if (filters.faceClusterId) {
-      const cluster = state.faceClusters.find(c => c.id === filters.faceClusterId)
-      if (!cluster || !cluster.videoIds.includes(v.id)) return false
-    }
-    return true
-  }), [state.videos, filters, state.faceClusters])
+  // Search looks beyond the filename: tags, person, country and scene all come
+  // from the metadata that filenames like GOPR7381.MP4 never carry.
+  const tagNamesById = useMemo(() => {
+    const map: Record<string, string> = {}
+    for (const tag of state.tags) map[tag.id] = tag.name
+    return map
+  }, [state.tags])
+  const filtered = useMemo(() => {
+    const query = filters.searchQuery.trim().toLowerCase()
+    return state.videos.filter(v => {
+      if (query) {
+        const haystack = [
+          v.name,
+          ...v.tagIds.map(tid => tagNamesById[tid]),
+          v.meta.person, v.meta.country, v.meta.scene,
+        ].filter(Boolean).join('\n').toLowerCase()
+        if (!haystack.includes(query)) return false
+      }
+      if (filters.selectedTagIds.length > 0) {
+        const has = (tid: string) => v.tagIds.includes(tid)
+        const matched = filters.tagMatch === 'all'
+          ? filters.selectedTagIds.every(has)
+          : filters.selectedTagIds.some(has)
+        if (!matched) return false
+      }
+      if (filters.selectedPath && !v.path.startsWith(filters.selectedPath)) return false
+      if (filters.year && yearOf(v.lastModified) !== filters.year) return false
+      if (filters.resolution && v.meta.resolution !== filters.resolution) return false
+      if (filters.orientation && v.meta.orientation !== filters.orientation) return false
+      if (filters.rating !== null && v.meta.rating !== filters.rating) return false
+      if (filters.duration && v.meta.durationCategory !== filters.duration) return false
+      if (filters.country && v.meta.country !== filters.country) return false
+      if (filters.scene && v.meta.scene !== filters.scene) return false
+      if (filters.person && v.meta.person !== filters.person) return false
+      if (filters.faceClusterId) {
+        const cluster = state.faceClusters.find(c => c.id === filters.faceClusterId)
+        if (!cluster || !cluster.videoIds.includes(v.id)) return false
+      }
+      return true
+    })
+  }, [state.videos, filters, state.faceClusters, tagNamesById])
   const duplicateSelection = useMemo(() => {
     const ids = filtered.map(video => video.id).sort()
     return { ids, key: ids.join('|'), allowed: new Set(ids) }
@@ -713,6 +741,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }))
   }, [])
 
+  // The server moves files into the recycle bin; whatever vanished is gone from
+  // the library together with its metadata, faces and thumbnail caches.
+  const deleteVideos = useCallback(async (videoIds: string[]) => {
+    const { deleted } = await api.deleteVideos(videoIds)
+    if (deleted.length > 0) {
+      const removed = new Set(deleted)
+      setState(s => ({ ...s, videos: s.videos.filter(v => !removed.has(v.id)) }))
+      await refreshFaces()
+    }
+    return deleted
+  }, [refreshFaces])
+
+  const moveVideos = useCallback(async (videoIds: string[], targetPath: string) => {
+    const { moved } = await api.moveVideos(videoIds, targetPath)
+    if (moved.length > 0) {
+      const byOldId = new Map(moved.map(m => [m.oldId, m]))
+      setState(s => ({
+        ...s,
+        videos: s.videos.flatMap(v => {
+          const target = byOldId.get(v.id)
+          return target ? [{ ...v, id: target.newId, path: target.path }] : [v]
+        }),
+      }))
+      await refreshFaces()
+    }
+    return moved
+  }, [refreshFaces])
+
   const setSelectionMode = useCallback((on: boolean) => {
     setState(s => ({ ...s, selectionMode: on, selectedVideoIds: on ? s.selectedVideoIds : [] }))
   }, [])
@@ -801,6 +857,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const countryCounts: Record<string, number> = {}
   const sceneCounts: Record<string, number> = {}
   const personCounts: Record<string, number> = {}
+  const tagCounts: Record<string, number> = {}
   const pathCounts: Record<string, number> = {}
   const yearCounts: Record<string, number> = {}
 
@@ -814,6 +871,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (v.meta.country) countryCounts[v.meta.country] = (countryCounts[v.meta.country] || 0) + 1
     if (v.meta.scene) sceneCounts[v.meta.scene] = (sceneCounts[v.meta.scene] || 0) + 1
     if (v.meta.person) personCounts[v.meta.person] = (personCounts[v.meta.person] || 0) + 1
+    for (const tid of v.tagIds) tagCounts[tid] = (tagCounts[tid] || 0) + 1
     for (const sp of state.scanPaths) {
       if (v.path.startsWith(sp)) { pathCounts[sp] = (pathCounts[sp] || 0) + 1; break }
     }
@@ -831,13 +889,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setFilter, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
       refreshVideos, refreshTags, addTag, updateTag, deleteTag,
       updateVideoTags, updateVideoClassification, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,
-      batchUpdateTags, setSelectionMode, setSelectedVideoIds,
+      batchUpdateTags, deleteVideos, moveVideos, setSelectionMode, setSelectedVideoIds,
       saveProgress, setVideoWatched, clearWatchHistory, continueCount, recentCount,
       addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons,
       refreshCountries, refreshScenes, refreshPersons,
       refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
       filteredVideos, resolutionCounts, orientationCounts, ratingCounts,
-      durationCounts, countryCounts, sceneCounts, personCounts, pathCounts, yearCounts,
+      durationCounts, countryCounts, sceneCounts, personCounts, tagCounts, pathCounts, yearCounts,
       yearDuplicateCounts, duplicateScopeCount: filtered.length,
     }}>
       {children}

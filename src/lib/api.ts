@@ -75,6 +75,18 @@ export const api = {
       body: JSON.stringify({ videoIds, mode, tagIds }),
     }),
 
+  deleteVideos: (videoIds: string[]) =>
+    request<{ deleted: string[]; kept: Array<{ id: string; error: string }> }>('/videos/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ videoIds }),
+    }),
+
+  moveVideos: (videoIds: string[], targetPath: string) =>
+    request<{ moved: Array<{ oldId: string; newId: string; name: string; path: string }>; failed: Array<{ id: string; error: string }> }>('/videos/batch-move', {
+      method: 'POST',
+      body: JSON.stringify({ videoIds, targetPath }),
+    }),
+
   saveProgress: (videoId: string, position: number, duration: number) =>
     request<WatchState>(`/videos/${videoId}/progress`, {
       method: 'PUT',
