@@ -176,7 +176,8 @@ test('progress is persisted, returned by the video list, and survives a restart'
 
   const watch = await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 120, duration: 600 })
   assertWatchShape(watch, { position: 120, duration: 600, watched: false })
-  assert.deepEqual(f.server.writes, [dataFile], 'progress must save exactly once')
+  // Atomic saves write a tmp copy that is renamed onto the data file.
+  assert.deepEqual(f.server.writes, [`${dataFile}.tmp`], 'progress must save exactly once')
 
   const listed = await f.api('GET', '/api/videos')
   assertWatchShape(listed.videos.find(v => v.id === f.id).watch, { position: 120, duration: 600, watched: false })
@@ -219,7 +220,7 @@ test('clearing the watch history wipes every record in exactly one save', async 
 
   const result = await f.api('POST', '/api/watch-state/clear', {})
   assert.equal(result.cleared, 1, 'both writes targeted the same video, so one record is counted')
-  assert.deepEqual(f.server.writes, [f.dataFile], 'clearing saves exactly once')
+  assert.deepEqual(f.server.writes, [`${f.dataFile}.tmp`], 'clearing saves exactly once')
 
   const listed = await f.api('GET', '/api/videos')
   assert.deepEqual(listed.videos.find(v => v.id === f.id).watch, null)

@@ -89,7 +89,10 @@ async function startServer(tempRoot) {
   const port = server.address().port
   return {
     writes,
-    dataFileWrites: () => writes.filter(file => file === path.join(tempRoot, 'data', 'app-data.json')),
+    // Atomic saves land the payload in a tmp copy that is renamed into place.
+    dataFileWrites: () => writes.filter(file =>
+      file === path.join(tempRoot, 'data', 'app-data.json') ||
+      file === path.join(tempRoot, 'data', 'app-data.json.tmp')),
     resetIO() { writes.length = 0 },
     async stop() {
       if (!server.listening) return

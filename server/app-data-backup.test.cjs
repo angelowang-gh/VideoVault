@@ -43,6 +43,12 @@ function backupFiles(dataDir) {
   return fs.readdirSync(dataDir).filter(name => BACKUP_NAME.test(name)).sort()
 }
 
+// Saves are atomic: the payload lands in a tmp copy that is renamed into
+// place, so the tracked write path is the tmp file, not the data file itself.
+function dataTmpFile(dataFile) {
+  return `${dataFile}.tmp`
+}
+
 async function startServer(tempRoot) {
   let capturedApp
   const writes = []
@@ -241,6 +247,10 @@ test('export and import reject non-local clients without touching disk', async t
   const f = await fixture(t)
   const valid = minimalPayload()
   f.server.resetIO()
+  // Fixture setup leaves one daily auto-backup behind; the rejected requests
+  // must not add to it.
+  const backupsBefore = backupFiles(f.dataDir)
+  assert.ok(backupsBefore.length > 0)
 
   for (const remoteAddress of ['192.0.2.15', '::ffff:192.0.2.15', '2001:db8::15']) {
     const rejected = await f.server.request('GET', '/api/app-data/export', { remoteAddress })
@@ -264,7 +274,7 @@ test('export and import reject non-local clients without touching disk', async t
   }
 
   assert.deepEqual(f.server.writes, [], 'rejected control requests must not save')
-  assert.deepEqual(backupFiles(f.dataDir), [], 'rejected control requests must not create backups')
+  assert.deepEqual(backupFiles(f.dataDir), backupsBefore, 'rejected control requests must not create backups')
 
   // The dev-server origin stays accepted.
   const allowed = await f.server.request('GET', '/api/app-data/export',
@@ -291,6 +301,7 @@ test('import requires a JSON content type', async t => {
 test('import validation rejects malformed payloads and leaves stored data byte-identical', async t => {
   const f = await fixture(t)
   const before = fs.readFileSync(f.dataFile, 'utf8')
+  const backupsBefore = backupFiles(f.dataDir)
   f.server.resetIO()
 
   // body-parser's default strict mode rejects JSON scalars and broken syntax
@@ -329,7 +340,7 @@ test('import validation rejects malformed payloads and leaves stored data byte-i
 
   assert.deepEqual(f.server.writes, [], 'rejected imports must not save')
   assert.equal(fs.readFileSync(f.dataFile, 'utf8'), before, 'rejected imports must not change stored data')
-  assert.deepEqual(backupFiles(f.dataDir), [], 'rejected imports must not create backups')
+  assert.deepEqual(backupFiles(f.dataDir), backupsBefore, 'rejected imports must not create backups')
 })
 
 test('import replaces live data, backs up the previous file, and survives a restart', async t => {
@@ -353,7 +364,7 @@ test('import replaces live data, backs up the previous file, and survives a rest
   const result = await f.api('POST', '/api/app-data/import', payload)
   assert.deepEqual(result.counts, { tags: 1, videos: 1, faces: 1, watchRecords: 1 })
   assert.match(result.backup, BACKUP_NAME)
-  assert.deepEqual(f.server.writes, [f.dataFile], 'import must save exactly once')
+  assert.deepEqual(f.server.writes, [dataTmpFile(f.dataFile)], 'import must save exactly once')
 
   // The pre-import backup holds the previous state, not the imported one.
   const backupText = fs.readFileSync(path.join(f.dataDir, result.backup), 'utf8')
@@ -405,6 +416,9 @@ test('importing into a fresh install succeeds without a pre-existing backup and 
 
 test('backup rotation keeps only the newest five backups', async t => {
   const f = await fixture(t)
+  // Drop the daily auto-backup from fixture setup so the planted set is the
+  // only pre-existing state and same-second stamps cannot collide with it.
+  for (const name of backupFiles(f.dataDir)) fs.rmSync(path.join(f.dataDir, name))
   for (let i = 1; i <= 7; i++) {
     fs.writeFileSync(path.join(f.dataDir, `app-data.json.bak-2020-01-0${i}-00-00-00`), `{"planted":${i}}`)
   }
@@ -420,6 +434,69 @@ test('backup rotation keeps only the newest five backups', async t => {
     'app-data.json.bak-2020-01-06-00-00-00',
     'app-data.json.bak-2020-01-07-00-00-00',
   ], 'the oldest planted backups are pruned first')
+})
+
+test('the first save in a backup interval snapshots the previous on-disk state', async t => {
+  const f = await fixture(t)
+  const before = fs.readFileSync(f.dataFile, 'utf8')
+  // Leave one aged-out backup so the next save must snapshot the current file.
+  for (const name of backupFiles(f.dataDir)) fs.rmSync(path.join(f.dataDir, name))
+  fs.writeFileSync(path.join(f.dataDir, 'app-data.json.bak-2020-01-01-00-00-00'), '{"planted":1}')
+
+  await f.api('POST', '/api/tags', { name: 'Marker' })
+
+  const backups = backupFiles(f.dataDir)
+  assert.equal(backups.length, 2, 'the aged-out backup and the fresh snapshot remain')
+  const snapshot = fs.readFileSync(path.join(f.dataDir, backups[1]), 'utf8')
+  assert.equal(snapshot, before, 'the snapshot captures the pre-save state')
+  assert.ok(!snapshot.includes('Marker'), 'the snapshot predates the new tag')
+  const saved = JSON.parse(fs.readFileSync(f.dataFile, 'utf8'))
+  assert.ok(saved.tags.some(tag => tag.name === 'Marker'))
+  assert.deepEqual(fs.readdirSync(f.dataDir).filter(name => name.endsWith('.tmp')), [],
+    'atomic saves leave no tmp files behind')
+})
+
+test('a corrupt app-data.json is recovered from the newest valid backup', async t => {
+  const f = await fixture(t)
+  await f.api('POST', '/api/tags', { name: 'Marker' })
+  // The import endpoint snapshots the current state, so the newest backup
+  // carries Marker while the fixture's daily auto-backup does not.
+  const exported = await f.exportData()
+  await f.api('POST', '/api/app-data/import', exported)
+  fs.writeFileSync(f.dataFile, '{"tags": [truncated', 'utf8')
+
+  // Read-only endpoints serve recovered data without touching the evidence.
+  const recovered = await f.exportData()
+  assert.ok(recovered.tags.some(tag => tag.name === 'Marker'), 'read-only requests serve backup data')
+  assert.equal(fs.readFileSync(f.dataFile, 'utf8'), '{"tags": [truncated',
+    'read-only recovery does not heal in place')
+
+  // The first writable request heals the file and quarantines the corpse.
+  await f.api('POST', '/api/tags', { name: 'AfterCrash' })
+  const healed = JSON.parse(fs.readFileSync(f.dataFile, 'utf8'))
+  assert.ok(healed.tags.some(tag => tag.name === 'Marker'))
+  assert.ok(healed.tags.some(tag => tag.name === 'AfterCrash'))
+  assert.equal(fs.readdirSync(f.dataDir).filter(name => name.includes('.corrupt-')).length, 1,
+    'the corrupt file is kept for inspection')
+  assert.deepEqual(fs.readdirSync(f.dataDir).filter(name => name.endsWith('.tmp')), [])
+})
+
+test('a corrupt file with no usable backup restarts from defaults and keeps the evidence', async t => {
+  const f = await fixture(t)
+  for (const name of backupFiles(f.dataDir)) fs.rmSync(path.join(f.dataDir, name))
+  fs.writeFileSync(f.dataFile, 'not json at all', 'utf8')
+
+  const response = await f.server.request('GET', '/api/app-data/export')
+  assert.equal(response.status, 200)
+  assert.deepEqual(response.body.tags.map(tag => tag.name),
+    ['Favorite', 'Watch Later', 'Tutorial', 'Music', 'Movie'],
+    'read-only requests fall back to defaults')
+
+  await f.api('POST', '/api/tags', { name: 'Fresh Start' })
+  const healed = JSON.parse(fs.readFileSync(f.dataFile, 'utf8'))
+  assert.ok(healed.tags.some(tag => tag.name === 'Fresh Start'))
+  assert.equal(fs.readdirSync(f.dataDir).filter(name => name.includes('.corrupt-')).length, 1,
+    'the corrupt file is kept for inspection')
 })
 
 test('exported app data imports back to the identical state', async t => {

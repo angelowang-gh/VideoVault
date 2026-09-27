@@ -35,11 +35,14 @@ const detectedFace = value => ({
 
 async function startServer(tempRoot) {
   const dataWrites = []
+  const dataFile = path.join(tempRoot, 'data', 'app-data.json')
   // Observe real persistence without replacing it or mutating the shared fs module.
   const observedFs = Object.assign({}, fs, {
     writeFileSync(file, ...args) {
       const result = fs.writeFileSync(file, ...args)
-      if (file === path.join(tempRoot, 'data', 'app-data.json')) {
+      // Atomic saves land the payload in a tmp copy that is renamed onto the
+      // data file, so read the content back while the written file still exists.
+      if (file === dataFile || file === `${dataFile}.tmp`) {
         dataWrites.push(fs.readFileSync(file, 'utf8'))
       }
       return result

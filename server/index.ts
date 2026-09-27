@@ -110,21 +110,63 @@ function ensureDataDir() {
   }
 }
 
+function applyDataMigrations(data: AppData): AppData {
+  // Migrate old data
+  if (!data.videoMeta) data.videoMeta = {}
+  if (!data.countries) data.countries = DEFAULT_COUNTRIES
+  if (!data.scenes) data.scenes = DEFAULT_SCENES
+  if (!data.persons) data.persons = DEFAULT_PERSONS
+  if (!data.faceProcessed) data.faceProcessed = {}
+  if (!data.faces) data.faces = {}
+  if (!data.faceClusters) data.faceClusters = {}
+  if (!data.watchState) data.watchState = {}
+  return data
+}
+
+// A truncated file can still parse as JSON (e.g. `null`), so require a known
+// top-level section before trusting a parsed payload.
+function looksLikeAppData(data: unknown): data is AppData {
+  return !!data && typeof data === 'object' &&
+    (Array.isArray((data as AppData).tags) ||
+      !!(data as AppData).videoMeta ||
+      !!(data as AppData).watchState)
+}
+
+const BACKUP_NAME_RE = /^app-data\.json\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/
+
+function listBackups(): string[] {
+  if (!fs.existsSync(DATA_DIR)) return []
+  return fs.readdirSync(DATA_DIR).filter(name => BACKUP_NAME_RE.test(name)).sort()
+}
+
 function loadData(readOnly = false): AppData {
   if (!readOnly) ensureDataDir()
   if (fs.existsSync(DATA_FILE)) {
-    const raw = fs.readFileSync(DATA_FILE, 'utf-8')
-    const data = JSON.parse(raw)
-    // Migrate old data
-    if (!data.videoMeta) data.videoMeta = {}
-    if (!data.countries) data.countries = DEFAULT_COUNTRIES
-    if (!data.scenes) data.scenes = DEFAULT_SCENES
-    if (!data.persons) data.persons = DEFAULT_PERSONS
-    if (!data.faceProcessed) data.faceProcessed = {}
-    if (!data.faces) data.faces = {}
-    if (!data.faceClusters) data.faceClusters = {}
-    if (!data.watchState) data.watchState = {}
-    return data
+    // Tolerate a torn or hand-edited file: fall back to the newest valid
+    // backup instead of 500-ing every endpoint until manual repair.
+    try {
+      const raw = fs.readFileSync(DATA_FILE, 'utf-8')
+      const parsed = applyDataMigrations(JSON.parse(raw))
+      if (!looksLikeAppData(parsed)) throw new Error('no known top-level sections')
+      return parsed
+    } catch (err) {
+      console.error('[data] app-data.json is unreadable, attempting backup recovery:', err)
+      for (const name of listBackups().reverse()) {
+        try {
+          const raw = fs.readFileSync(path.join(DATA_DIR, name), 'utf-8')
+          const parsed = applyDataMigrations(JSON.parse(raw))
+          if (!looksLikeAppData(parsed)) throw new Error('no known top-level sections')
+          console.warn(`[data] recovered app data from backup ${name}`)
+          if (!readOnly) {
+            quarantineDataFile()
+            saveData(parsed)
+          }
+          return parsed
+        } catch { /* try the next-older backup */ }
+      }
+      if (!readOnly) quarantineDataFile()
+      console.error('[data] no usable backup found; starting from default data')
+    }
   }
   const defaultData: AppData = {
     tags: [
@@ -149,13 +191,35 @@ function loadData(readOnly = false): AppData {
   return defaultData
 }
 
+// Rename a corrupt file aside instead of deleting it: the contents stay
+// inspectable and recovery never has to fight the evidence.
+function quarantineDataFile() {
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+  try {
+    fs.renameSync(DATA_FILE, `${DATA_FILE}.corrupt-${stamp}`)
+    console.error(`[data] corrupt app-data.json kept as app-data.json.corrupt-${stamp}`)
+  } catch { /* best effort */ }
+}
+
+// Atomic replace: a crash mid-write can only lose the tmp copy, never leave
+// a truncated app-data.json behind.
 function saveData(data: AppData) {
   ensureDataDir()
-  fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2), 'utf-8')
+  autoBackupDataFile()
+  const tmpFile = `${DATA_FILE}.tmp`
+  try {
+    fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), 'utf-8')
+    fs.renameSync(tmpFile, DATA_FILE)
+  } finally {
+    fs.rmSync(tmpFile, { force: true })
+  }
 }
 
 // Keep the newest DATA_BACKUP_KEEP timestamped copies of app-data.json.
 const DATA_BACKUP_KEEP = 5
+// Normal saves snapshot the previous on-disk file at most once per interval;
+// timestamps live in the backup names, so this survives restarts without state.
+const DATA_BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000
 
 function backupDataFile(): string | null {
   if (!fs.existsSync(DATA_FILE)) return null
@@ -163,13 +227,30 @@ function backupDataFile(): string | null {
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
   const backupPath = `${DATA_FILE}.bak-${stamp}`
   fs.copyFileSync(DATA_FILE, backupPath)
-  const backups = fs.readdirSync(DATA_DIR)
-    .filter(name => /^app-data\.json\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/.test(name))
-    .sort()
+  const backups = listBackups()
   while (backups.length > DATA_BACKUP_KEEP) {
     try { fs.unlinkSync(path.join(DATA_DIR, backups.shift()!)) } catch { /* already gone */ }
   }
   return backupPath
+}
+
+function autoBackupDataFile() {
+  if (!fs.existsSync(DATA_FILE)) return
+  const backups = listBackups()
+  if (backups.length) {
+    const stamp = backups[backups.length - 1].slice('app-data.json.bak-'.length)
+    const [y, mo, d, h, mi, s] = stamp.split('-').map(Number)
+    // The stamp is UTC but parses as local time; the few hours of skew do not
+    // matter to a 24h cadence.
+    const age = Date.now() - new Date(y, mo - 1, d, h, mi, s).getTime()
+    if (age < DATA_BACKUP_INTERVAL_MS) return
+  }
+  try {
+    backupDataFile()
+  } catch (err) {
+    // A failed snapshot must never block the save itself.
+    console.error('[data] auto-backup failed:', err)
+  }
 }
 
 // --- Helpers ---
@@ -1684,7 +1765,9 @@ function streamFile(filePath: string, res: express.Response, options?: { start?:
 // --- Video streaming ---
 app.get('/video-stream/:videoId', (req, res) => {
   const { videoId } = req.params
-  const data = loadData()
+  // Range requests hit this endpoint constantly; they must never trigger
+  // ensureDataDir or a defaults write.
+  const data = loadData(true)
 
   let targetVideo: VideoInfo | null = null
   for (const scanPath of data.scanPaths) {

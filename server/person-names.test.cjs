@@ -241,9 +241,14 @@ async function fixture(t, { filename = 'clip.mp4', persons = [], person = '', em
       const before = f.checkpoint()
       const result = await api('PUT', confirmationRoute(id), body)
       assert.deepEqual(result, { person: expected.videoMeta[id].person, persons: expected.persons, cluster })
-      assert.deepEqual(server.writes, [dataFile], 'explicit confirmation must save exactly once')
+      // Atomic saves write a tmp copy that is renamed onto the data file,
+      // which also bumps the data directory's own mtime.
+      assert.deepEqual(server.writes, [`${dataFile}.tmp`], 'explicit confirmation must save exactly once')
       assert.deepEqual(f.readData(), expected, 'only the explicitly requested labels/vocabulary may change')
-      const withoutData = entries => entries.filter(entry => entry.path !== 'data/app-data.json')
+      const withoutData = entries => entries.filter(entry =>
+        entry.path !== 'data' &&
+        entry.path !== 'data/app-data.json' &&
+        !/^data\/app-data\.json\.(tmp|bak-|corrupt-)/.test(entry.path))
       assert.deepEqual(withoutData(diskState(root)), withoutData(before), 'save must not touch other files')
       return result
     },
