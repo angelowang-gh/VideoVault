@@ -343,18 +343,79 @@ interface VideoInfo {
   watch: WatchState | null
 }
 
-function scanDirectory(
-  dirPath: string,
-  videoTags: Record<string, string[]>,
-  videoMeta: Record<string, VideoMeta>,
-  watchState?: Record<string, WatchState>,
-): VideoInfo[] {
-  const videos: VideoInfo[] = []
+// --- Library scan cache ---
+// A recursive scan stats every file below a scan path. Repeating it on every
+// request blocked the event loop for seconds on larger libraries, and the video
+// endpoint re-scanned on every range request issued while seeking. Cache the raw
+// file entries (no tags / meta / watch state) per scan path and decorate them on
+// each call, so metadata updates never invalidate the cache.
+interface RawVideoEntry {
+  id: string
+  name: string
+  path: string
+  size: number
+  extension: string
+  lastModified: number
+}
+
+interface ScanCacheEntry {
+  entries: RawVideoEntry[]
+  rootSignature: string
+}
+
+const scanCache = new Map<string, ScanCacheEntry>()
+
+// Signature of the whole tree below a scan path: one readdir per directory plus
+// a stat per directory, but no per-file stats, so it stays far cheaper than the
+// full scan it guards. Directory mtimes change whenever a direct child is
+// created, deleted or renamed, so every add, delete and move anywhere below the
+// scan path is caught immediately. The signature stays a plain string: it is
+// only ever compared, never digested.
+function computeRootSignature(dirPath: string): string | null {
+  try {
+    let signature = ''
+    const visit = (dir: string, prefix: string) => {
+      const items = fs.readdirSync(dir, { withFileTypes: true })
+      for (const item of items) {
+        if (item.isDirectory()) {
+          const sub = path.join(dir, item.name)
+          let mtimeMs = 0
+          try { mtimeMs = fs.statSync(sub).mtimeMs } catch { /* unreadable: the name still distinguishes it */ }
+          signature += `${prefix}${item.name}|d|${mtimeMs}\n`
+          visit(sub, `${prefix}${item.name}/`)
+        } else {
+          signature += `${prefix}${item.name}|${item.isFile() ? 'f' : 'o'}\n`
+        }
+      }
+    }
+    visit(dirPath, '')
+    return signature
+  } catch {
+    return null
+  }
+}
+
+function getCachedEntries(dirPath: string): RawVideoEntry[] | null {
+  const cached = scanCache.get(dirPath)
+  const signature = computeRootSignature(dirPath)
+  // An unreadable path counts as changed, so stale entries never outlive it.
+  if (signature === null || !cached || signature !== cached.rootSignature) {
+    scanCache.delete(dirPath)
+    return null
+  }
+  return cached.entries
+}
+
+function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
+  const cached = getCachedEntries(dirPath)
+  if (cached) return cached
+
+  const entries: RawVideoEntry[] = []
 
   function walk(dir: string) {
     try {
-      const entries = fs.readdirSync(dir, { withFileTypes: true })
-      for (const entry of entries) {
+      const items = fs.readdirSync(dir, { withFileTypes: true })
+      for (const entry of items) {
         const fullPath = path.join(dir, entry.name)
         if (entry.isDirectory()) {
           walk(fullPath)
@@ -362,17 +423,13 @@ function scanDirectory(
           const ext = path.extname(entry.name).toLowerCase()
           if (VIDEO_EXTENSIONS.has(ext)) {
             const stat = fs.statSync(fullPath)
-            const id = generateVideoId(fullPath)
-            videos.push({
-              id,
+            entries.push({
+              id: generateVideoId(fullPath),
               name: entry.name,
               path: fullPath,
               size: stat.size,
               extension: ext.slice(1),
               lastModified: stat.mtimeMs,
-              tagIds: videoTags[id] || [],
-              meta: videoMeta[id] || { ...defaultMeta },
-              watch: watchState?.[id] ?? null,
             })
           }
         }
@@ -383,7 +440,36 @@ function scanDirectory(
   }
 
   walk(dirPath)
-  return videos
+  scanCache.set(dirPath, {
+    entries,
+    rootSignature: computeRootSignature(dirPath) ?? '',
+  })
+  return entries
+}
+
+// Drop cached entries for one scan path (or all of them when omitted).
+function invalidateScanCache(dirPath?: string): void {
+  if (dirPath) scanCache.delete(dirPath)
+  else scanCache.clear()
+}
+
+function scanDirectory(
+  dirPath: string,
+  videoTags: Record<string, string[]>,
+  videoMeta: Record<string, VideoMeta>,
+  watchState?: Record<string, WatchState>,
+): VideoInfo[] {
+  return scanDirectoryRaw(dirPath).map(entry => ({
+    id: entry.id,
+    name: entry.name,
+    path: entry.path,
+    size: entry.size,
+    extension: entry.extension,
+    lastModified: entry.lastModified,
+    tagIds: videoTags[entry.id] || [],
+    meta: videoMeta[entry.id] || { ...defaultMeta },
+    watch: watchState?.[entry.id] ?? null,
+  }))
 }
 
 function getActiveVideoIds(data: AppData): Set<string> {
@@ -1172,6 +1258,8 @@ app.delete('/api/scan-paths', (req, res) => {
   // Files under a removed path stay on disk unlisted; they must not pose as
   // "vanished" candidates when identical files show up elsewhere later.
   pruneLibrarySnapshot(path.resolve(scanPath))
+  // The removed folder must not keep serving cached entries.
+  invalidateScanCache(path.resolve(scanPath))
   syncDuplicatePaths(data.scanPaths)
   res.json({ success: true, data: data.scanPaths })
 })
@@ -1484,6 +1572,7 @@ app.post('/api/videos/batch-delete', async (req, res) => {
     ensureDataDir()
     fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(snapshot, null, 2), 'utf-8')
   }
+  invalidateScanCache()
   res.json({ success: true, data: { deleted, kept } })
 })
 
@@ -1543,6 +1632,7 @@ app.post('/api/videos/batch-move', (req, res) => {
     ensureDataDir()
     fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(snapshot, null, 2), 'utf-8')
   }
+  invalidateScanCache()
   res.json({ success: true, data: { moved, failed } })
 })
 
@@ -1954,8 +2044,55 @@ app.put('/api/videos/:videoId/person-name', (req, res) => {
 // aborted range requests leak file handles until the server hits EMFILE.
 function streamFile(filePath: string, res: express.Response, options?: { start?: number; end?: number }) {
   const stream = fs.createReadStream(filePath, options)
+  // Without this handler a read error (file replaced, drive gone) surfaces as an
+  // unhandled 'error' event and the response hangs until the socket times out.
+  stream.on('error', (err: Error) => {
+    if (!stream.destroyed) stream.destroy()
+    if (res.headersSent) res.destroy(err)
+    else res.status(500).json({ success: false, error: 'Failed to read file' })
+  })
   stream.pipe(res)
   res.on('close', () => { if (!stream.destroyed) stream.destroy() })
+}
+
+// --- Range header parsing ---
+// Returns null when the header should be ignored (reply with the full body),
+// 'unsatisfiable' when it is a byte range we cannot serve (reply 416).
+type RangeSpec = { start: number; end: number }
+
+function parseRangeHeader(header: string | undefined, fileSize: number): RangeSpec | null | 'unsatisfiable' {
+  if (!header) return null
+  const match = /^bytes=(.*)$/.exec(header.trim())
+  // RFC 7233: a range unit we do not understand must be ignored.
+  if (!match) return null
+  const spec = match[1].trim()
+  // Multi-range responses are not implemented; ignoring the header is allowed.
+  if (spec.includes(',')) return null
+
+  const dash = spec.indexOf('-')
+  if (dash < 0) return 'unsatisfiable'
+  const rawStart = spec.slice(0, dash).trim()
+  const rawEnd = spec.slice(dash + 1).trim()
+  if (!rawStart && !rawEnd) return 'unsatisfiable'
+  if (rawStart && !/^\d+$/.test(rawStart)) return 'unsatisfiable'
+  if (rawEnd && !/^\d+$/.test(rawEnd)) return 'unsatisfiable'
+
+  let start: number
+  let end: number
+  if (!rawStart) {
+    // suffix-byte-range-spec: the last N bytes of the representation.
+    const suffix = Number(rawEnd)
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return 'unsatisfiable'
+    start = Math.max(0, fileSize - suffix)
+    end = fileSize - 1
+  } else {
+    start = Number(rawStart)
+    end = rawEnd ? Math.min(Number(rawEnd), fileSize - 1) : fileSize - 1
+  }
+
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return 'unsatisfiable'
+  if (start > end || start >= fileSize) return 'unsatisfiable'
+  return { start, end }
 }
 
 // --- Video streaming ---
@@ -1981,7 +2118,12 @@ app.get('/video-stream/:videoId', (req, res) => {
 
   const stat = fs.statSync(targetVideo.path)
   const fileSize = stat.size
-  const range = req.headers.range
+  const range = parseRangeHeader(req.headers.range, fileSize)
+  if (range === 'unsatisfiable') {
+    res.writeHead(416, { 'Content-Range': `bytes */${fileSize}`, 'Accept-Ranges': 'bytes' })
+    res.end()
+    return
+  }
 
   const mimeTypes: Record<string, string> = {
     mp4: 'video/mp4', mkv: 'video/x-matroska', avi: 'video/x-msvideo',
@@ -1992,9 +2134,7 @@ app.get('/video-stream/:videoId', (req, res) => {
   const contentType = mimeTypes[targetVideo.extension] || 'video/mp4'
 
   if (range) {
-    const parts = range.replace(/bytes=/, '').split('-')
-    const start = parseInt(parts[0], 10)
-    const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1
+    const { start, end } = range
     const chunkSize = end - start + 1
     res.writeHead(206, {
       'Content-Range': `bytes ${start}-${end}/${fileSize}`,
