@@ -4,7 +4,7 @@ import { RESOLUTION_OPTIONS, ORIENTATION_LABELS, DURATION_OPTIONS, DURATION_LABE
 import {
   Search, Grid3X3, List, Settings, Film, FolderOpen, Plus, RefreshCw,
   Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users, ChevronDown, X, Tag, Calendar,
-  Pause, Play, ScanSearch, LoaderCircle, Copy, History, Clock, CheckSquare,
+  Pause, Play, ScanSearch, LoaderCircle, Copy, History, Clock, CheckSquare, ScanFace,
 } from 'lucide-react'
 import { Button } from './ui/button'
 import { getTagColorStyle } from './tag-badge'
@@ -376,6 +376,37 @@ export function Sidebar() {
             <p className="px-3 py-2 text-xs text-muted-foreground">No persons assigned</p>
           )}
         </SidebarSection>
+
+        {/* Face clusters recognized on the People tab */}
+        {faceClusters.length > 0 && (
+          <SidebarSection title="Faces" icon={ScanFace} defaultOpen={false}>
+            {[...faceClusters]
+              .sort((a, b) => b.videoIds.length - a.videoIds.length)
+              .map(cluster => {
+                const active = filters.faceClusterId === cluster.id
+                return (
+                  <div key={cluster.id} className={cn('flex items-center rounded-md', active ? 'bg-surface' : 'hover:bg-surface-hover')}>
+                    <img
+                      src={cluster.repFaceUrl}
+                      alt=""
+                      loading="lazy"
+                      className="ml-2 h-6 w-6 shrink-0 rounded-full object-cover"
+                    />
+                    <button
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setFilter('faceClusterId', active ? null : cluster.id)}
+                      className={cn('flex min-w-0 flex-1 items-center justify-between rounded-md py-1.5 pl-2 pr-3 text-left text-sm transition-smooth',
+                        active ? 'text-foreground' : 'text-muted-foreground hover:text-foreground')}
+                    >
+                      <span className="truncate">{cluster.name}</span>
+                      <span className="ml-2 text-xs text-muted-foreground">{cluster.videoIds.length}</span>
+                    </button>
+                  </div>
+                )
+              })}
+          </SidebarSection>
+        )}
       </div>
 
       {/* Active filter chips */}
