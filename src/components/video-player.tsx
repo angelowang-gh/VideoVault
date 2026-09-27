@@ -41,6 +41,9 @@ const RATIO_VALUES: Record<Exclude<RatioOption, 'auto'>, number> = {
   '2.35:1': 2.35,
 }
 
+const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2]
+const PLAYBACK_RATE_STORAGE_KEY = 'videovault-playback-rate'
+
 function RatioMenu({
   fitMode,
   aspectRatio,
@@ -91,6 +94,45 @@ function RatioMenu({
   )
 }
 
+function SpeedMenu({ rate, onRate }: {
+  rate: number
+  onRate: (rate: number) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const itemCls = (active: boolean) =>
+    cn(
+      "flex w-full items-center rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth",
+      active ? "text-primary font-medium" : "text-foreground"
+    )
+  return (
+    <div className="relative">
+      <button
+        onClick={() => setOpen(!open)}
+        title="播放速度"
+        className="rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
+      >
+        {rate}x
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="absolute right-0 top-full z-50 mt-1 w-28 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
+            {SPEED_OPTIONS.map(speed => (
+              <button
+                key={speed}
+                onClick={() => { onRate(speed); setOpen(false) }}
+                className={itemCls(rate === speed)}
+              >
+                {speed === 1 ? '1x（正常）' : `${speed}x`}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
 /* ── Video Player Page ── */
 export function VideoPlayerPage() {
   const { id } = useParams<{ id: string }>()
@@ -120,12 +162,31 @@ export function VideoPlayerPage() {
   const [naturalAspect, setNaturalAspect] = useState(16 / 9)
   const [containerSize, setContainerSize] = useState<{ w: number; h: number } | null>(null)
 
+  // Playback speed, remembered across sessions and videos.
+  const [playbackRate, setPlaybackRate] = useState(() => {
+    const stored = Number(localStorage.getItem(PLAYBACK_RATE_STORAGE_KEY))
+    return SPEED_OPTIONS.includes(stored) ? stored : 1
+  })
+  const showRecommendRef = useRef(false)
+  showRecommendRef.current = showRecommend
+
+  const changePlaybackRate = (rate: number) => {
+    setPlaybackRate(rate)
+    try { localStorage.setItem(PLAYBACK_RATE_STORAGE_KEY, String(rate)) } catch { /* private mode */ }
+  }
+
   // Resume prompt: pause on load when the video was previously left mid-way.
   const [resumeInfo, setResumeInfo] = useState<{ position: number; duration: number } | null>(null)
   const resumePendingRef = useRef(false)
   const videosRef = useRef(videos)
   videosRef.current = videos
   const videoId = video?.id
+
+  // The <video> element is remounted per video (key), so re-apply the rate.
+  useEffect(() => {
+    const el = videoRef.current
+    if (el) el.playbackRate = playbackRate
+  }, [playbackRate, videoId])
 
   useEffect(() => {
     setShowRecommend(false)
@@ -300,7 +361,23 @@ export function VideoPlayerPage() {
       if (!el) return
       const target = e.target as HTMLElement
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable) return
-      if (e.key === 'ArrowLeft') {
+      // The resume prompt and the recommendation screen own the surface.
+      if ((resumePendingRef.current || showRecommendRef.current) && e.key !== 'f' && e.key !== 'F' && e.key !== 'm' && e.key !== 'M') return
+      if (e.key === ' ') {
+        e.preventDefault()
+        togglePlayback()
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault()
+        toggleFullscreen()
+      } else if (e.key === 'm' || e.key === 'M') {
+        e.preventDefault()
+        el.muted = !el.muted
+      } else if (/^[0-9]$/.test(e.key)) {
+        e.preventDefault()
+        if (el.duration && !Number.isNaN(el.duration)) {
+          el.currentTime = el.duration * (Number(e.key) / 10)
+        }
+      } else if (e.key === 'ArrowLeft') {
         e.preventDefault()
         el.currentTime = Math.max(0, el.currentTime - 5)
       } else if (e.key === 'ArrowRight') {
@@ -381,7 +458,18 @@ export function VideoPlayerPage() {
     <div className="flex h-screen flex-col bg-background">
       {/* Header */}
       <div className="flex items-center gap-3 border-b border-border px-5 py-2 shrink-0">
-        <Button variant="ghost" size="icon" className="shrink-0" onClick={() => window.close()}>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="shrink-0"
+          title="返回"
+          onClick={() => {
+            // window.close() only works on script-opened windows; a normal tab
+            // goes back, and a direct entry lands on the library.
+            if (window.history.length > 1) navigate(-1)
+            else navigate('/')
+          }}
+        >
           <ArrowLeft className="h-5 w-5" />
         </Button>
         <div className="flex min-w-0 flex-1 items-center gap-4">
@@ -449,8 +537,9 @@ export function VideoPlayerPage() {
             Your browser does not support the video tag.
           </video>
 
-          {/* Aspect ratio / fit menu */}
-          <div className="absolute right-3 top-3 z-20">
+          {/* Playback speed + aspect ratio / fit menu */}
+          <div className="absolute right-3 top-3 z-20 flex items-start gap-2">
+            <SpeedMenu rate={playbackRate} onRate={changePlaybackRate} />
             <RatioMenu fitMode={fitMode} aspectRatio={aspectRatio} onFitMode={setFitMode} onAspectRatio={setAspectRatio} />
           </div>
 
