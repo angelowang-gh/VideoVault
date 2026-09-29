@@ -452,6 +452,7 @@ function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
 function invalidateScanCache(dirPath?: string): void {
   if (dirPath) scanCache.delete(dirPath)
   else scanCache.clear()
+  videoRawIndex = null
 }
 
 // --- Library watching ---
@@ -2162,26 +2163,15 @@ function parseRangeHeader(header: string | undefined, fileSize: number): RangeSp
 // --- Video streaming ---
 app.get('/video-stream/:videoId', (req, res) => {
   const { videoId } = req.params
-  // Range requests hit this endpoint constantly; they must never trigger
-  // ensureDataDir or a defaults write.
-  const data = loadData(true)
-
-  let targetVideo: VideoInfo | null = null
-  for (const scanPath of data.scanPaths) {
-    if (fs.existsSync(scanPath)) {
-      const videos = scanDirectory(scanPath, data.videoTags, data.videoMeta)
-      const found = videos.find(v => v.id === videoId)
-      if (found) { targetVideo = found; break }
-    }
-  }
-
-  if (!targetVideo || !fs.existsSync(targetVideo.path)) {
+  // Hot path: an index lookup plus one stat — no full scan walk, no entry
+  // decoration, no ensureDataDir or defaults write.
+  const resolved = lookupVideoRaw(videoId)
+  if (!resolved) {
     res.status(404).json({ success: false, error: 'Video not found' })
     return
   }
 
-  const stat = fs.statSync(targetVideo.path)
-  const fileSize = stat.size
+  const fileSize = fs.statSync(resolved.path).size
   const range = parseRangeHeader(req.headers.range, fileSize)
   if (range === 'unsatisfiable') {
     res.writeHead(416, { 'Content-Range': `bytes */${fileSize}`, 'Accept-Ranges': 'bytes' })
@@ -2195,7 +2185,7 @@ app.get('/video-stream/:videoId', (req, res) => {
     webm: 'video/webm', m4v: 'video/x-m4v', mpg: 'video/mpeg',
     mpeg: 'video/mpeg', '3gp': 'video/3gpp', ts: 'video/mp2t',
   }
-  const contentType = mimeTypes[targetVideo.extension] || 'video/mp4'
+  const contentType = mimeTypes[resolved.extension] || 'video/mp4'
 
   if (range) {
     const { start, end } = range
@@ -2206,10 +2196,10 @@ app.get('/video-stream/:videoId', (req, res) => {
       'Content-Length': chunkSize,
       'Content-Type': contentType,
     })
-    streamFile(targetVideo.path, res, { start, end })
+    streamFile(resolved.path, res, { start, end })
   } else {
     res.writeHead(200, { 'Content-Length': fileSize, 'Content-Type': contentType })
-    streamFile(targetVideo.path, res)
+    streamFile(resolved.path, res)
   }
 })
 
@@ -2222,15 +2212,61 @@ function getCoverPath(videoId: string): string {
   return path.join(THUMB_DIR, `${videoId}.cover.jpg`)
 }
 
-function findVideo(data: AppData, videoId: string): VideoInfo | null {
-  for (const scanPath of data.scanPaths) {
-    if (fs.existsSync(scanPath)) {
-      const videos = scanDirectory(scanPath, data.videoTags, data.videoMeta, data.watchState)
-      const found = videos.find(v => v.id === videoId)
-      if (found) return found
+// --- Raw video lookup index ---
+// Shared by /video-stream (hit per range request) and findVideo (hit by
+// thumbnails, shots, progress and every other per-video endpoint). Resolving
+// an id through scanDirectory costs a decorated walk of every scan path —
+// hundreds of milliseconds of synchronous event-loop blocking per call on
+// large libraries, which stalled playback behind the background
+// face-detection streams and thumbnail generation. An index hit whose file
+// still stats is served immediately; any miss or vanished file falls back to
+// exactly one fresh scan, keeping the freshness of a per-request scan for
+// moves, renames, new files and removed scan paths.
+let videoRawIndex: Map<string, RawVideoEntry> | null = null
+
+function getVideoRawIndex(): Map<string, RawVideoEntry> {
+  if (!videoRawIndex) {
+    videoRawIndex = new Map()
+    for (const scanPath of loadData(true).scanPaths) {
+      if (fs.existsSync(scanPath)) {
+        for (const entry of scanDirectoryRaw(scanPath)) videoRawIndex.set(entry.id, entry)
+      }
     }
   }
-  return null
+  return videoRawIndex
+}
+
+// Index hit plus a live file answers immediately; anything else rebuilds once
+// from a fresh scan before giving up.
+function lookupVideoRaw(videoId: string): RawVideoEntry | null {
+  const statEntry = (entry: RawVideoEntry | undefined): RawVideoEntry | null => {
+    if (!entry) return null
+    try {
+      return fs.statSync(entry.path).isFile() ? entry : null
+    } catch {
+      return null
+    }
+  }
+  const hit = statEntry(videoRawIndex?.get(videoId))
+  if (hit) return hit
+  videoRawIndex = null
+  return statEntry(getVideoRawIndex().get(videoId))
+}
+
+function findVideo(data: AppData, videoId: string): VideoInfo | null {
+  const raw = lookupVideoRaw(videoId)
+  if (!raw) return null
+  return {
+    id: raw.id,
+    name: raw.name,
+    path: raw.path,
+    size: raw.size,
+    extension: raw.extension,
+    lastModified: raw.lastModified,
+    tagIds: data.videoTags[raw.id] || [],
+    meta: data.videoMeta[raw.id] || { ...defaultMeta },
+    watch: data.watchState?.[raw.id] ?? null,
+  }
 }
 
 // --- Library snapshot: tracks the last scan so moves and renames can be detected ---

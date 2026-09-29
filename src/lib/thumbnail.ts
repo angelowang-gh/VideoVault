@@ -74,13 +74,23 @@ let faceActive = 0
 const FACE_MAX_CONCURRENT = 2
 const faceQueue: string[] = []
 
+// While the player is open, hidden face-detection streams would compete with
+// playback for disk seeks and bandwidth; starting new jobs is stopped and the
+// queue is dropped. Jobs already capturing a frame run to completion.
+let facePaused = false
+export function setFaceProcessingPaused(paused: boolean): void {
+  facePaused = paused
+  if (paused) faceQueue.length = 0
+}
+
 async function processFaces(videoId: string): Promise<void> {
-  if (faceProcessing.has(videoId)) return
+  if (facePaused || faceProcessing.has(videoId)) return
   faceProcessing.add(videoId)
   if (faceActive < FACE_MAX_CONCURRENT) {
     faceActive++
     runFaceJob(videoId).finally(() => {
       faceActive--
+      if (facePaused) return
       const next = faceQueue.shift()
       if (next) {
         faceActive++

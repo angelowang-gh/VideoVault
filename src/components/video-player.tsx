@@ -1,5 +1,6 @@
 import { useApp } from '@/lib/store'
 import { api, getVideoStreamUrl } from '@/lib/api'
+import { setFaceProcessingPaused } from '@/lib/thumbnail'
 import { formatFileSize, formatDuration } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import type { Rating, VideoFile, FaceClusterInfo, VideoShot } from '@/lib/types'
@@ -257,6 +258,13 @@ export function VideoPlayerPage() {
   const videosRef = useRef(videos)
   videosRef.current = videos
   const videoId = video?.id
+
+  // Hidden face-detection streams would compete with playback for disk seeks
+  // and bandwidth; pause the background jobs for as long as the player is open.
+  useEffect(() => {
+    setFaceProcessingPaused(true)
+    return () => setFaceProcessingPaused(false)
+  }, [])
 
   // The <video> element is remounted per video (key), so re-apply the rate.
   useEffect(() => {
