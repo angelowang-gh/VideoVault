@@ -4,8 +4,9 @@ import { useApp } from '@/lib/store'
 import { loadFaceModels, detectFacesInCanvas, dedupeFaces, type DetectedFace } from '@/lib/face-detect'
 import { cn, formatDuration } from '@/lib/utils'
 import type { VideoFile, VideoShot, FaceRecommendation } from '@/lib/types'
-import { X, RefreshCw, Check, UserPlus, ChevronLeft, ChevronRight } from 'lucide-react'
+import { X, RefreshCw, Check, UserPlus, ChevronLeft, ChevronRight, Trash2 } from 'lucide-react'
 import { PersonNameSuggestionsDialog } from './person-name-suggestions'
+import { useConfirm } from './ui/confirm'
 
 interface ShotsModalProps {
   video: VideoFile
@@ -13,7 +14,8 @@ interface ShotsModalProps {
 }
 
 export function ShotsModal({ video, onClose }: ShotsModalProps) {
-  const { refreshFaces, setVideoCover } = useApp()
+  const { refreshFaces, setVideoCover, deleteVideos } = useApp()
+  const { confirm, dialog } = useConfirm()
   const [shots, setShots] = useState<VideoShot[] | null>(null)
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null)
   const [showNameSuggestions, setShowNameSuggestions] = useState(false)
@@ -31,6 +33,9 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
   const [recommendations, setRecommendations] = useState<FaceRecommendation[] | null>(null)
   const [assigning, setAssigning] = useState(false)
   const [assignedName, setAssignedName] = useState<string | null>(null)
+  const [deleting, setDeleting] = useState(false)
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -101,7 +106,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (showNameSuggestions) return
+      if (showNameSuggestions || confirmingDelete) return
       if (e.key === 'Escape') {
         e.preventDefault()
         if (selectedIndex !== null) setSelectedIndex(null)
@@ -114,7 +119,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [onClose, selectedIndex, shotCount, showNameSuggestions])
+  }, [onClose, selectedIndex, shotCount, showNameSuggestions, confirmingDelete])
 
   const isCover = (shot: VideoShot) => video.meta.cover?.shotVersion === version && video.meta.cover.shotIndex === shot.index
 
@@ -170,6 +175,36 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     }
   }
 
+  // Delete the video file itself (to the recycle bin) from this modal. On
+  // success the store drops the video and the grid unmounts this modal.
+  const handleDelete = async () => {
+    if (deleting) return
+    setConfirmingDelete(true)
+    let ok = false
+    try {
+      ok = await confirm(
+        `删除此视频文件？\n将移入回收站：\n${video.path}\n其缩略图、截图与人脸数据也会一并清理。`
+      )
+    } finally {
+      setConfirmingDelete(false)
+    }
+    if (!ok) return
+    setDeleting(true)
+    setDeleteError(null)
+    try {
+      const deleted = await deleteVideos([video.id])
+      if (deleted.length === 0) {
+        setDeleteError('文件未能删除（被占用或已不存在），可稍后重试')
+        setDeleting(false)
+        return
+      }
+      onClose()
+    } catch (err) {
+      setDeleteError(`删除失败：${(err as Error).message}`)
+      setDeleting(false)
+    }
+  }
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm p-2 sm:p-4 animate-fade-in" onClick={onClose}>
       <div
@@ -199,6 +234,17 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
               Regenerate
             </button>
             <button
+              type="button"
+              onClick={() => void handleDelete()}
+              disabled={deleting || regenerating || savingCoverIndex !== null}
+              aria-label="删除此视频文件"
+              title="将此视频文件移入回收站"
+              className="flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium text-red-500 transition-smooth hover:bg-red-500/10 hover:text-red-600 disabled:pointer-events-none disabled:opacity-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {deleting ? '删除中…' : '删除'}
+            </button>
+            <button
               onClick={onClose}
               aria-label="关闭截图"
               className="rounded-md p-1.5 text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth"
@@ -210,6 +256,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
         <div className="min-h-0 flex-1 overflow-y-auto scrollbar-thin p-4">
           <p className="mb-3 text-xs text-muted-foreground">Choose any screenshot as the video cover. Regenerating screenshots will not change your saved cover.</p>
           {coverError && <p role="alert" className="mb-3 text-xs text-destructive">{coverError}</p>}
+          {deleteError && <p role="alert" className="mb-3 text-xs text-destructive">{deleteError}</p>}
           {coverSaved && <p role="status" className="mb-3 text-xs text-primary">封面已更新</p>}
           {error ? (
             <div className="flex flex-col items-center gap-3 py-10">
@@ -385,6 +432,9 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
         )}
       </dialog>
       {showNameSuggestions && <PersonNameSuggestionsDialog key={video.id} video={video} onClose={() => setShowNameSuggestions(false)} />}
+      {/* The confirm overlay must not bubble its clicks to the modal backdrop,
+          which closes this modal and would orphan the pending confirm. */}
+      <span onClick={e => e.stopPropagation()}>{dialog}</span>
     </div>
   )
 }
