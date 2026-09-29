@@ -228,6 +228,7 @@ function createApi(videos, clock, holdGets, tags) {
     getVideos: async () => ({ videos }),
     getScanPaths: async () => ['/fixture'],
     getFaces: async () => ({ clusters: [], processedVideoIds: [] }),
+    getLibraryVersion: async () => ({ version: 0 }),
     getTags: async () => { backend.tagGets++; return clone(backend.tags) },
     createTag: (name, color) => request('createTag', { name, color }, null, backend.createTagPlans.shift(),
       () => ({ id: `server-tag-${backend.tags.length + 1}`, name, color }),
@@ -278,6 +279,7 @@ async function fixture(t, { videos = [video('a'), video('b'), video('c')], tags 
     require(name) {
       if (name === 'react') return hooks.react
       if (name === './api') return { api: backend.api, ApiError }
+      if (name === 'pinyin-pro') return require('pinyin-pro')
       throw new Error(`Unexpected runtime import: ${name}`)
     },
   }
@@ -655,6 +657,37 @@ test('search matches tags, person, country and scene, not just the filename', as
   f.app.setFilter('searchQuery', 'travel')
   await f.flush()
   assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['by-scene'], 'scene metadata matches')
+})
+
+test('search falls back to pinyin matching for Chinese filenames and person labels', async t => {
+  const f = await fixture(t, {
+    videos: [
+      video('cn-name', '你好世界.mp4'),
+      taggedVideo('cn-person', 'vacation.mp4', [], { person: '周杰伦' }),
+      video('latin'),
+    ],
+  })
+  await f.ready()
+
+  f.app.setFilter('searchQuery', 'nihao')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['cn-name'], 'full pinyin matches filenames')
+
+  f.app.setFilter('searchQuery', 'NHSJ')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['cn-name'], 'pinyin initials match filenames case-insensitively')
+
+  f.app.setFilter('searchQuery', 'zjl')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['cn-person'], 'pinyin initials match person labels')
+
+  f.app.setFilter('searchQuery', 'zhoujielun')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['cn-person'], 'full pinyin matches person labels')
+
+  f.app.setFilter('searchQuery', 'vacation')
+  await f.flush()
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['cn-person'], 'latin text still matches directly')
 })
 
 test('person filter selects exactly the labeled videos and reports per-person counts', async t => {

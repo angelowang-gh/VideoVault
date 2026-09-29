@@ -7,6 +7,7 @@ import { createHash } from 'crypto'
 import { URL } from 'url'
 import ffmpegPath from 'ffmpeg-static'
 import { v4 as uuidv4 } from 'uuid'
+import chokidar, { type FSWatcher } from 'chokidar'
 
 const app = express()
 const PORT = 3001
@@ -452,6 +453,64 @@ function invalidateScanCache(dirPath?: string): void {
   if (dirPath) scanCache.delete(dirPath)
   else scanCache.clear()
 }
+
+// --- Library watching ---
+// The scan signature already catches tree changes lazily, but clients only
+// refetch when told to. Watching the scan paths turns every add/delete/move
+// into a version bump that the client polls and follows with a refresh.
+let libraryVersion = 0
+let libraryWatchedKey = ''
+let libraryWatcher: FSWatcher | null = null
+let libraryChangeTimer: NodeJS.Timeout | null = null
+
+// Bursts (a move, a batch delete, a download finishing) settle before the
+// version bumps, so one change window costs a single client refresh.
+function noteLibraryChanged(): void {
+  if (libraryChangeTimer) return
+  const timer = setTimeout(() => {
+    libraryChangeTimer = null
+    invalidateScanCache()
+    libraryVersion++
+  }, 800)
+  // The bump must never delay shutdown or test exit by itself.
+  timer.unref?.()
+  libraryChangeTimer = timer
+}
+
+// Watching starts only once the production listener is up. The VM-based tests
+// stub app.listen, so the chokidar handles never exist in test runners (and
+// with persistent handles they would otherwise keep those runners alive).
+let productionListening = false
+
+function syncLibraryWatchers(scanPaths: string[]): void {
+  if (!productionListening) return
+  const key = JSON.stringify(scanPaths)
+  if (key === libraryWatchedKey) return
+  libraryWatchedKey = key
+  const closing = libraryWatcher
+  libraryWatcher = null
+  void closing?.close().catch(() => {})
+  if (!scanPaths.length) return
+  const watcher = chokidar.watch(scanPaths, {
+    ignoreInitial: true,
+    depth: 16,
+    // Express already holds the event loop, so the watcher does not need to
+    // keep it alive; persistent handles would otherwise pin test runners.
+    persistent: false,
+    awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 100 },
+  })
+  const relevant = new Set(['add', 'change', 'unlink', 'addDir', 'unlinkDir'])
+  watcher.on('all', (event: string) => {
+    if (relevant.has(event)) noteLibraryChanged()
+  })
+  watcher.on('error', (err: unknown) => console.error('[watch]', err instanceof Error ? err.message : err))
+  libraryWatcher = watcher
+}
+
+app.get('/api/library-version', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store')
+  res.json({ success: true, data: { version: libraryVersion } })
+})
 
 function scanDirectory(
   dirPath: string,
@@ -1190,6 +1249,9 @@ app.post('/api/videos/:videoId/reveal', async (req, res) => {
 // Get all scanned videos
 app.get('/api/videos', (_req, res) => {
   const data = loadData()
+  // Restarts and imports change the folder list without touching the endpoints
+  // above; the no-op key check keeps this free in the steady state.
+  syncLibraryWatchers(data.scanPaths)
   const allVideos: VideoInfo[] = []
 
   for (const scanPath of data.scanPaths) {
@@ -1246,6 +1308,7 @@ app.post('/api/scan-paths', (req, res) => {
     data.scanPaths.push(normalizedPath)
     saveData(data)
     syncDuplicatePaths(data.scanPaths)
+    syncLibraryWatchers(data.scanPaths)
   }
   res.json({ success: true, data: data.scanPaths })
 })
@@ -1261,6 +1324,7 @@ app.delete('/api/scan-paths', (req, res) => {
   // The removed folder must not keep serving cached entries.
   invalidateScanCache(path.resolve(scanPath))
   syncDuplicatePaths(data.scanPaths)
+  syncLibraryWatchers(data.scanPaths)
   res.json({ success: true, data: data.scanPaths })
 })
 
@@ -3073,6 +3137,10 @@ if (servingDist) {
 }
 
 app.listen(PORT, () => {
+  productionListening = true
+  // Restarts must resume watching the configured folders without waiting for
+  // a first client request; resyncs afterwards are no-op key comparisons.
+  syncLibraryWatchers(loadData(true).scanPaths)
   console.log(servingDist
     ? `VideoVault running at http://localhost:${PORT} (production, serving dist/)`
     : `VideoVault API server running at http://localhost:${PORT}`)

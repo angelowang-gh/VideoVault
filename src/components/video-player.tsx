@@ -1,8 +1,8 @@
 import { useApp } from '@/lib/store'
 import { api, getVideoStreamUrl } from '@/lib/api'
-import { formatFileSize, formatDuration, shuffle } from '@/lib/utils'
+import { formatFileSize, formatDuration } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
-import type { Rating, VideoFile, FaceClusterInfo } from '@/lib/types'
+import type { Rating, VideoFile, FaceClusterInfo, VideoShot } from '@/lib/types'
 import { useParams, useNavigate } from 'react-router-dom'
 import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling, Circle, CircleCheck } from 'lucide-react'
 import { Button } from './ui/button'
@@ -11,7 +11,7 @@ import { TagBadge } from './tag-badge'
 import { Thumbnail } from './video-card'
 import { PersonNameSuggestionsDialog } from './person-name-suggestions'
 import { useState, useRef, useEffect, useMemo } from 'react'
-import type { CSSProperties } from 'react'
+import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react'
 import { cn } from '@/lib/utils'
 
 /* ── Aspect ratio / display fit ── */
@@ -43,6 +43,77 @@ const RATIO_VALUES: Record<Exclude<RatioOption, 'auto'>, number> = {
 
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2]
 const PLAYBACK_RATE_STORAGE_KEY = 'videovault-playback-rate'
+
+/* ── Timeline hover preview ── */
+
+// Shots are shared with the grid hover preview through the browser HTTP cache;
+// the promise cache additionally collapses concurrent fetches per video.
+const playerShotsCache = new Map<string, Promise<VideoShot[] | null>>()
+
+function getShots(videoId: string): Promise<VideoShot[] | null> {
+  let job = playerShotsCache.get(videoId)
+  if (!job) {
+    job = api.getVideoShots(videoId)
+      .then(result => (result.shots.length > 0 ? result.shots : null))
+      .catch(() => null)
+    playerShotsCache.set(videoId, job)
+  }
+  return job
+}
+
+// Nearest captured shot for a hover position; times are sorted ascending.
+function nearestShot(shots: VideoShot[], time: number): VideoShot | null {
+  if (!shots.length) return null
+  let lo = 0
+  let hi = shots.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (shots[mid].time < time) lo = mid + 1
+    else hi = mid
+  }
+  const upper = shots[lo]
+  const lower = shots[lo > 0 ? lo - 1 : 0]
+  return Math.abs(lower.time - time) <= Math.abs(upper.time - time) ? lower : upper
+}
+
+function folderOf(video: VideoFile): string {
+  return video.path.replace(/[\\/][^\\/]*$/, '').toLowerCase()
+}
+
+/* ── Post-play recommendations ── */
+
+// Similarity first: shared tags weigh most, then person, face clusters and the
+// same folder; country and scene are weak signals. Unwatched videos get a
+// boost, and equal scores stay random. The ×100 keeps the random tiebreak from
+// bridging a full similarity point.
+function pickRecommendations(current: VideoFile, videos: VideoFile[], clusters: FaceClusterInfo[]): VideoFile[] {
+  const currentTags = new Set(current.tagIds)
+  const currentFolder = folderOf(current)
+  const clusterIdsByVideo = new Map<string, string[]>()
+  for (const cluster of clusters) {
+    for (const id of cluster.videoIds) {
+      const list = clusterIdsByVideo.get(id)
+      if (list) list.push(cluster.id)
+      else clusterIdsByVideo.set(id, [cluster.id])
+    }
+  }
+  const currentClusters = new Set(clusterIdsByVideo.get(current.id) ?? [])
+  const scored = videos
+    .filter(v => v.id !== current.id)
+    .map(v => {
+      let score = 0
+      for (const tid of v.tagIds) if (currentTags.has(tid)) score += 4
+      if (current.meta.person && v.meta.person === current.meta.person) score += 4
+      for (const cid of clusterIdsByVideo.get(v.id) ?? []) if (currentClusters.has(cid)) score += 2
+      if (currentFolder && folderOf(v) === currentFolder) score += 2
+      if (current.meta.country && v.meta.country === current.meta.country) score += 1
+      if (current.meta.scene && v.meta.scene === current.meta.scene) score += 1
+      if (!v.watch?.watched) score += 3
+      return { video: v, score: score * 100 + Math.random() * 90 }
+    })
+  scored.sort((a, b) => b.score - a.score)
+  return scored.slice(0, 15).map(entry => entry.video)
+}
 
 function RatioMenu({
   fitMode,
@@ -156,6 +227,11 @@ export function VideoPlayerPage() {
   const [recommendList, setRecommendList] = useState<VideoFile[]>([])
   const [showRecommend, setShowRecommend] = useState(false)
 
+  // Timeline hover preview: shots resolve lazily per video and stay hidden
+  // while they load or when the video has none.
+  const [shots, setShots] = useState<VideoShot[] | null>(null)
+  const [hoverPreview, setHoverPreview] = useState<{ time: number; x: number; width: number } | null>(null)
+
   // Display fit / aspect ratio state
   const [fitMode, setFitMode] = useState<FitMode>('contain')
   const [aspectRatio, setAspectRatio] = useState<RatioOption>('auto')
@@ -193,6 +269,15 @@ export function VideoPlayerPage() {
     setRecommendList([])
     setNaturalAspect(16 / 9)
   }, [id])
+
+  useEffect(() => {
+    setShots(null)
+    setHoverPreview(null)
+    if (!videoId) return
+    let alive = true
+    void getShots(videoId).then(result => { if (alive) setShots(result) })
+    return () => { alive = false }
+  }, [videoId])
 
   useEffect(() => {
     if (!videoId) return
@@ -304,6 +389,22 @@ export function VideoPlayerPage() {
       surfaceClickTimer.current = null
     }
     toggleFullscreen()
+  }
+
+  // Hovering the native control strip shows the nearest captured shot. The
+  // native timeline's exact bounds are not exposed, so the x→time mapping is
+  // a heuristic for the Chromium control layout; the tooltip is informational
+  // only and never swallows clicks (pointer-events: none).
+  const handleTimelineHover = (e: ReactMouseEvent<HTMLVideoElement>) => {
+    const el = videoRef.current
+    if (!el || !el.duration || Number.isNaN(el.duration)) { setHoverPreview(null); return }
+    const rect = el.getBoundingClientRect()
+    if (e.clientY - rect.top < rect.height - 64) { setHoverPreview(null); return }
+    const x = e.clientX - rect.left
+    const insetLeft = Math.min(64, rect.width * 0.05)
+    const insetRight = Math.min(190, rect.width * 0.14)
+    const fraction = Math.min(1, Math.max(0, (x - insetLeft) / Math.max(1, rect.width - insetLeft - insetRight)))
+    setHoverPreview({ time: fraction * el.duration, x, width: rect.width })
   }
 
   useEffect(() => () => {
@@ -423,6 +524,7 @@ export function VideoPlayerPage() {
 
   const videoTags = tags.filter(t => video.tagIds.includes(t.id))
   const availableTags = tags.filter(t => !video.tagIds.includes(t.id))
+  const hoverShot = hoverPreview && shots ? nearestShot(shots, hoverPreview.time) : null
 
   const handleAddTag = async (tagId: string) => {
     const tag = tags.find(t => t.id === tagId)
@@ -517,6 +619,8 @@ export function VideoPlayerPage() {
             style={videoStyle}
             onClick={handleSurfaceClick}
             onDoubleClick={handleSurfaceDoubleClick}
+            onMouseMove={handleTimelineHover}
+            onMouseLeave={() => setHoverPreview(null)}
             onLoadedMetadata={e => {
               const v = e.currentTarget
               if (v.videoWidth && v.videoHeight) setNaturalAspect(v.videoWidth / v.videoHeight)
@@ -526,16 +630,26 @@ export function VideoPlayerPage() {
               const el = videoRef.current
               const duration = el?.duration && !Number.isNaN(el.duration) ? el.duration : 0
               if (el && duration > 0) saveProgress(video.id, duration, duration).catch(() => {})
-              // Unwatched videos first, then everything else; 15 picks in total.
-              const pool = videos.filter(v => v.id !== video.id)
-              const unwatched = shuffle(pool.filter(v => !v.watch?.watched))
-              const watched = shuffle(pool.filter(v => v.watch?.watched))
-              setRecommendList([...unwatched, ...watched].slice(0, 15))
+              // Similarity-ranked picks: shared tags/person/folder first, unwatched boosted.
+              setRecommendList(pickRecommendations(video, videos, faceClusters))
               setShowRecommend(true)
             }}
           >
             Your browser does not support the video tag.
           </video>
+
+          {/* Timeline hover preview */}
+          {hoverPreview && hoverShot && (
+            <div
+              className="pointer-events-none absolute z-10 flex -translate-x-1/2 flex-col items-center"
+              style={{ left: Math.min(Math.max(hoverPreview.x, 92), Math.max(92, hoverPreview.width - 92)), bottom: 76 }}
+            >
+              <img src={hoverShot.url} alt="" className="w-44 rounded-md border border-border shadow-card-hover" />
+              <span className="mt-1 rounded bg-black/80 px-1.5 py-0.5 text-[11px] tabular-nums text-white">
+                {formatDuration(hoverPreview.time)}
+              </span>
+            </div>
+          )}
 
           {/* Playback speed + aspect ratio / fit menu */}
           <div className="absolute right-3 top-3 z-20 flex items-start gap-2">
@@ -564,7 +678,7 @@ export function VideoPlayerPage() {
           {showRecommend && (
             <div className="absolute inset-0 z-20 overflow-y-auto scrollbar-thin bg-background/95 backdrop-blur-sm p-5 animate-fade-in">
               <div className="mb-4 flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-foreground">播放完成 · 为你推荐（未看过的优先）</h3>
+                <h3 className="text-sm font-semibold text-foreground">播放完成 · 为你推荐（按标签 / 人物 / 文件夹相关度，未看过优先）</h3>
                 <button
                   onClick={() => setShowRecommend(false)}
                   className="rounded-md p-1.5 text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth"

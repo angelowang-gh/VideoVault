@@ -3,9 +3,10 @@ import { useApp } from '@/lib/store'
 import { formatFileSize, formatDuration } from '@/lib/utils'
 import type { VideoFile, VideoClassification, VideoShot } from '@/lib/types'
 import { RESOLUTION_OPTIONS, ORIENTATION_OPTIONS, DURATION_OPTIONS, ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
-import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2, CircleCheck } from 'lucide-react'
+import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2, CircleCheck, Trash2 } from 'lucide-react'
 import { TagBadge, ColorPicker, getTagColorStyle } from './tag-badge'
 import { Button } from './ui/button'
+import { useConfirm } from './ui/confirm'
 import { cn } from '@/lib/utils'
 import { api, getThumbnailUrl } from '@/lib/api'
 import { maybeProcessFaces } from '@/lib/thumbnail'
@@ -236,10 +237,12 @@ function MiniStars({ rating }: { rating: number }) {
 }
 
 function DuplicateLinks({ video, className }: VideoCardProps & { className?: string }) {
-  const { duplicatesByVideoId } = useApp()
+  const { duplicatesByVideoId, deleteVideos } = useApp()
+  const { confirm, dialog } = useConfirm()
   const copies = duplicatesByVideoId[video.id]?.filter(copy => copy.id !== video.id) ?? []
   const opening = useRef(false)
   const [openingId, setOpeningId] = useState<string | null>(null)
+  const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState('')
   const openCopy = async (copy: VideoFile) => {
     if (opening.current) return
@@ -255,17 +258,49 @@ function DuplicateLinks({ video, className }: VideoCardProps & { className?: str
       setOpeningId(null)
     }
   }
+  // Close the loop on a duplicate group: this file is the keeper, every other
+  // copy goes to the recycle bin. The store drops deleted videos immediately,
+  // so the badges on all remaining cards disappear without a rescan.
+  const keepThisDeleteRest = async () => {
+    if (deleting || !copies.length) return
+    const ok = await confirm(
+      `保留当前文件，删除其余 ${copies.length} 个重复副本？\n将移入回收站：\n${copies.map(copy => copy.path).join('\n')}`
+    )
+    if (!ok) return
+    setDeleting(true)
+    setError('')
+    try {
+      const deleted = await deleteVideos(copies.map(copy => copy.id))
+      if (deleted.length < copies.length) {
+        setError(`${copies.length - deleted.length} 个副本未能删除（文件被占用或已不存在），可稍后重试`)
+      }
+    } catch (err) {
+      setError(`删除失败：${(err as Error).message}`)
+    } finally {
+      setDeleting(false)
+    }
+  }
   if (!copies.length) return null
   return (
     <div className={cn('flex max-h-20 flex-wrap items-center gap-x-2 gap-y-1 overflow-y-auto rounded-md bg-black/80 px-2 py-1 text-[11px] text-amber-200 backdrop-blur-sm scrollbar-thin', className)}>
       <span className="flex items-center gap-1" title="完整文件 SHA-256 相同，不会自动删除或合并">
         <Copy className="h-3 w-3" />重复文件
       </span>
+      <button
+        type="button"
+        disabled={deleting || openingId !== null}
+        title={`保留当前文件，将其余 ${copies.length} 个副本移入回收站`}
+        onClick={event => { event.preventDefault(); event.stopPropagation(); void keepThisDeleteRest() }}
+        className="inline-flex items-center gap-1 rounded-sm bg-red-500/20 px-1.5 py-0.5 text-red-200 underline decoration-red-300/50 underline-offset-2 hover:bg-red-500/40 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-60"
+      >
+        <Trash2 className="h-3 w-3" />
+        {deleting ? '正在删除…' : copies.length === 1 ? '保留此份' : '保留此份，删其余'}
+      </button>
       {copies.map((copy, index) => (
         <button
           key={copy.id}
           type="button"
-          disabled={openingId !== null}
+          disabled={deleting || openingId !== null}
           aria-label={`在资源管理器中定位重复文件：${copy.path}`}
           title={`打开副本所在文件夹：${copy.path}`}
           onClick={event => { event.preventDefault(); event.stopPropagation(); void openCopy(copy) }}
@@ -276,6 +311,7 @@ function DuplicateLinks({ video, className }: VideoCardProps & { className?: str
         </button>
       ))}
       {error && <span role="alert" className="basis-full break-all text-red-300">{error}</span>}
+      {dialog}
     </div>
   )
 }

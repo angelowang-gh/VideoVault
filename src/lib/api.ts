@@ -23,6 +23,7 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 
 export const api = {
   getVideos: () => request<ScanResult>('/videos'),
+  getLibraryVersion: (signal?: AbortSignal) => request<{ version: number }>('/library-version', { signal }),
   getVideoDuplicates: (signal?: AbortSignal) => request<VideoDuplicatesResult>('/video-duplicates', { signal }),
   checkVideoDuplicates: (input: VideoDuplicatesCheckRequest, signal?: AbortSignal) => request<{ generation: string }>('/video-duplicates/check', {
     method: 'POST',

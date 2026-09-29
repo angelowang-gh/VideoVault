@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react'
+import { pinyin } from 'pinyin-pro'
 import { api, ApiError } from './api'
 import type { VideoFile, Tag, VideoMeta, VideoClassification, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, WatchState, VideoMigration } from './types'
 
@@ -138,6 +139,24 @@ function isWatchIncomplete(position: number, duration: number): boolean {
   return position / duration < 0.95 && duration - position > 5
 }
 
+// --- Pinyin search ---
+// Chinese filenames become searchable by full pinyin ("nihao") and by initials
+// ("nh"). Conversion runs once per distinct text and is cached for the session;
+// non-Chinese text passes through unchanged, so the extra haystack never hurts.
+const pinyinCache = new Map<string, { full: string; initials: string }>()
+
+function getPinyinKeys(text: string): { full: string; initials: string } {
+  const cached = pinyinCache.get(text)
+  if (cached) return cached
+  const options = { toneType: 'none', type: 'array', nonZh: 'consecutive' } as const
+  const entry = {
+    full: pinyin(text, options).join('').toLowerCase(),
+    initials: pinyin(text, { ...options, pattern: 'first' }).join('').toLowerCase(),
+  }
+  pinyinCache.set(text, entry)
+  return entry
+}
+
 export function isInProgress(video: VideoFile): boolean {
   const w = video.watch
   return !!w && !w.watched && w.position >= 15 && isWatchIncomplete(w.position, w.duration)
@@ -183,7 +202,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ...v.tagIds.map(tid => tagNamesById[tid]),
           v.meta.person, v.meta.country, v.meta.scene,
         ].filter(Boolean).join('\n').toLowerCase()
-        if (!haystack.includes(query)) return false
+        if (!haystack.includes(query)) {
+          // Miss on the raw text: try pinyin (full and initials) for the
+          // fields users actually type, i.e. the filename and the person.
+          const nameKeys = getPinyinKeys(v.name)
+          const personKeys = v.meta.person ? getPinyinKeys(v.meta.person) : null
+          const pinyinHit = nameKeys.full.includes(query) || nameKeys.initials.includes(query)
+            || (!!personKeys && (personKeys.full.includes(query) || personKeys.initials.includes(query)))
+          if (!pinyinHit) return false
+        }
       }
       if (filters.selectedTagIds.length > 0) {
         const has = (tid: string) => v.tagIds.includes(tid)
@@ -665,6 +692,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     init()
   }, [refreshVideos, refreshTags, refreshCountries, refreshScenes, refreshPersons])
+
+  // Follow server-side library changes (folder watching, deletes, moves): poll
+  // a cheap version counter and refresh only when it moved. The first poll
+  // establishes the baseline instead of refreshing.
+  useEffect(() => {
+    let disposed = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let baseline: number | null = null
+    const tick = async () => {
+      try {
+        const { version } = await api.getLibraryVersion()
+        if (disposed) return
+        if (baseline !== null && version !== baseline && !refreshingLibrary.current && !document.hidden) {
+          baseline = version
+          await refreshVideos()
+          if (disposed) return
+        } else {
+          baseline = version
+        }
+      } catch { /* server briefly unreachable; retry on the next tick */ }
+      if (!disposed) timer = setTimeout(() => { void tick() }, 5000)
+    }
+    void tick()
+    return () => {
+      disposed = true
+      clearTimeout(timer)
+    }
+  }, [refreshVideos])
 
   const setFilter = useCallback(<K extends keyof Filters>(key: K, value: Filters[K]) => {
     setState(s => ({ ...s, filters: { ...s.filters, [key]: value } }))
