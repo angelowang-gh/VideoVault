@@ -2971,6 +2971,156 @@ app.get('/api/face-clusters/merge-suggestions', (_req, res) => {
   res.json({ success: true, data: getFaceMergeSuggestions(data) })
 })
 
+// --- Cluster name suggestions (metadata inference, nothing leaves the machine) ---
+// Performer names travel in filenames: a token that appears in nearly every
+// video of one face cluster while staying rare across the rest of the library
+// is very likely that performer's name. Studio prefixes and genre words fail
+// the concentration test because they repeat across many different clusters.
+// No face images are uploaded anywhere; suggestions need explicit confirmation.
+
+const AUTO_CLUSTER_NAME_RE = /^Person\s+\d+$/i
+
+function tokenizeNameCandidates(stem: string): string[] {
+  const tokens = new Set<string>()
+  for (const raw of stem.split(/[^\p{L}\p{M}]+/u)) {
+    if (raw.length < 2 || raw.length > 12) continue
+    if (!/[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]/.test(raw)) continue
+    if (!normalizePersonName(raw)) continue
+    tokens.add(raw)
+  }
+  return [...tokens]
+}
+
+interface ClusterNameCandidate {
+  name: string
+  score: number
+  inCluster: number
+  inLibrary: number
+}
+
+interface ClusterNameSuggestion {
+  clusterId: string
+  clusterName: string
+  repFaceUrl: string
+  faceCount: number
+  videoCount: number
+  confidence: 'high' | 'medium' | 'low'
+  candidates: ClusterNameCandidate[]
+}
+
+function getClusterNameSuggestions(data: AppData): { suggestions: ClusterNameSuggestion[]; total: number } {
+  const activeIds = getActiveVideoIds(data)
+  const clusters = getActiveFaceClusters(data, activeIds, false)
+
+  // Tokenize every active video filename once, and count token frequency
+  // across the whole library for the concentration signal.
+  const tokensByVideo = new Map<string, Set<string>>()
+  const tokenLibraryCount = new Map<string, number>()
+  for (const scanPath of data.scanPaths) {
+    for (const video of scanDirectory(scanPath, data.videoTags, data.videoMeta)) {
+      const stem = path.basename(video.name, path.extname(video.name))
+      const tokens = new Set(tokenizeNameCandidates(stem))
+      tokensByVideo.set(video.id, tokens)
+      for (const token of tokens) tokenLibraryCount.set(token, (tokenLibraryCount.get(token) || 0) + 1)
+    }
+  }
+  const vocabulary = new Set((Array.isArray(data.persons) ? data.persons : []).map(personNameKey))
+
+  const suggestions: ClusterNameSuggestion[] = []
+  for (const cluster of clusters) {
+    if (!AUTO_CLUSTER_NAME_RE.test(cluster.name)) continue
+    const videoIds = [...new Set(cluster.faceIds
+      .map(faceId => data.faces[faceId]?.videoId)
+      .filter((videoId): videoId is string => !!videoId && activeIds.has(videoId)))]
+    if (videoIds.length === 0) continue
+    const inCluster = new Map<string, number>()
+    for (const videoId of videoIds) {
+      for (const token of tokensByVideo.get(videoId) ?? []) {
+        inCluster.set(token, (inCluster.get(token) || 0) + 1)
+      }
+    }
+    const candidates: ClusterNameCandidate[] = []
+    for (const [name, count] of inCluster) {
+      const inLibrary = tokenLibraryCount.get(name) || count
+      const coverage = count / videoIds.length
+      // A prolific performer legitimately appears in more videos than one
+      // cluster covers, so the library-wide share only needs to separate
+      // performer names from studio prefixes and genre words (which repeat
+      // across hundreds of videos) — hence the gentle, capped penalty.
+      const concentration = inLibrary > 0 ? count / inLibrary : 1
+      let score = coverage * (0.5 + 0.5 * Math.min(1, concentration * 2))
+      if (vocabulary.has(personNameKey(name))) score *= 1.3
+      candidates.push({ name, score, inCluster: count, inLibrary })
+    }
+    candidates.sort((a, b) => b.score - a.score || compareStableIds(a.name, b.name))
+    const top = candidates.slice(0, 3)
+    if (top.length === 0) continue
+    const best = top[0]
+    const coverage = best.inCluster / videoIds.length
+    const concentration = best.inLibrary > 0 ? best.inCluster / best.inLibrary : 1
+    let confidence: ClusterNameSuggestion['confidence'] = 'low'
+    if (videoIds.length >= 3 && best.inCluster >= 3 && coverage >= 0.6 && concentration >= 0.3) confidence = 'high'
+    else if (best.inCluster >= 2 && coverage >= 0.5) confidence = 'medium'
+    suggestions.push({
+      clusterId: cluster.id,
+      clusterName: cluster.name,
+      repFaceUrl: cluster.faceIds.length > 0 ? `/api/face-thumbs/${cluster.faceIds[0]}` : '',
+      faceCount: cluster.faceIds.length,
+      videoCount: videoIds.length,
+      confidence,
+      candidates: top,
+    })
+  }
+  const confidenceRank = { high: 0, medium: 1, low: 2 } as const
+  suggestions.sort((a, b) => confidenceRank[a.confidence] - confidenceRank[b.confidence]
+    || (b.candidates[0]?.score ?? 0) - (a.candidates[0]?.score ?? 0)
+    || compareStableIds(a.clusterId, b.clusterId))
+  return { suggestions, total: suggestions.length }
+}
+
+app.get('/api/face-clusters/name-suggestions', (_req, res) => {
+  // Even a first request with no data file must not create records or directories.
+  const data = loadData(true)
+  res.json({ success: true, data: getClusterNameSuggestions(data) })
+})
+
+// Confirm a suggested name: renames the cluster and stamps meta.person on
+// every loaded video whose faces belong to it, mirroring the per-video
+// person-name confirmation flow.
+app.put('/api/face-clusters/:id/apply-name', (req, res) => {
+  const { id } = req.params
+  const body = req.body ?? {}
+  const name = normalizePersonName(body.name)
+  if (!name || typeof body.expectedClusterName !== 'string') {
+    res.status(400).json({ success: false, error: 'A valid name and expectedClusterName are required' })
+    return
+  }
+  const data = loadData()
+  const cluster = data.faceClusters[id]
+  if (!cluster) { res.status(404).json({ success: false, error: 'Cluster not found' }); return }
+  if (cluster.name !== body.expectedClusterName) {
+    res.status(409).json({ success: false, error: 'Cluster name has changed' })
+    return
+  }
+  const activeIds = getActiveVideoIds(data)
+  const memberVideos = [...new Set(cluster.faceIds
+    .map(faceId => data.faces[faceId]?.videoId)
+    .filter((videoId): videoId is string => !!videoId && activeIds.has(videoId)))]
+  if (memberVideos.length === 0) {
+    res.status(404).json({ success: false, error: 'Cluster not found in loaded folders' })
+    return
+  }
+  cluster.name = name
+  if (!data.persons.some(person => typeof person === 'string' && personNameKey(person) === personNameKey(name))) {
+    data.persons = [...(Array.isArray(data.persons) ? data.persons : []), name]
+  }
+  for (const videoId of memberVideos) {
+    data.videoMeta[videoId] = { ...(data.videoMeta[videoId] || { ...defaultMeta }), person: name }
+  }
+  saveData(data)
+  res.json({ success: true, data: { cluster: { id: cluster.id, name: cluster.name }, videos: memberVideos.length } })
+})
+
 app.put('/api/face-clusters/:id', (req, res) => {
   const { id } = req.params
   const { name } = req.body

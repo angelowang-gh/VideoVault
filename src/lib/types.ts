@@ -162,6 +162,28 @@ export interface FaceMergeSuggestionsResult {
   total: number
 }
 
+export interface ClusterNameCandidate {
+  name: string
+  score: number
+  inCluster: number
+  inLibrary: number
+}
+
+export interface ClusterNameSuggestion {
+  clusterId: string
+  clusterName: string
+  repFaceUrl: string
+  faceCount: number
+  videoCount: number
+  confidence: 'high' | 'medium' | 'low'
+  candidates: ClusterNameCandidate[]
+}
+
+export interface ClusterNameSuggestionsResult {
+  suggestions: ClusterNameSuggestion[]
+  total: number
+}
+
 export interface ApiResponse<T> {
   success: boolean
   data?: T

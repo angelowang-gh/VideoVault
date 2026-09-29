@@ -1,17 +1,24 @@
 import { useEffect, useRef, useState } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
-import { Pencil, Check, X, Users, Film, Merge, RefreshCw } from 'lucide-react'
+import { Pencil, Check, X, Users, Film, Merge, RefreshCw, Sparkles, Wand2 } from 'lucide-react'
 import { Button } from './ui/button'
 import { cn } from '@/lib/utils'
 import { RenameMergeConfirmDialog, findSameNameClusters } from './person-rename-merge'
-import type { FaceClusterInfo, FaceMergePerson, FaceMergeSuggestion, FaceMergeSuggestionsResult } from '@/lib/types'
+import type { FaceClusterInfo, FaceMergePerson, FaceMergeSuggestion, FaceMergeSuggestionsResult, ClusterNameSuggestion, ClusterNameSuggestionsResult } from '@/lib/types'
+
+const CONFIDENCE_LABELS: Record<ClusterNameSuggestion['confidence'], string> = {
+  high: '高置信',
+  medium: '中置信',
+  low: '低置信',
+}
 
 export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) => void }) {
   const { faceClusters } = useApp()
   const [editMode, setEditMode] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [showSuggestions, setShowSuggestions] = useState(false)
+  const [showNameIdeas, setShowNameIdeas] = useState(false)
 
   return (
     <div className="flex flex-1 min-h-0 flex-col">
@@ -23,10 +30,19 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
         </div>
         <div className="flex items-center gap-2">
           <Button
+            variant={showNameIdeas ? 'default' : 'outline'}
+            size="sm"
+            aria-expanded={showNameIdeas}
+            onClick={() => { setShowNameIdeas(!showNameIdeas); setShowSuggestions(false); setEditMode(false); setEditingId(null) }}
+          >
+            <Sparkles className="mr-1 h-3.5 w-3.5" />
+            AI 命名建议
+          </Button>
+          <Button
             variant={showSuggestions ? 'default' : 'outline'}
             size="sm"
             aria-expanded={showSuggestions}
-            onClick={() => { setShowSuggestions(!showSuggestions); setEditMode(false); setEditingId(null) }}
+            onClick={() => { setShowSuggestions(!showSuggestions); setShowNameIdeas(false); setEditMode(false); setEditingId(null) }}
           >
             <Merge className="mr-1 h-3.5 w-3.5" />
             合并建议
@@ -35,7 +51,7 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
             <Button
               variant={editMode ? 'default' : 'outline'}
               size="sm"
-              onClick={() => { setEditMode(!editMode); setEditingId(null) }}
+              onClick={() => { setEditMode(!editMode); setEditingId(null); setShowNameIdeas(false); setShowSuggestions(false) }}
             >
               <Pencil className="h-3.5 w-3.5 mr-1" />
               {editMode ? 'Done' : 'Edit'}
@@ -46,6 +62,7 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
 
       <div className="flex-1 overflow-y-auto scrollbar-thin p-6">
         {showSuggestions && <MergeSuggestions />}
+        {showNameIdeas && <NameSuggestionsPanel />}
         {faceClusters.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-muted-foreground">
             <Users className="h-8 w-8" />
@@ -153,8 +170,162 @@ function MergeSuggestions() {
   )
 }
 
-function MergePersonPreview({ person }: { person: FaceMergePerson }) {
+// Metadata-based naming suggestions: the server infers each unnamed cluster's
+// performer name from filename tokens across the videos it appears in. Every
+// name is applied only after an explicit click; nothing is automatic.
+function NameSuggestionsPanel() {
+  const { faceClusters, scanPaths, refreshFaces, refreshVideos } = useApp()
+  const [revision, setRevision] = useState(0)
+  const [result, setResult] = useState<{
+    clusters: FaceClusterInfo[]
+    paths: string[]
+    revision: number
+    data?: ClusterNameSuggestionsResult
+    error?: string
+  } | null>(null)
+  const [applyingId, setApplyingId] = useState<string | null>(null)
+  const [bulk, setBulk] = useState<{ done: number; total: number } | null>(null)
+  const [message, setMessage] = useState<string | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    const scope = { clusters: faceClusters, paths: scanPaths, revision }
+    api.getClusterNameSuggestions()
+      .then(data => { if (!cancelled) setResult({ ...scope, data }) })
+      .catch(err => { if (!cancelled) setResult({ ...scope, error: (err as Error).message }) })
+    return () => { cancelled = true }
+  }, [faceClusters, scanPaths, revision])
+
+  const current = result?.clusters === faceClusters && result.paths === scanPaths && result.revision === revision ? result : null
+  const suggestions = current?.data?.suggestions ?? []
+  const highCount = suggestions.filter(s => s.confidence === 'high').length
+
+  const applyOne = async (suggestion: ClusterNameSuggestion) => {
+    if (applyingId || bulk) return
+    const name = suggestion.candidates[0]?.name
+    if (!name) return
+    setApplyingId(suggestion.clusterId)
+    setMessage(null)
+    try {
+      await api.applyClusterName(suggestion.clusterId, name, suggestion.clusterName)
+      await Promise.all([refreshFaces(), refreshVideos()])
+      setMessage(`已将「${suggestion.clusterName}」命名为「${name}」，其 ${suggestion.videoCount} 个视频的人物标签同步更新`)
+      setRevision(value => value + 1)
+    } catch (err) {
+      setMessage(`应用失败：${(err as Error).message}`)
+    } finally {
+      setApplyingId(null)
+    }
+  }
+
+  const applyAllHigh = async () => {
+    if (bulk || applyingId) return
+    const targets = suggestions.filter(s => s.confidence === 'high' && s.candidates[0])
+    if (targets.length === 0) return
+    setBulk({ done: 0, total: targets.length })
+    setMessage(null)
+    let applied = 0
+    for (const target of targets) {
+      try {
+        await api.applyClusterName(target.clusterId, target.candidates[0].name, target.clusterName)
+        applied++
+      } catch { /* keep going; the row stays for a manual retry */ }
+      setBulk(previous => previous ? { ...previous, done: previous.done + 1 } : previous)
+    }
+    await Promise.all([refreshFaces(), refreshVideos()])
+    setBulk(null)
+    setMessage(`已批量命名 ${applied}/${targets.length} 个人物`)
+    setRevision(value => value + 1)
+  }
+
   return (
+    <section aria-label="AI 命名建议" className="mb-6 rounded-xl border border-primary/30 bg-card p-4">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-semibold text-foreground">AI 命名建议</h3>
+          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+            根据每个人物出现视频的文件名推断姓名：真名会跨视频反复出现，片商前缀与题材词则不会。纯本地分析，不上传任何人脸或视频；应用后会同时重命名人物并更新其视频的人物标签。
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <Button variant="ghost" size="sm" disabled={!current || !!bulk} onClick={() => { setMessage(null); setRevision(value => value + 1) }}>
+            <RefreshCw className={cn('mr-1 h-3.5 w-3.5', !current && 'animate-spin')} />
+            重新分析
+          </Button>
+          <Button variant="outline" size="sm" disabled={!current || bulk !== null || applyingId !== null || highCount === 0} onClick={() => void applyAllHigh()}>
+            <Wand2 className="mr-1 h-3.5 w-3.5" />
+            应用全部高置信（{highCount}）
+          </Button>
+        </div>
+      </div>
+      {bulk && (
+        <p role="status" className="mt-3 text-xs text-primary">
+          正在批量命名… {bulk.done}/{bulk.total}
+        </p>
+      )}
+      {message && <p role="status" className="mt-3 text-sm text-primary">{message}</p>}
+      {!current ? (
+        <p role="status" className="py-5 text-sm text-muted-foreground">正在分析文件名中的姓名线索…</p>
+      ) : current.error ? (
+        <p role="alert" className="py-5 text-sm text-destructive">无法获取命名建议：{current.error}，请重新分析。</p>
+      ) : suggestions.length === 0 ? (
+        <p className="py-5 text-sm text-muted-foreground">
+          暂无可推断的姓名（文件名中没有可识别的演员名，或人物都已命名）。
+        </p>
+      ) : (
+        <div className="mt-3 space-y-2">
+          {suggestions.map(suggestion => {
+            const best = suggestion.candidates[0]
+            if (!best) return null
+            return (
+              <div
+                key={suggestion.clusterId}
+                className="flex flex-wrap items-center gap-3 rounded-lg border border-border bg-background/50 p-2.5"
+              >
+                <img
+                  src={suggestion.repFaceUrl}
+                  alt={suggestion.clusterName}
+                  className="h-12 w-12 shrink-0 rounded-full border border-border bg-surface object-cover"
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="flex items-center gap-2 text-sm">
+                    <span className="text-muted-foreground">{suggestion.clusterName}</span>
+                    <span aria-hidden="true" className="text-muted-foreground">→</span>
+                    <span className="font-medium text-foreground">{best.name}</span>
+                    <span
+                      className={cn(
+                        'rounded px-1.5 py-0.5 text-[10px] font-medium',
+                        suggestion.confidence === 'high' ? 'bg-green-500/15 text-green-600'
+                          : suggestion.confidence === 'medium' ? 'bg-amber-500/15 text-amber-600'
+                          : 'bg-surface text-muted-foreground'
+                      )}
+                    >
+                      {CONFIDENCE_LABELS[suggestion.confidence]}
+                    </span>
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">
+                    {suggestion.videoCount} 个视频 · 名字出现在其中 {best.inCluster} 个（全库 {best.inLibrary} 次）
+                    {suggestion.candidates.length > 1 && ` · 备选：${suggestion.candidates.slice(1).map(c => c.name).join('、')}`}
+                  </p>
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={applyingId !== null || bulk !== null}
+                  onClick={() => void applyOne(suggestion)}
+                >
+                  {applyingId === suggestion.clusterId ? '应用中…' : '采用'}
+                </Button>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </section>
+  )
+}
+
+function MergePersonPreview({ person }: { person: FaceMergePerson }) {  return (
     <div className="min-w-0">
       <div className="mb-2 flex flex-wrap gap-2">
         {person.faceUrls.map((url, index) => (

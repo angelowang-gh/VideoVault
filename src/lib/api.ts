@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest } from './types'
+import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest } from './types'
 
 const BASE = '/api'
 
@@ -201,6 +201,12 @@ export const api = {
   deleteFaceCluster: (id: string) =>
     request<void>(`/face-clusters/${id}`, { method: 'DELETE' }),
   getFaceMergeSuggestions: () => request<FaceMergeSuggestionsResult>('/face-clusters/merge-suggestions'),
+  getClusterNameSuggestions: () => request<ClusterNameSuggestionsResult>('/face-clusters/name-suggestions'),
+  applyClusterName: (clusterId: string, name: string, expectedClusterName: string) =>
+    request<{ cluster: { id: string; name: string }; videos: number }>(`/face-clusters/${clusterId}/apply-name`, {
+      method: 'PUT',
+      body: JSON.stringify({ name, expectedClusterName }),
+    }),
   mergeFaceClusters: (sourceId: string, targetId: string) =>
     request<void>('/face-clusters/merge', { method: 'POST', body: JSON.stringify({ sourceId, targetId }) }),
   matchFaces: (descriptors: number[][]) =>
