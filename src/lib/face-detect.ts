@@ -29,13 +29,17 @@ export interface DetectedFace {
 // Detect faces on a captured video frame, returning descriptors + cropped avatars
 export async function detectFacesInCanvas(canvas: HTMLCanvasElement): Promise<DetectedFace[]> {
   const results = await faceapi
-    .detectAllFaces(canvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 }))
+    .detectAllFaces(canvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.6 }))
     .withFaceLandmarks()
     .withFaceDescriptors()
 
   const faces: DetectedFace[] = []
+  // Faces below this size yield unreliable descriptors and are usually
+  // detector noise on low-quality frames; skipping them beats matching junk.
+  const minFaceSize = Math.min(canvas.width, canvas.height) * 0.08
   for (const r of results) {
     const box = r.detection.box
+    if (box.width < minFaceSize || box.height < minFaceSize) continue
     // Expand the box and crop a square region for the avatar
     const size = Math.max(box.width, box.height) * 1.5
     const cx = box.x + box.width / 2

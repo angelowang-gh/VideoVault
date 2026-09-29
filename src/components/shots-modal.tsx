@@ -63,14 +63,17 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
         return
       }
       const all: DetectedFace[] = []
-      for (const shot of shots) {
+      // Every other shot keeps per-person recall at half the detection cost;
+      // descriptors from one clean frame are enough to match a person.
+      for (let i = 0; i < shots.length; i += 2) {
+        const shot = shots[i]
         try {
           const img = new Image()
           img.src = `${shot.url}?v=${version}`
           await img.decode()
           if (cancelled) return
           const canvas = document.createElement('canvas')
-          canvas.width = Math.min(480, img.naturalWidth)
+          canvas.width = Math.min(800, img.naturalWidth)
           canvas.height = Math.round(img.naturalHeight * canvas.width / img.naturalWidth)
           const ctx = canvas.getContext('2d')
           if (!ctx) continue
@@ -322,12 +325,15 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
             </p>
           ) : (
             <div className="flex flex-wrap items-center gap-2">
+              {recommendations !== null && recommendations.length === 0 && (
+                <p className="text-xs text-muted-foreground">识别到人脸，但没有与已有人物足够接近的匹配；可创建新人物。</p>
+              )}
               {recommendations?.map(rec => (
                 <button
                   key={rec.clusterId}
                   disabled={assigning}
                   onClick={() => handleAssign(rec.clusterId)}
-                  title={`相似度 ${rec.distance}`}
+                  title={`特征距离 ${rec.distance}（越小越接近）`}
                   className="flex items-center gap-2 rounded-full border border-border py-1 pl-1 pr-3 transition-smooth hover:border-primary disabled:pointer-events-none disabled:opacity-50"
                 >
                   <img

@@ -2870,7 +2870,9 @@ app.post('/api/faces/match', (req, res) => {
       }
       return { cluster, distance: minDist }
     })
-    .filter(r => isFinite(r.distance) && r.distance < FACE_DISTANCE_THRESHOLD * 1.4)
+    // Only matches that would qualify for the cluster itself are worth
+    // suggesting; anything looser is noise and reads as a wrong person.
+    .filter(r => isFinite(r.distance) && r.distance < FACE_DISTANCE_THRESHOLD)
     .sort((a, b) => a.distance - b.distance)
     .slice(0, 6)
     .map(r => ({
