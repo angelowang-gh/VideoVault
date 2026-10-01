@@ -370,9 +370,17 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
               )}
               {recommendations !== null && faceClusters.length > 0 && (() => {
                 const suggested = new Set(recommendations.map(rec => rec.clusterId))
+                // Named people first (alphabetical), auto-generated "Person N"
+                // placeholders last (numerical), so real names are easy to find.
+                const isUnnamed = (name: string) => /^Person\s+\d+$/i.test(name)
                 const others = faceClusters
                   .filter(cluster => !suggested.has(cluster.id))
-                  .sort((a, b) => b.videoIds.length - a.videoIds.length)
+                  .sort((a, b) => {
+                    const ua = isUnnamed(a.name) ? 1 : 0
+                    const ub = isUnnamed(b.name) ? 1 : 0
+                    if (ua !== ub) return ua - ub
+                    return a.name.localeCompare(b.name, undefined, { numeric: true })
+                  })
                 if (others.length === 0) return null
                 return (
                   <select
