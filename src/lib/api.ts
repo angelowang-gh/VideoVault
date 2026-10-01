@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest } from './types'
+import type { VideoFile, Tag, Collection, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest } from './types'
 
 const BASE = '/api'
 
@@ -178,6 +178,20 @@ export const api = {
     request<Tag>(`/tags/${id}`, { method: 'PUT', body: JSON.stringify({ name, color }) }),
   deleteTag: (id: string) =>
     request<void>(`/tags/${id}`, { method: 'DELETE' }),
+
+  getCollections: () => request<Collection[]>('/collections'),
+  createCollection: (name: string) =>
+    request<Collection>('/collections', { method: 'POST', body: JSON.stringify({ name }) }),
+  renameCollection: (id: string, name: string) =>
+    request<Collection>(`/collections/${id}`, { method: 'PUT', body: JSON.stringify({ name }) }),
+  deleteCollection: (id: string) =>
+    request<void>(`/collections/${id}`, { method: 'DELETE' }),
+  addToCollection: (id: string, videoIds: string[]) =>
+    request<Collection>(`/collections/${id}/videos`, { method: 'POST', body: JSON.stringify({ videoIds }) }),
+  removeFromCollection: (id: string, videoIds: string[]) =>
+    request<Collection>(`/collections/${id}/videos`, { method: 'DELETE', body: JSON.stringify({ videoIds }) }),
+  setCollectionOrder: (id: string, videoIds: string[]) =>
+    request<Collection>(`/collections/${id}/videos`, { method: 'PUT', body: JSON.stringify({ videoIds }) }),
 
   getScanPaths: () => request<string[]>('/scan-paths'),
   addScanPath: (path: string) =>

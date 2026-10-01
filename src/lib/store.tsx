@@ -1,7 +1,8 @@
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react'
 import { pinyin } from 'pinyin-pro'
 import { api, ApiError } from './api'
-import type { VideoFile, Tag, VideoMeta, VideoClassification, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, WatchState, VideoMigration } from './types'
+import { buildSeriesIndex } from './series'
+import type { VideoFile, Tag, Collection, SeriesGroup, SeriesInfo, VideoMeta, VideoClassification, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, WatchState, VideoMigration } from './types'
 
 export type WatchFilter = 'continue' | 'recent'
 
@@ -21,11 +22,14 @@ export interface Filters {
   scene: string | null
   person: string | null
   faceClusterId: string | null
+  collectionId: string | null
+  seriesKey: string | null
 }
 
 interface AppState {
   videos: VideoFile[]
   tags: Tag[]
+  collections: Collection[]
   scanPaths: string[]
   countries: string[]
   scenes: string[]
@@ -41,6 +45,7 @@ interface AppState {
   selectionMode: boolean
   selectedVideoIds: string[]
   lastScanMigrations: VideoMigration[]
+  shuffleSeed: number | null
 }
 
 interface AppContextType extends AppState {
@@ -67,6 +72,13 @@ interface AppContextType extends AppState {
   addTag: (name: string, color: string) => Promise<Tag>
   updateTag: (id: string, name: string, color: string) => Promise<void>
   deleteTag: (id: string) => Promise<void>
+  refreshCollections: () => Promise<void>
+  createCollection: (name: string) => Promise<Collection>
+  renameCollection: (id: string, name: string) => Promise<void>
+  deleteCollection: (id: string) => Promise<void>
+  addToCollection: (id: string, videoIds: string[]) => Promise<void>
+  removeFromCollection: (id: string, videoIds: string[]) => Promise<void>
+  setCollectionOrder: (id: string, videoIds: string[]) => Promise<void>
   updateVideoTags: (videoId: string, tagIds: string[]) => Promise<void>
   updateVideoClassification: (videoId: string, tagIds: string[], meta: Partial<VideoClassification>) => Promise<void>
   updateVideoMeta: (videoId: string, meta: Partial<VideoMeta>) => Promise<void>
@@ -108,6 +120,13 @@ interface AppContextType extends AppState {
   yearCounts: Record<string, number>
   yearDuplicateCounts: Record<string, number>
   duplicateScopeCount: number
+  collections: Collection[]
+  collectionCounts: Record<string, number>
+  seriesGroups: SeriesGroup[]
+  seriesInfoByVideoId: Map<string, SeriesInfo>
+  shuffleSeed: number | null
+  setShuffleSeed: (seed: number | null) => void
+  reshuffle: () => void
 }
 
 const defaultFilters: Filters = {
@@ -126,6 +145,26 @@ const defaultFilters: Filters = {
   scene: null,
   person: null,
   faceClusterId: null,
+  collectionId: null,
+  seriesKey: null,
+}
+
+// Deterministic Fisher-Yates: the same seed keeps one shuffle stable across
+// re-renders, a new seed reshuffles ("换一批").
+function seededShuffle<T>(list: T[], seed: number): T[] {
+  const arr = [...list]
+  let s = seed >>> 0 || 1
+  const rand = () => {
+    s = (s + 0x6D2B79F5) | 0
+    let t = Math.imul(s ^ (s >>> 15), 1 | s)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1))
+    ;[arr[i], arr[j]] = [arr[j], arr[i]]
+  }
+  return arr
 }
 
 function yearOf(timestamp: number): string {
@@ -168,6 +207,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AppState>({
     videos: [],
     tags: [],
+    collections: [],
     scanPaths: [],
     countries: [],
     scenes: [],
@@ -183,6 +223,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     selectionMode: false,
     selectedVideoIds: [],
     lastScanMigrations: [],
+    shuffleSeed: null,
   })
 
   const { filters } = state
@@ -193,8 +234,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     for (const tag of state.tags) map[tag.id] = tag.name
     return map
   }, [state.tags])
+  // Series membership is parsed once per video name, not per filter keystroke.
+  const seriesIndex = useMemo(() => buildSeriesIndex(state.videos), [state.videos])
+  const seriesInfoByVideoId = seriesIndex.infoByVideoId
+  // Collection views need membership and the stored item order.
+  const collectionIndexes = useMemo(() => {
+    const membership = new Map<string, Map<string, number>>()
+    for (const collection of state.collections) {
+      const order = new Map<string, number>()
+      collection.items.forEach((item, index) => {
+        if (!order.has(item.videoId)) order.set(item.videoId, index)
+      })
+      membership.set(collection.id, order)
+    }
+    return membership
+  }, [state.collections])
   const filtered = useMemo(() => {
     const query = filters.searchQuery.trim().toLowerCase()
+    const collectionOrder = filters.collectionId ? collectionIndexes.get(filters.collectionId) : undefined
     return state.videos.filter(v => {
       if (query) {
         const haystack = [
@@ -232,9 +289,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const cluster = state.faceClusters.find(c => c.id === filters.faceClusterId)
         if (!cluster || !cluster.videoIds.includes(v.id)) return false
       }
+      if (filters.seriesKey && seriesInfoByVideoId.get(v.id)?.key !== filters.seriesKey) return false
+      if (filters.collectionId && !collectionOrder?.has(v.id)) return false
       return true
     })
-  }, [state.videos, filters, state.faceClusters, tagNamesById])
+  }, [state.videos, filters, state.faceClusters, tagNamesById, seriesInfoByVideoId, collectionIndexes])
   const duplicateSelection = useMemo(() => {
     const ids = filtered.map(video => video.id).sort()
     return { ids, key: ids.join('|'), allowed: new Set(ids) }
@@ -665,6 +724,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     catch (err) { console.error('Failed to load persons:', err) }
   }, [])
 
+  const refreshCollections = useCallback(async () => {
+    try { const collections = await api.getCollections(); setState(s => ({ ...s, collections })) }
+    catch (err) { console.error('Failed to load collections:', err) }
+  }, [])
+
+  const createCollection = useCallback(async (name: string) => {
+    const collection = await api.createCollection(name)
+    setState(s => ({ ...s, collections: [...s.collections, collection] }))
+    return collection
+  }, [])
+
+  const renameCollection = useCallback(async (id: string, name: string) => {
+    const collection = await api.renameCollection(id, name)
+    setState(s => ({ ...s, collections: s.collections.map(c => c.id === id ? collection : c) }))
+  }, [])
+
+  const deleteCollection = useCallback(async (id: string) => {
+    await api.deleteCollection(id)
+    setState(s => ({
+      ...s,
+      collections: s.collections.filter(c => c.id !== id),
+      // A removed collection must not keep filtering the grid to nothing.
+      filters: s.filters.collectionId === id ? { ...s.filters, collectionId: null } : s.filters,
+    }))
+  }, [])
+
+  const replaceCollection = useCallback((collection: Collection) => {
+    setState(s => ({ ...s, collections: s.collections.map(c => c.id === collection.id ? collection : c) }))
+  }, [])
+
+  const addToCollection = useCallback(async (id: string, videoIds: string[]) => {
+    replaceCollection(await api.addToCollection(id, videoIds))
+  }, [replaceCollection])
+
+  const removeFromCollection = useCallback(async (id: string, videoIds: string[]) => {
+    replaceCollection(await api.removeFromCollection(id, videoIds))
+  }, [replaceCollection])
+
+  const setCollectionOrder = useCallback(async (id: string, videoIds: string[]) => {
+    replaceCollection(await api.setCollectionOrder(id, videoIds))
+  }, [replaceCollection])
+
   const refreshFaces = useCallback(async () => {
     if (refreshingLibrary.current) return
     const library = libraryRevision.current
@@ -687,11 +788,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     async function init() {
       setState(s => ({ ...s, loading: true }))
-      await Promise.all([refreshVideos(), refreshTags(), refreshCountries(), refreshScenes(), refreshPersons()])
+      await Promise.all([refreshVideos(), refreshTags(), refreshCollections(), refreshCountries(), refreshScenes(), refreshPersons()])
       setState(s => ({ ...s, loading: false }))
     }
     init()
-  }, [refreshVideos, refreshTags, refreshCountries, refreshScenes, refreshPersons])
+  }, [refreshVideos, refreshTags, refreshCollections, refreshCountries, refreshScenes, refreshPersons])
 
   // Follow server-side library changes (folder watching, deletes, moves): poll
   // a cheap version counter and refresh only when it moved. The first poll
@@ -894,7 +995,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     .filter(video => filters.watchFilter === 'continue' ? isInProgress(video) : !!video.watch)
     .sort((a, b) => (b.watch?.lastPlayedAt ?? 0) - (a.watch?.lastPlayedAt ?? 0))
   const { sortField, sortDirection } = state
-  const filteredVideos = filters.watchFilter !== null ? displayed : sortField === 'default' ? displayed : [...displayed].sort((a, b) => {
+  let ordered = filters.watchFilter !== null ? displayed : sortField === 'default' ? displayed : [...displayed].sort((a, b) => {
     let cmp = 0
     switch (sortField) {
       case 'duration': cmp = (a.meta.duration || 0) - (b.meta.duration || 0); break
@@ -904,6 +1005,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     return sortDirection === 'asc' ? cmp : -cmp
   })
+  // Collection and series views follow their own stored / episode order until
+  // the user picks an explicit sort field.
+  if (filters.watchFilter === null && sortField === 'default') {
+    if (filters.collectionId) {
+      const order = collectionIndexes.get(filters.collectionId)
+      if (order) {
+        ordered = [...ordered].sort((a, b) =>
+          (order.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (order.get(b.id) ?? Number.MAX_SAFE_INTEGER))
+      }
+    } else if (filters.seriesKey) {
+      ordered = [...ordered].sort((a, b) => {
+        const sa = seriesInfoByVideoId.get(a.id)
+        const sb = seriesInfoByVideoId.get(b.id)
+        return (sa?.season ?? 0) - (sb?.season ?? 0)
+          || (sa?.episode ?? 0) - (sb?.episode ?? 0)
+          || a.name.localeCompare(b.name)
+      })
+    }
+  }
+  const filteredVideos = state.shuffleSeed === null ? ordered : seededShuffle(ordered, state.shuffleSeed)
 
   const resolutionCounts: Record<string, number> = {}
   const orientationCounts: Record<string, number> = {}
@@ -935,6 +1056,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const continueCount = state.videos.filter(isInProgress).length
   const recentCount = state.videos.filter(v => v.watch !== null).length
 
+  const collectionCounts = useMemo(() => {
+    const counts: Record<string, number> = {}
+    const libraryIds = new Set(state.videos.map(v => v.id))
+    for (const collection of state.collections) {
+      counts[collection.id] = collection.items.reduce((sum, item) => sum + (libraryIds.has(item.videoId) ? 1 : 0), 0)
+    }
+    return counts
+  }, [state.collections, state.videos])
+
+  const setShuffleSeed = useCallback((seed: number | null) => setState(s => ({ ...s, shuffleSeed: seed })), [])
+  const reshuffle = useCallback(() => setState(s => ({ ...s, shuffleSeed: Date.now() })), [])
+
   return (
     <AppContext.Provider value={{
       ...state, duplicatesByVideoId, duplicateScan, duplicateError,
@@ -943,6 +1076,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       registerVisibleDuplicateVideo, checkAllDuplicates,
       setFilter, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
       refreshVideos, refreshTags, addTag, updateTag, deleteTag,
+      refreshCollections, createCollection, renameCollection, deleteCollection,
+      addToCollection, removeFromCollection, setCollectionOrder,
       updateVideoTags, updateVideoClassification, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,
       batchUpdateTags, deleteVideos, moveVideos, setSelectionMode, setSelectedVideoIds,
       saveProgress, setVideoWatched, clearWatchHistory, continueCount, recentCount,
@@ -952,6 +1087,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       filteredVideos, resolutionCounts, orientationCounts, ratingCounts,
       durationCounts, countryCounts, sceneCounts, personCounts, tagCounts, pathCounts, yearCounts,
       yearDuplicateCounts, duplicateScopeCount: filtered.length,
+      collections: state.collections, collectionCounts, seriesGroups: seriesIndex.groups, seriesInfoByVideoId,
+      shuffleSeed: state.shuffleSeed, setShuffleSeed, reshuffle,
     }}>
       {children}
     </AppContext.Provider>

@@ -4,13 +4,14 @@ import { setFaceProcessingPaused } from '@/lib/thumbnail'
 import { formatFileSize, formatDuration } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import type { Rating, VideoFile, FaceClusterInfo, VideoShot } from '@/lib/types'
-import { useParams, useNavigate } from 'react-router-dom'
-import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling, Circle, CircleCheck } from 'lucide-react'
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
+import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling, Circle, CircleCheck, ListVideo, SkipForward, Tv } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { TagBadge } from './tag-badge'
 import { Thumbnail } from './video-card'
 import { PersonNameSuggestionsDialog } from './person-name-suggestions'
+import { AddToCollectionButton } from './add-to-collection'
 import { useState, useRef, useEffect, useMemo } from 'react'
 import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react'
 import { cn } from '@/lib/utils'
@@ -44,6 +45,7 @@ const RATIO_VALUES: Record<Exclude<RatioOption, 'auto'>, number> = {
 
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2]
 const PLAYBACK_RATE_STORAGE_KEY = 'videovault-playback-rate'
+const AUTO_NEXT_SECONDS = 10
 
 /* ── Timeline hover preview ── */
 
@@ -209,16 +211,45 @@ function SpeedMenu({ rate, onRate }: {
 export function VideoPlayerPage() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
-  const { videos, filteredVideos, tags, updateVideoTags, updateVideoMeta, countries, scenes, persons, updateCountries, updateScenes, updatePersons, faceClusters, loading, saveProgress, setVideoWatched } = useApp()
+  const { videos, filteredVideos, tags, updateVideoTags, updateVideoMeta, countries, scenes, persons, updateCountries, updateScenes, updatePersons, faceClusters, loading, saveProgress, setVideoWatched, collections, seriesGroups } = useApp()
   const video = videos.find(v => v.id === id)
   const { confirm, dialog } = useConfirm()
+  // Playback context arrives through the URL so it survives opening the player
+  // in a new tab: a collection (?collection=) or a series (?series=).
+  const [searchParams] = useSearchParams()
+  const collectionId = searchParams.get('collection')
+  const seriesKey = searchParams.get('series')
 
-  // Playlist order follows the main grid (filtered list, default sort);
-  // sidebar only shows 6 items around the current one
-  const navList = filteredVideos.length > 0 ? filteredVideos : videos
+  // The context list overrides the main grid order, so playback chains within
+  // the collection's stored order or the series' episode order.
+  const contextList = useMemo<VideoFile[] | null>(() => {
+    if (collectionId) {
+      const collection = collections.find(c => c.id === collectionId)
+      if (collection) {
+        const byId = new Map(videos.map(v => [v.id, v]))
+        const list = collection.items.map(item => byId.get(item.videoId)).filter((v): v is VideoFile => !!v)
+        if (list.length > 0) return list
+      }
+    }
+    if (seriesKey) {
+      const group = seriesGroups.find(g => g.key === seriesKey)
+      if (group) return group.episodes.map(ep => ep.video)
+    }
+    return null
+  }, [collectionId, seriesKey, collections, seriesGroups, videos])
+  const contextName = collectionId
+    ? collections.find(c => c.id === collectionId)?.name
+    : seriesKey
+      ? seriesGroups.find(g => g.key === seriesKey)?.name
+      : undefined
+
+  // Playlist order follows the context, else the main grid (filtered list,
+  // default sort); sidebar only shows 6 items around the current one
+  const navList = contextList ?? (filteredVideos.length > 0 ? filteredVideos : videos)
   const navIndex = navList.findIndex(v => v.id === id)
   const playlistStart = Math.max(0, Math.min(navIndex < 0 ? 0 : navIndex - 3, Math.max(0, navList.length - 6)))
   const playlist = navList.slice(playlistStart, playlistStart + 6)
+  const nextVideo = navIndex >= 0 && navIndex + 1 < navList.length ? navList[navIndex + 1] : null
 
   const videoRef = useRef<HTMLVideoElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -227,6 +258,11 @@ export function VideoPlayerPage() {
   // Random recommendations shown after playback ends
   const [recommendList, setRecommendList] = useState<VideoFile[]>([])
   const [showRecommend, setShowRecommend] = useState(false)
+
+  // Auto-advance in a collection/series context: the next item counts down on
+  // the end screen until played or cancelled.
+  const [upNext, setUpNext] = useState<VideoFile | null>(null)
+  const [countdown, setCountdown] = useState(AUTO_NEXT_SECONDS)
 
   // Timeline hover preview: shots resolve lazily per video and stay hidden
   // while they load or when the video has none.
@@ -276,7 +312,50 @@ export function VideoPlayerPage() {
     setShowRecommend(false)
     setRecommendList([])
     setNaturalAspect(16 / 9)
+    setUpNext(null)
   }, [id])
+
+  // One fresh cancel closure per render; the keydown effect (registered once)
+  // reaches it through the ref below.
+  const cancelUpNext = () => {
+    setUpNext(null)
+    const current = videos.find(v => v.id === videoId)
+    if (current) {
+      setRecommendList(pickRecommendations(current, videos, faceClusters))
+      setShowRecommend(true)
+    }
+  }
+  const cancelUpNextRef = useRef(cancelUpNext)
+  cancelUpNextRef.current = cancelUpNext
+
+  // The up-next overlay must stay reachable from the once-registered handler.
+  const upNextRef = useRef<VideoFile | null>(null)
+  upNextRef.current = upNext
+
+  const contextQuery = collectionId
+    ? `?collection=${encodeURIComponent(collectionId)}`
+    : seriesKey ? `?series=${encodeURIComponent(seriesKey)}` : ''
+
+  const playUpNextNow = () => {
+    if (!upNext) return
+    navigate(`/video/${upNext.id}${contextQuery}`)
+  }
+  const playUpNextNowRef = useRef(playUpNextNow)
+  playUpNextNowRef.current = playUpNextNow
+
+  useEffect(() => {
+    if (!upNext) return
+    setCountdown(AUTO_NEXT_SECONDS)
+    const timer = setInterval(() => {
+      setCountdown(c => (c <= 1 ? (clearInterval(timer), 0) : c - 1))
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [upNext])
+
+  useEffect(() => {
+    if (!upNext || countdown > 0) return
+    navigate(`/video/${upNext.id}${contextQuery}`)
+  }, [upNext, countdown, contextQuery, navigate])
 
   useEffect(() => {
     setShots(null)
@@ -470,7 +549,12 @@ export function VideoPlayerPage() {
       if (!el) return
       const target = e.target as HTMLElement
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable) return
-      // The resume prompt and the recommendation screen own the surface.
+      // The up-next overlay, the resume prompt and the recommendation screen own the surface.
+      if (upNextRef.current) {
+        if (e.key === 'Escape') { e.preventDefault(); cancelUpNextRef.current(); return }
+        if (e.key === 'Enter') { e.preventDefault(); playUpNextNowRef.current(); return }
+        if (e.key !== 'f' && e.key !== 'F' && e.key !== 'm' && e.key !== 'M') return
+      }
       if ((resumePendingRef.current || showRecommendRef.current) && e.key !== 'f' && e.key !== 'F' && e.key !== 'm' && e.key !== 'M') return
       if (e.key === ' ') {
         e.preventDefault()
@@ -584,6 +668,16 @@ export function VideoPlayerPage() {
         </Button>
         <div className="flex min-w-0 flex-1 items-center gap-4">
           <h2 title={video.name} className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">{video.name}</h2>
+          {contextName && (
+            <span
+              title={collectionId ? '片单播放：结束后自动连播下一个' : '剧集连播：结束后自动播放下一集'}
+              className="flex shrink-0 items-center gap-1 rounded-md bg-primary/15 px-2 py-0.5 text-[10px] font-medium text-primary"
+            >
+              {collectionId ? <ListVideo className="h-3 w-3" /> : <Tv className="h-3 w-3" />}
+              <span className="max-w-32 truncate">{contextName}</span>
+            </span>
+          )}
+          <AddToCollectionButton videoIds={[video.id]} />
           <div className="flex min-w-0 max-w-[65%] items-center gap-3 overflow-x-auto whitespace-nowrap text-xs text-muted-foreground [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [&>span]:shrink-0">
             <span>{formatFileSize(video.size)}</span>
             <span>{video.extension.toUpperCase()}</span>
@@ -638,6 +732,12 @@ export function VideoPlayerPage() {
               const el = videoRef.current
               const duration = el?.duration && !Number.isNaN(el.duration) ? el.duration : 0
               if (el && duration > 0) saveProgress(video.id, duration, duration).catch(() => {})
+              // In a collection/series context the next item chains automatically
+              // after a countdown; anywhere else, show similarity-ranked picks.
+              if (nextVideo && contextList) {
+                setUpNext(nextVideo)
+                return
+              }
               // Similarity-ranked picks: shared tags/person/folder first, unwatched boosted.
               setRecommendList(pickRecommendations(video, videos, faceClusters))
               setShowRecommend(true)
@@ -666,7 +766,7 @@ export function VideoPlayerPage() {
           </div>
 
           {/* Resume prompt */}
-          {resumeInfo && !showRecommend && (
+          {resumeInfo && !showRecommend && !upNext && (
             <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/70 backdrop-blur-sm animate-fade-in">
               <div className="mx-4 w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-card-hover animate-scale-in">
                 <h3 className="text-sm font-semibold text-foreground">继续上次播放？</h3>
@@ -677,6 +777,28 @@ export function VideoPlayerPage() {
                 <div className="mt-4 flex justify-end gap-2">
                   <Button variant="outline" size="sm" onClick={startFromBeginning}>从头开始</Button>
                   <Button size="sm" onClick={resumePlayback}>继续播放</Button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Auto-advance countdown in a collection/series context */}
+          {upNext && (
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/85 backdrop-blur-sm animate-fade-in">
+              <div className="mx-4 w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-card-hover animate-scale-in text-center">
+                <p className="text-xs text-muted-foreground">
+                  {countdown} 秒后自动播放{collectionId ? '下一个' : '下一集'}
+                </p>
+                <div className="relative mx-auto mt-3 aspect-video w-56 overflow-hidden rounded-lg border border-border bg-surface">
+                  <Thumbnail key={`${upNext.id}:${upNext.meta.cover?.version ?? 0}`} videoId={upNext.id} coverVersion={upNext.meta.cover?.version} />
+                </div>
+                <p className="mt-2 truncate text-sm font-medium text-foreground" title={upNext.name}>{upNext.name}</p>
+                <div className="mt-4 flex justify-center gap-2">
+                  <Button variant="outline" size="sm" onClick={cancelUpNext}>取消，看推荐</Button>
+                  <Button size="sm" onClick={playUpNextNow}>
+                    <SkipForward className="h-3.5 w-3.5 mr-1" />
+                    立即播放
+                  </Button>
                 </div>
               </div>
             </div>
@@ -723,12 +845,18 @@ export function VideoPlayerPage() {
         {/* Playlist sidebar */}
         <aside className="w-48 shrink-0 overflow-hidden border-l border-border p-3">
           <div className="flex h-full flex-col gap-2">
+            {contextName && (
+              <p className="flex shrink-0 items-center gap-1 text-[10px] font-medium text-muted-foreground" title={contextName}>
+                {collectionId ? <ListVideo className="h-3 w-3 shrink-0" /> : <Tv className="h-3 w-3 shrink-0" />}
+                <span className="truncate">{collectionId ? '片单' : '剧集'}：{contextName}</span>
+              </p>
+            )}
             {playlist.map(v => (
               <NavThumb
                 key={v.id}
                 video={v}
                 active={v.id === id}
-                onClick={() => navigate(`/video/${v.id}`)}
+                onClick={() => navigate(`/video/${v.id}${contextQuery}`)}
               />
             ))}
           </div>

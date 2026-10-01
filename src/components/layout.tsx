@@ -5,6 +5,7 @@ import {
   Search, Grid3X3, List, Settings, Film, FolderOpen, Plus, RefreshCw,
   Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users, ChevronDown, X, Tag, Calendar,
   Pause, Play, ScanSearch, LoaderCircle, Copy, History, Clock, CheckSquare, ScanFace,
+  ListVideo, Shuffle, Tv,
 } from 'lucide-react'
 import { Button } from './ui/button'
 import { getTagColorStyle } from './tag-badge'
@@ -70,6 +71,7 @@ export function Sidebar() {
   const {
     filters, setFilter, clearFilters,
     setShowSettings, videos, scanPaths, faceClusters, tags, tagCounts,
+    collections, collectionCounts, seriesGroups,
     resolutionCounts, orientationCounts, ratingCounts,
     durationCounts, countryCounts, sceneCounts, personCounts, pathCounts, yearCounts, yearDuplicateCounts,
     continueCount, recentCount,
@@ -83,7 +85,8 @@ export function Sidebar() {
   const hasActiveFilters = filters.selectedTagIds.length > 0 ||
     filters.selectedPath || filters.year || filters.duplicateYear || filters.watchFilter || filters.resolution || filters.orientation ||
     filters.rating !== null || filters.duration || filters.country ||
-    filters.scene || filters.person || filters.faceClusterId
+    filters.scene || filters.person || filters.faceClusterId ||
+    filters.collectionId || filters.seriesKey
 
   return (
     <aside className="flex h-full w-64 shrink-0 flex-col border-r border-border bg-sidebar">
@@ -157,6 +160,48 @@ export function Sidebar() {
 
       {/* Scrollable filters */}
       <div className="flex-1 overflow-y-auto scrollbar-thin">
+        {/* Collections: ordered manual lists */}
+        {collections.length > 0 && (
+          <SidebarSection title="Collections" icon={ListVideo}>
+            {collections.map(collection => {
+              const active = filters.collectionId === collection.id
+              return (
+                <FilterItem
+                  key={collection.id}
+                  label={collection.name}
+                  count={collectionCounts[collection.id] ?? 0}
+                  active={active}
+                  onClick={() => {
+                    setFilter('seriesKey', null)
+                    setFilter('collectionId', active ? null : collection.id)
+                  }}
+                />
+              )
+            })}
+          </SidebarSection>
+        )}
+
+        {/* Series derived from filenames (S01E02 / 第x季第y集), ≥2 episodes */}
+        {seriesGroups.length > 0 && (
+          <SidebarSection title="Series" icon={Tv} defaultOpen={false}>
+            {seriesGroups.map(group => {
+              const active = filters.seriesKey === group.key
+              return (
+                <FilterItem
+                  key={group.key}
+                  label={group.name}
+                  count={group.episodes.length}
+                  active={active}
+                  onClick={() => {
+                    setFilter('collectionId', null)
+                    setFilter('seriesKey', active ? null : group.key)
+                  }}
+                />
+              )
+            })}
+          </SidebarSection>
+        )}
+
         {/* Scan Paths */}
         {scanPaths.length > 0 && (
           <SidebarSection title="Folders" icon={FolderOpen}>
@@ -455,6 +500,18 @@ export function Sidebar() {
                 onRemove={() => setFilter('faceClusterId', null)}
               />
             )}
+            {filters.collectionId && (
+              <FilterChip
+                label={collections.find(c => c.id === filters.collectionId)?.name || 'Collection'}
+                onRemove={() => setFilter('collectionId', null)}
+              />
+            )}
+            {filters.seriesKey && (
+              <FilterChip
+                label={seriesGroups.find(g => g.key === filters.seriesKey)?.name || 'Series'}
+                onRemove={() => setFilter('seriesKey', null)}
+              />
+            )}
           </div>
         </div>
       )}
@@ -557,7 +614,7 @@ function DuplicateControls() {
 }
 
 // --- Main area tabs ---
-export type MainTab = 'videos' | 'people' | 'tags' | 'history' | 'settings'
+export type MainTab = 'videos' | 'people' | 'tags' | 'collections' | 'history' | 'settings'
 
 export function MainTabs({ tab, onChange, showSettings, onCloseSettings }: {
   tab: MainTab
@@ -568,7 +625,7 @@ export function MainTabs({ tab, onChange, showSettings, onCloseSettings }: {
   return (
     <div className="flex h-11 shrink-0 items-center gap-3 border-b border-border bg-background px-3 [container-type:inline-size]">
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-        {(['videos', 'people', 'tags', 'history'] as const).map(t => (
+        {(['videos', 'people', 'tags', 'collections', 'history'] as const).map(t => (
           <button
             key={t}
             title={t[0].toUpperCase() + t.slice(1)}
@@ -581,7 +638,11 @@ export function MainTabs({ tab, onChange, showSettings, onCloseSettings }: {
                 : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
             )}
           >
-            {t === 'videos' ? <Film className="h-3.5 w-3.5 shrink-0" /> : t === 'people' ? <Users className="h-3.5 w-3.5 shrink-0" /> : t === 'tags' ? <Tag className="h-3.5 w-3.5 shrink-0" /> : <History className="h-3.5 w-3.5 shrink-0" />}
+            {t === 'videos' ? <Film className="h-3.5 w-3.5 shrink-0" />
+              : t === 'people' ? <Users className="h-3.5 w-3.5 shrink-0" />
+              : t === 'tags' ? <Tag className="h-3.5 w-3.5 shrink-0" />
+              : t === 'collections' ? <ListVideo className="h-3.5 w-3.5 shrink-0" />
+              : <History className="h-3.5 w-3.5 shrink-0" />}
             <span className="truncate [@container(max-width:480px)]:hidden">{t}</span>
           </button>
         ))}
@@ -617,7 +678,7 @@ export function MainTabs({ tab, onChange, showSettings, onCloseSettings }: {
 
 // --- TopBar ---
 export function TopBar() {
-  const { filters, setFilter, viewMode, setViewMode, refreshVideos, setShowSettings, selectionMode, setSelectionMode, setSelectedVideoIds } = useApp()
+  const { filters, setFilter, viewMode, setViewMode, refreshVideos, setShowSettings, selectionMode, setSelectionMode, setSelectedVideoIds, shuffleSeed, setShuffleSeed, reshuffle } = useApp()
   const [isRefreshing, setIsRefreshing] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
 
@@ -665,6 +726,33 @@ export function TopBar() {
           <button onClick={() => setViewMode('list')} className={cn("rounded-md p-1.5 transition-smooth", viewMode === 'list' ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground")}>
             <List className="h-4 w-4" />
           </button>
+        </div>
+        {/* 随便看看: shuffles the current filter scope; click again for a new batch */}
+        <div className={cn("flex items-center rounded-lg border border-border bg-surface p-0.5", shuffleSeed !== null && "border-primary/60")}>
+          <button
+            onClick={reshuffle}
+            aria-pressed={shuffleSeed !== null}
+            title={shuffleSeed !== null ? '换一批：重新随机打乱当前范围' : '随便看看：按当前筛选范围随机打乱显示顺序'}
+            className={cn(
+              "flex items-center gap-1 rounded-md px-2 py-1.5 text-xs transition-smooth",
+              shuffleSeed !== null
+                ? "bg-primary text-primary-foreground"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <Shuffle className="h-4 w-4" />
+            <span className="hidden xl:inline">随便看看</span>
+          </button>
+          {shuffleSeed !== null && (
+            <button
+              onClick={() => setShuffleSeed(null)}
+              title="退出随机顺序"
+              aria-label="退出随机顺序"
+              className="rounded-md p-1.5 text-muted-foreground transition-smooth hover:text-foreground"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
         <Button variant="outline" size="sm" onClick={() => setShowSettings(true)}>
           <Plus className="h-4 w-4 mr-1" /> Add Folder

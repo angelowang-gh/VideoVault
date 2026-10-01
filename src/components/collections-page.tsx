@@ -1,0 +1,323 @@
+import { useMemo, useState } from 'react'
+import { useApp } from '@/lib/store'
+import {
+  BookmarkPlus, ChevronDown, ChevronRight, ChevronUp, ListVideo,
+  Pencil, Play, Plus, Trash2, X,
+} from 'lucide-react'
+import { Thumbnail } from './video-card'
+import { Button } from './ui/button'
+import { toast } from './ui/toast'
+import { cn } from '@/lib/utils'
+import type { Collection } from '@/lib/types'
+
+// Full-page collection browser: create/rename/delete collections, expand one
+// to reorder or remove its items, click a card to browse the collection in the
+// video grid (which follows the stored item order). "播放全部" opens the first
+// item in the player with the collection context so playback chains onward.
+export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (id: string) => void }) {
+  const {
+    collections, videos, collectionCounts,
+    createCollection, renameCollection, deleteCollection,
+    removeFromCollection, setCollectionOrder,
+  } = useApp()
+  const [showCreate, setShowCreate] = useState(false)
+  const [newName, setNewName] = useState('')
+  const [editId, setEditId] = useState<string | null>(null)
+  const [editName, setEditName] = useState('')
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+  const [expandedId, setExpandedId] = useState<string | null>(null)
+  const [busyId, setBusyId] = useState<string | null>(null)
+
+  const byId = useMemo(() => new Map(videos.map(v => [v.id, v])), [videos])
+  const sorted = useMemo(() =>
+    [...collections].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })),
+  [collections])
+
+  const handleCreate = async () => {
+    if (!newName.trim()) return
+    try {
+      const collection = await createCollection(newName.trim())
+      setNewName('')
+      setShowCreate(false)
+      setExpandedId(collection.id)
+      toast(`已创建片单「${collection.name}」`, 'success')
+    } catch (err) {
+      toast(`创建片单失败：${(err as Error).message}`, 'error')
+    }
+  }
+
+  const handleRename = async (id: string) => {
+    if (!editName.trim()) return
+    try {
+      await renameCollection(id, editName.trim())
+      setEditId(null)
+      toast('片单已重命名', 'success')
+    } catch (err) {
+      toast(`重命名失败：${(err as Error).message}`, 'error')
+    }
+  }
+
+  const handleDelete = async (id: string) => {
+    try {
+      await deleteCollection(id)
+      setConfirmDeleteId(null)
+      toast('片单已删除（视频文件不受影响）', 'info')
+    } catch (err) {
+      toast(`删除失败：${(err as Error).message}`, 'error')
+    }
+  }
+
+  const moveItem = async (collection: Collection, index: number, delta: number) => {
+    if (busyId) return
+    const videoIds = collection.items.map(item => item.videoId)
+    const target = index + delta
+    if (target < 0 || target >= videoIds.length) return
+    ;[videoIds[index], videoIds[target]] = [videoIds[target], videoIds[index]]
+    setBusyId(collection.id)
+    try {
+      await setCollectionOrder(collection.id, videoIds)
+    } catch (err) {
+      toast(`排序失败：${(err as Error).message}`, 'error')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const removeItem = async (collection: Collection, videoId: string, name: string) => {
+    if (busyId) return
+    setBusyId(collection.id)
+    try {
+      await removeFromCollection(collection.id, [videoId])
+      toast(`已从「${collection.name}」移除 ${name}`, 'success')
+    } catch (err) {
+      toast(`移除失败：${(err as Error).message}`, 'error')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const playAll = (collection: Collection) => {
+    const first = collection.items.map(item => byId.get(item.videoId)).find(Boolean)
+    if (!first) {
+      toast('此片单还没有可播放的视频', 'info')
+      return
+    }
+    window.open(`/video/${first.id}?collection=${collection.id}`, '_blank', 'noopener')
+  }
+
+  const renderCollectionCard = (collection: Collection) => {
+    const count = collectionCounts[collection.id] ?? 0
+    const expanded = expandedId === collection.id
+    if (editId === collection.id) {
+      return (
+        <div key={collection.id} className="space-y-2.5 rounded-lg border border-primary/50 bg-surface p-3 animate-fade-in">
+          <input
+            type="text"
+            value={editName}
+            onChange={e => setEditName(e.target.value)}
+            onKeyDown={e => e.key === 'Enter' && handleRename(collection.id)}
+            onClick={e => e.stopPropagation()}
+            autoFocus
+            className="h-8 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
+          />
+          <div className="flex gap-2">
+            <Button size="sm" onClick={() => handleRename(collection.id)}>保存</Button>
+            <Button variant="ghost" size="sm" onClick={() => setEditId(null)}>取消</Button>
+          </div>
+        </div>
+      )
+    }
+
+    return (
+      <div
+        key={collection.id}
+        className={cn(
+          'overflow-hidden rounded-lg border border-border bg-surface transition-smooth',
+          expanded ? 'border-primary/50' : 'hover:border-primary/50 hover:shadow-card-hover',
+        )}
+      >
+        <div
+          onClick={() => onSelectCollection(collection.id)}
+          className={cn('flex cursor-pointer items-center gap-3 p-3', !expanded && 'group')}
+        >
+          <button
+            type="button"
+            title={expanded ? '收起' : '展开片单内容'}
+            onClick={e => { e.stopPropagation(); setExpandedId(expanded ? null : collection.id) }}
+            className="shrink-0 rounded-md p-1 text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
+          >
+            {expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+          </button>
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary/10">
+            <ListVideo className="h-5 w-5 text-primary" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm font-medium text-foreground" title={collection.name}>{collection.name}</p>
+            <p className="mt-0.5 text-[11px] text-muted-foreground">
+              {count} 个视频
+              <span className="mx-1">·</span>
+              {new Date(collection.createdAt).toLocaleDateString()}
+            </p>
+          </div>
+          <span className="flex shrink-0 items-center gap-0.5">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 gap-1 px-2 text-[11px]"
+              onClick={e => { e.stopPropagation(); playAll(collection) }}
+            >
+              <Play className="h-3 w-3" />
+              播放全部
+            </Button>
+            {confirmDeleteId === collection.id ? (
+              <button
+                type="button"
+                onClick={e => { e.stopPropagation(); handleDelete(collection.id) }}
+                className="rounded-md px-1.5 py-1 text-xs font-medium text-destructive hover:bg-destructive/10 transition-smooth"
+              >
+                确认删除?
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  title="重命名片单"
+                  onClick={e => { e.stopPropagation(); setEditId(collection.id); setEditName(collection.name); setConfirmDeleteId(null) }}
+                  className="rounded-md p-1.5 text-muted-foreground opacity-0 hover:bg-surface-hover hover:text-foreground transition-smooth group-hover:opacity-100 focus-visible:opacity-100"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="删除片单"
+                  onClick={e => { e.stopPropagation(); setConfirmDeleteId(collection.id) }}
+                  className="rounded-md p-1.5 text-muted-foreground opacity-0 hover:bg-destructive/10 hover:text-destructive transition-smooth group-hover:opacity-100 focus-visible:opacity-100"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
+          </span>
+        </div>
+
+        {expanded && (
+          <div className="border-t border-border p-3 animate-fade-in" onClick={e => e.stopPropagation()}>
+            {collection.items.length === 0 ? (
+              <p className="py-3 text-center text-xs text-muted-foreground">
+                还没有视频。在视频卡片或批量多选里选择「加入片单」。
+              </p>
+            ) : (
+              <ol className="space-y-1.5">
+                {collection.items.map((item, index) => {
+                  const video = byId.get(item.videoId)
+                  if (!video) {
+                    return (
+                      <li key={`${item.videoId}-${index}`} className="flex items-center gap-2 rounded-md border border-dashed border-border px-2 py-1.5 text-[11px] text-muted-foreground/60">
+                        #{index + 1} — 视频已不在资料库中
+                      </li>
+                    )
+                  }
+                  return (
+                    <li key={item.videoId} className="group flex items-center gap-2 rounded-md border border-border bg-background p-1.5">
+                      <span className="w-6 shrink-0 text-center text-[11px] tabular-nums text-muted-foreground">{index + 1}</span>
+                      <a
+                        href={`/video/${video.id}?collection=${collection.id}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="relative block h-9 w-16 shrink-0 overflow-hidden rounded bg-surface"
+                        title={`播放 ${video.name}`}
+                      >
+                        <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} />
+                      </a>
+                      <span className="min-w-0 flex-1 truncate text-xs text-foreground" title={video.name}>{video.name}</span>
+                      <span className="flex shrink-0 items-center">
+                        <button
+                          type="button"
+                          title="上移"
+                          disabled={busyId === collection.id || index === 0}
+                          onClick={() => void moveItem(collection, index, -1)}
+                          className="rounded p-1 text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground disabled:opacity-25"
+                        >
+                          <ChevronUp className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title="下移"
+                          disabled={busyId === collection.id || index === collection.items.length - 1}
+                          onClick={() => void moveItem(collection, index, 1)}
+                          className="rounded p-1 text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground disabled:opacity-25"
+                        >
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title="从片单移除"
+                          disabled={busyId === collection.id}
+                          onClick={() => void removeItem(collection, item.videoId, video.name)}
+                          className="rounded p-1 text-muted-foreground transition-smooth hover:bg-destructive/10 hover:text-destructive disabled:opacity-50"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </span>
+                    </li>
+                  )
+                })}
+              </ol>
+            )}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  return (
+    <div className="flex flex-1 min-h-0 flex-col">
+      <div className="flex h-14 shrink-0 items-center justify-between border-b border-border px-6">
+        <div className="flex items-center gap-2">
+          <ListVideo className="h-4 w-4 text-muted-foreground" />
+          <h2 className="text-sm font-semibold text-foreground">Collections</h2>
+          <span className="text-xs text-muted-foreground">{collections.length}</span>
+        </div>
+        <Button variant="outline" size="sm" onClick={() => setShowCreate(!showCreate)}>
+          <Plus className="h-3.5 w-3.5 mr-1" />
+          新建片单
+        </Button>
+      </div>
+
+      <div className="flex-1 overflow-y-auto scrollbar-thin p-6">
+        {showCreate && (
+          <div className="mb-4 rounded-lg border border-border bg-surface p-4 space-y-3 animate-fade-in">
+            <input
+              type="text"
+              placeholder="片单名称"
+              value={newName}
+              onChange={e => setNewName(e.target.value)}
+              onKeyDown={e => e.key === 'Enter' && handleCreate()}
+              autoFocus
+              className="h-9 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
+            />
+            <div className="flex gap-2">
+              <Button size="sm" onClick={handleCreate} disabled={!newName.trim()}>
+                <BookmarkPlus className="h-3.5 w-3.5 mr-1" />
+                创建
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => setShowCreate(false)}>取消</Button>
+            </div>
+          </div>
+        )}
+        {collections.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-muted-foreground">
+            <ListVideo className="h-8 w-8" />
+            <p className="text-sm">还没有片单</p>
+            <p className="text-xs">用「新建片单」创建，或在视频卡片 / 批量多选里把视频加入片单</p>
+          </div>
+        ) : (
+          <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 300px), 1fr))' }}>
+            {sorted.map(renderCollectionCard)}
+          </div>
+        )}
+      </div>
+
+    </div>
+  )
+}

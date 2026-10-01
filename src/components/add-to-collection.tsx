@@ -1,0 +1,147 @@
+import { useState } from 'react'
+import { useApp } from '@/lib/store'
+import { BookmarkPlus, Check, ChevronDown, Loader2, X } from 'lucide-react'
+import { Button } from './ui/button'
+import { toast } from './ui/toast'
+import { cn } from '@/lib/utils'
+
+// Dropdown for assigning videos to collections (片单). Shows every collection
+// with a check mark when all given videos are already in it; clicking toggles
+// membership. A create field at the bottom makes a new collection and adds to it.
+export function AddToCollectionButton({ videoIds, openUp = false }: {
+  videoIds: string[]
+  openUp?: boolean
+}) {
+  const { collections, addToCollection, removeFromCollection, createCollection } = useApp()
+  const [open, setOpen] = useState(false)
+  const [newName, setNewName] = useState('')
+  const [busyId, setBusyId] = useState<string | 'create' | null>(null)
+  const containedBy = (id: string) => {
+    const items = collections.find(c => c.id === id)?.items ?? []
+    return videoIds.every(videoId => items.some(item => item.videoId === videoId))
+  }
+
+  const toggle = async (id: string) => {
+    if (busyId) return
+    const collection = collections.find(c => c.id === id)
+    if (!collection) return
+    setBusyId(id)
+    const adding = !containedBy(id)
+    try {
+      if (adding) await addToCollection(id, videoIds)
+      else await removeFromCollection(id, videoIds)
+      toast(adding
+        ? `已加入片单「${collection.name}」`
+        : `已从片单「${collection.name}」移除`, 'success')
+    } catch (err) {
+      toast(`片单更新失败：${(err as Error).message}`, 'error')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const handleCreate = async () => {
+    const name = newName.trim()
+    if (!name || busyId) return
+    setBusyId('create')
+    try {
+      const collection = await createCollection(name)
+      if (videoIds.length > 0) await addToCollection(collection.id, videoIds)
+      toast(`已创建片单「${collection.name}」并加入 ${videoIds.length} 个视频`, 'success')
+      setNewName('')
+      setOpen(false)
+    } catch (err) {
+      toast(`创建片单失败：${(err as Error).message}`, 'error')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  return (
+    <div className="relative">
+      <button
+        type="button"
+        aria-label={`Add ${videoIds.length === 1 ? 'this video' : `${videoIds.length} videos`} to a collection`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        title="加入片单"
+        onClick={() => setOpen(!open)}
+        className={cn(
+          'flex items-center gap-1 rounded-md p-1 text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground',
+          open && 'bg-surface-hover text-foreground',
+        )}
+      >
+        <BookmarkPlus className="h-3.5 w-3.5" />
+        <ChevronDown className="h-2.5 w-2.5" />
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div
+            className={cn(
+              'absolute right-0 z-50 w-52 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in',
+              openUp ? 'bottom-full mb-2' : 'top-full mt-1',
+            )}
+          >
+            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">加入片单</p>
+            <div className="max-h-48 overflow-y-auto scrollbar-thin">
+              {collections.map(collection => {
+                const contained = containedBy(collection.id)
+                return (
+                  <button
+                    key={collection.id}
+                    type="button"
+                    disabled={busyId !== null}
+                    onClick={() => void toggle(collection.id)}
+                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-smooth hover:bg-surface-hover disabled:opacity-50"
+                  >
+                    <span className="min-w-0 flex-1 truncate" title={collection.name}>{collection.name}</span>
+                    {busyId === collection.id ? (
+                      <Loader2 className="h-3 w-3 shrink-0 animate-spin text-muted-foreground" />
+                    ) : contained ? (
+                      <Check className="h-3 w-3 shrink-0 text-primary" />
+                    ) : null}
+                    <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">{collection.items.length}</span>
+                  </button>
+                )
+              })}
+              {collections.length === 0 && (
+                <p className="px-2 py-2 text-center text-[11px] text-muted-foreground">还没有片单，在下方创建</p>
+              )}
+            </div>
+            <div className="sticky bottom-0 -mx-1.5 -mb-1.5 mt-1 border-t border-border bg-popover p-1.5">
+              <div className="flex items-center gap-1">
+                <input
+                  type="text"
+                  value={newName}
+                  onChange={e => setNewName(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') void handleCreate()
+                    if (e.key === 'Escape') setOpen(false)
+                  }}
+                  placeholder="新片单名称"
+                  className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                />
+                <Button
+                  size="sm"
+                  className="h-8 shrink-0 px-2 text-xs"
+                  disabled={busyId !== null || !newName.trim()}
+                  onClick={() => void handleCreate()}
+                >
+                  {busyId === 'create' ? <Loader2 className="h-3 w-3 animate-spin" /> : '创建'}
+                </Button>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="mt-1 flex w-full items-center justify-center gap-1 rounded-md px-2 py-1 text-[10px] text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
+            >
+              <X className="h-3 w-3" />关闭
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  )
+}

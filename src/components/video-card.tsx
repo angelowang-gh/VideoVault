@@ -12,6 +12,19 @@ import { api, getThumbnailUrl } from '@/lib/api'
 import { maybeProcessFaces } from '@/lib/thumbnail'
 import { useVideoDevice } from '@/lib/device'
 import { ShotsModal } from './shots-modal'
+import { AddToCollectionButton } from './add-to-collection'
+
+// "S1·E2" chip when the filename carries season/episode markers.
+function SeriesChip({ video }: { video: VideoFile }) {
+  const { seriesInfoByVideoId } = useApp()
+  const info = seriesInfoByVideoId.get(video.id)
+  if (!info) return null
+  return (
+    <span title={`剧集「${info.name}」第 ${info.season} 季第 ${info.episode} 集`} className="flex items-center gap-0.5 rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-medium text-foreground backdrop-blur-sm">
+      S{info.season}·E{info.episode}
+    </span>
+  )
+}
 
 interface VideoCardProps {
   video: VideoFile
@@ -317,13 +330,18 @@ function DuplicateLinks({ video, className }: VideoCardProps & { className?: str
 }
 
 export function VideoCard({ video }: VideoCardProps) {
-  const { tags } = useApp()
+  const { tags, seriesInfoByVideoId } = useApp()
   const [showTagDialog, setShowTagDialog] = useState(false)
   const [showShots, setShowShots] = useState(false)
   const device = useVideoDevice(video)
   const videoTags = tags.filter(t => video.tagIds.includes(t.id))
 
-  const playerUrl = `/video/${video.id}`
+  // Series episodes open with their context, so the player can chain to the
+  // next episode when one ends.
+  const seriesInfo = seriesInfoByVideoId.get(video.id)
+  const playerUrl = seriesInfo
+    ? `/video/${video.id}?series=${encodeURIComponent(seriesInfo.key)}`
+    : `/video/${video.id}`
 
   return (
     <div className="group relative rounded-lg border border-border bg-card overflow-hidden shadow-card hover:shadow-card-hover transition-smooth animate-fade-in">
@@ -371,6 +389,7 @@ export function VideoCard({ video }: VideoCardProps) {
                   已看
                 </span>
               )}
+              <SeriesChip video={video} />
             </div>
             {device ? (
               <span
@@ -409,7 +428,8 @@ export function VideoCard({ video }: VideoCardProps) {
           >
             {video.name}
           </a>
-          <div className="relative">
+          <div className="flex items-center gap-0.5">
+            <AddToCollectionButton videoIds={[video.id]} />
             <button
               type="button"
               aria-label={`Edit tags for ${video.name}`}
@@ -420,10 +440,10 @@ export function VideoCard({ video }: VideoCardProps) {
             >
               <Tag className="h-3.5 w-3.5" />
             </button>
-            {showTagDialog && (
-              <VideoTagsDialog video={video} onClose={() => setShowTagDialog(false)} />
-            )}
           </div>
+          {showTagDialog && (
+            <VideoTagsDialog video={video} onClose={() => setShowTagDialog(false)} />
+          )}
         </div>
 
         <div className="mt-1 flex items-center gap-2 text-[11px] text-muted-foreground">
@@ -487,13 +507,16 @@ export function VideoCard({ video }: VideoCardProps) {
 }
 
 export function VideoListItem({ video }: VideoCardProps) {
-  const { tags } = useApp()
+  const { tags, seriesInfoByVideoId } = useApp()
   const [showTagDialog, setShowTagDialog] = useState(false)
   const [showShots, setShowShots] = useState(false)
   const device = useVideoDevice(video)
   const videoTags = tags.filter(t => video.tagIds.includes(t.id))
 
-  const playerUrl = `/video/${video.id}`
+  const seriesInfo = seriesInfoByVideoId.get(video.id)
+  const playerUrl = seriesInfo
+    ? `/video/${video.id}?series=${encodeURIComponent(seriesInfo.key)}`
+    : `/video/${video.id}`
 
   return (
     <div className="group flex items-center gap-4 rounded-xl border border-border bg-card p-3 hover:bg-surface-hover transition-smooth animate-fade-in">
@@ -567,6 +590,7 @@ export function VideoListItem({ video }: VideoCardProps) {
               {DURATION_LABELS[video.meta.durationCategory]}
             </span>
           )}
+          <SeriesChip video={video} />
           <button
             onClick={() => setShowShots(true)}
             className="ml-auto flex items-center gap-1 transition-smooth hover:text-primary hover:underline underline-offset-2"
@@ -588,7 +612,8 @@ export function VideoListItem({ video }: VideoCardProps) {
       </div>
 
       {/* Actions */}
-      <div className="relative shrink-0">
+      <div className="flex shrink-0 items-center gap-0.5">
+        <AddToCollectionButton videoIds={[video.id]} />
         <button
           type="button"
           aria-label={`Edit tags for ${video.name}`}

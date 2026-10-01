@@ -5,6 +5,7 @@ import { Sidebar, TopBar, MainTabs, type MainTab } from '@/components/layout'
 import { VideoGrid } from '@/components/video-grid'
 import { PeoplePage } from '@/components/people-page'
 import { TagsPage } from '@/components/tags-page'
+import { CollectionsPage } from '@/components/collections-page'
 import { HistoryPage } from '@/components/history-page'
 import { VideoPlayerPage } from '@/components/video-player'
 import { SettingsPanel } from '@/components/settings-modal'
@@ -70,6 +71,13 @@ function MainPage() {
           <TagsPage
             onSelectTag={id => {
               setFilter('selectedTagIds', [id])
+              setTab('videos')
+            }}
+          />
+        ) : tab === 'collections' ? (
+          <CollectionsPage
+            onSelectCollection={id => {
+              setFilter('collectionId', id)
               setTab('videos')
             }}
           />

@@ -100,6 +100,39 @@ export interface Tag {
   color: string
 }
 
+// Ordered manual list ("片单"); item order is the playback order.
+export interface CollectionItem {
+  videoId: string
+  addedAt: number
+}
+
+export interface Collection {
+  id: string
+  name: string
+  createdAt: number
+  items: CollectionItem[]
+}
+
+// Parsed from the filename; "key" groups episodes of the same show.
+export interface SeriesInfo {
+  key: string
+  name: string
+  season: number
+  episode: number
+}
+
+export interface SeriesEpisode {
+  video: VideoFile
+  season: number
+  episode: number
+}
+
+export interface SeriesGroup {
+  key: string
+  name: string
+  episodes: SeriesEpisode[]
+}
+
 export interface AppData {
   tags: Tag[]
   videoTags: Record<string, string[]>

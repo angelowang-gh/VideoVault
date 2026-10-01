@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useApp } from '@/lib/store'
-import { CheckSquare, Tag, Star, X, Loader2, FolderInput, Trash2 } from 'lucide-react'
+import { CheckSquare, Tag, Star, X, Loader2, FolderInput, Trash2, BookmarkPlus } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
@@ -15,6 +15,7 @@ export function BatchActionBar() {
   const { confirm, dialog } = useConfirm()
   const [showTagDialog, setShowTagDialog] = useState(false)
   const [showMoveDialog, setShowMoveDialog] = useState(false)
+  const [showCollectionDialog, setShowCollectionDialog] = useState(false)
   const [busy, setBusy] = useState(false)
 
   if (!selectionMode) return null
@@ -62,6 +63,10 @@ export function BatchActionBar() {
           <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={() => setShowTagDialog(true)}>
             <Tag className="h-3.5 w-3.5 mr-1" />
             标签…
+          </Button>
+          <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={() => setShowCollectionDialog(true)}>
+            <BookmarkPlus className="h-3.5 w-3.5 mr-1" />
+            片单…
           </Button>
           <div className="flex items-center gap-0.5" title="批量设置评分">
             <Star className="mr-1 h-3.5 w-3.5 text-muted-foreground" />
@@ -141,8 +146,121 @@ export function BatchActionBar() {
           })}
         />
       )}
+      {showCollectionDialog && (
+        <BatchCollectionDialog
+          count={count}
+          videoIds={selectedVideoIds}
+          onClose={() => setShowCollectionDialog(false)}
+          onDone={() => {
+            setShowCollectionDialog(false)
+            setSelectedVideoIds([])
+            setSelectionMode(false)
+          }}
+        />
+      )}
       {dialog}
     </>
+  )
+}
+
+// Add the selected videos to one collection, appending the missing ones in
+// selection order (existing members keep their position, so re-adding is safe).
+function BatchCollectionDialog({ count, videoIds, onClose, onDone }: {
+  count: number
+  videoIds: string[]
+  onClose: () => void
+  onDone: () => void
+}) {
+  const { collections, addToCollection, createCollection } = useApp()
+  const { confirm, dialog } = useConfirm()
+  const [selectedId, setSelectedId] = useState('')
+  const [newName, setNewName] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const submit = async () => {
+    const name = newName.trim()
+    if (busy || (!selectedId && !name)) return
+    let target = collections.find(c => c.id === selectedId)
+    if (name) {
+      if (collections.some(c => c.name === name)) {
+        toast(`已存在同名片单「${name}」，请直接选择它`, 'error')
+        return
+      }
+      const ok = await confirm(`创建片单「${name}」并将 ${count} 个视频加入？`)
+      if (!ok) return
+      setBusy(true)
+      try {
+        target = await createCollection(name)
+      } catch (err) {
+        toast(`创建片单失败：${(err as Error).message}`, 'error')
+        setBusy(false)
+        return
+      }
+    } else if (target) {
+      const ok = await confirm(`将 ${count} 个视频加入片单「${target.name}」？\n已在片单中的视频会自动跳过，其余追加到末尾。`)
+      if (!ok) return
+      setBusy(true)
+    }
+    if (!target) { setBusy(false); return }
+    try {
+      await addToCollection(target.id, videoIds)
+      toast(`已将 ${count} 个视频加入片单「${target.name}」`, 'success')
+      onDone()
+    } catch (err) {
+      toast(`加入片单失败：${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <dialog
+      open
+      aria-labelledby="batch-collection-title"
+      onCancel={e => { e.preventDefault(); if (!busy) onClose() }}
+      onClick={e => { if (e.target === e.currentTarget && !busy) onClose() }}
+      className="m-auto max-h-[85dvh] w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-xl border border-border bg-card p-0 text-foreground shadow-card-hover backdrop:bg-black/70"
+    >
+      <div className="p-5" onClick={e => e.stopPropagation()}>
+        <h3 id="batch-collection-title" className="text-base font-semibold">加入片单</h3>
+        <p className="mt-1 text-xs text-muted-foreground">对已选的 {count} 个视频生效；片单内的顺序即播放顺序。</p>
+        <div className="mt-4 max-h-64 space-y-1.5 overflow-y-auto scrollbar-thin">
+          {collections.map(collection => (
+            <label key={collection.id} className="flex cursor-pointer items-center gap-2 rounded-lg border border-border p-2.5 text-sm hover:border-primary">
+              <input
+                type="radio"
+                name="collection-target"
+                checked={selectedId === collection.id}
+                onChange={() => { setSelectedId(collection.id); setNewName('') }}
+                className="accent-primary"
+              />
+              <span className="min-w-0 flex-1 truncate" title={collection.name}>{collection.name}</span>
+              <span className="shrink-0 text-xs text-muted-foreground">{collection.items.length}</span>
+            </label>
+          ))}
+          {collections.length === 0 && (
+            <p className="rounded-lg border border-dashed border-border p-3 text-sm text-muted-foreground">还没有片单，在下方输入名称即可创建。</p>
+          )}
+        </div>
+        <div className="mt-3 flex items-center gap-2">
+          <input
+            type="text"
+            value={newName}
+            onChange={e => { setNewName(e.target.value); if (e.target.value) setSelectedId('') }}
+            onKeyDown={e => e.key === 'Enter' && submit()}
+            placeholder="或新建片单：输入名称"
+            className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+          />
+        </div>
+        <div className="mt-5 flex justify-end gap-2">
+          <Button variant="outline" disabled={busy} onClick={onClose}>取消</Button>
+          <Button disabled={busy || (!selectedId && !newName.trim())} onClick={submit}>
+            {busy ? '正在应用…' : '加入'}
+          </Button>
+        </div>
+      </div>
+      {dialog}
+    </dialog>
   )
 }
 

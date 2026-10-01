@@ -82,6 +82,20 @@ interface FaceCluster {
   createdAt: number
 }
 
+// Ordered manual lists ("片单"), independent from tags: the item order is the
+// playback order, so it is stored explicitly instead of being derived.
+interface CollectionItem {
+  videoId: string
+  addedAt: number
+}
+
+interface Collection {
+  id: string
+  name: string
+  createdAt: number
+  items: CollectionItem[]
+}
+
 interface AppData {
   tags: Tag[]
   videoTags: Record<string, string[]>
@@ -94,6 +108,7 @@ interface AppData {
   faces: Record<string, FaceRecord>
   faceClusters: Record<string, FaceCluster>
   watchState: Record<string, WatchState>
+  collections: Collection[]
 }
 
 function ensureDataDir() {
@@ -121,6 +136,7 @@ function applyDataMigrations(data: AppData): AppData {
   if (!data.faces) data.faces = {}
   if (!data.faceClusters) data.faceClusters = {}
   if (!data.watchState) data.watchState = {}
+  if (!data.collections) data.collections = []
   return data
 }
 
@@ -187,6 +203,7 @@ function loadData(readOnly = false): AppData {
     faces: {},
     faceClusters: {},
     watchState: {},
+    collections: [],
   }
   if (!readOnly) saveData(defaultData)
   return defaultData
@@ -1371,6 +1388,168 @@ app.delete('/api/tags/:id', (req, res) => {
   res.json({ success: true })
 })
 
+// --- Collections (ordered manual lists) ---
+
+function findCollection(data: AppData, id: string): Collection | undefined {
+  return data.collections.find(c => c.id === id)
+}
+
+// Collection items tolerate dangling video ids (files can be deleted or moved
+// between scans); the client hides entries whose video is no longer loaded.
+function validCollectionVideoIds(videoIds: unknown): videoIds is string[] {
+  return Array.isArray(videoIds) && videoIds.length > 0 && videoIds.length <= 5000
+    && videoIds.every(id => typeof id === 'string' && /^v_[a-z0-9]{1,16}$/.test(id))
+}
+
+app.get('/api/collections', (_req, res) => {
+  // Even a first request with no data file must not create records or directories.
+  const data = loadData(true)
+  res.json({ success: true, data: data.collections })
+})
+
+app.post('/api/collections', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Collection changes are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : ''
+  if (!name || name.length > 200) {
+    res.status(400).json({ success: false, error: 'A name of 1-200 characters is required' })
+    return
+  }
+  const data = loadData()
+  const collection: Collection = { id: uuidv4(), name, createdAt: Date.now(), items: [] }
+  data.collections.push(collection)
+  saveData(data)
+  res.json({ success: true, data: collection })
+})
+
+app.put('/api/collections/:id', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Collection changes are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : ''
+  if (!name || name.length > 200) {
+    res.status(400).json({ success: false, error: 'A name of 1-200 characters is required' })
+    return
+  }
+  const data = loadData()
+  const collection = findCollection(data, req.params.id)
+  if (!collection) { res.status(404).json({ success: false, error: 'Collection not found' }); return }
+  collection.name = name
+  saveData(data)
+  res.json({ success: true, data: collection })
+})
+
+app.delete('/api/collections/:id', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Collection changes are only available to local clients' })
+    return
+  }
+  const data = loadData()
+  const before = data.collections.length
+  data.collections = data.collections.filter(c => c.id !== req.params.id)
+  if (data.collections.length === before) {
+    res.status(404).json({ success: false, error: 'Collection not found' })
+    return
+  }
+  saveData(data)
+  res.json({ success: true })
+})
+
+// Append videos to the end of a collection, keeping the item order unique.
+app.post('/api/collections/:id/videos', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Collection changes are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { videoIds } = req.body ?? {}
+  if (!validCollectionVideoIds(videoIds)) {
+    res.status(400).json({ success: false, error: 'A non-empty videoIds array is required' })
+    return
+  }
+  const data = loadData()
+  const collection = findCollection(data, req.params.id)
+  if (!collection) { res.status(404).json({ success: false, error: 'Collection not found' }); return }
+  const present = new Set(collection.items.map(item => item.videoId))
+  for (const videoId of new Set<string>(videoIds)) {
+    if (!present.has(videoId)) {
+      collection.items.push({ videoId, addedAt: Date.now() })
+      present.add(videoId)
+    }
+  }
+  saveData(data)
+  res.json({ success: true, data: collection })
+})
+
+app.delete('/api/collections/:id/videos', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Collection changes are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { videoIds } = req.body ?? {}
+  if (!validCollectionVideoIds(videoIds)) {
+    res.status(400).json({ success: false, error: 'A non-empty videoIds array is required' })
+    return
+  }
+  const data = loadData()
+  const collection = findCollection(data, req.params.id)
+  if (!collection) { res.status(404).json({ success: false, error: 'Collection not found' }); return }
+  const removed = new Set<string>(videoIds)
+  collection.items = collection.items.filter(item => !removed.has(item.videoId))
+  saveData(data)
+  res.json({ success: true, data: collection })
+})
+
+// Replace the whole ordered item list: powers reordering and clearing.
+app.put('/api/collections/:id/videos', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Collection changes are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { videoIds } = req.body ?? {}
+  if (!Array.isArray(videoIds) || videoIds.length > 5000
+    || videoIds.some((id: unknown) => typeof id !== 'string' || !/^v_[a-z0-9]{1,16}$/.test(id))) {
+    res.status(400).json({ success: false, error: 'videoIds must be an array of video ids' })
+    return
+  }
+  const data = loadData()
+  const collection = findCollection(data, req.params.id)
+  if (!collection) { res.status(404).json({ success: false, error: 'Collection not found' }); return }
+  const now = Date.now()
+  const seen = new Set<string>()
+  const items: CollectionItem[] = []
+  for (const videoId of videoIds as string[]) {
+    if (seen.has(videoId)) continue
+    seen.add(videoId)
+    items.push({ videoId, addedAt: collection.items.find(item => item.videoId === videoId)?.addedAt ?? now })
+  }
+  collection.items = items
+  saveData(data)
+  res.json({ success: true, data: collection })
+})
+
 // --- Video tags ---
 app.put('/api/videos/:id/tags', (req, res) => {
   const { id } = req.params
@@ -1566,6 +1745,9 @@ function purgeVideoData(data: AppData, videoId: string) {
   delete data.videoTags[videoId]
   delete data.watchState[videoId]
   delete data.faceProcessed[videoId]
+  for (const collection of data.collections ?? []) {
+    collection.items = collection.items.filter(item => item.videoId !== videoId)
+  }
   const removedFaces = Object.entries(data.faces)
     .filter(([, face]) => face && face.videoId === videoId)
     .map(([faceId]) => faceId)
@@ -2315,6 +2497,12 @@ function migrateVideoData(data: AppData, oldId: string, newId: string) {
   delete data.watchState[oldId]
   if (data.faceProcessed[oldId]) data.faceProcessed[newId] = true
   delete data.faceProcessed[oldId]
+  // Collection items keep their position; only the video identity moves.
+  for (const collection of data.collections ?? []) {
+    for (const item of collection.items) {
+      if (item.videoId === oldId) item.videoId = newId
+    }
+  }
   for (const face of Object.values(data.faces)) {
     if (face.videoId === oldId) face.videoId = newId
   }
@@ -3258,6 +3446,26 @@ function validateImportedAppData(raw: unknown): { data: AppData } | { error: str
     faces: isRecord(value.faces) ? (value.faces as AppData['faces']) : {},
     faceClusters: isRecord(value.faceClusters) ? (value.faceClusters as AppData['faceClusters']) : {},
     watchState: isRecord(value.watchState) ? (value.watchState as AppData['watchState']) : {},
+    // Collections are optional on import; malformed entries are dropped, not fatal.
+    collections: Array.isArray(value.collections)
+      ? (value.collections as unknown[]).flatMap(entry => {
+          if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.name !== 'string'
+            || !Array.isArray(entry.items)) return []
+          const items: AppData['collections'][number]['items'] = []
+          const seen = new Set<string>()
+          for (const item of entry.items) {
+            if (!isRecord(item) || typeof item.videoId !== 'string' || seen.has(item.videoId)) continue
+            seen.add(item.videoId)
+            items.push({ videoId: item.videoId, addedAt: typeof item.addedAt === 'number' ? item.addedAt : Date.now() })
+          }
+          return [{
+            id: entry.id,
+            name: entry.name,
+            createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : Date.now(),
+            items,
+          }]
+        })
+      : [],
   }
   return { data }
 }

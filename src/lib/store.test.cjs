@@ -25,6 +25,14 @@ const compiled = ts.transpileModule(source, {
   },
 }).outputText
 
+// The real series parser (no runtime imports of its own) for './series'.
+const seriesSourcePath = path.join(__dirname, 'series.ts')
+const seriesSandbox = { exports: {}, module: { exports: {} }, require: () => { throw new Error('series.ts must stay import-free') }, console }
+vm.runInNewContext(ts.transpileModule(fs.readFileSync(seriesSourcePath, 'utf8'), {
+  fileName: seriesSourcePath,
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText, seriesSandbox, { filename: seriesSourcePath })
+
 const clone = value => JSON.parse(JSON.stringify(value))
 const sameDeps = (a, b) => a !== undefined && b !== undefined
   && a.length === b.length && a.every((value, index) => Object.is(value, b[index]))
@@ -179,6 +187,7 @@ function createApi(videos, clock, holdGets, tags) {
     calls: [], checkPlans: [], scopePlans: [], holdGets, activePosts: 0, peakPosts: 0,
     tags: clone(tags), tagGets: 0, createTagPlans: [], updateTagPlans: [], videoTagPlans: [],
     classificationPlans: [],
+    collections: [],
     snapshot: {
       groups: [], generation: 'g1', scope: 'filtered', libraryTotal: videos.length,
       running: false, paused: false, processed: 0, total: 0, failed: 0,
@@ -242,6 +251,7 @@ function createApi(videos, clock, holdGets, tags) {
       null, backend.classificationPlans.shift(),
       () => assert.fail('Classification tests must supply an authoritative server response')),
     getCountries: async () => [], getScenes: async () => [], getPersons: async () => [],
+    getCollections: async () => clone(backend.collections),
     updateVideoMeta: (id, patch) => request('updateVideoMeta', { id, patch }, null, null,
       () => ({ ...videos.find(item => item.id === id).meta, ...patch })),
     getVideoDuplicates: signal => request('get', {}, signal, { hold: backend.holdGets }, () => backend.snapshot),
@@ -279,6 +289,7 @@ async function fixture(t, { videos = [video('a'), video('b'), video('c')], tags 
     require(name) {
       if (name === 'react') return hooks.react
       if (name === './api') return { api: backend.api, ApiError }
+      if (name === './series') return seriesSandbox.exports
       if (name === 'pinyin-pro') return require('pinyin-pro')
       throw new Error(`Unexpected runtime import: ${name}`)
     },
