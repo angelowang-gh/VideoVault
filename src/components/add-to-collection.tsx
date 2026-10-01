@@ -1,21 +1,63 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useApp } from '@/lib/store'
 import { BookmarkPlus, Check, ChevronDown, Loader2, X } from 'lucide-react'
 import { Button } from './ui/button'
 import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
 
+const PANEL_WIDTH = 208
+
 // Dropdown for assigning videos to collections (片单). Shows every collection
 // with a check mark when all given videos are already in it; clicking toggles
 // membership. A create field at the bottom makes a new collection and adds to it.
+// The panel renders through a portal with fixed positioning: video cards clip
+// their content with overflow-hidden, which would cut an absolutely-positioned
+// dropdown at the card edge.
 export function AddToCollectionButton({ videoIds, openUp = false }: {
   videoIds: string[]
   openUp?: boolean
 }) {
   const { collections, addToCollection, removeFromCollection, createCollection } = useApp()
   const [open, setOpen] = useState(false)
+  const [panelPos, setPanelPos] = useState<{ top: number; left: number; up: boolean } | null>(null)
   const [newName, setNewName] = useState('')
   const [busyId, setBusyId] = useState<string | 'create' | null>(null)
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+
+  const openPanel = () => {
+    const rect = buttonRef.current?.getBoundingClientRect()
+    if (!rect) return
+    // Estimated panel height (list cap + create row); prefer opening downward
+    // unless it would leave the viewport.
+    const estimatedHeight = 240
+    const up = openUp || rect.bottom + estimatedHeight > window.innerHeight - 8
+    setPanelPos({
+      top: up ? rect.top - 4 : rect.bottom + 4,
+      left: Math.max(8, Math.min(rect.right - PANEL_WIDTH, window.innerWidth - PANEL_WIDTH - 8)),
+      up,
+    })
+    setOpen(true)
+  }
+
+  // Any scroll outside the panel would detach the fixed panel from its anchor;
+  // close instead of chasing the position.
+  useEffect(() => {
+    if (!open) return
+    const onScroll = (event: Event) => {
+      if (panelRef.current && event.target instanceof Node && panelRef.current.contains(event.target)) return
+      setOpen(false)
+    }
+    const onResize = () => setOpen(false)
+    window.addEventListener('scroll', onScroll, true)
+    window.addEventListener('resize', onResize)
+    return () => {
+      window.removeEventListener('scroll', onScroll, true)
+      window.removeEventListener('resize', onResize)
+    }
+  }, [open])
+
   const containedBy = (id: string) => {
     const items = collections.find(c => c.id === id)?.items ?? []
     return videoIds.every(videoId => items.some(item => item.videoId === videoId))
@@ -60,12 +102,13 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
   return (
     <div className="relative">
       <button
+        ref={buttonRef}
         type="button"
         aria-label={`Add ${videoIds.length === 1 ? 'this video' : `${videoIds.length} videos`} to a collection`}
         aria-haspopup="menu"
         aria-expanded={open}
         title="加入片单"
-        onClick={() => setOpen(!open)}
+        onClick={() => (open ? setOpen(false) : openPanel())}
         className={cn(
           'flex items-center gap-1 rounded-md p-1 text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground',
           open && 'bg-surface-hover text-foreground',
@@ -74,14 +117,18 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
         <BookmarkPlus className="h-3.5 w-3.5" />
         <ChevronDown className="h-2.5 w-2.5" />
       </button>
-      {open && (
+      {open && panelPos && createPortal(
         <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="fixed inset-0 z-[60]" onClick={() => setOpen(false)} />
           <div
-            className={cn(
-              'absolute right-0 z-50 w-52 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in',
-              openUp ? 'bottom-full mb-2' : 'top-full mt-1',
-            )}
+            ref={panelRef}
+            style={{
+              position: 'fixed',
+              top: panelPos.top,
+              left: panelPos.left,
+              ...(panelPos.up ? { transform: 'translateY(-100%)' } : {}),
+            }}
+            className="z-[70] w-52 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in"
           >
             <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">加入片单</p>
             <div className="max-h-48 overflow-y-auto scrollbar-thin">
@@ -140,7 +187,8 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
               <X className="h-3 w-3" />关闭
             </button>
           </div>
-        </>
+        </>,
+        document.body,
       )}
     </div>
   )
