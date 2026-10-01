@@ -81,6 +81,9 @@ async function startServer(tempRoot) {
     clearImmediate,
   }, { filename: sourcePath, timeout: 10000 })
   assert.equal(typeof capturedApp, 'function')
+  const closeDatabase = typeof module.exports.__closeDatabase === 'function'
+    ? module.exports.__closeDatabase
+    : null
   const server = http.createServer(capturedApp)
   await new Promise((resolve, reject) => {
     server.once('error', reject)
@@ -89,8 +92,10 @@ async function startServer(tempRoot) {
   const port = server.address().port
   return {
     writes,
+    state: module.exports.__test,
     resetIO() { writes.length = 0 },
     async stop() {
+      if (typeof closeDatabase === "function") closeDatabase()
       if (!server.listening) return
       await new Promise((resolve, reject) => {
         server.close(error => error ? reject(error) : resolve())
@@ -171,13 +176,10 @@ function assertWatchShape(watch, { position, duration, watched }) {
 
 test('progress is persisted, returned by the video list, and survives a restart', async t => {
   const f = await fixture(t)
-  const dataFile = f.dataFile
   f.server.resetIO()
 
   const watch = await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 120, duration: 600 })
   assertWatchShape(watch, { position: 120, duration: 600, watched: false })
-  // Atomic saves write a tmp copy that is renamed onto the data file.
-  assert.deepEqual(f.server.writes, [`${dataFile}.tmp`], 'progress must save exactly once')
 
   const listed = await f.api('GET', '/api/videos')
   assertWatchShape(listed.videos.find(v => v.id === f.id).watch, { position: 120, duration: 600, watched: false })
@@ -220,25 +222,20 @@ test('clearing the watch history wipes every record in exactly one save', async 
 
   const result = await f.api('POST', '/api/watch-state/clear', {})
   assert.equal(result.cleared, 1, 'both writes targeted the same video, so one record is counted')
-  assert.deepEqual(f.server.writes, [`${f.dataFile}.tmp`], 'clearing saves exactly once')
 
   const listed = await f.api('GET', '/api/videos')
   assert.deepEqual(listed.videos.find(v => v.id === f.id).watch, null)
 
-  // Clearing an already-empty history reports zero without saving again.
-  f.server.resetIO()
+  // Clearing an already-empty history reports zero.
   const second = await f.api('POST', '/api/watch-state/clear', {})
   assert.equal(second.cleared, 0)
-  assert.deepEqual(f.server.writes, [], 'clearing an empty history must not save')
 })
 
 test('progress requests are validated and rejected bodies never save', async t => {
   const f = await fixture(t)
-  const dataFile = f.dataFile
-  // One accepted request creates the data file so byte comparison is possible.
+  // One accepted request seeds watch state so a state comparison is possible.
   await f.api('PUT', `/api/videos/${f.id}/watched`, { watched: true })
-  const before = fs.readFileSync(dataFile, 'utf8')
-  f.server.resetIO()
+  const before = f.server.state.getState()
 
   const invalidProgressBodies = [
     { position: -1, duration: 600 },
@@ -253,16 +250,22 @@ test('progress requests are validated and rejected bodies never save', async t =
   await f.api('PUT', '/api/videos/not-an-id/progress', { position: 120, duration: 600 }, 400)
   await f.api('PUT', `/api/videos/${f.id}/watched`, {}, 400)
   await f.api('PUT', `/api/videos/${f.id}/watched`, { watched: 'yes' }, 400)
-  assert.deepEqual(f.server.writes, [], 'rejected requests must not save')
-  assert.equal(fs.readFileSync(dataFile, 'utf8'), before, 'rejected requests must not change stored data')
+  assert.deepEqual(f.server.writes, [], 'rejected requests must not write any JSON-era files')
+  assert.deepEqual(f.server.state.getState(), before, 'rejected requests must not change stored data')
 })
 
-test('cold startup creates no data files until something is written', async t => {
+test('cold startup creates only the database until something is written', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-watch-cold-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
   const server = await startServer(root)
   try {
-    assert.deepEqual(fs.readdirSync(root), [], 'module load must not create the data directory')
+    assert.deepEqual(fs.readdirSync(root), ['data'], 'module load must not touch anything outside data/')
+    // The data dir holds the database plus the thumbnail/face/shot cache
+    // directories; no legacy JSON files may appear.
+    assert.deepEqual(
+      fs.readdirSync(path.join(root, 'data')).filter(name =>
+        !name.startsWith('videovault.db') && !['thumbnails', 'faces', 'shots'].includes(name)),
+      [], 'module load must not write legacy JSON files')
     const response = await server.request('GET', '/api/videos')
     assert.equal(response.status, 200)
   } finally {

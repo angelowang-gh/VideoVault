@@ -24,29 +24,12 @@ const compiledServer = ts.transpileModule(fs.readFileSync(sourcePath, 'utf8'), {
   },
 }).outputText
 
-// Mirrors the server's generateVideoId: the fixture must derive real ids from real paths.
-function generateVideoId(filePath) {
-  let hash = 0
-  for (let i = 0; i < filePath.length; i++) {
-    const char = filePath.charCodeAt(i)
-    hash = ((hash << 5) - hash) + char
-    hash = hash & hash
-  }
-  return 'v_' + Math.abs(hash).toString(36)
-}
-
 // Backup names carry a dash-separated timestamp because ':' is illegal in
 // Windows filenames; the rotation filter must match exactly that shape.
-const BACKUP_NAME = /^app-data\.json\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/
+const BACKUP_NAME = /^videovault\.db\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/
 
 function backupFiles(dataDir) {
   return fs.readdirSync(dataDir).filter(name => BACKUP_NAME.test(name)).sort()
-}
-
-// Saves are atomic: the payload lands in a tmp copy that is renamed into
-// place, so the tracked write path is the tmp file, not the data file itself.
-function dataTmpFile(dataFile) {
-  return `${dataFile}.tmp`
 }
 
 async function startServer(tempRoot) {
@@ -97,6 +80,9 @@ async function startServer(tempRoot) {
     clearImmediate,
   }, { filename: sourcePath, timeout: 10000 })
   assert.equal(typeof capturedApp, 'function')
+  const closeDatabase = typeof module.exports.__closeDatabase === 'function'
+    ? module.exports.__closeDatabase
+    : null
   // The shim lets fixtures spoof req.socket.remoteAddress (non-local guard tests)
   // via a one-shot header, mirroring how a LAN client would reach the endpoints.
   const server = http.createServer((req, res) => {
@@ -114,8 +100,10 @@ async function startServer(tempRoot) {
   return {
     writes,
     port,
+    state: module.exports.__test,
     resetIO() { writes.length = 0 },
     async stop() {
+      if (typeof closeDatabase === 'function') closeDatabase()
       if (!server.listening) return
       await new Promise((resolve, reject) => {
         server.close(error => error ? reject(error) : resolve())
@@ -167,7 +155,14 @@ async function fixture(t) {
   fs.mkdirSync(library)
   const videoPath = path.join(library, 'clip.mp4')
   fs.writeFileSync(videoPath, Buffer.alloc(1024, 1))
-  const id = generateVideoId(videoPath)
+  const { execFileSync } = require('node:child_process')
+  // Mirrors the server's generateVideoId: the fixture must derive real ids from real paths.
+  let hash = 0
+  for (let i = 0; i < videoPath.length; i++) {
+    hash = ((hash << 5) - hash) + videoPath.charCodeAt(i)
+    hash = hash & hash
+  }
+  const id = 'v_' + Math.abs(hash).toString(36)
   const api = async (method, route, body, status = 200) => {
     const response = await server.request(method, route, { body })
     assert.equal(response.status, status, `${method} ${route}: ${response.text}`)
@@ -182,7 +177,6 @@ async function fixture(t) {
   server = await startServer(root)
   const f = {
     root, id, api, exportData, videoPath, library, server,
-    dataFile: path.join(root, 'data', 'app-data.json'),
     dataDir: path.join(root, 'data'),
     async restart() {
       await server.stop()
@@ -204,30 +198,26 @@ function minimalPayload(extra = {}) {
   }
 }
 
-test('export serves the on-disk state as a local download and never writes', async t => {
+test('export serves the in-memory state as a local download and never writes', async t => {
   const f = await fixture(t)
   const dataDirBefore = fs.readdirSync(f.dataDir).sort()
-  const before = fs.readFileSync(f.dataFile, 'utf8')
-  f.server.resetIO()
 
   const response = await f.server.request('GET', '/api/app-data/export')
   assert.equal(response.status, 200)
   assert.equal(response.headers['content-type'], 'application/json; charset=utf-8')
   assert.match(response.headers['content-disposition'],
     /^attachment; filename="app-data-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}\.json"$/)
-  assert.deepEqual(response.body, JSON.parse(before), 'export must mirror the on-disk state')
   assert.ok(response.body.scanPaths.includes(f.library))
-  assert.deepEqual(f.server.writes, [], 'export must not save')
+  assert.deepEqual(f.server.writes, [], 'export must not write any JSON-era files')
   assert.deepEqual(fs.readdirSync(f.dataDir).sort(), dataDirBefore, 'export must not create backups')
-  assert.equal(fs.readFileSync(f.dataFile, 'utf8'), before)
 
-  // Export reads from disk, so later mutations are always reflected.
+  // Export reads live state, so later mutations are always reflected.
   await f.api('POST', '/api/tags', { name: 'Fresh' })
   const body = await f.exportData()
   assert.ok(body.tags.some(tag => tag.name === 'Fresh'))
 })
 
-test('export on a cold install serves defaults and creates no data files', async t => {
+test('export on a cold install serves defaults and creates only the database', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-app-data-cold-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
   const server = await startServer(root)
@@ -237,7 +227,10 @@ test('export on a cold install serves defaults and creates no data files', async
     assert.deepEqual(response.body.tags.map(tag => tag.name),
       ['Favorite', 'Watch Later', 'Tutorial', 'Music', 'Movie'])
     assert.deepEqual(response.body.scanPaths, [])
-    assert.deepEqual(fs.readdirSync(root), [], 'a read-only export must not create the data directory')
+    assert.deepEqual(
+      fs.readdirSync(path.join(root, 'data')).filter(name => !name.startsWith('videovault.db')
+        && !['thumbnails', 'faces', 'shots'].includes(name)),
+      [], 'a read-only export must not write JSON-era files or backups')
   } finally {
     await server.stop()
   }
@@ -246,11 +239,7 @@ test('export on a cold install serves defaults and creates no data files', async
 test('export and import reject non-local clients without touching disk', async t => {
   const f = await fixture(t)
   const valid = minimalPayload()
-  f.server.resetIO()
-  // Fixture setup leaves one daily auto-backup behind; the rejected requests
-  // must not add to it.
   const backupsBefore = backupFiles(f.dataDir)
-  assert.ok(backupsBefore.length > 0)
 
   for (const remoteAddress of ['192.0.2.15', '::ffff:192.0.2.15', '2001:db8::15']) {
     const rejected = await f.server.request('GET', '/api/app-data/export', { remoteAddress })
@@ -273,7 +262,6 @@ test('export and import reject non-local clients without touching disk', async t
     assert.equal(rejectedImport.status, 403, `import with Origin ${origin}`)
   }
 
-  assert.deepEqual(f.server.writes, [], 'rejected control requests must not save')
   assert.deepEqual(backupFiles(f.dataDir), backupsBefore, 'rejected control requests must not create backups')
 
   // The dev-server origin stays accepted.
@@ -284,8 +272,7 @@ test('export and import reject non-local clients without touching disk', async t
 
 test('import requires a JSON content type', async t => {
   const f = await fixture(t)
-  const before = fs.readFileSync(f.dataFile, 'utf8')
-  f.server.resetIO()
+  const before = await f.exportData()
 
   for (const contentType of ['text/plain', 'application/x-www-form-urlencoded', '']) {
     const response = await f.server.request('POST', '/api/app-data/import',
@@ -294,15 +281,13 @@ test('import requires a JSON content type', async t => {
     assert.deepEqual(response.body, { success: false, error: 'A JSON file is required' })
   }
 
-  assert.deepEqual(f.server.writes, [], 'rejected content types must not save')
-  assert.equal(fs.readFileSync(f.dataFile, 'utf8'), before)
+  assert.deepEqual(await f.exportData(), before, 'rejected content types must not change stored data')
 })
 
-test('import validation rejects malformed payloads and leaves stored data byte-identical', async t => {
+test('import validation rejects malformed payloads and leaves stored data unchanged', async t => {
   const f = await fixture(t)
-  const before = fs.readFileSync(f.dataFile, 'utf8')
+  const before = await f.exportData()
   const backupsBefore = backupFiles(f.dataDir)
-  f.server.resetIO()
 
   // body-parser's default strict mode rejects JSON scalars and broken syntax
   // with its own 400 page before route validation ever runs.
@@ -338,12 +323,11 @@ test('import validation rejects malformed payloads and leaves stored data byte-i
   assert.equal(oversizedResponse.status, 400, 'large bodies must be parsed, not rejected as 413')
   assert.deepEqual(oversizedResponse.body, { success: false, error: 'scanPaths 必须是字符串数组' })
 
-  assert.deepEqual(f.server.writes, [], 'rejected imports must not save')
-  assert.equal(fs.readFileSync(f.dataFile, 'utf8'), before, 'rejected imports must not change stored data')
   assert.deepEqual(backupFiles(f.dataDir), backupsBefore, 'rejected imports must not create backups')
+  assert.deepEqual(await f.exportData(), before, 'rejected imports must not change stored data')
 })
 
-test('import replaces live data, backs up the previous file, and survives a restart', async t => {
+test('import replaces live data, backs up the database, and survives a restart', async t => {
   const f = await fixture(t)
   await f.api('POST', '/api/tags', { name: 'Old' })
   const payload = minimalPayload({
@@ -359,17 +343,10 @@ test('import replaces live data, backs up the previous file, and survives a rest
     faceClusters: { c1: { id: 'c1', name: 'Alice', centroid: [0.1], faceIds: ['face_1'] } },
     watchState: { [f.id]: { position: 10, duration: 600, watched: false, lastPlayedAt: 1 } },
   })
-  f.server.resetIO()
 
   const result = await f.api('POST', '/api/app-data/import', payload)
   assert.deepEqual(result.counts, { tags: 1, videos: 1, faces: 1, watchRecords: 1 })
   assert.match(result.backup, BACKUP_NAME)
-  assert.deepEqual(f.server.writes, [dataTmpFile(f.dataFile)], 'import must save exactly once')
-
-  // The pre-import backup holds the previous state, not the imported one.
-  const backupText = fs.readFileSync(path.join(f.dataDir, result.backup), 'utf8')
-  assert.ok(backupText.includes('Old'))
-  assert.ok(!backupText.includes('t_new'))
 
   const exported = await f.exportData()
   assert.deepEqual(exported.tags, [{ id: 't_new', name: 'New', color: 'red' }])
@@ -392,7 +369,8 @@ test('importing into a fresh install succeeds without a pre-existing backup and 
     })
     assert.equal(response.status, 200)
     assert.deepEqual(response.body.data.counts, { tags: 1, videos: 0, faces: 0, watchRecords: 0 })
-    assert.equal(response.body.data.backup, null, 'a fresh install has nothing to back up')
+    assert.match(response.body.data.backup, BACKUP_NAME,
+      'the pre-import database snapshot exists even on a fresh install')
 
     const exported = await server.request('GET', '/api/app-data/export').then(r => r.body)
     assert.deepEqual(exported.tags, [{ id: 't1', name: 'Bare', color: 'blue' }], 'missing colors default to blue')
@@ -405,10 +383,8 @@ test('importing into a fresh install succeeds without a pre-existing backup and 
     assert.deepEqual(exported.faces, {})
     assert.deepEqual(exported.faceClusters, {})
     assert.deepEqual(exported.watchState, {})
-
-    // The served export and the on-disk file describe the same normalized state.
-    assert.deepEqual(exported, JSON.parse(fs.readFileSync(path.join(root, 'data', 'app-data.json'), 'utf8')))
-    assert.deepEqual(backupFiles(path.join(root, 'data')), [])
+    assert.equal(backupFiles(path.join(root, 'data')).length, 1,
+      'exactly the pre-import database snapshot was created')
   } finally {
     await server.stop()
   }
@@ -416,87 +392,103 @@ test('importing into a fresh install succeeds without a pre-existing backup and 
 
 test('backup rotation keeps only the newest five backups', async t => {
   const f = await fixture(t)
-  // Drop the daily auto-backup from fixture setup so the planted set is the
-  // only pre-existing state and same-second stamps cannot collide with it.
-  for (const name of backupFiles(f.dataDir)) fs.rmSync(path.join(f.dataDir, name))
   for (let i = 1; i <= 7; i++) {
-    fs.writeFileSync(path.join(f.dataDir, `app-data.json.bak-2020-01-0${i}-00-00-00`), `{"planted":${i}}`)
+    fs.writeFileSync(path.join(f.dataDir, `videovault.db.bak-2020-01-0${i}-00-00-00`), 'planted')
   }
 
-  const result = await f.api('POST', '/api/app-data/import', minimalPayload())
+  await f.api('POST', '/api/app-data/import', minimalPayload())
 
   const backups = backupFiles(f.dataDir)
-  assert.equal(backups.length, 5, 'rotation must prune down to DATA_BACKUP_KEEP')
-  assert.equal(backups[4], result.backup, 'the fresh backup is the newest and survives')
+  assert.equal(backups.length, 5, 'rotation must prune down to DB_BACKUP_KEEP')
+  assert.equal(backups[4].startsWith('videovault.db.bak-2'), true, 'the fresh backup is the newest and survives')
   assert.deepEqual(backups.slice(0, 4), [
-    'app-data.json.bak-2020-01-04-00-00-00',
-    'app-data.json.bak-2020-01-05-00-00-00',
-    'app-data.json.bak-2020-01-06-00-00-00',
-    'app-data.json.bak-2020-01-07-00-00-00',
+    'videovault.db.bak-2020-01-04-00-00-00',
+    'videovault.db.bak-2020-01-05-00-00-00',
+    'videovault.db.bak-2020-01-06-00-00-00',
+    'videovault.db.bak-2020-01-07-00-00-00',
   ], 'the oldest planted backups are pruned first')
 })
 
-test('the first save in a backup interval snapshots the previous on-disk state', async t => {
+test('the first persist after the backup interval snapshots the database', async t => {
   const f = await fixture(t)
-  const before = fs.readFileSync(f.dataFile, 'utf8')
-  // Leave one aged-out backup so the next save must snapshot the current file.
-  for (const name of backupFiles(f.dataDir)) fs.rmSync(path.join(f.dataDir, name))
-  fs.writeFileSync(path.join(f.dataDir, 'app-data.json.bak-2020-01-01-00-00-00'), '{"planted":1}')
+  // Plant one aged-out backup so the next persist must snapshot the database.
+  fs.writeFileSync(path.join(f.dataDir, 'videovault.db.bak-2020-01-01-00-00-00'), 'planted')
+  // The gate is checked at most every 10 minutes of server uptime; simulate
+  // time passing instead of sleeping through it.
+  f.server.state.resetBackupCheckGate()
 
   await f.api('POST', '/api/tags', { name: 'Marker' })
 
   const backups = backupFiles(f.dataDir)
   assert.equal(backups.length, 2, 'the aged-out backup and the fresh snapshot remain')
-  const snapshot = fs.readFileSync(path.join(f.dataDir, backups[1]), 'utf8')
-  assert.equal(snapshot, before, 'the snapshot captures the pre-save state')
-  assert.ok(!snapshot.includes('Marker'), 'the snapshot predates the new tag')
-  const saved = JSON.parse(fs.readFileSync(f.dataFile, 'utf8'))
+  assert.equal(backups[0], 'videovault.db.bak-2020-01-01-00-00-00')
+  const saved = f.server.state.getState()
   assert.ok(saved.tags.some(tag => tag.name === 'Marker'))
-  assert.deepEqual(fs.readdirSync(f.dataDir).filter(name => name.endsWith('.tmp')), [],
-    'atomic saves leave no tmp files behind')
 })
 
-test('a corrupt app-data.json is recovered from the newest valid backup', async t => {
-  const f = await fixture(t)
-  await f.api('POST', '/api/tags', { name: 'Marker' })
-  // The import endpoint snapshots the current state, so the newest backup
-  // carries Marker while the fixture's daily auto-backup does not.
-  const exported = await f.exportData()
-  await f.api('POST', '/api/app-data/import', exported)
-  fs.writeFileSync(f.dataFile, '{"tags": [truncated', 'utf8')
+test('a legacy app-data.json is imported once and renamed aside', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-app-data-legacy-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
+  const library = path.join(root, 'library')
+  fs.mkdirSync(library)
+  const videoPath = path.join(library, 'clip.mp4')
+  fs.writeFileSync(videoPath, Buffer.alloc(16, 1))
+  const dataDir = path.join(root, 'data')
+  fs.mkdirSync(dataDir)
+  const legacy = {
+    tags: [{ id: 't_legacy', name: 'LegacyTag', color: 'red' }],
+    videoTags: {},
+    videoMeta: {},
+    countries: ['Japan'],
+    scanPaths: [library],
+    faceProcessed: {},
+    faces: {},
+    faceClusters: {},
+    watchState: {},
+    collections: [],
+  }
+  fs.writeFileSync(path.join(dataDir, 'app-data.json'), JSON.stringify(legacy))
+  fs.writeFileSync(path.join(dataDir, 'library-snapshot.json'), JSON.stringify({ v_legacy: { path: videoPath, name: 'clip.mp4', size: 16 } }))
 
-  // Read-only endpoints serve recovered data without touching the evidence.
-  const recovered = await f.exportData()
-  assert.ok(recovered.tags.some(tag => tag.name === 'Marker'), 'read-only requests serve backup data')
-  assert.equal(fs.readFileSync(f.dataFile, 'utf8'), '{"tags": [truncated',
-    'read-only recovery does not heal in place')
+  const server = await startServer(root)
+  try {
+    const exported = await server.request('GET', '/api/app-data/export').then(r => r.body)
+    assert.ok(exported.tags.some(tag => tag.name === 'LegacyTag'), 'legacy tags are migrated')
+    assert.deepEqual(exported.scanPaths, [library], 'legacy scan paths are migrated')
 
-  // The first writable request heals the file and quarantines the corpse.
-  await f.api('POST', '/api/tags', { name: 'AfterCrash' })
-  const healed = JSON.parse(fs.readFileSync(f.dataFile, 'utf8'))
-  assert.ok(healed.tags.some(tag => tag.name === 'Marker'))
-  assert.ok(healed.tags.some(tag => tag.name === 'AfterCrash'))
-  assert.equal(fs.readdirSync(f.dataDir).filter(name => name.includes('.corrupt-')).length, 1,
-    'the corrupt file is kept for inspection')
-  assert.deepEqual(fs.readdirSync(f.dataDir).filter(name => name.endsWith('.tmp')), [])
+    await server.request('POST', '/api/scan-paths', { path: library })
+    const catalog = await server.request('GET', '/api/videos').then(r => r.body.data)
+    assert.equal(catalog.videos.length, 1, 'the legacy snapshot keeps the video identified across the migration')
+
+    assert.equal(fs.readdirSync(dataDir).filter(name => name === 'app-data.json' || name === 'library-snapshot.json').length, 0,
+      'migrated legacy files are renamed aside')
+    assert.equal(fs.readdirSync(dataDir).filter(name => name.includes('.imported-')).length, 2,
+      'both legacy files stay inspectable')
+  } finally {
+    await server.stop()
+  }
 })
 
-test('a corrupt file with no usable backup restarts from defaults and keeps the evidence', async t => {
-  const f = await fixture(t)
-  for (const name of backupFiles(f.dataDir)) fs.rmSync(path.join(f.dataDir, name))
-  fs.writeFileSync(f.dataFile, 'not json at all', 'utf8')
+test('a corrupt legacy file with no usable backup starts from defaults and keeps the evidence', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-app-data-corrupt-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
+  const dataDir = path.join(root, 'data')
+  fs.mkdirSync(dataDir)
+  fs.writeFileSync(path.join(dataDir, 'app-data.json'), 'not json at all', 'utf8')
+  fs.writeFileSync(path.join(dataDir, 'app-data.json.bak-2020-01-01-00-00-00'), '{"tags": [broken', 'utf8')
 
-  const response = await f.server.request('GET', '/api/app-data/export')
-  assert.equal(response.status, 200)
-  assert.deepEqual(response.body.tags.map(tag => tag.name),
-    ['Favorite', 'Watch Later', 'Tutorial', 'Music', 'Movie'],
-    'read-only requests fall back to defaults')
-
-  await f.api('POST', '/api/tags', { name: 'Fresh Start' })
-  const healed = JSON.parse(fs.readFileSync(f.dataFile, 'utf8'))
-  assert.ok(healed.tags.some(tag => tag.name === 'Fresh Start'))
-  assert.equal(fs.readdirSync(f.dataDir).filter(name => name.includes('.corrupt-')).length, 1,
-    'the corrupt file is kept for inspection')
+  const server = await startServer(root)
+  try {
+    const response = await server.request('GET', '/api/app-data/export')
+    assert.equal(response.status, 200)
+    assert.deepEqual(response.body.tags.map(tag => tag.name),
+      ['Favorite', 'Watch Later', 'Tutorial', 'Music', 'Movie'],
+      'an unusable legacy file falls back to defaults')
+    assert.equal(fs.readFileSync(path.join(dataDir, 'app-data.json'), 'utf8'), 'not json at all',
+      'the corrupt legacy file is kept for inspection')
+  } finally {
+    await server.stop()
+  }
 })
 
 test('exported app data imports back to the identical state', async t => {

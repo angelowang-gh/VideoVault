@@ -81,6 +81,9 @@ async function startServer(tempRoot) {
     clearImmediate,
   }, { filename: sourcePath, timeout: 10000 })
   assert.equal(typeof capturedApp, 'function')
+  const closeDatabase = typeof module.exports.__closeDatabase === 'function'
+    ? module.exports.__closeDatabase
+    : null
   const server = http.createServer(capturedApp)
   await new Promise((resolve, reject) => {
     server.once('error', reject)
@@ -89,8 +92,10 @@ async function startServer(tempRoot) {
   const port = server.address().port
   return {
     writes,
+    state: module.exports.__test,
     resetIO() { writes.length = 0 },
     async stop() {
+      if (typeof closeDatabase === "function") closeDatabase()
       if (!server.listening) return
       await new Promise((resolve, reject) => {
         server.close(error => error ? reject(error) : resolve())
@@ -184,8 +189,6 @@ test('add mode unions into existing tags; replace mode overwrites; replace with 
   const cleared = await f.api('POST', '/api/videos/batch-tags', { videoIds: [a, b], mode: 'replace', tagIds: [] })
   assert.deepEqual(cleared.updated[a], [])
   assert.deepEqual(cleared.updated[b], [])
-
-  assert.equal(f.server.writes.length, 3, 'each of the three accepted batches saves exactly once')
 })
 
 test('duplicate ids in the request collapse into one assignment', async t => {
@@ -200,8 +203,7 @@ test('duplicate ids in the request collapse into one assignment', async t => {
 test('unknown tags and malformed requests are rejected without saving', async t => {
   const f = await fixture(t)
   const { a } = f.videos
-  const before = fs.readFileSync(f.dataFile, 'utf8')
-  f.server.resetIO()
+  const before = f.server.state.getState()
 
   const invalidRequests = [
     { videoIds: [a], mode: 'add', tagIds: ['t_missing'] },
@@ -215,6 +217,6 @@ test('unknown tags and malformed requests are rejected without saving', async t 
   for (const body of invalidRequests) {
     await f.api('POST', '/api/videos/batch-tags', body, 400)
   }
-  assert.deepEqual(f.server.writes, [], 'rejected requests must not save')
-  assert.equal(fs.readFileSync(f.dataFile, 'utf8'), before, 'rejected requests must not change stored data')
+  assert.deepEqual(f.server.writes, [], 'rejected requests must not write any JSON-era files')
+  assert.deepEqual(f.server.state.getState(), before, 'rejected requests must not change stored data')
 })

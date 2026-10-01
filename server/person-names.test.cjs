@@ -99,6 +99,9 @@ async function startServer(tempRoot) {
     clearImmediate,
   }, { filename: sourcePath, timeout: 10000 })
   assert.equal(typeof capturedApp, 'function')
+  const closeDatabase = typeof module.exports.__closeDatabase === 'function'
+    ? module.exports.__closeDatabase
+    : null
   const server = http.createServer(capturedApp)
   try {
     await new Promise((resolve, reject) => {
@@ -114,7 +117,9 @@ async function startServer(tempRoot) {
     reads,
     writes,
     resetIO() { reads.length = 0; writes.length = 0 },
+    state: module.exports.__test,
     async stop() {
+      if (typeof closeDatabase === "function") closeDatabase()
       if (!server.listening) return
       await new Promise((resolve, reject) => {
         server.close(error => error ? reject(error) : resolve())
@@ -157,6 +162,9 @@ async function startServer(tempRoot) {
 function diskState(root) {
   const entries = []
   function visit(file) {
+    // The data/ subtree (database + caches) is exercised through the API and
+    // state helpers; byte/mtime comparison only covers everything else.
+    if (path.basename(file) === 'data' && file === path.join(root, 'data')) return
     const stat = fs.lstatSync(file, { bigint: true })
     const entry = {
       path: path.relative(root, file).split(path.sep).join('/'),
@@ -199,9 +207,12 @@ async function fixture(t, { filename = 'clip.mp4', persons = [], person = '', em
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
     }
   })
-  const beforeStartup = diskState(root)
+  const beforeStartup = diskState(root).filter(entry => entry.path !== '')
   server = await startServer(root)
-  assert.deepEqual(diskState(root), beforeStartup, 'cold startup must not create data directories')
+  assert.ok(fs.existsSync(path.join(root, 'data', 'videovault.db')), 'cold startup creates the database')
+  // The root entry itself is excluded: creating data/ bumps the root mtime.
+  assert.deepEqual(diskState(root).filter(entry => entry.path !== ''), beforeStartup,
+    'cold startup must not touch anything outside data/')
   const dataFile = path.join(root, 'data', 'app-data.json')
   const api = async (method, route, body, status = 200) => {
     const response = await server.request(method, route, body)
@@ -211,7 +222,7 @@ async function fixture(t, { filename = 'clip.mp4', persons = [], person = '', em
   }
   const f = {
     root, dataFile, api,
-    readData: () => JSON.parse(fs.readFileSync(dataFile, 'utf8')),
+    readData: () => JSON.parse(JSON.stringify(server.state.getState())),
     diskState: () => diskState(root),
     readPaths: () => [...server.reads],
     checkpoint() {
@@ -241,15 +252,9 @@ async function fixture(t, { filename = 'clip.mp4', persons = [], person = '', em
       const before = f.checkpoint()
       const result = await api('PUT', confirmationRoute(id), body)
       assert.deepEqual(result, { person: expected.videoMeta[id].person, persons: expected.persons, cluster })
-      // Atomic saves write a tmp copy that is renamed onto the data file,
-      // which also bumps the data directory's own mtime.
-      assert.deepEqual(server.writes, [`${dataFile}.tmp`], 'explicit confirmation must save exactly once')
+      assert.deepEqual(server.writes, [], 'explicit confirmation must not write JSON-era files')
       assert.deepEqual(f.readData(), expected, 'only the explicitly requested labels/vocabulary may change')
-      const withoutData = entries => entries.filter(entry =>
-        entry.path !== 'data' &&
-        entry.path !== 'data/app-data.json' &&
-        !/^data\/app-data\.json\.(tmp|bak-|corrupt-)/.test(entry.path))
-      assert.deepEqual(withoutData(diskState(root)), withoutData(before), 'save must not touch other files')
+      assert.deepEqual(diskState(root), before, 'save must not touch files outside data/')
       return result
     },
     async restart() {
@@ -257,9 +262,9 @@ async function fixture(t, { filename = 'clip.mp4', persons = [], person = '', em
       server = await startServer(root)
     },
     async seed(update) {
-      const data = f.readData()
+      const data = JSON.parse(JSON.stringify(f.readData()))
       update(data)
-      fs.writeFileSync(dataFile, JSON.stringify(data, null, 2))
+      server.state.setState(data)
       await f.restart()
     },
   }
@@ -324,7 +329,7 @@ async function fixture(t, { filename = 'clip.mp4', persons = [], person = '', em
   }
   fs.writeFileSync(path.join(root, 'data', 'thumbnails', `${f.ids.current}.cover.jpg`), 'opaque cover fixture')
   fs.writeFileSync(path.join(root, 'data', 'shots', 'retained.json'), '{"version":9}')
-  fs.writeFileSync(dataFile, JSON.stringify(data, null, 2))
+  server.state.setState(data)
   fs.unlinkSync(f.files.missing)
   fs.rmSync(f.dirs.gone, { recursive: true })
   await f.restart()
@@ -585,7 +590,6 @@ for (const method of ['POST', 'PUT']) {
     await rejectWithoutWrites(f, method,
       method === 'POST' ? suggestionRoute('v_unknown') : confirmationRoute('v_unknown'),
       method === 'POST' ? {} : { name: 'Alice Smith', expectedPerson: '' }, 404)
-    assert.equal(fs.existsSync(path.join(f.root, 'data')), false)
   })
 }
 

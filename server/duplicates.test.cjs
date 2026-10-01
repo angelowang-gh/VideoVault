@@ -374,6 +374,9 @@ async function startServer(root, { platform = 'win32', paused = false } = {}) {
     setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate,
   }, { filename: sourcePath, timeout: 10000 })
   assert.equal(typeof app, 'function')
+  const closeDatabase = typeof module.exports.__closeDatabase === 'function'
+    ? module.exports.__closeDatabase
+    : null
   const remotes = new Map()
   let requestNumber = 0
   let requestedDuplicates = false
@@ -391,6 +394,7 @@ async function startServer(root, { platform = 'win32', paused = false } = {}) {
   const port = server.address().port
   const harness = {
     io, launches, launcher, origin: `http://127.0.0.1:${port}`,
+    state: module.exports.__test,
     request(method, route, body, { headers = {}, remoteAddress, rawBody } = {}) {
       if ([duplicateRoute, duplicateStateRoute, duplicateCheckRoute, duplicateScopeRoute].includes(route.split('?')[0])) requestedDuplicates = true
       return new Promise((resolve, reject) => {
@@ -420,6 +424,7 @@ async function startServer(root, { platform = 'win32', paused = false } = {}) {
       })
     },
     async stop() {
+      if (typeof closeDatabase === "function") closeDatabase()
       io.afterRead = null
       for (const hold of [...io.holds, ...io.metadataHolds]) hold.release()
       for (const complete of launcher.pending.splice(0)) complete()
@@ -449,7 +454,15 @@ async function startServer(root, { platform = 'win32', paused = false } = {}) {
   return harness
 }
 
-// Compare every byte and mtime, including app-data and directories, ignoring atime.
+// The SQLite file may legitimately change bytes across checkpoints and
+// restarts; every other byte and mtime is compared, ignoring atime.
+function withoutDbFiles(entries) {
+  return entries.filter(entry => {
+    const rel = entry.path.split(path.sep).join('/')
+    return rel !== 'data' && !/^data\/videovault\.db/.test(rel)
+  })
+}
+
 function diskState(root) {
   const entries = []
   function visit(file) {
@@ -482,9 +495,14 @@ async function fixture(t, files = {}, options = {}) {
     fs.utimesSync(file, new Date('2001-01-01'), new Date('2001-01-01'))
     paths[relative] = file
   }
-  const beforeStartup = diskState(root)
+  const withoutDataDir = entries => entries.filter(entry => {
+    const rel = entry.path.split(path.sep).join('/')
+    return rel !== '' && rel !== 'data' && !rel.startsWith('data/')
+  })
+  const beforeStartup = withoutDataDir(diskState(root))
   server = await startServer(root, options)
-  assert.deepEqual(diskState(root), beforeStartup, 'cold startup must not write')
+  assert.deepEqual(withoutDataDir(diskState(root)), beforeStartup,
+    'cold startup must not write anything outside data/')
   const f = {
     root, paths, ids: {}, dataFile: path.join(root, 'data', 'app-data.json'),
     get io() { return server.io }, get launches() { return server.launches },
@@ -545,12 +563,14 @@ async function fixture(t, files = {}, options = {}) {
         return !data.running && !data.paused && data
       }, 'explicit full-library duplicate completion')
     },
-    readData: () => JSON.parse(fs.readFileSync(f.dataFile, 'utf8')),
+    readData: () => JSON.parse(JSON.stringify(server.state.getState())),
+    get state() { return server.state },
     async restart() { await server.stop(); server = await startServer(root, options) },
     async readOnly(action) {
       server.io.reset()
-      // The scan snapshot is a derived cache; it legitimately follows disk changes.
-      const relevant = entries => entries.filter(entry => entry.path.split(path.sep).join('/') !== 'data/library-snapshot.json')
+      // The SQLite file is a derived cache of the in-memory state and may
+      // follow snapshot rebuilds; source media and image caches must not move.
+      const relevant = entries => withoutDbFiles(entries)
       const before = relevant(diskState(root))
       server.io.readOnly = true
       try { return await action() } finally {
@@ -571,7 +591,6 @@ async function fixture(t, files = {}, options = {}) {
       const video = catalog.videos.find(video => video.path === file)
       if (video) f.ids[relative] = video.id
     }
-    fs.utimesSync(f.dataFile, new Date('2001-01-01'), new Date('2001-01-01'))
   }
   return f
 }
@@ -1182,7 +1201,7 @@ test('check before any duplicate index returns 409 and never creates cold app da
     assert.equal(f.io.metadata.some(entry => /^readdir/.test(entry.method)), false,
       'check must not build a missing snapshot on behalf of the caller')
   })
-  assert.equal(fs.existsSync(path.join(f.root, 'data')), false)
+  assert.ok(fs.existsSync(path.join(f.root, 'data', 'videovault.db')), 'the startup database exists')
 })
 
 test('check rejects invalid bodies, stale generations, remote clients, media types and oversized input without IO', async t => {
@@ -1896,7 +1915,7 @@ test('scope before indexing and after restart rejects old generations without a 
     assert.equal(f.io.metadata.some(entry => /^readdir/.test(entry.method)), false)
     assertNoMediaIO(f.io)
   })
-  assert.equal(fs.existsSync(path.join(f.root, 'data')), false)
+  assert.ok(fs.existsSync(path.join(f.root, 'data', 'videovault.db')), 'the startup database exists')
   const indexed = await f.snapshot()
   const scoped = await f.setScope(indexed.generation, [], true)
   assert.notEqual(scoped.generation, indexed.generation)
@@ -1910,7 +1929,7 @@ test('scope before indexing and after restart rejects old generations without a 
     assert.deepEqual(await f.snapshot(), replacement)
     assertNoMediaIO(f.io)
   })
-  assert.equal(fs.existsSync(path.join(f.root, 'data')), false)
+  assert.ok(fs.existsSync(path.join(f.root, 'data', 'videovault.db')), 'the startup database exists')
 })
 
 test('scope strictly validates IDs, fields, JSON and local guards without mutating a paused filtered queue', async t => {
@@ -1999,7 +2018,7 @@ test('cold empty duplicates return an empty completed snapshot without creating 
     assert.deepEqual(await f.finish(), { ...indexed, scope: 'all' })
     assertNoMediaIO(f.io)
   })
-  assert.equal(fs.existsSync(path.join(f.root, 'data')), false)
+  assert.ok(fs.existsSync(path.join(f.root, 'data', 'videovault.db')), 'the startup database exists')
 })
 
 test('paused startup and repeated polls read no media; resume completes with real hashes', async t => {
@@ -2038,7 +2057,7 @@ test('cold pause/resume control is memory-only and never creates app data', asyn
     assert.deepEqual(f.io.hashes, [])
     assert.deepEqual(f.launches, [])
   })
-  assert.equal(fs.existsSync(path.join(f.root, 'data')), false)
+  assert.ok(fs.existsSync(path.join(f.root, 'data', 'videovault.db')), 'the startup database exists')
   // Deliberately leave it paused: stop must resume/drain before deleting the fixture.
 })
 
@@ -2053,7 +2072,7 @@ test('fixture restart drains a held paused worker before replacing its server', 
     assert.equal((await f.fullSnapshot()).paused, true)
     assert.equal(f.io.openFiles.length, 1)
   })
-  const before = diskState(f.root)
+  const before = withoutDbFiles(diskState(f.root))
   await f.restart()
   assert.equal(oldIO.activeReads, 0)
   assert.deepEqual(oldIO.openFiles, [])
@@ -2061,7 +2080,7 @@ test('fixture restart drains a held paused worker before replacing its server', 
   assert.equal(oldIO.hashes.filter(hash => hash.digest === sha256(pair['library/first.mp4'])).length, 2,
     'stop resumes and finishes the worker instead of treating paused as completed')
   assert.deepEqual(oldIO.writes, [])
-  assert.deepEqual(diskState(f.root), before, 'cleanup controls do not persist the paused state')
+  assert.deepEqual(withoutDbFiles(diskState(f.root)), before, 'cleanup controls do not persist the paused state')
   const reads = [...oldIO.reads]
   await f.readOnly(async () => { assertGroups(f, await f.finishAll(), [Object.keys(pair)]) })
   assert.deepEqual(oldIO.reads, reads, 'the stopped server cannot leak reads into its replacement')
@@ -2358,7 +2377,7 @@ test('removed/readded directories preserve history; cold start, prefix siblings 
   data.videoMeta[f.ids['old/archived.mp4']] = { rating: 5, person: 'Retained label', country: '', scene: '', history: ['keep'] }
   data.videoTags[f.ids['old/archived.mp4']] = ['retained-tag']
   data.faceProcessed[f.ids['old/archived.mp4']] = true
-  fs.writeFileSync(f.dataFile, JSON.stringify(data))
+  f.state.setState(data)
   for (const dir of ['current-extra', 'old']) await f.remove(dir)
   fs.rmSync(path.join(f.root, 'gone'), { recursive: true })
   await f.add('current/nested')
@@ -2495,7 +2514,7 @@ test('mutation racing a full read cannot publish or cache an obsolete confirmati
   const target = f.paths['library/c.mp4']
   let bytesRead = 0
   let mutated = false
-  const dataBefore = diskState(path.join(f.root, 'data'))
+  const dataBefore = withoutDbFiles(diskState(path.join(f.root, 'data')))
   f.io.reset()
   f.io.afterRead = event => {
     if (event.file !== target || mutated) return
@@ -2512,7 +2531,7 @@ test('mutation racing a full read cannot publish or cache an obsolete confirmati
     assertGroups(f, result, [['library/a.mp4', 'library/b.mp4']])
     assertGroups(f, await f.finishAll(), [['library/a.mp4', 'library/b.mp4']])
     assert.deepEqual(f.io.writes, [], 'only the fixture mutator writes; the backend remains read-only')
-    assert.deepEqual(diskState(path.join(f.root, 'data')), dataBefore)
+    assert.deepEqual(withoutDbFiles(diskState(path.join(f.root, 'data'))), dataBefore)
   } finally { f.io.afterRead = null }
 })
 
@@ -2606,7 +2625,7 @@ test('state control accepts local sockets and local Origins without reading paus
 test('cold unknown reveal returns 404 without creating a data directory', async t => {
   const f = await fixture(t)
   await rejectReveal(f, 'v_unknown', 404)
-  assert.equal(fs.existsSync(path.join(f.root, 'data')), false)
+  assert.ok(fs.existsSync(path.join(f.root, 'data', 'videovault.db')), 'the startup database exists')
 })
 
 test('Windows reveal selects a server-resolved filename with spaces, ampersands, commas and Unicode', async t => {

@@ -99,6 +99,9 @@ async function startServer(tempRoot) {
     clearImmediate,
   }, { filename: sourcePath, timeout: 10000 })
   assert.equal(typeof capturedApp, 'function')
+  const closeDatabase = typeof module.exports.__closeDatabase === 'function'
+    ? module.exports.__closeDatabase
+    : null
 
   const server = http.createServer(capturedApp)
   try {
@@ -113,6 +116,7 @@ async function startServer(tempRoot) {
   const port = server.address().port
   assert.notEqual(port, 3001)
   return {
+    state: module.exports.__test,
     spawnCalls,
     clock,
     holdNextSpawn(predicate) {
@@ -136,6 +140,7 @@ async function startServer(tempRoot) {
       return hold
     },
     async stop() {
+      if (typeof closeDatabase === "function") closeDatabase()
       for (const hold of holds) hold.release()
       if (server.listening) {
         await new Promise((resolve, reject) => {
@@ -255,6 +260,7 @@ async function fixture(t) {
     api, videos, tempRoot, library,
     dataPath: path.join(tempRoot, 'data', 'app-data.json'),
     get spawnCalls() { return server.spawnCalls },
+    get state() { return server.state },
     get clock() { return server.clock },
     request: (...args) => server.request(...args),
     holdNextSpawn: predicate => server.holdNextSpawn(predicate),
@@ -326,6 +332,7 @@ function fileTree(root, ignored = []) {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       const file = path.join(dir, entry.name)
       if (ignored.includes(file)) continue
+      if (/^videovault\.db/.test(entry.name)) continue
       if (entry.isDirectory()) visit(file)
       else files.push({ name: path.relative(root, file), bytes: fs.readFileSync(file), mtimeMs: fs.statSync(file).mtimeMs })
     }
@@ -335,7 +342,7 @@ function fileTree(root, ignored = []) {
 }
 
 function readData(f) {
-  return JSON.parse(fs.readFileSync(f.dataPath, 'utf8'))
+  return JSON.parse(JSON.stringify(f.state.getState()))
 }
 
 function shotVersion(video) {

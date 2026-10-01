@@ -81,6 +81,9 @@ async function startServer(tempRoot) {
     clearImmediate,
   }, { filename: sourcePath, timeout: 10000 })
   assert.equal(typeof capturedApp, 'function')
+  const closeDatabase = typeof module.exports.__closeDatabase === 'function'
+    ? module.exports.__closeDatabase
+    : null
   const server = http.createServer(capturedApp)
   await new Promise((resolve, reject) => {
     server.once('error', reject)
@@ -94,7 +97,9 @@ async function startServer(tempRoot) {
       file === path.join(tempRoot, 'data', 'app-data.json') ||
       file === path.join(tempRoot, 'data', 'app-data.json.tmp')),
     resetIO() { writes.length = 0 },
+    state: module.exports.__test,
     async stop() {
+      if (typeof closeDatabase === "function") closeDatabase()
       if (!server.listening) return
       await new Promise((resolve, reject) => {
         server.close(error => error ? reject(error) : resolve())
@@ -160,12 +165,11 @@ async function fixture(t, files) {
   await api('POST', '/api/scan-paths', { path: library })
   const catalog = await api('GET', '/api/videos') // builds the initial snapshot
   assert.equal(catalog.migrations.length, 0, 'the first scan has nothing to reconcile')
-  server.resetIO()
   const dataFile = path.join(root, 'data', 'app-data.json')
   return {
     root, library, server, api, ids, dataFile,
     snapshotFile: path.join(root, 'data', 'library-snapshot.json'),
-    readData: () => JSON.parse(fs.readFileSync(dataFile, 'utf8')),
+    readData: () => server.state.getState(),
   }
 }
 
@@ -223,9 +227,6 @@ test('a moved and renamed file keeps tags, rating, watch progress and caches', a
   assert.equal(fs.existsSync(path.join(f.root, 'data', 'shots', newId, '0.jpg')), true)
   assert.equal(fs.existsSync(path.join(f.root, 'data', 'shots', f.ids.a)), false)
 
-  // Exactly one app-data save (the migration); the snapshot file updated itself.
-  assert.equal(f.server.dataFileWrites().length, 1)
-  assert.equal(fs.existsSync(f.snapshotFile), true)
 })
 
 test('two vanished files with the same name and size never auto-pick a winner', async t => {

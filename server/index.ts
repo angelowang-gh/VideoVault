@@ -8,6 +8,7 @@ import { URL } from 'url'
 import ffmpegPath from 'ffmpeg-static'
 import { v4 as uuidv4 } from 'uuid'
 import chokidar, { type FSWatcher } from 'chokidar'
+import Database from 'better-sqlite3'
 
 const app = express()
 const PORT = 3001
@@ -25,10 +26,13 @@ app.use('/api/app-data/import', (req, res, next) => {
 }, express.json({ limit: '32mb' }))
 app.use(express.json({ limit: '2mb' }))
 
-// Data file path
+// Data file path. The SQLite database is the single source of truth; the two
+// legacy JSON paths are only read once during the automatic migration and then
+// renamed aside.
 const DATA_DIR = path.join(process.cwd(), 'data')
-const DATA_FILE = path.join(DATA_DIR, 'app-data.json')
-const SNAPSHOT_FILE = path.join(DATA_DIR, 'library-snapshot.json')
+const DB_FILE = path.join(DATA_DIR, 'videovault.db')
+const LEGACY_DATA_FILE = path.join(DATA_DIR, 'app-data.json')
+const LEGACY_SNAPSHOT_FILE = path.join(DATA_DIR, 'library-snapshot.json')
 const THUMB_DIR = path.join(DATA_DIR, 'thumbnails')
 const FACES_DIR = path.join(DATA_DIR, 'faces')
 const SHOTS_DIR = path.join(DATA_DIR, 'shots')
@@ -149,126 +153,551 @@ function looksLikeAppData(data: unknown): data is AppData {
       !!(data as AppData).watchState)
 }
 
-const BACKUP_NAME_RE = /^app-data\.json\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/
+// --- SQLite persistence ---
 
-function listBackups(): string[] {
-  if (!fs.existsSync(DATA_DIR)) return []
-  return fs.readdirSync(DATA_DIR).filter(name => BACKUP_NAME_RE.test(name)).sort()
+// The whole AppData lives in one WAL-mode database. Every section is loaded
+// into an in-memory object at startup and stays authoritative there — reads
+// never touch disk. Mutations go through the persist* helpers below, which
+// write exactly the affected rows inside a transaction, so a 5-second progress
+// report costs one upsert instead of rewriting the whole library.
+const DB_BACKUP_KEEP = 5
+const DB_BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000
+const DB_BACKUP_CHECK_INTERVAL_MS = 10 * 60 * 1000
+
+let db: Database.Database
+let data: AppData
+let lastBackupCheckAt = 0
+
+const DB_SCHEMA = `
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tags (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  color TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS video_tags (
+  video_id TEXT PRIMARY KEY,
+  tags TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS video_meta (
+  video_id TEXT PRIMARY KEY,
+  meta TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS face_processed (
+  video_id TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS faces (
+  id TEXT PRIMARY KEY,
+  video_id TEXT NOT NULL,
+  cluster_id TEXT NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS face_clusters (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS watch_state (
+  video_id TEXT PRIMARY KEY,
+  position REAL NOT NULL,
+  duration REAL NOT NULL,
+  watched INTEGER NOT NULL,
+  last_played_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS collections (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  position INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS collection_items (
+  collection_id TEXT NOT NULL,
+  video_id TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  added_at INTEGER NOT NULL,
+  PRIMARY KEY (collection_id, video_id)
+);
+CREATE TABLE IF NOT EXISTS library_snapshot (
+  video_id TEXT PRIMARY KEY,
+  path TEXT NOT NULL,
+  name TEXT NOT NULL,
+  size INTEGER NOT NULL
+);
+`
+
+function openDatabase(): Database.Database {
+  const opened = new Database(DB_FILE)
+  opened.pragma('journal_mode = WAL')
+  // NORMAL under WAL keeps durability across application crashes while
+  // avoiding an fsync per progress report; a power loss may lose only the
+  // last transactions, never corrupt the database.
+  opened.pragma('synchronous = NORMAL')
+  opened.exec(DB_SCHEMA)
+  return opened
 }
 
-function loadData(readOnly = false): AppData {
-  if (!readOnly) ensureDataDir()
-  if (fs.existsSync(DATA_FILE)) {
-    // Tolerate a torn or hand-edited file: fall back to the newest valid
-    // backup instead of 500-ing every endpoint until manual repair.
+function readSettingsList(key: string, fallback: string[]): string[] {
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined
+  if (!row) return fallback
+  try {
+    const parsed = JSON.parse(row.value)
+    return Array.isArray(parsed) ? parsed.map(String) : fallback
+  } catch {
+    return fallback
+  }
+}
+
+function loadAllData(): AppData {
+  const videoMeta: AppData['videoMeta'] = {}
+  for (const row of db.prepare('SELECT video_id, meta FROM video_meta').all() as Array<{ video_id: string; meta: string }>) {
     try {
-      const raw = fs.readFileSync(DATA_FILE, 'utf-8')
-      const parsed = applyDataMigrations(JSON.parse(raw))
-      if (!looksLikeAppData(parsed)) throw new Error('no known top-level sections')
-      return parsed
-    } catch (err) {
-      console.error('[data] app-data.json is unreadable, attempting backup recovery:', err)
-      for (const name of listBackups().reverse()) {
-        try {
-          const raw = fs.readFileSync(path.join(DATA_DIR, name), 'utf-8')
-          const parsed = applyDataMigrations(JSON.parse(raw))
-          if (!looksLikeAppData(parsed)) throw new Error('no known top-level sections')
-          console.warn(`[data] recovered app data from backup ${name}`)
-          if (!readOnly) {
-            quarantineDataFile()
-            saveData(parsed)
-          }
-          return parsed
-        } catch { /* try the next-older backup */ }
-      }
-      if (!readOnly) quarantineDataFile()
-      console.error('[data] no usable backup found; starting from default data')
-    }
+      // Parse keeps the stored key order; defaults are appended only when a
+      // legacy row lacks them, so a reload never reorders keys.
+      const entry = JSON.parse(row.meta) as VideoMeta
+      if (typeof entry.rating !== 'number') entry.rating = 0
+      if (entry.country === undefined) entry.country = ''
+      if (entry.scene === undefined) entry.scene = ''
+      if (entry.person === undefined) entry.person = ''
+      videoMeta[row.video_id] = entry
+    } catch { /* skip a corrupt row */ }
   }
-  const defaultData: AppData = {
-    tags: [
-      { id: uuidv4(), name: 'Favorite', color: 'red' },
-      { id: uuidv4(), name: 'Watch Later', color: 'blue' },
-      { id: uuidv4(), name: 'Tutorial', color: 'green' },
-      { id: uuidv4(), name: 'Music', color: 'purple' },
-      { id: uuidv4(), name: 'Movie', color: 'orange' },
-    ],
-    videoTags: {},
-    videoMeta: {},
-    countries: DEFAULT_COUNTRIES,
-    scenes: DEFAULT_SCENES,
-    persons: DEFAULT_PERSONS,
-    scanPaths: [],
-    faceProcessed: {},
-    faces: {},
-    faceClusters: {},
-    watchState: {},
-    collections: [],
+  const videoTags: AppData['videoTags'] = {}
+  for (const row of db.prepare('SELECT video_id, tags FROM video_tags').all() as Array<{ video_id: string; tags: string }>) {
+    try { videoTags[row.video_id] = JSON.parse(row.tags) } catch { /* skip a corrupt row */ }
   }
-  if (!readOnly) saveData(defaultData)
-  return defaultData
+  const faceProcessed: AppData['faceProcessed'] = {}
+  for (const row of db.prepare('SELECT video_id FROM face_processed').all() as Array<{ video_id: string }>) {
+    faceProcessed[row.video_id] = true
+  }
+  const faces: AppData['faces'] = {}
+  for (const row of db.prepare('SELECT data FROM faces').all() as Array<{ data: string }>) {
+    try {
+      const face = JSON.parse(row.data)
+      if (face && typeof face.id === 'string') faces[face.id] = face
+    } catch { /* skip a corrupt row */ }
+  }
+  const faceClusters: AppData['faceClusters'] = {}
+  for (const row of db.prepare('SELECT data FROM face_clusters').all() as Array<{ data: string }>) {
+    try {
+      const cluster = JSON.parse(row.data)
+      if (cluster && typeof cluster.id === 'string') faceClusters[cluster.id] = cluster
+    } catch { /* skip a corrupt row */ }
+  }
+  const watchState: AppData['watchState'] = {}
+  for (const row of db.prepare('SELECT video_id, position, duration, watched, last_played_at FROM watch_state').all() as Array<{ video_id: string; position: number; duration: number; watched: number; last_played_at: number }>) {
+    watchState[row.video_id] = { position: row.position, duration: row.duration, watched: row.watched !== 0, lastPlayedAt: row.last_played_at }
+  }
+  const collections: AppData['collections'] = []
+  const itemStmt = db.prepare('SELECT video_id, added_at FROM collection_items WHERE collection_id = ? ORDER BY position')
+  for (const row of db.prepare('SELECT id, name, created_at FROM collections ORDER BY position, rowid').all() as Array<{ id: string; name: string; created_at: number }>) {
+    const items = (itemStmt.all(row.id) as Array<{ video_id: string; added_at: number }>)
+      .map(item => ({ videoId: item.video_id, addedAt: item.added_at }))
+    collections.push({ id: row.id, name: row.name, createdAt: row.created_at, items })
+  }
+  return applyDataMigrations({
+    // Rows are rebuilt explicitly: better-sqlite3 returns objects whose
+    // prototypes belong to the module's own realm, which would leak into the
+    // API responses.
+    tags: (db.prepare('SELECT id, name, color FROM tags ORDER BY rowid').all() as Array<{ id: string; name: string; color: string }>)
+      .map(row => ({ id: row.id, name: row.name, color: row.color })),
+    videoTags,
+    videoMeta,
+    countries: readSettingsList('countries', DEFAULT_COUNTRIES),
+    scenes: readSettingsList('scenes', DEFAULT_SCENES),
+    persons: readSettingsList('persons', DEFAULT_PERSONS),
+    scanPaths: readSettingsList('scanPaths', []),
+    faceProcessed,
+    faces,
+    faceClusters,
+    watchState,
+    collections,
+  })
 }
 
-// Rename a corrupt file aside instead of deleting it: the contents stay
-// inspectable and recovery never has to fight the evidence.
-function quarantineDataFile() {
-  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
-  try {
-    fs.renameSync(DATA_FILE, `${DATA_FILE}.corrupt-${stamp}`)
-    console.error(`[data] corrupt app-data.json kept as app-data.json.corrupt-${stamp}`)
-  } catch { /* best effort */ }
-}
-
-// Atomic replace: a crash mid-write can only lose the tmp copy, never leave
-// a truncated app-data.json behind.
-function saveData(data: AppData) {
+// Backups copy the database file after a checkpoint so the snapshot is always
+// self-contained; WAL recovery data never matters for a backup.
+function backupDatabaseFile(): string | null {
+  if (!fs.existsSync(DB_FILE)) return null
   ensureDataDir()
-  autoBackupDataFile()
-  const tmpFile = `${DATA_FILE}.tmp`
-  try {
-    fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), 'utf-8')
-    fs.renameSync(tmpFile, DATA_FILE)
-  } finally {
-    fs.rmSync(tmpFile, { force: true })
-  }
-}
-
-// Keep the newest DATA_BACKUP_KEEP timestamped copies of app-data.json.
-const DATA_BACKUP_KEEP = 5
-// Normal saves snapshot the previous on-disk file at most once per interval;
-// timestamps live in the backup names, so this survives restarts without state.
-const DATA_BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000
-
-function backupDataFile(): string | null {
-  if (!fs.existsSync(DATA_FILE)) return null
-  ensureDataDir()
+  db.pragma('wal_checkpoint(TRUNCATE)')
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
-  const backupPath = `${DATA_FILE}.bak-${stamp}`
-  fs.copyFileSync(DATA_FILE, backupPath)
-  const backups = listBackups()
-  while (backups.length > DATA_BACKUP_KEEP) {
+  const backupPath = `${DB_FILE}.bak-${stamp}`
+  fs.copyFileSync(DB_FILE, backupPath)
+  const backups = listDbBackups()
+  while (backups.length > DB_BACKUP_KEEP) {
     try { fs.unlinkSync(path.join(DATA_DIR, backups.shift()!)) } catch { /* already gone */ }
   }
   return backupPath
 }
 
-function autoBackupDataFile() {
-  if (!fs.existsSync(DATA_FILE)) return
-  const backups = listBackups()
+function maybeAutoBackupDatabase(): void {
+  const now = Date.now()
+  if (now - lastBackupCheckAt < DB_BACKUP_CHECK_INTERVAL_MS) return
+  lastBackupCheckAt = now
+  const backups = listDbBackups()
   if (backups.length) {
-    const stamp = backups[backups.length - 1].slice('app-data.json.bak-'.length)
+    const stamp = backups[backups.length - 1].slice('videovault.db.bak-'.length)
     const [y, mo, d, h, mi, s] = stamp.split('-').map(Number)
     // The stamp is UTC but parses as local time; the few hours of skew do not
     // matter to a 24h cadence.
-    const age = Date.now() - new Date(y, mo - 1, d, h, mi, s).getTime()
-    if (age < DATA_BACKUP_INTERVAL_MS) return
+    const age = now - new Date(y, mo - 1, d, h, mi, s).getTime()
+    if (age < DB_BACKUP_INTERVAL_MS) return
   }
   try {
-    backupDataFile()
+    backupDatabaseFile()
   } catch (err) {
-    // A failed snapshot must never block the save itself.
+    // A failed snapshot must never block the persist itself.
     console.error('[data] auto-backup failed:', err)
   }
+}
+
+// Flush pending WAL content and release the file handle. Exported for the
+// VM-based test harness, which must close the database before deleting the
+// temporary fixture directory (Windows keeps open files locked).
+function closeDatabase(): void {
+  try { db.pragma('wal_checkpoint(TRUNCATE)') } catch { /* already closed */ }
+  try { db.close() } catch { /* already closed */ }
+}
+
+if (typeof module !== 'undefined' && module && typeof (module as { exports?: Record<string, unknown> }).exports === 'object') {
+  (module as { exports: Record<string, unknown> }).exports.__closeDatabase = closeDatabase
+  ;(module as { exports: Record<string, unknown> }).exports.__test = {
+    backupDatabaseFile, listDbBackups, closeDatabase,
+    getState: (): AppData => data,
+    getSnapshot: () => readLibrarySnapshotRows(),
+    // Raw escape hatch for test fixtures that must plant values JSON cannot
+    // carry (e.g. Infinity descriptors), followed by a memory reload.
+    exec: (sql: string, ...params: unknown[]) => db.prepare(sql).run(...params),
+    reload: () => { data = loadAllData() },
+    // Simulates time passing so a persist re-evaluates the daily backup gate.
+    resetBackupCheckGate: () => { lastBackupCheckAt = 0 },
+    // Test seeding: replaces every table and the in-memory state in one
+    // transaction, like an import. Values JSON cannot represent (Infinity)
+    // are normalized exactly like a real restart would.
+    setState: (next: AppData) => {
+      const normalized = applyDataMigrations(JSON.parse(JSON.stringify(next)))
+      persistAllData(normalized)
+      data = loadAllData()
+    },
+    DB_FILE,
+    DATA_DIR,
+  }
+}
+
+// --- Persist helpers ---
+
+const upsertMetaRow = () => db.prepare('INSERT INTO video_meta (video_id, meta) VALUES (?, ?) ON CONFLICT(video_id) DO UPDATE SET meta = excluded.meta')
+const upsertVideoTagsRow = () => db.prepare('INSERT INTO video_tags (video_id, tags) VALUES (?, ?) ON CONFLICT(video_id) DO UPDATE SET tags = excluded.tags')
+const upsertWatchRow = () => db.prepare('INSERT INTO watch_state (video_id, position, duration, watched, last_played_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(video_id) DO UPDATE SET position = excluded.position, duration = excluded.duration, watched = excluded.watched, last_played_at = excluded.last_played_at')
+const upsertFaceProcessedRow = () => db.prepare('INSERT INTO face_processed (video_id) VALUES (?) ON CONFLICT(video_id) DO NOTHING')
+const upsertFaceRow = () => db.prepare('INSERT INTO faces (id, video_id, cluster_id, data) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET video_id = excluded.video_id, cluster_id = excluded.cluster_id, data = excluded.data')
+const upsertFaceClusterRow = () => db.prepare('INSERT INTO face_clusters (id, name, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, data = excluded.data')
+
+function persistSetting(key: 'scanPaths' | 'countries' | 'scenes' | 'persons'): void {
+  db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+    .run(key, JSON.stringify(data[key]))
+  maybeAutoBackupDatabase()
+}
+
+function persistTags(): void {
+  const write = db.transaction(() => {
+    db.prepare('DELETE FROM tags').run()
+    const insert = db.prepare('INSERT INTO tags (id, name, color) VALUES (?, ?, ?)')
+    for (const tag of data.tags) insert.run(tag.id, tag.name, tag.color)
+  })
+  write()
+  maybeAutoBackupDatabase()
+}
+
+function persistVideoTags(videoId: string): void {
+  // The row exists whenever the key does, even for an empty tag list, so an
+  // explicit "no tags" survives reloads exactly like the legacy JSON shape.
+  const tags = data.videoTags[videoId]
+  if (tags) {
+    upsertVideoTagsRow().run(videoId, JSON.stringify(tags))
+  } else {
+    db.prepare('DELETE FROM video_tags WHERE video_id = ?').run(videoId)
+  }
+}
+
+function persistVideoMeta(videoId: string): void {
+  const meta = data.videoMeta[videoId]
+  if (meta) upsertMetaRow().run(videoId, JSON.stringify(meta))
+  else db.prepare('DELETE FROM video_meta WHERE video_id = ?').run(videoId)
+}
+
+function persistWatch(videoId: string): void {
+  const watch = data.watchState[videoId]
+  if (watch) {
+    upsertWatchRow().run(videoId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
+  } else {
+    db.prepare('DELETE FROM watch_state WHERE video_id = ?').run(videoId)
+  }
+}
+
+function clearWatchRows(): void {
+  db.prepare('DELETE FROM watch_state').run()
+}
+
+// Replace the whole library snapshot table from the given map.
+function saveLibrarySnapshot(snapshot: Record<string, { path: string; name: string; size: number }>): void {
+  const write = db.transaction(() => {
+    db.prepare('DELETE FROM library_snapshot').run()
+    const insert = db.prepare('INSERT INTO library_snapshot (video_id, path, name, size) VALUES (?, ?, ?, ?)')
+    for (const [videoId, entry] of Object.entries(snapshot)) insert.run(videoId, entry.path, entry.name, entry.size)
+  })
+  write()
+}
+
+function readLibrarySnapshotRows(): Record<string, { path: string; name: string; size: number }> {
+  const snapshot: Record<string, { path: string; name: string; size: number }> = {}
+  for (const row of db.prepare('SELECT video_id, path, name, size FROM library_snapshot').all() as Array<{ video_id: string; path: string; name: string; size: number }>) {
+    snapshot[row.video_id] = { path: row.path, name: row.name, size: row.size }
+  }
+  return snapshot
+}
+
+function persistCollections(): void {
+  const write = db.transaction(() => {
+    db.prepare('DELETE FROM collections').run()
+    db.prepare('DELETE FROM collection_items').run()
+    const insertCollection = db.prepare('INSERT INTO collections (id, name, created_at, position) VALUES (?, ?, ?, ?)')
+    const insertItem = db.prepare('INSERT INTO collection_items (collection_id, video_id, position, added_at) VALUES (?, ?, ?, ?)')
+    data.collections.forEach((collection, index) => {
+      insertCollection.run(collection.id, collection.name, collection.createdAt, index)
+      collection.items.forEach((item, itemIndex) => {
+        insertItem.run(collection.id, item.videoId, itemIndex, item.addedAt)
+      })
+    })
+  })
+  write()
+  maybeAutoBackupDatabase()
+}
+
+// Faces change in bursts (batch uploads, merges); one transaction keeps the
+// faces + clusters + processed flags consistent.
+const persistFacesTx = () => db.transaction((faceIds: Iterable<string>, clusterIds: Iterable<string>, processedVideoIds: Iterable<string>) => {
+  for (const faceId of faceIds) {
+    const face = data.faces[faceId]
+    if (face) upsertFaceRow().run(faceId, face.videoId, face.clusterId, JSON.stringify(face))
+    else db.prepare('DELETE FROM faces WHERE id = ?').run(faceId)
+  }
+  for (const clusterId of clusterIds) {
+    const cluster = data.faceClusters[clusterId]
+    if (cluster) upsertFaceClusterRow().run(clusterId, cluster.name, JSON.stringify(cluster))
+    else db.prepare('DELETE FROM face_clusters WHERE id = ?').run(clusterId)
+  }
+  for (const videoId of processedVideoIds) {
+    if (data.faceProcessed[videoId]) upsertFaceProcessedRow().run(videoId)
+    else db.prepare('DELETE FROM face_processed WHERE video_id = ?').run(videoId)
+  }
+})
+
+function persistFaces(faceIds: Iterable<string>, clusterIds: Iterable<string>, processedVideoIds: Iterable<string>): void {
+  persistFacesTx()(faceIds, clusterIds, processedVideoIds)
+  maybeAutoBackupDatabase()
+}
+
+// Move every persisted trace of a video to its new id (move / rename).
+const persistVideoMigrationTx = () => db.transaction((oldId: string, newId: string) => {
+  db.prepare('DELETE FROM video_meta WHERE video_id = ?').run(oldId)
+  const meta = data.videoMeta[newId]
+  if (meta) upsertMetaRow().run(newId, JSON.stringify(meta))
+  db.prepare('DELETE FROM video_tags WHERE video_id = ?').run(oldId)
+  const tags = data.videoTags[newId]
+  if (tags) upsertVideoTagsRow().run(newId, JSON.stringify(tags))
+  db.prepare('DELETE FROM watch_state WHERE video_id = ?').run(oldId)
+  const watch = data.watchState[newId]
+  if (watch) upsertWatchRow().run(newId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
+  db.prepare('DELETE FROM face_processed WHERE video_id = ?').run(oldId)
+  if (data.faceProcessed[newId]) upsertFaceProcessedRow().run(newId)
+  db.prepare('UPDATE faces SET video_id = ? WHERE video_id = ?').run(newId, oldId)
+  db.prepare('UPDATE collection_items SET video_id = ? WHERE video_id = ?').run(newId, oldId)
+})
+
+function persistVideoMigration(oldId: string, newId: string): void {
+  persistVideoMigrationTx()(oldId, newId)
+}
+
+// Remove every persisted trace of a deleted video. Caller has already applied
+// the memory-side purge (purgeVideoData).
+const persistVideoPurgeTx = () => db.transaction((videoId: string, affectedClusterIds: string[]) => {
+  for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed']) {
+    db.prepare(`DELETE FROM ${table} WHERE video_id = ?`).run(videoId)
+  }
+  db.prepare('DELETE FROM faces WHERE video_id = ?').run(videoId)
+  for (const clusterId of affectedClusterIds) {
+    const cluster = data.faceClusters[clusterId]
+    if (cluster) {
+      upsertFaceClusterRow().run(clusterId, cluster.name, JSON.stringify(cluster))
+    } else {
+      db.prepare('DELETE FROM face_clusters WHERE id = ?').run(clusterId)
+    }
+  }
+})
+
+function persistVideoPurge(videoId: string, affectedClusterIds: string[]): void {
+  persistVideoPurgeTx()(videoId, affectedClusterIds)
+  persistCollections()
+}
+
+// Replace every table from an AppData-shaped object (import + legacy JSON
+// migration). Runs in one transaction so an interrupted import leaves the
+// previous state untouched.
+function persistAllData(next: AppData): void {
+  const write = db.transaction(() => {
+    // library_snapshot is deliberately untouched: the snapshot tracks the last
+    // on-disk scan and is independent of the imported metadata, exactly like
+    // the legacy import never rewrote library-snapshot.json.
+    for (const table of ['settings', 'tags', 'video_tags', 'video_meta', 'face_processed', 'faces', 'face_clusters', 'watch_state', 'collections', 'collection_items']) {
+      db.prepare(`DELETE FROM ${table}`).run()
+    }
+    const insertSetting = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)')
+    insertSetting.run('scanPaths', JSON.stringify(next.scanPaths))
+    insertSetting.run('countries', JSON.stringify(next.countries))
+    insertSetting.run('scenes', JSON.stringify(next.scenes))
+    insertSetting.run('persons', JSON.stringify(next.persons))
+    const insertTag = db.prepare('INSERT INTO tags (id, name, color) VALUES (?, ?, ?)')
+    for (const tag of next.tags) insertTag.run(tag.id, tag.name, tag.color)
+    const insertVideoTag = db.prepare('INSERT INTO video_tags (video_id, tags) VALUES (?, ?)')
+    for (const [videoId, tagIds] of Object.entries(next.videoTags)) {
+      insertVideoTag.run(videoId, JSON.stringify(tagIds))
+    }
+    const insertMeta = db.prepare('INSERT INTO video_meta (video_id, meta) VALUES (?, ?)')
+    for (const [videoId, meta] of Object.entries(next.videoMeta)) insertMeta.run(videoId, JSON.stringify(meta))
+    const insertProcessed = db.prepare('INSERT INTO face_processed (video_id) VALUES (?)')
+    for (const videoId of Object.keys(next.faceProcessed)) insertProcessed.run(videoId)
+    const insertFace = db.prepare('INSERT INTO faces (id, video_id, cluster_id, data) VALUES (?, ?, ?, ?)')
+    for (const face of Object.values(next.faces)) {
+      insertFace.run(face.id, face.videoId, face.clusterId, JSON.stringify(face))
+    }
+    const insertCluster = db.prepare('INSERT INTO face_clusters (id, name, data) VALUES (?, ?, ?)')
+    for (const cluster of Object.values(next.faceClusters)) {
+      insertCluster.run(cluster.id, cluster.name, JSON.stringify(cluster))
+    }
+    const insertWatch = db.prepare('INSERT INTO watch_state (video_id, position, duration, watched, last_played_at) VALUES (?, ?, ?, ?, ?)')
+    for (const [videoId, watch] of Object.entries(next.watchState)) {
+      insertWatch.run(videoId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
+    }
+    const insertCollection = db.prepare('INSERT INTO collections (id, name, created_at, position) VALUES (?, ?, ?, ?)')
+    const insertItem = db.prepare('INSERT INTO collection_items (collection_id, video_id, position, added_at) VALUES (?, ?, ?, ?)')
+    next.collections.forEach((collection, index) => {
+      insertCollection.run(collection.id, collection.name, collection.createdAt, index)
+      collection.items.forEach((item, itemIndex) => {
+        insertItem.run(collection.id, item.videoId, itemIndex, item.addedAt)
+      })
+    })
+    db.prepare("INSERT INTO settings (key, value) VALUES ('initialized', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run()
+  })
+  write()
+}
+
+// --- Legacy JSON migration (one-time, runs only while app-data.json exists) ---
+
+// Backup names carry a dash-separated timestamp because ':' is illegal in
+// Windows filenames; the rotation filter must match exactly that shape.
+const DB_BACKUP_NAME_RE = /^videovault\.db\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/
+const LEGACY_BACKUP_NAME_RE = /^app-data\.json\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/
+
+function listDbBackups(): string[] {
+  if (!fs.existsSync(DATA_DIR)) return []
+  return fs.readdirSync(DATA_DIR).filter(name => DB_BACKUP_NAME_RE.test(name)).sort()
+}
+
+function listLegacyBackups(): string[] {
+  if (!fs.existsSync(DATA_DIR)) return []
+  return fs.readdirSync(DATA_DIR).filter(name => LEGACY_BACKUP_NAME_RE.test(name)).sort()
+}
+
+function readLegacyAppData(): AppData | null {
+  const candidates = [LEGACY_DATA_FILE, ...listLegacyBackups().reverse().map(name => path.join(DATA_DIR, name))]
+  for (const candidate of candidates) {
+    if (!fs.existsSync(candidate)) continue
+    try {
+      const parsed = applyDataMigrations(JSON.parse(fs.readFileSync(candidate, 'utf-8')))
+      if (looksLikeAppData(parsed)) return parsed
+      console.error(`[data] ${path.basename(candidate)} has no known top-level sections`)
+    } catch (err) {
+      console.error(`[data] ${path.basename(candidate)} is unreadable:`, err instanceof Error ? err.message : err)
+    }
+  }
+  return null
+}
+
+function readLegacySnapshot(): Record<string, { path: string; name: string; size: number }> {
+  try {
+    if (fs.existsSync(LEGACY_SNAPSHOT_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(LEGACY_SNAPSHOT_FILE, 'utf8'))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+    }
+  } catch { /* a corrupt snapshot is rebuilt from the next scan */ }
+  return {}
+}
+
+// Rename migrated evidence aside instead of deleting it: the contents stay
+// inspectable and a re-import can never silently clobber newer database data.
+function renameMigratedFile(filePath: string): void {
+  if (!fs.existsSync(filePath)) return
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+  try {
+    fs.renameSync(filePath, `${filePath}.imported-${stamp}`)
+  } catch (err) {
+    console.error('[data] could not rename migrated file:', err instanceof Error ? err.message : err)
+  }
+}
+
+function initializePersistence(): void {
+  ensureDataDir()
+  db = openDatabase()
+  const hasInitialized = !!db.prepare("SELECT value FROM settings WHERE key = 'initialized'").get()
+  if (!hasInitialized) {
+    const legacy = readLegacyAppData()
+    if (legacy) {
+      persistAllData(legacy)
+      const snapshot = readLegacySnapshot()
+      saveLibrarySnapshot(snapshot)
+      renameMigratedFile(LEGACY_DATA_FILE)
+      renameMigratedFile(LEGACY_SNAPSHOT_FILE)
+      // Stash the legacy backup copies too, so stale data never poses as the
+      // current state for a future tooling pass.
+      for (const name of listLegacyBackups()) renameMigratedFile(path.join(DATA_DIR, name))
+    } else {
+      const seed = applyDataMigrations({
+        tags: [
+          { id: uuidv4(), name: 'Favorite', color: 'red' },
+          { id: uuidv4(), name: 'Watch Later', color: 'blue' },
+          { id: uuidv4(), name: 'Tutorial', color: 'green' },
+          { id: uuidv4(), name: 'Music', color: 'purple' },
+          { id: uuidv4(), name: 'Movie', color: 'orange' },
+        ],
+        videoTags: {},
+        videoMeta: {},
+        countries: DEFAULT_COUNTRIES,
+        scenes: DEFAULT_SCENES,
+        persons: DEFAULT_PERSONS,
+        scanPaths: [],
+        faceProcessed: {},
+        faces: {},
+        faceClusters: {},
+        watchState: {},
+        collections: [],
+      })
+      persistAllData(seed)
+    }
+  }
+  data = loadAllData()
+  lastBackupCheckAt = Date.now()
+}
+
+initializePersistence()
+
+// The shared in-memory state: reads return it directly, mutations apply to it
+// and reach the database through the persist helpers above.
+function loadData(_readOnly = false): AppData {
+  return data
 }
 
 // --- Helpers ---
@@ -1288,7 +1717,6 @@ app.get('/api/videos', (_req, res) => {
 
   const migrations = reconcileLibrary(data, unique)
   if (migrations.length) {
-    saveData(data)
     // The scan projected each video before the migration moved tags, meta and
     // watch state onto the new ids; re-project the affected entries.
     const migratedIds = new Set(migrations.map(m => m.videoId))
@@ -1324,7 +1752,7 @@ app.post('/api/scan-paths', (req, res) => {
   const data = loadData()
   if (!data.scanPaths.includes(normalizedPath)) {
     data.scanPaths.push(normalizedPath)
-    saveData(data)
+    persistSetting('scanPaths')
     syncDuplicatePaths(data.scanPaths)
     syncLibraryWatchers(data.scanPaths)
   }
@@ -1335,7 +1763,7 @@ app.delete('/api/scan-paths', (req, res) => {
   const { path: scanPath } = req.body
   const data = loadData()
   data.scanPaths = data.scanPaths.filter(p => p !== scanPath)
-  saveData(data)
+  persistSetting('scanPaths')
   // Files under a removed path stay on disk unlisted; they must not pose as
   // "vanished" candidates when identical files show up elsewhere later.
   pruneLibrarySnapshot(path.resolve(scanPath))
@@ -1361,7 +1789,7 @@ app.post('/api/tags', (req, res) => {
   const data = loadData()
   const tag: Tag = { id: uuidv4(), name: name.trim(), color: color || 'blue' }
   data.tags.push(tag)
-  saveData(data)
+  persistTags()
   res.json({ success: true, data: tag })
 })
 
@@ -1373,7 +1801,7 @@ app.put('/api/tags/:id', (req, res) => {
   if (!tag) { res.status(404).json({ success: false, error: 'Tag not found' }); return }
   if (name) tag.name = name.trim()
   if (color) tag.color = color
-  saveData(data)
+  persistTags()
   res.json({ success: true, data: tag })
 })
 
@@ -1384,7 +1812,7 @@ app.delete('/api/tags/:id', (req, res) => {
   for (const videoId of Object.keys(data.videoTags)) {
     data.videoTags[videoId] = data.videoTags[videoId].filter(tid => tid !== id)
   }
-  saveData(data)
+  persistTags()
   res.json({ success: true })
 })
 
@@ -1424,7 +1852,7 @@ app.post('/api/collections', (req, res) => {
   const data = loadData()
   const collection: Collection = { id: uuidv4(), name, createdAt: Date.now(), items: [] }
   data.collections.push(collection)
-  saveData(data)
+  persistCollections()
   res.json({ success: true, data: collection })
 })
 
@@ -1446,7 +1874,7 @@ app.put('/api/collections/:id', (req, res) => {
   const collection = findCollection(data, req.params.id)
   if (!collection) { res.status(404).json({ success: false, error: 'Collection not found' }); return }
   collection.name = name
-  saveData(data)
+  persistCollections()
   res.json({ success: true, data: collection })
 })
 
@@ -1462,7 +1890,7 @@ app.delete('/api/collections/:id', (req, res) => {
     res.status(404).json({ success: false, error: 'Collection not found' })
     return
   }
-  saveData(data)
+  persistCollections()
   res.json({ success: true })
 })
 
@@ -1491,7 +1919,7 @@ app.post('/api/collections/:id/videos', (req, res) => {
       present.add(videoId)
     }
   }
-  saveData(data)
+  persistCollections()
   res.json({ success: true, data: collection })
 })
 
@@ -1514,7 +1942,7 @@ app.delete('/api/collections/:id/videos', (req, res) => {
   if (!collection) { res.status(404).json({ success: false, error: 'Collection not found' }); return }
   const removed = new Set<string>(videoIds)
   collection.items = collection.items.filter(item => !removed.has(item.videoId))
-  saveData(data)
+  persistCollections()
   res.json({ success: true, data: collection })
 })
 
@@ -1546,7 +1974,7 @@ app.put('/api/collections/:id/videos', (req, res) => {
     items.push({ videoId, addedAt: collection.items.find(item => item.videoId === videoId)?.addedAt ?? now })
   }
   collection.items = items
-  saveData(data)
+  persistCollections()
   res.json({ success: true, data: collection })
 })
 
@@ -1560,7 +1988,7 @@ app.put('/api/videos/:id/tags', (req, res) => {
   }
   const data = loadData()
   data.videoTags[id] = tagIds
-  saveData(data)
+  persistVideoTags(id)
   res.json({ success: true, data: { id, tagIds } })
 })
 
@@ -1610,7 +2038,8 @@ app.put('/api/videos/:id/classification', (req, res) => {
   const meta = { ...(data.videoMeta[id] || defaultMeta), ...body.meta }
   data.videoTags[id] = tagIds
   data.videoMeta[id] = meta
-  saveData(data)
+  persistVideoTags(id)
+  persistVideoMeta(id)
   res.json({ success: true, data: { id, tagIds, meta } })
 })
 
@@ -1620,7 +2049,7 @@ app.put('/api/videos/:id/meta', (req, res) => {
   const meta = req.body
   const data = loadData()
   data.videoMeta[id] = { ...(data.videoMeta[id] || { ...defaultMeta }), ...meta }
-  saveData(data)
+  persistVideoMeta(id)
   res.json({ success: true, data: data.videoMeta[id] })
 })
 
@@ -1634,8 +2063,8 @@ app.post('/api/videos/batch-meta', (req, res) => {
   const data = loadData()
   for (const [videoId, meta] of Object.entries(updates as Record<string, Partial<VideoMeta>>)) {
     data.videoMeta[videoId] = { ...(data.videoMeta[videoId] || { ...defaultMeta }), ...meta }
+    persistVideoMeta(videoId)
   }
-  saveData(data)
   res.json({ success: true })
 })
 
@@ -1677,8 +2106,8 @@ app.post('/api/videos/batch-tags', (req, res) => {
     for (const tagId of uniqueTagIds) current.add(tagId)
     data.videoTags[videoId] = [...current]
     updated[videoId] = [...current]
+    persistVideoTags(videoId)
   }
-  saveData(data)
   res.json({ success: true, data: { updated } })
 })
 
@@ -1751,7 +2180,10 @@ function purgeVideoData(data: AppData, videoId: string) {
   const removedFaces = Object.entries(data.faces)
     .filter(([, face]) => face && face.videoId === videoId)
     .map(([faceId]) => faceId)
+  const affectedClusters = new Set<string>()
   for (const faceId of removedFaces) {
+    const face = data.faces[faceId]
+    if (face) affectedClusters.add(face.clusterId)
     delete data.faces[faceId]
     try { fs.rmSync(getFaceThumbPath(faceId), { force: true }) } catch { /* best effort */ }
   }
@@ -1762,6 +2194,7 @@ function purgeVideoData(data: AppData, videoId: string) {
     try { fs.rmSync(path.join(THUMB_DIR, `${videoId}${suffix}`), { force: true }) } catch { /* best effort */ }
   }
   try { fs.rmSync(path.join(SHOTS_DIR, videoId), { recursive: true, force: true }) } catch { /* best effort */ }
+  persistVideoPurge(videoId, [...affectedClusters])
 }
 
 // Cross-device renames fail, so a move falls back to copy + verify + unlink.
@@ -1814,10 +2247,8 @@ app.post('/api/videos/batch-delete', async (req, res) => {
     purgeVideoData(data, video.id)
     if (snapshot[video.id]) { delete snapshot[video.id]; snapshotChanged = true }
   }
-  saveData(data)
   if (snapshotChanged) {
-    ensureDataDir()
-    fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(snapshot, null, 2), 'utf-8')
+    saveLibrarySnapshot(snapshot)
   }
   invalidateScanCache()
   res.json({ success: true, data: { deleted, kept } })
@@ -1874,10 +2305,8 @@ app.post('/api/videos/batch-move', (req, res) => {
     }
     moved.push({ oldId: video.id, newId, name: video.name, path: destination })
   }
-  if (moved.length > 0) saveData(data)
   if (snapshotChanged) {
-    ensureDataDir()
-    fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(snapshot, null, 2), 'utf-8')
+    saveLibrarySnapshot(snapshot)
   }
   invalidateScanCache()
   res.json({ success: true, data: { moved, failed } })
@@ -1923,7 +2352,7 @@ app.put('/api/videos/:id/progress', (req, res) => {
     lastPlayedAt: Date.now(),
   }
   data.watchState[id] = state
-  saveData(data)
+  persistWatch(id)
   res.json({ success: true, data: state })
 })
 
@@ -1950,7 +2379,7 @@ app.put('/api/videos/:id/watched', (req, res) => {
   if (!watched) {
     // Marking unwatched clears progress and removes the video from history views.
     delete data.watchState[id]
-    saveData(data)
+    persistWatch(id)
     res.json({ success: true, data: null })
     return
   }
@@ -1962,7 +2391,7 @@ app.put('/api/videos/:id/watched', (req, res) => {
     lastPlayedAt: previous?.lastPlayedAt ?? Date.now(),
   }
   data.watchState[id] = state
-  saveData(data)
+  persistWatch(id)
   res.json({ success: true, data: state })
 })
 
@@ -1980,7 +2409,7 @@ app.post('/api/watch-state/clear', (req, res) => {
   const cleared = Object.keys(data.watchState).length
   if (cleared > 0) {
     data.watchState = {}
-    saveData(data)
+    clearWatchRows()
   }
   res.json({ success: true, data: { cleared } })
 })
@@ -1999,7 +2428,7 @@ app.put('/api/countries', (req, res) => {
   }
   const data = loadData()
   data.countries = countries
-  saveData(data)
+  persistSetting('countries')
   res.json({ success: true, data: data.countries })
 })
 
@@ -2016,7 +2445,7 @@ app.put('/api/scenes', (req, res) => {
   }
   const data = loadData()
   data.scenes = scenes
-  saveData(data)
+  persistSetting('scenes')
   res.json({ success: true, data: data.scenes })
 })
 
@@ -2033,7 +2462,7 @@ app.put('/api/persons', (req, res) => {
   }
   const data = loadData()
   data.persons = persons
-  saveData(data)
+  persistSetting('persons')
   res.json({ success: true, data: data.persons })
 })
 
@@ -2275,7 +2704,9 @@ app.put('/api/videos/:videoId/person-name', (req, res) => {
       data.persons = [...persons, name]
     }
     if (cluster) cluster.name = name
-    saveData(data)
+    persistVideoMeta(videoId)
+    persistSetting('persons')
+    if (cluster) persistFaces([], [cluster.id], [])
     res.json({ success: true, data: {
       person: name,
       persons: data.persons.filter(person => typeof person === 'string'),
@@ -2462,13 +2893,7 @@ interface LibrarySnapshotEntry {
 type LibrarySnapshot = Record<string, LibrarySnapshotEntry>
 
 function loadLibrarySnapshot(): LibrarySnapshot {
-  try {
-    if (fs.existsSync(SNAPSHOT_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(SNAPSHOT_FILE, 'utf8'))
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
-    }
-  } catch { /* a corrupt snapshot is rebuilt from the next scan */ }
-  return {}
+  return readLibrarySnapshotRows()
 }
 
 function nameSimilarity(a: string, b: string): number {
@@ -2520,6 +2945,7 @@ function migrateVideoData(data: AppData, oldId: string, newId: string) {
   if (fs.existsSync(fromDir) && !fs.existsSync(toDir)) {
     try { fs.renameSync(fromDir, toDir) } catch { /* keep the cache under the old id */ }
   }
+  persistVideoMigration(oldId, newId)
 }
 
 // Match re-appeared files against vanished ones (moves and renames) and carry
@@ -2574,8 +3000,7 @@ function reconcileLibrary(data: AppData, current: VideoInfo[]): Array<{ videoId:
     nextSnapshot[video.id] = { path: video.path, name: video.name, size: video.size }
   }
   if (JSON.stringify(nextSnapshot) !== JSON.stringify(snapshot)) {
-    ensureDataDir()
-    fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(nextSnapshot, null, 2), 'utf-8')
+    saveLibrarySnapshot(nextSnapshot)
   }
   return migrations
 }
@@ -2587,8 +3012,7 @@ function pruneLibrarySnapshot(scanPath: string) {
     Object.entries(snapshot).filter(([, entry]) => !entry.path.startsWith(prefix)),
   )
   if (Object.keys(pruned).length !== Object.keys(snapshot).length) {
-    ensureDataDir()
-    fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(pruned, null, 2), 'utf-8')
+    saveLibrarySnapshot(pruned)
   }
 }
 
@@ -2876,7 +3300,7 @@ app.put('/api/videos/:videoId/cover', (req, res) => {
     fs.copyFileSync(shotPath, tmpPath)
     fs.renameSync(tmpPath, getCoverPath(videoId))
     data.videoMeta[videoId] = { ...(data.videoMeta[videoId] || { ...defaultMeta }), cover }
-    saveData(data)
+    persistVideoMeta(videoId)
     res.json({ success: true, data: cover })
   } catch {
     res.status(500).json({ success: false, error: 'Cover could not be saved' })
@@ -2962,7 +3386,7 @@ app.get('/api/videos/:videoId/device', async (req, res) => {
     meta.durationCategory = classifyDuration(info.duration)
   }
   fresh.videoMeta[videoId] = meta
-  saveData(fresh)
+  persistVideoMeta(videoId)
   res.json({ success: true, data: { device: info.device || null } })
 })
 
@@ -3033,6 +3457,8 @@ app.post('/api/faces/batch', (req, res) => {
     Object.values(data.faces).filter(f => f.videoId === videoId).map(f => f.clusterId)
   )
   const created: Array<{ id: string; clusterId: string }> = []
+  const touchedFaceIds = new Set<string>()
+  const touchedClusterIds = new Set<string>()
 
   for (const face of faces) {
     if (!face || !Array.isArray(face.descriptor) || face.descriptor.length !== 128) continue
@@ -3056,6 +3482,8 @@ app.post('/api/faces/batch', (req, res) => {
       bestCluster.faceIds.push(faceId)
       data.faces[faceId] = { id: faceId, videoId, clusterId: bestCluster.id, descriptor, createdAt: Date.now() }
       existingClusterIds.add(bestCluster.id)
+      touchedFaceIds.add(faceId)
+      touchedClusterIds.add(bestCluster.id)
       if (saveFaceThumb(faceId, face.thumbDataUrl)) created.push({ id: faceId, clusterId: bestCluster.id })
     } else {
       // Create a new person group
@@ -3065,13 +3493,15 @@ app.post('/api/faces/batch', (req, res) => {
       data.faceClusters[clusterId] = { id: clusterId, name, centroid: [...descriptor], faceIds: [faceId], createdAt: Date.now() }
       data.faces[faceId] = { id: faceId, videoId, clusterId, descriptor, createdAt: Date.now() }
       existingClusterIds.add(clusterId)
+      touchedFaceIds.add(faceId)
+      touchedClusterIds.add(clusterId)
       if (saveFaceThumb(faceId, face.thumbDataUrl)) created.push({ id: faceId, clusterId })
     }
   }
 
   // Mark as processed even when no faces were detected
   data.faceProcessed[videoId] = true
-  saveData(data)
+  persistFaces(touchedFaceIds, touchedClusterIds, [videoId])
   res.json({ success: true, data: { created } })
 })
 
@@ -3127,6 +3557,7 @@ app.post('/api/videos/:videoId/face-assign', (req, res) => {
   const existingClusterIds = new Set(
     Object.values(data.faces).filter(f => f.videoId === videoId).map(f => f.clusterId)
   )
+  const touchedFaceIds = new Set<string>()
   let target: FaceCluster | null = clusterId ? data.faceClusters[clusterId] ?? null : null
   if (clusterId && (!target || !getActiveFaceClusters(data, activeVideoIds).some(c => c.id === clusterId))) {
     res.status(404).json({ success: false, error: 'Cluster not found in loaded folders' })
@@ -3152,11 +3583,12 @@ app.post('/api/videos/:videoId/face-assign', (req, res) => {
     target.faceIds.push(faceId)
     data.faces[faceId] = { id: faceId, videoId, clusterId: target.id, descriptor, createdAt: Date.now() }
     existingClusterIds.add(target.id)
+    touchedFaceIds.add(faceId)
     if (saveFaceThumb(faceId, face.thumbDataUrl)) created++
   }
 
   data.faceProcessed[videoId] = true
-  saveData(data)
+  persistFaces(touchedFaceIds, target ? [target.id] : [], [videoId])
   res.json({ success: true, data: { clusterId: target?.id ?? null, name: target?.name ?? null, created } })
 })
 
@@ -3342,8 +3774,10 @@ app.put('/api/face-clusters/:id/apply-name', (req, res) => {
   }
   for (const videoId of memberVideos) {
     data.videoMeta[videoId] = { ...(data.videoMeta[videoId] || { ...defaultMeta }), person: name }
+    persistVideoMeta(videoId)
   }
-  saveData(data)
+  persistSetting('persons')
+  persistFaces([], [cluster.id], [])
   res.json({ success: true, data: { cluster: { id: cluster.id, name: cluster.name }, videos: memberVideos.length } })
 })
 
@@ -3358,7 +3792,7 @@ app.put('/api/face-clusters/:id', (req, res) => {
   const cluster = data.faceClusters[id]
   if (!cluster) { res.status(404).json({ success: false, error: 'Cluster not found' }); return }
   cluster.name = name.trim()
-  saveData(data)
+  persistFaces([], [cluster.id], [])
   res.json({ success: true, data: cluster })
 })
 
@@ -3373,7 +3807,7 @@ app.delete('/api/face-clusters/:id', (req, res) => {
     if (fs.existsSync(thumb)) fs.unlinkSync(thumb)
   }
   delete data.faceClusters[id]
-  saveData(data)
+  persistFaces(cluster.faceIds, [id], [])
   res.json({ success: true })
 })
 
@@ -3396,10 +3830,12 @@ app.post('/api/face-clusters/merge', (req, res) => {
   }
   // Confirmation merges the whole identity, including unloaded historical faces.
   const targetFaceIds = new Set(target.faceIds)
+  const movedFaceIds = new Set<string>()
   for (const face of Object.values(data.faces)) {
     if (face.clusterId !== sourceId) continue
     face.clusterId = targetId
     targetFaceIds.add(face.id)
+    movedFaceIds.add(face.id)
   }
   target.faceIds = [...targetFaceIds]
   // Recompute from valid global members, not just the loaded-video projection.
@@ -3407,7 +3843,7 @@ app.post('/api/face-clusters/merge', (req, res) => {
     .map(fid => data.faces[fid]?.descriptor)
     .filter(isValidFaceDescriptor))
   delete data.faceClusters[sourceId]
-  saveData(data)
+  persistFaces(movedFaceIds, [targetId, sourceId], [])
   res.json({ success: true, data: target })
 })
 
@@ -3493,17 +3929,19 @@ app.post('/api/app-data/import', (req, res) => {
     return
   }
   // The pre-import backup means a bad import is always recoverable.
-  const backupPath = backupDataFile()
-  saveData(result.data)
-  const data = result.data
+  const backupPath = backupDatabaseFile()
+  persistAllData(result.data)
+  data = result.data
+  lastBackupCheckAt = Date.now()
+  const imported = result.data
   res.json({
     success: true,
     data: {
       counts: {
-        tags: data.tags.length,
-        videos: Object.keys(data.videoMeta).length,
-        faces: Object.keys(data.faces).length,
-        watchRecords: Object.keys(data.watchState).length,
+        tags: imported.tags.length,
+        videos: Object.keys(imported.videoMeta).length,
+        faces: Object.keys(imported.faces).length,
+        watchRecords: Object.keys(imported.watchState).length,
       },
       backup: backupPath ? path.basename(backupPath) : null,
     },

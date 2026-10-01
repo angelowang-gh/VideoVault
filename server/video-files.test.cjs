@@ -94,6 +94,9 @@ async function startServer(tempRoot, behavior) {
     clearImmediate,
   }, { filename: sourcePath, timeout: 10000 })
   assert.equal(typeof capturedApp, 'function')
+  const closeDatabase = typeof module.exports.__closeDatabase === 'function'
+    ? module.exports.__closeDatabase
+    : null
   // One-shot header lets fixtures spoof req.socket.remoteAddress, mirroring
   // how a LAN client would reach the endpoints.
   const server = http.createServer((req, res) => {
@@ -108,8 +111,10 @@ async function startServer(tempRoot, behavior) {
     server.listen(0, '127.0.0.1', resolve)
   })
   return {
+    state: module.exports.__test,
     behavior,
     async stop() {
+      if (typeof closeDatabase === "function") closeDatabase()
       if (!server.listening) return
       await new Promise((resolve, reject) => {
         server.close(error => error ? reject(error) : resolve())
@@ -173,18 +178,18 @@ async function fixture(t, { videoName = 'clip.mp4' } = {}) {
   server = await startServer(root, behavior)
   const f = {
     root, id, api, videoPath, dirA, dirB, behavior, server,
-    dataFile: path.join(root, 'data', 'app-data.json'),
     dataDir: path.join(root, 'data'),
-    snapshotFile: path.join(root, 'data', 'library-snapshot.json'),
+    readState: () => JSON.parse(JSON.stringify(server.state.getState())),
+    snapshot: () => server.state.getSnapshot(),
     async restart() {
       await server.stop()
       server = await startServer(root, behavior)
       f.server = server
     },
     async seed(update) {
-      const data = JSON.parse(fs.readFileSync(f.dataFile, 'utf8'))
+      const data = f.readState()
       update(data)
-      fs.writeFileSync(f.dataFile, JSON.stringify(data, null, 2))
+      server.state.setState(data)
       await f.restart()
     },
   }
@@ -197,18 +202,18 @@ async function fixture(t, { videoName = 'clip.mp4' } = {}) {
 
 test('batch delete refuses remote clients without touching anything', async t => {
   const f = await fixture(t)
-  const before = fs.readFileSync(f.dataFile, 'utf8')
+  const before = f.readState()
   const rejected = await f.server.request('POST', '/api/videos/batch-delete',
     { body: { videoIds: [f.id] }, remoteAddress: '192.0.2.15' })
   assert.equal(rejected.status, 403)
   assert.deepEqual(rejected.body, { success: false, error: 'Deleting videos is only available to local clients' })
-  assert.equal(fs.readFileSync(f.dataFile, 'utf8'), before)
+  assert.deepEqual(f.readState(), before)
   assert.ok(fs.existsSync(f.videoPath))
 })
 
 test('batch delete validates ids and unknown videos without side effects', async t => {
   const f = await fixture(t)
-  const before = fs.readFileSync(f.dataFile, 'utf8')
+  const before = f.readState()
   for (const body of [{ videoIds: [] }, { videoIds: ['bad id'] }, { videoIds: [42] }]) {
     const response = await f.server.request('POST', '/api/videos/batch-delete', { body })
     assert.equal(response.status, 400, `payload ${JSON.stringify(body)}`)
@@ -217,7 +222,7 @@ test('batch delete validates ids and unknown videos without side effects', async
   const unknown = await f.server.request('POST', '/api/videos/batch-delete',
     { body: { videoIds: ['v_nonexistent'] } })
   assert.equal(unknown.status, 404)
-  assert.equal(fs.readFileSync(f.dataFile, 'utf8'), before, 'rejected deletes must not save')
+  assert.deepEqual(f.readState(), before, 'rejected deletes must not save')
   assert.ok(fs.existsSync(f.videoPath))
 })
 
@@ -238,7 +243,7 @@ test('deleting a video recycles the file and purges every trace of it', async t 
   fs.writeFileSync(path.join(f.dataDir, 'thumbnails', `${f.id}.cover.jpg`), 'cover')
   fs.mkdirSync(path.join(f.dataDir, 'shots', f.id), { recursive: true })
   fs.writeFileSync(path.join(f.dataDir, 'shots', f.id, '0.jpg'), 'shot')
-  const snapshotBefore = JSON.parse(fs.readFileSync(f.snapshotFile, 'utf8'))
+  const snapshotBefore = f.snapshot()
   assert.ok(snapshotBefore[f.id], 'the warm GET recorded the video in the snapshot')
   f.behavior.deleteFiles = true
 
@@ -246,7 +251,7 @@ test('deleting a video recycles the file and purges every trace of it', async t 
   assert.deepEqual(result, { deleted: [f.id], kept: [] })
 
   assert.equal(fs.existsSync(f.videoPath), false, 'the file must leave the disk')
-  const data = JSON.parse(fs.readFileSync(f.dataFile, 'utf8'))
+  const data = f.readState()
   assert.equal(data.videoMeta[f.id], undefined)
   assert.equal(data.videoTags[f.id], undefined)
   assert.equal(data.watchState[f.id], undefined)
@@ -257,7 +262,7 @@ test('deleting a video recycles the file and purges every trace of it', async t 
   assert.equal(fs.existsSync(path.join(f.dataDir, 'thumbnails', `${f.id}.jpg`)), false)
   assert.equal(fs.existsSync(path.join(f.dataDir, 'thumbnails', `${f.id}.cover.jpg`)), false)
   assert.equal(fs.existsSync(path.join(f.dataDir, 'shots', f.id)), false)
-  const snapshotAfter = JSON.parse(fs.readFileSync(f.snapshotFile, 'utf8'))
+  const snapshotAfter = f.snapshot()
   assert.equal(snapshotAfter[f.id], undefined, 'a later same-size file must not adopt the deleted identity')
 })
 
@@ -269,7 +274,7 @@ test('a recycle-bin miss keeps the video and its metadata untouched', async t =>
   const result = await f.api('POST', '/api/videos/batch-delete', { videoIds: [f.id] })
   assert.deepEqual(result, { deleted: [], kept: [{ id: f.id, error: 'file still exists (locked or cancelled)' }] })
   assert.ok(fs.existsSync(f.videoPath))
-  const data = JSON.parse(fs.readFileSync(f.dataFile, 'utf8'))
+  const data = f.readState()
   assert.equal(data.videoMeta[f.id].rating, 2, 'metadata of a kept video must survive')
 })
 
@@ -299,7 +304,7 @@ test('batch move relocates the file and migrates its identity, metadata and cach
   assert.equal(fs.existsSync(f.videoPath), false)
   assert.ok(fs.existsSync(newPath), 'the file exists at the destination')
 
-  const data = JSON.parse(fs.readFileSync(f.dataFile, 'utf8'))
+  const data = f.readState()
   assert.equal(data.videoMeta[f.id], undefined)
   assert.equal(data.videoMeta[newId].rating, 5, 'ratings follow the file')
   assert.deepEqual(data.videoTags[newId], ['t_keep'], 'tags are re-keyed, not duplicated')
@@ -308,7 +313,7 @@ test('batch move relocates the file and migrates its identity, metadata and cach
   assert.equal(data.faces[faceId].videoId, newId, 'face records follow the file')
   assert.equal(fs.existsSync(path.join(f.dataDir, 'thumbnails', `${newId}.jpg`)), true)
   assert.equal(fs.existsSync(path.join(f.dataDir, 'shots', newId, '0.jpg')), true)
-  const snapshot = JSON.parse(fs.readFileSync(f.snapshotFile, 'utf8'))
+  const snapshot = f.snapshot()
   assert.equal(snapshot[f.id], undefined)
   assert.equal(snapshot[newId].path, newPath, 'the snapshot tracks the new location so reconcile never re-matches it')
 })
@@ -338,17 +343,17 @@ test('batch move rejects bad targets and same-name collisions without losing fil
 
 test('moving into the same folder and empty targets are rejected without side effects', async t => {
   const f = await fixture(t)
-  const before = fs.readFileSync(f.dataFile, 'utf8')
+  const before = f.readState()
   const response = await f.server.request('POST', '/api/videos/batch-move',
     { body: { videoIds: [f.id], targetPath: f.dirA } })
   assert.equal(response.status, 200)
   assert.deepEqual(response.body.data.failed, [{ id: f.id, error: 'already in the target folder' }])
   assert.deepEqual(response.body.data.moved, [])
-  assert.equal(fs.readFileSync(f.dataFile, 'utf8'), before, 'a no-op move must not save')
+  assert.deepEqual(f.readState(), before, 'a no-op move must not save')
 
   for (const body of [{ videoIds: [f.id] }, { videoIds: [f.id], targetPath: '' }]) {
     const rejected = await f.server.request('POST', '/api/videos/batch-move', { body })
     assert.equal(rejected.status, 400, `payload ${JSON.stringify(body)}`)
   }
-  assert.equal(fs.readFileSync(f.dataFile, 'utf8'), before)
+  assert.deepEqual(f.readState(), before)
 })
