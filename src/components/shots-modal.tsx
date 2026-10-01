@@ -27,6 +27,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
   const selectedShot = selectedIndex === null ? null : shots?.[selectedIndex]
   const shotCount = shots?.length ?? 0
   const [version, setVersion] = useState(0)
+  const [mode, setMode] = useState<'scene' | 'random'>('random')
   const [error, setError] = useState<string | null>(null)
   const [regenerating, setRegenerating] = useState(false)
   const [detectedFaces, setDetectedFaces] = useState<DetectedFace[] | null>(null)
@@ -46,7 +47,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     setRecommendations(null)
     setAssignedName(null)
     api.getVideoShots(video.id)
-      .then(data => { if (!cancelled) { setShots(data.shots); setVersion(data.version) } })
+      .then(data => { if (!cancelled) { setShots(data.shots); setVersion(data.version); setMode(data.mode ?? 'random') } })
       .catch(err => { if (!cancelled) setError((err as Error).message) })
     return () => { cancelled = true }
   }, [video.id])
@@ -156,6 +157,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
       const data = await api.regenerateVideoShots(video.id)
       setShots(data.shots)
       setVersion(data.version)
+      setMode(data.mode ?? 'random')
       setError(null)
     } catch (err) {
       setError((err as Error).message)
@@ -216,7 +218,12 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
       >
         <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
           <div className="min-w-0">
-            <h3 className="text-sm font-semibold text-foreground">Random Screenshots{shots && ` (${shots.length})`}</h3>
+            <h3 className="text-sm font-semibold text-foreground">
+              {mode === 'scene' ? '场景章节截图' : '随机截图'}{shots && ` (${shots.length})`}
+              {mode === 'scene' && (
+                <span className="ml-2 rounded bg-primary/15 px-1.5 py-0.5 align-middle text-[10px] font-medium text-primary">场景检测</span>
+              )}
+            </h3>
             <p className="mt-0.5 truncate text-xs text-muted-foreground" title={video.name}>{video.name}</p>
           </div>
           <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">

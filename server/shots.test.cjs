@@ -292,19 +292,22 @@ function diskState(video) {
 }
 
 async function assertGenerated(f, video, result, previousVersion) {
-  assert.equal(result.shots.length, 36, 'all 36 screenshots must be returned')
+  assert.ok(result.shots.length >= 1 && result.shots.length <= 36,
+    `scene-based generation returns a plausible shot count (${result.shots.length})`)
+  assert.ok(['scene', 'random'].includes(result.mode), 'the generation mode is reported')
   assert.ok(Number.isFinite(result.version) && result.version > previousVersion, 'new generation version')
   const meta = JSON.parse(fs.readFileSync(video.metaPath, 'utf8'))
   assert.equal(meta.width, 1280, 'persist the cache width')
+  assert.equal(meta.mode, result.mode, 'persist the generation mode')
   assert.equal(meta.generatedAt, result.version, 'API version matches persisted metadata')
   assert.deepEqual(meta.times, result.shots.map(shot => shot.time))
   assert.deepEqual(fs.readdirSync(video.dir).sort(),
-    [...Array.from({ length: 36 }, (_, i) => `${i + 1}.jpg`), 'meta.json'].sort(),
+    [...Array.from({ length: result.shots.length }, (_, i) => `${i + 1}.jpg`), 'meta.json'].sort(),
     'complete generation, without leftover temporary files')
   for (const [i, shot] of result.shots.entries()) {
     assert.equal(shot.index, i + 1, 'physical screenshot index is a number')
     assert.equal(shot.url, `/api/shots/${video.id}/${i + 1}`, 'numeric rather than lexical index order')
-    assert.ok(Number.isFinite(shot.time) && shot.time >= 0.5 && shot.time <= duration - 0.5,
+    assert.ok(Number.isFinite(shot.time) && shot.time >= 0 && shot.time <= duration,
       'timestamp lies inside the short source video')
     if (i) assert.ok(shot.time >= result.shots[i - 1].time, 'timestamps are ascending')
     const response = await f.request('GET', shot.url)
@@ -317,12 +320,15 @@ async function assertGenerated(f, video, result, previousVersion) {
       assert.ok(Math.abs(size.height - size.width * video.height / video.width) <= 1)
     }
   }
-  assert.ok(result.shots[35].time > result.shots[0].time, 'sample more than one point in time')
+  if (result.shots.length > 1) {
+    assert.ok(result.shots[result.shots.length - 1].time > result.shots[0].time,
+      'sample more than one point in time')
+  }
 }
 
-function assertOneBatch(f, start) {
+function assertOneBatch(f, start, count) {
   const calls = f.spawnCalls.slice(start)
-  assert.equal(calls.filter(args => args.includes('-frames:v')).length, 36,
+  assert.equal(calls.filter(args => args.includes('-frames:v')).length, count,
     'exactly one real extraction per screenshot; no redundant generation')
 }
 
@@ -395,20 +401,20 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 36
   const { landscape, portrait } = f.videos
 
   // Use the current width to test the count guard independently.
-  await t.test('GET rebuilds a 20-shot cache into 36 ordered 1280px landscape JPEGs', async () => {
+  await t.test('GET rebuilds a stale fixed-count cache into an ordered 1280px scene generation', async () => {
     const legacy = seedCache(landscape, 20, 1280)
     const start = f.spawnCalls.length
     const result = await f.api('GET', landscape.route)
     await assertGenerated(f, landscape, result, legacy.generatedAt)
-    assertOneBatch(f, start)
+    assertOneBatch(f, start, result.shots.length)
   })
 
-  await t.test('GET rebuilds a 36-shot 480px cache and preserves portrait aspect ratio', async () => {
+  await t.test('GET rebuilds a wrong-width cache and preserves portrait aspect ratio', async () => {
     const legacy = seedCache(portrait, 36, 480)
     const start = f.spawnCalls.length
     const result = await f.api('GET', portrait.route)
     await assertGenerated(f, portrait, result, legacy.generatedAt)
-    assertOneBatch(f, start)
+    assertOneBatch(f, start, result.shots.length)
   })
 
   await t.test('GET reuses valid caches without changing versions, files or invoking FFmpeg', async () => {
@@ -418,10 +424,11 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 36
       const start = f.spawnCalls.length
       const first = await f.api('GET', video.route)
       const second = await f.api('GET', video.route)
-      assert.equal(first.shots.length, 36)
+      assert.equal(first.shots.length, meta.times.length)
+      assert.equal(first.mode, meta.mode)
       assert.equal(first.version, meta.generatedAt)
       assert.deepEqual(first.shots.map(shot => shot.time), meta.times)
-      assert.deepEqual(first.shots.map(shot => shot.index), Array.from({ length: 36 }, (_, i) => i + 1))
+      assert.deepEqual(first.shots.map(shot => shot.index), Array.from({ length: meta.times.length }, (_, i) => i + 1))
       assert.deepEqual(second, first)
       assert.equal(f.spawnCalls.length, start, 'cache hit must not even probe the video')
       assert.deepEqual(diskState(video), before, 'cache files and mtimes remain untouched')
@@ -433,7 +440,7 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 36
     const start = f.spawnCalls.length
     const result = await f.api('POST', landscape.route)
     await assertGenerated(f, landscape, result, before.version)
-    assertOneBatch(f, start)
+    assertOneBatch(f, start, result.shots.length)
     const afterGeneration = f.spawnCalls.length
     assert.deepEqual(await f.api('GET', landscape.route), result, 'GET returns the new cached generation')
     assert.equal(f.spawnCalls.length, afterGeneration)
@@ -590,7 +597,7 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 36
       result = await regeneration
     }
     await assertGenerated(f, portrait, result, version)
-    assertOneBatch(f, start)
+    assertOneBatch(f, start, result.shots.length)
     assert.deepEqual(readData(f).videoMeta[portrait.id].cover, cover)
     await assertThumbnail(f, portrait, bytes)
     assert.deepEqual(fileTree(f.tempRoot, [portrait.dir]), before)

@@ -7,13 +7,14 @@ import { PeoplePage } from '@/components/people-page'
 import { TagsPage } from '@/components/tags-page'
 import { CollectionsPage } from '@/components/collections-page'
 import { HistoryPage } from '@/components/history-page'
+import { TrashPage } from '@/components/trash-page'
 import { VideoPlayerPage } from '@/components/video-player'
 import { SettingsPanel } from '@/components/settings-modal'
 import { ToastContainer, toast } from '@/components/ui/toast'
 import { setDimensionFlushCallback, setFaceContext } from '@/lib/thumbnail'
 
 function MainPage() {
-  const { showSettings, setShowSettings, batchUpdateMeta, faceProcessedIds, refreshFaces, setFilter, lastScanMigrations } = useApp()
+  const { showSettings, setShowSettings, batchUpdateMeta, faceProcessedIds, refreshFaces, setFilter, lastScanMigrations, trashItems } = useApp()
   const [tab, setTab] = useState<MainTab>('videos')
   const prevTab = useRef<MainTab>('videos')
 
@@ -23,6 +24,12 @@ function MainPage() {
       toast(`检测到 ${lastScanMigrations.length} 个文件被移动或重命名，已自动迁移其标签、评分与观看进度`, 'success')
     }
   }, [lastScanMigrations])
+
+  // The trash tab only exists while records do; leaving it automatically when
+  // the list empties keeps the tab bar and the content in sync.
+  useEffect(() => {
+    if (tab === 'trash' && trashItems.length === 0) setTab('videos')
+  }, [tab, trashItems.length])
 
   // Opening settings (from sidebar / top bar / empty state) switches to the settings tab
   useEffect(() => {
@@ -54,7 +61,7 @@ function MainPage() {
     <div className="flex h-screen overflow-hidden bg-background">
       <Sidebar />
       <main className="flex flex-1 min-h-0 min-w-0 flex-col">
-        <MainTabs tab={tab} onChange={setTab} showSettings={showSettings} onCloseSettings={closeSettings} />
+        <MainTabs tab={tab} onChange={setTab} showSettings={showSettings} onCloseSettings={closeSettings} trashCount={trashItems.length} />
         {tab === 'videos' ? (
           <>
             <TopBar />
@@ -83,6 +90,8 @@ function MainPage() {
           />
         ) : tab === 'history' ? (
           <HistoryPage />
+        ) : tab === 'trash' ? (
+          <TrashPage />
         ) : (
           <SettingsPanel />
         )}

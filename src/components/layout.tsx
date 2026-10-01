@@ -5,7 +5,7 @@ import {
   Search, Grid3X3, List, Settings, Film, FolderOpen, Plus, RefreshCw,
   Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users, ChevronDown, X, Tag, Calendar,
   Pause, Play, ScanSearch, LoaderCircle, Copy, History, Clock, CheckSquare, ScanFace,
-  ListVideo, Shuffle, Tv,
+  ListVideo, Shuffle, Tv, Trash2,
 } from 'lucide-react'
 import { Button } from './ui/button'
 import { getTagColorStyle } from './tag-badge'
@@ -614,18 +614,19 @@ function DuplicateControls() {
 }
 
 // --- Main area tabs ---
-export type MainTab = 'videos' | 'people' | 'tags' | 'collections' | 'history' | 'settings'
+export type MainTab = 'videos' | 'people' | 'tags' | 'collections' | 'history' | 'trash' | 'settings'
 
-export function MainTabs({ tab, onChange, showSettings, onCloseSettings }: {
+export function MainTabs({ tab, onChange, showSettings, onCloseSettings, trashCount }: {
   tab: MainTab
   onChange: (t: MainTab) => void
   showSettings: boolean
   onCloseSettings: () => void
+  trashCount: number
 }) {
   return (
     <div className="flex h-11 shrink-0 items-center gap-3 border-b border-border bg-background px-3 [container-type:inline-size]">
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-        {(['videos', 'people', 'tags', 'collections', 'history'] as const).map(t => (
+        {(['videos', 'people', 'tags', 'collections', 'history', ...(trashCount > 0 ? ['trash'] as const : [])] as const).map(t => (
           <button
             key={t}
             title={t[0].toUpperCase() + t.slice(1)}
@@ -642,6 +643,7 @@ export function MainTabs({ tab, onChange, showSettings, onCloseSettings }: {
               : t === 'people' ? <Users className="h-3.5 w-3.5 shrink-0" />
               : t === 'tags' ? <Tag className="h-3.5 w-3.5 shrink-0" />
               : t === 'collections' ? <ListVideo className="h-3.5 w-3.5 shrink-0" />
+              : t === 'trash' ? <Trash2 className="h-3.5 w-3.5 shrink-0" />
               : <History className="h-3.5 w-3.5 shrink-0" />}
             <span className="truncate [@container(max-width:480px)]:hidden">{t}</span>
           </button>

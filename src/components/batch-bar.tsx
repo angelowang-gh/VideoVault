@@ -1,21 +1,23 @@
 import { useState } from 'react'
 import { useApp } from '@/lib/store'
-import { CheckSquare, Tag, Star, X, Loader2, FolderInput, Trash2, BookmarkPlus } from 'lucide-react'
+import { CheckSquare, Tag, Star, X, Loader2, FolderInput, Trash2, BookmarkPlus, Sparkles } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
+import { MetaSuggestDialog } from './meta-suggest-dialog'
 import type { VideoClassification } from '@/lib/types'
 
 export function BatchActionBar() {
   const {
     selectionMode, selectedVideoIds, setSelectedVideoIds, setSelectionMode,
     batchUpdateMeta, batchUpdateTags, tags, countries, scenes, persons,
-    scanPaths, deleteVideos, moveVideos,
+    scanPaths, deleteVideos, moveVideos, videos,
   } = useApp()
   const { confirm, dialog } = useConfirm()
   const [showTagDialog, setShowTagDialog] = useState(false)
   const [showMoveDialog, setShowMoveDialog] = useState(false)
   const [showCollectionDialog, setShowCollectionDialog] = useState(false)
+  const [showSuggestDialog, setShowSuggestDialog] = useState(false)
   const [busy, setBusy] = useState(false)
 
   if (!selectionMode) return null
@@ -67,6 +69,16 @@ export function BatchActionBar() {
           <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={() => setShowCollectionDialog(true)}>
             <BookmarkPlus className="h-3.5 w-3.5 mr-1" />
             片单…
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy || count === 0}
+            title="从文件名离线解析标题和年份，可预览、编辑后批量写入"
+            onClick={() => setShowSuggestDialog(true)}
+          >
+            <Sparkles className="h-3.5 w-3.5 mr-1" />
+            智能识别
           </Button>
           <div className="flex items-center gap-0.5" title="批量设置评分">
             <Star className="mr-1 h-3.5 w-3.5 text-muted-foreground" />
@@ -144,6 +156,12 @@ export function BatchActionBar() {
             setSelectedVideoIds([])
             setSelectionMode(false)
           })}
+        />
+      )}
+      {showSuggestDialog && (
+        <MetaSuggestDialog
+          videos={videos.filter(v => selectedVideoIds.includes(v.id))}
+          onClose={() => setShowSuggestDialog(false)}
         />
       )}
       {showCollectionDialog && (

@@ -2,7 +2,7 @@ import React, { createContext, useContext, useState, useCallback, useEffect, use
 import { pinyin } from 'pinyin-pro'
 import { api, ApiError } from './api'
 import { buildSeriesIndex } from './series'
-import type { VideoFile, Tag, Collection, SeriesGroup, SeriesInfo, VideoMeta, VideoClassification, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, WatchState, VideoMigration } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, SeriesGroup, SeriesInfo, VideoMeta, VideoClassification, Resolution, Orientation, Rating, DurationCategory, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, WatchState, VideoMigration } from './types'
 
 export type WatchFilter = 'continue' | 'recent'
 
@@ -30,6 +30,7 @@ interface AppState {
   videos: VideoFile[]
   tags: Tag[]
   collections: Collection[]
+  trashItems: TrashItem[]
   scanPaths: string[]
   countries: string[]
   scenes: string[]
@@ -127,6 +128,10 @@ interface AppContextType extends AppState {
   shuffleSeed: number | null
   setShuffleSeed: (seed: number | null) => void
   reshuffle: () => void
+  trashItems: TrashItem[]
+  refreshTrash: () => Promise<void>
+  restoreFromTrash: (videoId: string) => Promise<void>
+  discardTrashRecord: (videoId: string) => Promise<void>
 }
 
 const defaultFilters: Filters = {
@@ -208,6 +213,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     videos: [],
     tags: [],
     collections: [],
+    trashItems: [],
     scanPaths: [],
     countries: [],
     scenes: [],
@@ -256,6 +262,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (query) {
         const haystack = [
           v.name,
+          v.meta.title,
+          v.meta.year ? String(v.meta.year) : '',
           ...v.tagIds.map(tid => tagNamesById[tid]),
           v.meta.person, v.meta.country, v.meta.scene,
         ].filter(Boolean).join('\n').toLowerCase()
@@ -729,6 +737,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     catch (err) { console.error('Failed to load collections:', err) }
   }, [])
 
+  const refreshTrash = useCallback(async () => {
+    try {
+      const { items } = await api.getTrash()
+      setState(s => ({ ...s, trashItems: items }))
+    } catch (err) { console.error('Failed to load trash:', err) }
+  }, [])
+
+  const restoreFromTrash = useCallback(async (videoId: string) => {
+    await api.restoreFromTrash(videoId)
+    setState(s => ({ ...s, trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
+    // The restored file may carry back its old id; reload the library.
+    await refreshVideos()
+  }, [refreshVideos])
+
+  const discardTrashRecord = useCallback(async (videoId: string) => {
+    await api.discardTrashRecord(videoId)
+    setState(s => ({ ...s, trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
+  }, [])
+
   const createCollection = useCallback(async (name: string) => {
     const collection = await api.createCollection(name)
     setState(s => ({ ...s, collections: [...s.collections, collection] }))
@@ -788,11 +815,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     async function init() {
       setState(s => ({ ...s, loading: true }))
-      await Promise.all([refreshVideos(), refreshTags(), refreshCollections(), refreshCountries(), refreshScenes(), refreshPersons()])
+      await Promise.all([refreshVideos(), refreshTags(), refreshCollections(), refreshTrash(), refreshCountries(), refreshScenes(), refreshPersons()])
       setState(s => ({ ...s, loading: false }))
     }
     init()
-  }, [refreshVideos, refreshTags, refreshCollections, refreshCountries, refreshScenes, refreshPersons])
+  }, [refreshVideos, refreshTags, refreshCollections, refreshTrash, refreshCountries, refreshScenes, refreshPersons])
 
   // Follow server-side library changes (folder watching, deletes, moves): poll
   // a cheap version counter and refresh only when it moved. The first poll
@@ -905,9 +932,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const removed = new Set(deleted)
       setState(s => ({ ...s, videos: s.videos.filter(v => !removed.has(v.id)) }))
       await refreshFaces()
+      await refreshTrash()
     }
     return deleted
-  }, [refreshFaces])
+  }, [refreshFaces, refreshTrash])
 
   const moveVideos = useCallback(async (videoIds: string[], targetPath: string) => {
     const { moved } = await api.moveVideos(videoIds, targetPath)
@@ -1089,6 +1117,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       yearDuplicateCounts, duplicateScopeCount: filtered.length,
       collections: state.collections, collectionCounts, seriesGroups: seriesIndex.groups, seriesInfoByVideoId,
       shuffleSeed: state.shuffleSeed, setShuffleSeed, reshuffle,
+      trashItems: state.trashItems, refreshTrash, restoreFromTrash, discardTrashRecord,
     }}>
       {children}
     </AppContext.Provider>

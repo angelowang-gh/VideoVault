@@ -5,7 +5,7 @@ import { formatFileSize, formatDuration } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import type { Rating, VideoFile, FaceClusterInfo, VideoShot } from '@/lib/types'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
-import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling, Circle, CircleCheck, ListVideo, SkipForward, Tv } from 'lucide-react'
+import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling, Circle, CircleCheck, ListVideo, SkipForward, Tv, Milestone } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { TagBadge } from './tag-badge'
@@ -207,6 +207,52 @@ function SpeedMenu({ rate, onRate }: {
   )
 }
 
+function ChapterMenu({ times, onSeek }: {
+  times: number[]
+  onSeek: (time: number) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const format = (time: number) => {
+    const total = Math.floor(time)
+    const h = Math.floor(total / 3600)
+    const m = Math.floor((total % 3600) / 60)
+    const sec = total % 60
+    const mm = h > 0 ? String(m).padStart(2, '0') : String(m)
+    return `${h > 0 ? `${h}:` : ''}${mm}:${String(sec).padStart(2, '0')}`
+  }
+  if (times.length === 0) return null
+  return (
+    <div className="relative">
+      <button
+        onClick={() => setOpen(!open)}
+        title="章节：按场景切分跳转（Shift+←/→ 上一/下一章）"
+        className="flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
+      >
+        <Milestone className="h-4 w-4" />
+        {times.length}
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="absolute right-0 top-full z-50 mt-1 max-h-72 w-44 overflow-y-auto scrollbar-thin rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
+            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">场景章节（{times.length}）</p>
+            {times.map((time, i) => (
+              <button
+                key={time}
+                onClick={() => { onSeek(time); setOpen(false) }}
+                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth"
+              >
+                <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">#{i + 1}</span>
+                <span className="ml-auto tabular-nums text-foreground">{format(time)}</span>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
 /* ── Video Player Page ── */
 export function VideoPlayerPage() {
   const { id } = useParams<{ id: string }>()
@@ -365,6 +411,28 @@ export function VideoPlayerPage() {
     void getShots(videoId).then(result => { if (alive) setShots(result) })
     return () => { alive = false }
   }, [videoId])
+
+  // Chapter navigation rides on the (scene-cut) screenshot times.
+  const chapterTimes = useMemo(() => (shots ?? []).map(shot => shot.time).sort((a, b) => a - b), [shots])
+  const seekToTime = (time: number) => {
+    const el = videoRef.current
+    if (!el) return
+    try { el.currentTime = time } catch { /* metadata not ready */ }
+  }
+  const jumpChapter = (dir: 1 | -1) => {
+    const el = videoRef.current
+    if (!el || chapterTimes.length === 0) return
+    const current = el.currentTime
+    if (dir === 1) {
+      const next = chapterTimes.find(time => time > current + 1)
+      if (next !== undefined) seekToTime(next)
+    } else {
+      const prev = [...chapterTimes].reverse().find(time => time < current - 1)
+      seekToTime(prev ?? 0)
+    }
+  }
+  const jumpChapterRef = useRef(jumpChapter)
+  jumpChapterRef.current = jumpChapter
 
   useEffect(() => {
     if (!videoId) return
@@ -570,6 +638,12 @@ export function VideoPlayerPage() {
         if (el.duration && !Number.isNaN(el.duration)) {
           el.currentTime = el.duration * (Number(e.key) / 10)
         }
+      } else if (e.shiftKey && e.key === 'ArrowLeft') {
+        e.preventDefault()
+        jumpChapterRef.current(-1)
+      } else if (e.shiftKey && e.key === 'ArrowRight') {
+        e.preventDefault()
+        jumpChapterRef.current(1)
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault()
         el.currentTime = Math.max(0, el.currentTime - 5)
@@ -761,6 +835,7 @@ export function VideoPlayerPage() {
 
           {/* Playback speed + aspect ratio / fit menu */}
           <div className="absolute right-3 top-3 z-20 flex items-start gap-2">
+            <ChapterMenu times={chapterTimes} onSeek={seekToTime} />
             <SpeedMenu rate={playbackRate} onRate={changePlaybackRate} />
             <RatioMenu fitMode={fitMode} aspectRatio={aspectRatio} onFitMode={setFitMode} onAspectRatio={setAspectRatio} />
           </div>

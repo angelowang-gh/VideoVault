@@ -220,6 +220,17 @@ CREATE TABLE IF NOT EXISTS collection_items (
   added_at INTEGER NOT NULL,
   PRIMARY KEY (collection_id, video_id)
 );
+CREATE TABLE IF NOT EXISTS recently_deleted (
+  video_id TEXT PRIMARY KEY,
+  path TEXT NOT NULL,
+  name TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  deleted_at INTEGER NOT NULL,
+  meta TEXT,
+  tag_ids TEXT NOT NULL,
+  watch TEXT,
+  collection_ids TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS library_snapshot (
   video_id TEXT PRIMARY KEY,
   path TEXT NOT NULL,
@@ -649,6 +660,8 @@ function renameMigratedFile(filePath: string): void {
   }
 }
 
+let recentlyDeleted: DeletedVideoRecord[] = []
+
 function initializePersistence(): void {
   ensureDataDir()
   db = openDatabase()
@@ -689,6 +702,7 @@ function initializePersistence(): void {
     }
   }
   data = loadAllData()
+  loadRecentlyDeleted()
   lastBackupCheckAt = Date.now()
 }
 
@@ -698,6 +712,82 @@ initializePersistence()
 // and reach the database through the persist helpers above.
 function loadData(_readOnly = false): AppData {
   return data
+}
+
+// --- Recently deleted (in-app recycle bin) ---
+// Deleting a video moves the file to the Windows recycle bin and purges its
+// cache files, but the metadata travels into this stash: a one-click restore
+// re-registers the file and reinstates tags, rating, watch progress and
+// collection membership (the path-derived video id stays stable).
+interface DeletedVideoRecord {
+  videoId: string
+  path: string
+  name: string
+  size: number
+  deletedAt: number
+  meta: VideoMeta | null
+  tagIds: string[]
+  watch: WatchState | null
+  collectionIds: string[]
+}
+
+function loadRecentlyDeleted(): void {
+  recentlyDeleted = (db.prepare(
+    'SELECT video_id, path, name, size, deleted_at, meta, tag_ids, watch, collection_ids FROM recently_deleted'
+  ).all() as Array<{
+    video_id: string; path: string; name: string; size: number; deleted_at: number;
+    meta: string | null; tag_ids: string; watch: string | null; collection_ids: string
+  }>).map(row => ({
+    videoId: row.video_id,
+    path: row.path,
+    name: row.name,
+    size: row.size,
+    deletedAt: row.deleted_at,
+    meta: row.meta ? JSON.parse(row.meta) : null,
+    tagIds: JSON.parse(row.tag_ids) as string[],
+    watch: row.watch ? JSON.parse(row.watch) : null,
+    collectionIds: JSON.parse(row.collection_ids) as string[],
+  })).sort((a, b) => b.deletedAt - a.deletedAt)
+}
+
+const upsertDeletedRow = () => db.prepare(
+  'INSERT INTO recently_deleted (video_id, path, name, size, deleted_at, meta, tag_ids, watch, collection_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) '
+  + 'ON CONFLICT(video_id) DO UPDATE SET path = excluded.path, name = excluded.name, size = excluded.size, deleted_at = excluded.deleted_at, '
+  + 'meta = excluded.meta, tag_ids = excluded.tag_ids, watch = excluded.watch, collection_ids = excluded.collection_ids'
+)
+
+function persistDeletedRecord(record: DeletedVideoRecord): void {
+  upsertDeletedRow().run(
+    record.videoId, record.path, record.name, record.size, record.deletedAt,
+    record.meta ? JSON.stringify(record.meta) : null,
+    JSON.stringify(record.tagIds),
+    record.watch ? JSON.stringify(record.watch) : null,
+    JSON.stringify(record.collectionIds),
+  )
+}
+
+function deleteDeletedRow(videoId: string): void {
+  db.prepare('DELETE FROM recently_deleted WHERE video_id = ?').run(videoId)
+}
+
+// Stash metadata for a video that is about to be recycled.
+function stashDeletedVideo(data: AppData, video: VideoInfo): void {
+  const collectionIds = (data.collections ?? [])
+    .filter(collection => collection.items.some(item => item.videoId === video.id))
+    .map(collection => collection.id)
+  const record: DeletedVideoRecord = {
+    videoId: video.id,
+    path: video.path,
+    name: video.name,
+    size: video.size,
+    deletedAt: Date.now(),
+    meta: data.videoMeta[video.id] ?? null,
+    tagIds: data.videoTags[video.id] ?? [],
+    watch: data.watchState[video.id] ?? null,
+    collectionIds,
+  }
+  recentlyDeleted = [record, ...recentlyDeleted.filter(entry => entry.videoId !== video.id)]
+  persistDeletedRecord(record)
 }
 
 // --- Helpers ---
@@ -2244,6 +2334,7 @@ app.post('/api/videos/batch-delete', async (req, res) => {
       continue
     }
     deleted.push(video.id)
+    stashDeletedVideo(data, video)
     purgeVideoData(data, video.id)
     if (snapshot[video.id]) { delete snapshot[video.id]; snapshotChanged = true }
   }
@@ -2412,6 +2503,151 @@ app.post('/api/watch-state/clear', (req, res) => {
     clearWatchRows()
   }
   res.json({ success: true, data: { cleared } })
+})
+
+// Re-apply stashed metadata for a restored video (same path → same id).
+function reinstateDeletedVideo(data: AppData, record: DeletedVideoRecord): void {
+  if (record.meta) data.videoMeta[record.videoId] = record.meta
+  if (record.tagIds.length > 0) data.videoTags[record.videoId] = record.tagIds
+  if (record.watch) data.watchState[record.videoId] = record.watch
+  for (const collectionId of record.collectionIds) {
+    const collection = data.collections?.find(entry => entry.id === collectionId)
+    if (collection && !collection.items.some(item => item.videoId === record.videoId)) {
+      collection.items.push({ videoId: record.videoId, addedAt: Date.now() })
+    }
+  }
+  persistVideoMeta(record.videoId)
+  persistVideoTags(record.videoId)
+  persistWatch(record.videoId)
+  persistCollections()
+}
+
+// Restore a recycled file by working directly with the recycle bin's
+// on-disk format: every deletion is a `$I<id>` metadata record (original name,
+// size, time) next to a `$R<id>` content file on the same volume. Matching by
+// name + size and moving the content file back is deterministic, synchronous
+// and language-neutral — no Shell COM dialogs involved.
+function restoreFromRecycleBin(name: string, size: number, targetPath: string): Promise<boolean> {
+  const esc = (value: string) => value.replace(/'/g, "''")
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$name = '" + esc(name) + "'",
+    "$size = [long]" + size,
+    "$target = '" + esc(targetPath) + "'",
+    "foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {",
+    "  if (-not $drive.IsReady) { continue }",
+    "  $binRoot = Join-Path $drive.RootDirectory.FullName '$Recycle.Bin'",
+    "  if (-not (Test-Path -LiteralPath $binRoot)) { continue }",
+    "  foreach ($sid in Get-ChildItem -Force -LiteralPath $binRoot -Directory -ErrorAction SilentlyContinue) {",
+    "    foreach ($metaFile in Get-ChildItem -Force -LiteralPath $sid.FullName -Filter '$I*' -File -ErrorAction SilentlyContinue) {",
+    "      try {",
+    "        $bytes = [System.IO.File]::ReadAllBytes($metaFile.FullName)",
+    "        if ($bytes.Length -lt 28) { continue }",
+    "        $nameLen = [BitConverter]::ToInt32($bytes, 24)",
+    "        if ($nameLen -le 0 -or $nameLen -gt 4096) { continue }",
+    "        if ($bytes.Length -lt 28 + $nameLen * 2) { continue }",
+    "        $origName = [System.Text.Encoding]::Unicode.GetString($bytes, 28, $nameLen * 2).TrimEnd([char]0)",
+    "        $origSize = [BitConverter]::ToInt64($bytes, 8)",
+    "        if ($origSize -ne $size) { continue }",
+    "        # v1 records carry the bare name, v2 records the full original path.",
+    "        if ($origName.Contains('\')) { if ($origName -ine $target) { continue } } elseif ($origName -cne $name) { continue }",
+    "        $rPath = $metaFile.FullName.Replace('$I', '$R')",
+    "        if (-not (Test-Path -LiteralPath $rPath)) { continue }",
+    "        $targetDir = Split-Path -Parent $target",
+    "        if (-not (Test-Path -LiteralPath $targetDir)) { New-Item -ItemType Directory -Path $targetDir -Force | Out-Null }",
+    "        if (Test-Path -LiteralPath $target) { exit 4 }",
+    "        Move-Item -Force -LiteralPath $rPath -Destination $target",
+    "        Remove-Item -Force -LiteralPath $metaFile.FullName",
+    "        exit 0",
+    "      } catch { continue }",
+    "    }",
+    "  }",
+    "}",
+    "exit 3",
+  ].join('\r\n')
+  return new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true })
+    const timer = setTimeout(() => {
+      child.kill()
+      reject(new Error('recycle-bin restore timed out'))
+    }, 30000)
+    let stderr = ''
+    child.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
+    child.once('error', err => { clearTimeout(timer); reject(err) })
+    child.once('close', code => {
+      clearTimeout(timer)
+      if (code === 0) resolve(true)
+      else reject(new Error(code === 3 ? '未在回收站中找到匹配的文件（按文件名与大小匹配，可能已被清空或永久删除）'
+        : code === 4 ? '原位置已存在同名文件，无法自动还原。请先处理同名文件，或从系统回收站手动还原。'
+        : `recycle-bin restore failed (${code}): ${stderr.trim().slice(0, 200)}`))
+    })
+  })
+}
+
+function waitForFile(filePath: string, timeoutMs = 10000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  return new Promise(resolve => {
+    const tick = () => {
+      if (fs.existsSync(filePath)) { resolve(true); return }
+      if (Date.now() >= deadline) { resolve(false); return }
+      setTimeout(tick, 400)
+    }
+    tick()
+  })
+}
+
+app.get('/api/trash', (_req, res) => {
+  res.json({ success: true, data: {
+    items: recentlyDeleted.map(record => ({
+      videoId: record.videoId, path: record.path, name: record.name,
+      size: record.size, deletedAt: record.deletedAt,
+    })),
+  } })
+})
+
+app.post('/api/trash/:videoId/restore', async (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Restore is only available to local clients' })
+    return
+  }
+  const { videoId } = req.params
+  const record = recentlyDeleted.find(entry => entry.videoId === videoId)
+  if (!record) { res.status(404).json({ success: false, error: 'Trash record not found' }); return }
+  try {
+    if (!fs.existsSync(record.path)) {
+      await restoreFromRecycleBin(record.name, record.size, record.path)
+      const back = await waitForFile(record.path)
+      if (!back) {
+        res.status(409).json({ success: false, error: '还原未完成：文件没有回到原位置（原文件夹可能已不存在，或存在同名冲突）。请从系统回收站手动还原。' })
+        return
+      }
+    }
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Recycle-bin restore failed' })
+    return
+  }
+  const data = loadData()
+  reinstateDeletedVideo(data, record)
+  recentlyDeleted = recentlyDeleted.filter(entry => entry.videoId !== videoId)
+  deleteDeletedRow(videoId)
+  invalidateScanCache()
+  res.json({ success: true, data: { videoId, path: record.path, name: record.name } })
+})
+
+app.delete('/api/trash/:videoId', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Trash changes are only available to local clients' })
+    return
+  }
+  const { videoId } = req.params
+  const before = recentlyDeleted.length
+  recentlyDeleted = recentlyDeleted.filter(entry => entry.videoId !== videoId)
+  if (recentlyDeleted.length === before) {
+    res.status(404).json({ success: false, error: 'Trash record not found' })
+    return
+  }
+  deleteDeletedRow(videoId)
+  res.json({ success: true })
 })
 
 // --- Countries & Scenes lists ---
@@ -3024,6 +3260,42 @@ let activeFfmpeg = 0
 const ffmpegWaiters: Array<() => void> = []
 const thumbJobs = new Map<string, Promise<boolean>>()
 
+// Run a pooled ffmpeg process and collect stderr for parsing (scene
+// detection, probing). The pool bounds concurrency with thumbnail generation.
+function runFfmpegCollect(args: string[], timeoutMs = 60000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const finish = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      activeFfmpeg--
+      const next = ffmpegWaiters.shift()
+      if (next) next()
+      fn()
+    }
+    let timer: NodeJS.Timeout | undefined
+    const launch = () => {
+      if (activeFfmpeg >= FFMPEG_MAX_CONCURRENT) {
+        ffmpegWaiters.push(launch)
+        return
+      }
+      if (!ffmpegPath) { finish(() => reject(new Error('ffmpeg is unavailable'))); return }
+      activeFfmpeg++
+      let output = ''
+      const proc = spawn(ffmpegPath, ['-hide_banner', '-nostats', '-y', ...args], { windowsHide: true })
+      timer = setTimeout(() => {
+        proc.kill()
+        finish(() => reject(new Error('ffmpeg timed out')))
+      }, timeoutMs)
+      proc.stderr?.on('data', (d: Buffer) => { output += d.toString() })
+      proc.on('close', () => finish(() => resolve(output)))
+      proc.on('error', (err: Error) => finish(() => reject(err)))
+    }
+    launch()
+  })
+}
+
 function runFfmpeg(args: string[]): Promise<boolean> {
   return new Promise(resolve => {
     const launch = () => {
@@ -3159,7 +3431,8 @@ function ensureThumbnail(video: VideoInfo): Promise<boolean> {
 // --- Random preview screenshots ---
 const SHOT_COUNT = 36
 const SHOT_WIDTH = 1280
-const shotJobs = new Map<string, Promise<number[] | null>>()
+type ShotGeneration = { times: number[]; mode: 'scene' | 'random' } | null
+const shotJobs = new Map<string, Promise<ShotGeneration>>()
 
 function getShotsDir(videoId: string): string {
   return path.join(SHOTS_DIR, videoId)
@@ -3179,6 +3452,75 @@ function randomShotTimes(duration: number): number[] {
   return times.sort((a, b) => a - b)
 }
 
+// Detect real scene cuts: sample at low fps and scaled-down, keep frames whose
+// difference from the previous one exceeds the scene threshold. Runs a full
+// decode, so it is slower than the random fallback — the ffmpeg pool and the
+// per-video shot cache bound the cost.
+const SCENE_THRESHOLD = 0.4
+// Continuous camera recordings rarely produce hard cuts; a single lonely cut
+// makes no chapter, so anything below two cuts falls back to random shots.
+const SCENE_MIN_CUTS = 2
+
+async function detectSceneCutTimes(videoPath: string): Promise<number[] | null> {
+  const args = [
+    '-hide_banner', '-nostats', '-i', videoPath,
+    '-an', '-sn', '-dn',
+    '-vf', `fps=10,scale=320:-2,select='gt(scene,${SCENE_THRESHOLD})',showinfo`,
+    '-f', 'null', '-',
+  ]
+  const parseCuts = (output: string): number[] => {
+    const times: number[] = []
+    const pattern = /pts_time:([0-9]+(?:\.[0-9]+)?)/g
+    let match: RegExpExecArray | null
+    while ((match = pattern.exec(output)) !== null) {
+      const time = Number(match[1])
+      if (Number.isFinite(time) && time >= 0) times.push(time)
+    }
+    times.sort((a, b) => a - b)
+    // Collapse cuts reported within half a second of each other.
+    const collapsed: number[] = []
+    for (const time of times) {
+      if (!collapsed.length || time - collapsed[collapsed.length - 1] > 0.5) collapsed.push(time)
+    }
+    return collapsed
+  }
+  return runFfmpegCollect(args, 120000).then(output => {
+    const cuts = parseCuts(output)
+    return cuts.length >= SCENE_MIN_CUTS ? cuts : null
+  }, () => null)
+}
+
+async function generateShots(video: VideoInfo): Promise<ShotGeneration> {
+  let duration = video.meta.duration
+  if (!duration || !isFinite(duration) || duration <= 0) {
+    const info = await probeVideoInfoCached(video.id, video.path)
+    duration = info.duration
+  }
+  if (!duration || !isFinite(duration) || duration <= 0) return null
+
+  const dir = getShotsDir(video.id)
+  fs.rmSync(dir, { recursive: true, force: true })
+  fs.mkdirSync(dir, { recursive: true })
+  const detected = await detectSceneCutTimes(video.path)
+  const scene = !!detected
+  const times = scene ? capShotTimes(detected!) : randomShotTimes(duration)
+  await Promise.all(times.map((t, i) => captureShot(video.path, t, path.join(dir, `${i + 1}.jpg`))))
+  if (!times.some((_, i) => fs.existsSync(path.join(dir, `${i + 1}.jpg`)))) return null
+  fs.writeFileSync(getShotMetaPath(video.id), JSON.stringify({ times, width: SHOT_WIDTH, mode: scene ? 'scene' : 'random', generatedAt: Date.now() }))
+  return { times, mode: scene ? 'scene' : 'random' }
+}
+
+// More cuts than shot slots: keep an evenly spaced subset so chapters span
+// the whole video instead of clustering in its first minutes.
+function capShotTimes(times: number[]): number[] {
+  if (times.length <= SHOT_COUNT) return times
+  const picked: number[] = []
+  for (let i = 0; i < SHOT_COUNT; i++) {
+    picked.push(times[Math.round(i * (times.length - 1) / (SHOT_COUNT - 1))])
+  }
+  return [...new Set(picked)]
+}
+
 async function captureShot(videoPath: string, seekPos: number, outPath: string): Promise<boolean> {
   const tmpPath = outPath.replace(/\.jpg$/, '.tmp.jpg')
   try {
@@ -3192,30 +3534,20 @@ async function captureShot(videoPath: string, seekPos: number, outPath: string):
   }
 }
 
-async function generateShots(video: VideoInfo): Promise<number[] | null> {
-  let duration = video.meta.duration
-  if (!duration || !isFinite(duration) || duration <= 0) {
-    const info = await probeVideoInfoCached(video.id, video.path)
-    duration = info.duration
-  }
-  if (!duration || !isFinite(duration) || duration <= 0) return null
 
-  const dir = getShotsDir(video.id)
-  fs.rmSync(dir, { recursive: true, force: true })
-  fs.mkdirSync(dir, { recursive: true })
-  const times = randomShotTimes(duration)
-  await Promise.all(times.map((t, i) => captureShot(video.path, t, path.join(dir, `${i + 1}.jpg`))))
-  if (!times.some((_, i) => fs.existsSync(path.join(dir, `${i + 1}.jpg`)))) return null
-  fs.writeFileSync(getShotMetaPath(video.id), JSON.stringify({ times, width: SHOT_WIDTH, generatedAt: Date.now() }))
-  return times
-}
 
-function ensureShots(video: VideoInfo): Promise<number[] | null> {
+function ensureShots(video: VideoInfo): Promise<ShotGeneration> {
   const metaPath = getShotMetaPath(video.id)
   if (fs.existsSync(metaPath)) {
     try {
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'))
-      if (Array.isArray(meta.times) && meta.times.length === SHOT_COUNT && meta.width === SHOT_WIDTH) return Promise.resolve(meta.times)
+      // Scene caches may hold fewer than SHOT_COUNT shots; the legacy random
+      // format still requires the full count so stale partial caches rebuild.
+      const isScene = meta.mode === 'scene'
+      const countOk = isScene ? meta.times.length >= 1 : meta.times.length === SHOT_COUNT
+      if (Array.isArray(meta.times) && countOk && meta.width === SHOT_WIDTH) {
+        return Promise.resolve({ times: meta.times, mode: isScene ? 'scene' : 'random' })
+      }
     } catch {
       // Fall through and regenerate
     }
@@ -3228,7 +3560,7 @@ function ensureShots(video: VideoInfo): Promise<number[] | null> {
   return job
 }
 
-async function regenerateShots(video: VideoInfo): Promise<number[] | null> {
+async function regenerateShots(video: VideoInfo): Promise<ShotGeneration> {
   // Wait out any in-flight generation before starting a fresh one
   const pending = shotJobs.get(video.id)
   if (pending) await pending.catch(() => {})
@@ -3403,12 +3735,16 @@ async function handleShotsRequest(req: express.Request, res: express.Response, r
     res.status(404).json({ success: false, error: 'Video not found' })
     return
   }
-  const times = regenerate ? await regenerateShots(video) : await ensureShots(video)
-  if (!times) {
+  const generation = regenerate ? await regenerateShots(video) : await ensureShots(video)
+  if (!generation) {
     res.status(500).json({ success: false, error: 'Screenshots could not be generated' })
     return
   }
-  res.json({ success: true, data: { shots: listShots(videoId, times), version: readShotsVersion(videoId) } })
+  res.json({ success: true, data: {
+    shots: listShots(videoId, generation.times),
+    version: readShotsVersion(videoId),
+    mode: generation.mode,
+  } })
 }
 
 app.get('/api/videos/:videoId/shots', (req, res) => handleShotsRequest(req, res, false))

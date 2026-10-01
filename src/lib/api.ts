@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest } from './types'
 
 const BASE = '/api'
 
@@ -164,12 +164,18 @@ export const api = {
     }),
 
   getVideoShots: (videoId: string) =>
-    request<{ shots: VideoShot[]; version: number }>(`/videos/${videoId}/shots`),
+    request<{ shots: VideoShot[]; version: number; mode: 'scene' | 'random' }>(`/videos/${videoId}/shots`),
 
   regenerateVideoShots: (videoId: string) =>
-    request<{ shots: VideoShot[]; version: number }>(`/videos/${videoId}/shots`, {
+    request<{ shots: VideoShot[]; version: number; mode: 'scene' | 'random' }>(`/videos/${videoId}/shots`, {
       method: 'POST',
     }),
+
+  getTrash: () => request<{ items: TrashItem[] }>('/trash'),
+  restoreFromTrash: (videoId: string) =>
+    request<{ videoId: string; path: string; name: string }>(`/trash/${videoId}/restore`, { method: 'POST', body: JSON.stringify({}) }),
+  discardTrashRecord: (videoId: string) =>
+    request<void>(`/trash/${videoId}`, { method: 'DELETE' }),
 
   getTags: () => request<Tag[]>('/tags'),
   createTag: (name: string, color: string) =>

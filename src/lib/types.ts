@@ -25,10 +25,23 @@ export interface VideoMeta {
   duration?: number
   durationCategory?: DurationCategory
   device?: string
+  // Parsed from the filename (智能识别) or typed by hand; the filename stays
+  // the fallback display everywhere.
+  title?: string
+  year?: number
   rating: Rating
   country: string
   scene: string
   person: string
+}
+
+// A video deleted to the Windows recycle bin, kept restorable in-app.
+export interface TrashItem {
+  videoId: string
+  path: string
+  name: string
+  size: number
+  deletedAt: number
 }
 
 export type VideoClassification = Pick<VideoMeta, 'resolution' | 'orientation' | 'durationCategory' | 'rating' | 'country' | 'scene' | 'person'>

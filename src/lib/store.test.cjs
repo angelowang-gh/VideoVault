@@ -252,6 +252,7 @@ function createApi(videos, clock, holdGets, tags) {
       () => assert.fail('Classification tests must supply an authoritative server response')),
     getCountries: async () => [], getScenes: async () => [], getPersons: async () => [],
     getCollections: async () => clone(backend.collections),
+    getTrash: async () => ({ items: [] }),
     updateVideoMeta: (id, patch) => request('updateVideoMeta', { id, patch }, null, null,
       () => ({ ...videos.find(item => item.id === id).meta, ...patch })),
     getVideoDuplicates: signal => request('get', {}, signal, { hold: backend.holdGets }, () => backend.snapshot),

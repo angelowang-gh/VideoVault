@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useId } from 'react'
 import { useApp } from '@/lib/store'
 import { formatFileSize, formatDuration } from '@/lib/utils'
-import type { VideoFile, VideoClassification, VideoShot } from '@/lib/types'
+import type { VideoFile, VideoClassification, VideoMeta, VideoShot } from '@/lib/types'
 import { RESOLUTION_OPTIONS, ORIENTATION_OPTIONS, DURATION_OPTIONS, ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2, CircleCheck, Trash2 } from 'lucide-react'
 import { TagBadge, ColorPicker, getTagColorStyle } from './tag-badge'
@@ -419,15 +419,20 @@ export function VideoCard({ video }: VideoCardProps) {
       {/* Info */}
       <div className="p-2">
         <div className="flex items-start justify-between gap-1">
-          <a
-            href={playerUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-xs font-medium text-foreground line-clamp-1 cursor-pointer hover:text-primary transition-smooth"
-            title={video.name}
-          >
-            {video.name}
-          </a>
+          <span className="min-w-0">
+            <a
+              href={playerUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="block text-xs font-medium text-foreground line-clamp-1 cursor-pointer hover:text-primary transition-smooth"
+              title={video.name}
+            >
+              {video.meta.title || video.name}
+            </a>
+            {video.meta.title && video.meta.title !== video.name && (
+              <span className="block truncate text-[10px] text-muted-foreground/70" title={video.name}>{video.name}</span>
+            )}
+          </span>
           <div className="flex items-center gap-0.5">
             <AddToCollectionButton videoIds={[video.id]} />
             <button
@@ -564,9 +569,13 @@ export function VideoListItem({ video }: VideoCardProps) {
           target="_blank"
           rel="noopener noreferrer"
           className="text-sm font-medium text-foreground line-clamp-1 cursor-pointer hover:text-primary transition-smooth block"
+          title={video.name}
         >
-          {video.name}
+          {video.meta.title || video.name}
         </a>
+        {video.meta.title && video.meta.title !== video.name && (
+          <span className="block truncate text-[10px] text-muted-foreground/70" title={video.name}>{video.name}</span>
+        )}
         <DuplicateLinks video={video} className="mt-1 w-fit max-w-full" />
         <div className="mt-1 flex items-center gap-3 text-xs text-muted-foreground">
           <span>{formatFileSize(video.size)}</span>
@@ -635,19 +644,30 @@ export function VideoListItem({ video }: VideoCardProps) {
 }
 
 function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => void }) {
-  const { tags, countries, scenes, persons, faceClusters, duplicatesByVideoId, addTag, updateTag, updateVideoClassification } = useApp()
+  const { tags, countries, scenes, persons, faceClusters, duplicatesByVideoId, addTag, updateTag, updateVideoClassification, updateVideoMeta } = useApp()
   const titleId = useId()
   const nameId = useId()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const submitting = useRef(false)
   const [selectedIds, setSelectedIds] = useState(video.tagIds)
   const [metaDraft, setMetaDraft] = useState<Partial<VideoClassification>>({})
+  const [titleDraft, setTitleDraft] = useState(video.meta.title ?? '')
+  const [yearDraft, setYearDraft] = useState(video.meta.year ? String(video.meta.year) : '')
   const [tagQuery, setTagQuery] = useState('')
   const [editor, setEditor] = useState<{ id: string | null; name: string; color: string } | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const metaPatch = Object.fromEntries(Object.entries(metaDraft).filter(([key, value]) => value !== video.meta[key as keyof VideoClassification])) as Partial<VideoClassification>
-  const changed = selectedIds.length !== video.tagIds.length || selectedIds.some(id => !video.tagIds.includes(id)) || Object.keys(metaPatch).length > 0
+  const nextTitle = titleDraft.trim()
+  const nextYear = yearDraft.trim() ? Number(yearDraft) : null
+  // Nulls clear a stored value; the server merge accepts extra JSON keys.
+  const titleYearPatch: Record<string, string | number | null> = {}
+  if (nextTitle !== (video.meta.title ?? '')) titleYearPatch.title = nextTitle || null
+  if (nextYear !== (video.meta.year ?? null)) {
+    if (nextYear !== null && Number.isFinite(nextYear) && nextYear >= 1900 && nextYear <= 2100) titleYearPatch.year = nextYear
+    else if (nextYear === null) titleYearPatch.year = null
+  }
+  const changed = selectedIds.length !== video.tagIds.length || selectedIds.some(id => !video.tagIds.includes(id)) || Object.keys(metaPatch).length > 0 || Object.keys(titleYearPatch).length > 0
   const currentMeta = { ...video.meta, ...metaDraft }
   const filteredTags = tags.filter(tag => tag.name.toLocaleLowerCase().includes(tagQuery.trim().toLocaleLowerCase()))
   const fields: Array<{ key: keyof VideoClassification; label: string; options: string[]; labels?: Record<string, string> }> = [
@@ -705,6 +725,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
     setError('')
     try {
       await updateVideoClassification(video.id, selectedIds, metaPatch)
+      if (Object.keys(titleYearPatch).length > 0) await updateVideoMeta(video.id, titleYearPatch as Partial<VideoMeta>)
       onClose()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save video details. Please try again.')
@@ -737,6 +758,30 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
         </div>
 
         <div className="min-h-0 space-y-3 overflow-y-auto p-3 sm:p-4 scrollbar-thin">
+          <fieldset disabled={busy || editor !== null} className="min-w-0">
+            <legend className="mb-2 text-xs font-medium">Title & year (parsed or manual)</legend>
+            <div className="grid grid-cols-[1fr_120px] gap-2">
+              <label className="min-w-0 space-y-1">
+                <span className="block text-[11px] text-muted-foreground">标题（展示与搜索用，留空则显示文件名）</span>
+                <input
+                  type="text"
+                  value={titleDraft}
+                  onChange={event => setTitleDraft(event.target.value)}
+                  className="h-8 w-full min-w-0 rounded-md border border-border bg-surface px-2 text-xs text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                />
+              </label>
+              <label className="min-w-0 space-y-1">
+                <span className="block text-[11px] text-muted-foreground">年份</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={yearDraft}
+                  onChange={event => setYearDraft(event.target.value.replace(/[^\d]/g, ''))}
+                  className="h-8 w-full min-w-0 rounded-md border border-border bg-surface px-2 text-xs text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                />
+              </label>
+            </div>
+          </fieldset>
           <fieldset disabled={busy || editor !== null} className="min-w-0">
             <legend className="mb-2 text-xs font-medium">Video categories</legend>
             <div className="grid grid-cols-2 gap-x-3 gap-y-2 sm:grid-cols-3">
