@@ -419,20 +419,15 @@ export function VideoCard({ video }: VideoCardProps) {
       {/* Info */}
       <div className="p-2">
         <div className="flex items-start justify-between gap-1">
-          <span className="min-w-0">
-            <a
-              href={playerUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="block text-xs font-medium text-foreground line-clamp-1 cursor-pointer hover:text-primary transition-smooth"
-              title={video.name}
-            >
-              {video.meta.title || video.name}
-            </a>
-            {video.meta.title && video.meta.title !== video.name && (
-              <span className="block truncate text-[10px] text-muted-foreground/70" title={video.name}>{video.name}</span>
-            )}
-          </span>
+          <a
+            href={playerUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="block text-xs font-medium text-foreground line-clamp-1 cursor-pointer hover:text-primary transition-smooth"
+            title={video.name}
+          >
+            {video.name}
+          </a>
           <div className="flex items-center gap-0.5">
             <AddToCollectionButton videoIds={[video.id]} />
             <button
@@ -569,13 +564,9 @@ export function VideoListItem({ video }: VideoCardProps) {
           target="_blank"
           rel="noopener noreferrer"
           className="text-sm font-medium text-foreground line-clamp-1 cursor-pointer hover:text-primary transition-smooth block"
-          title={video.name}
         >
-          {video.meta.title || video.name}
+          {video.name}
         </a>
-        {video.meta.title && video.meta.title !== video.name && (
-          <span className="block truncate text-[10px] text-muted-foreground/70" title={video.name}>{video.name}</span>
-        )}
         <DuplicateLinks video={video} className="mt-1 w-fit max-w-full" />
         <div className="mt-1 flex items-center gap-3 text-xs text-muted-foreground">
           <span>{formatFileSize(video.size)}</span>
@@ -759,10 +750,10 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
 
         <div className="min-h-0 space-y-3 overflow-y-auto p-3 sm:p-4 scrollbar-thin">
           <fieldset disabled={busy || editor !== null} className="min-w-0">
-            <legend className="mb-2 text-xs font-medium">Title & year (parsed or manual)</legend>
+            <legend className="mb-2 text-xs font-medium">视频描述（仅用于搜索，不改变显示的文件名）</legend>
             <div className="grid grid-cols-[1fr_120px] gap-2">
               <label className="min-w-0 space-y-1">
-                <span className="block text-[11px] text-muted-foreground">标题（展示与搜索用，留空则显示文件名）</span>
+                <span className="block text-[11px] text-muted-foreground">描述 / 别名（仅用于搜索）</span>
                 <input
                   type="text"
                   value={titleDraft}

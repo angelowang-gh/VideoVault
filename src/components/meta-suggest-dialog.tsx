@@ -104,7 +104,7 @@ export function MetaSuggestDialog({ videos, onClose }: {
                   <input
                     type="text"
                     value={row.title}
-                    placeholder="标题（留空 = 不写入）"
+                    placeholder="描述（解析的标题，仅用于搜索）"
                     onChange={e => setRows(prev => new Map(prev).set(video.id, { ...row, title: e.target.value }))}
                     className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
                   />
