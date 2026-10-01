@@ -3462,10 +3462,13 @@ const SCENE_THRESHOLD = 0.4
 const SCENE_MIN_CUTS = 2
 
 async function detectSceneCutTimes(videoPath: string): Promise<number[] | null> {
+  // skip_frame nokey decodes keyframes only: an order of magnitude less work
+  // than a full decode. Cut granularity then follows the GOP spacing, which is
+  // fine for chapter marks.
   const args = [
-    '-hide_banner', '-nostats', '-i', videoPath,
+    '-hide_banner', '-nostats', '-skip_frame', 'nokey', '-i', videoPath,
     '-an', '-sn', '-dn',
-    '-vf', `fps=10,scale=320:-2,select='gt(scene,${SCENE_THRESHOLD})',showinfo`,
+    '-vf', `scale=320:-2,select='gt(scene,${SCENE_THRESHOLD})',showinfo`,
     '-f', 'null', '-',
   ]
   const parseCuts = (output: string): number[] => {
@@ -3490,7 +3493,7 @@ async function detectSceneCutTimes(videoPath: string): Promise<number[] | null> 
   }, () => null)
 }
 
-async function generateShots(video: VideoInfo): Promise<ShotGeneration> {
+async function generateShots(video: VideoInfo, options: { scene: boolean }): Promise<ShotGeneration> {
   let duration = video.meta.duration
   if (!duration || !isFinite(duration) || duration <= 0) {
     const info = await probeVideoInfoCached(video.id, video.path)
@@ -3501,7 +3504,9 @@ async function generateShots(video: VideoInfo): Promise<ShotGeneration> {
   const dir = getShotsDir(video.id)
   fs.rmSync(dir, { recursive: true, force: true })
   fs.mkdirSync(dir, { recursive: true })
-  const detected = await detectSceneCutTimes(video.path)
+  // Scene detection decodes the file; it only runs when explicitly requested
+  // or from the serialized background upgrader — never on the browse path.
+  const detected = options.scene ? await detectSceneCutTimes(video.path) : null
   const scene = !!detected
   const times = scene ? capShotTimes(detected!) : randomShotTimes(duration)
   await Promise.all(times.map((t, i) => captureShot(video.path, t, path.join(dir, `${i + 1}.jpg`))))
@@ -3554,9 +3559,12 @@ function ensureShots(video: VideoInfo): Promise<ShotGeneration> {
   }
   const pending = shotJobs.get(video.id)
   if (pending) return pending
-  const job = generateShots(video)
+  // The browse path must stay fast: generate the quick random set now and let
+  // the background upgrader replace it with scene chapters later.
+  const job = generateShots(video, { scene: false })
   shotJobs.set(video.id, job)
   job.finally(() => shotJobs.delete(video.id))
+  enqueueSceneUpgrade(video.id)
   return job
 }
 
@@ -3564,10 +3572,63 @@ async function regenerateShots(video: VideoInfo): Promise<ShotGeneration> {
   // Wait out any in-flight generation before starting a fresh one
   const pending = shotJobs.get(video.id)
   if (pending) await pending.catch(() => {})
-  const job = generateShots(video)
+  const job = generateShots(video, { scene: true })
   shotJobs.set(video.id, job)
   job.finally(() => shotJobs.delete(video.id))
   return job
+}
+
+// --- Background scene upgrade ---
+// Browsing must never trigger a full-video decode (it starves playback of disk
+// bandwidth), but chapters should still materialize without a manual click.
+// A serialized worker upgrades one video at a time, long after the fast random
+// set has been served.
+const sceneUpgradeQueue: string[] = []
+const sceneUpgradeQueued = new Set<string>()
+let sceneUpgradeRunning = false
+
+function enqueueSceneUpgrade(videoId: string): void {
+  // Test runners (and anyone who prefers it) can disable the upgrader.
+  if (process.env.VIDEOVAULT_SCENE_UPGRADE === '0') return
+  if (sceneUpgradeQueued.has(videoId)) return
+  // Already scene-based: nothing to upgrade.
+  try {
+    const meta = JSON.parse(fs.readFileSync(getShotMetaPath(videoId), 'utf-8'))
+    if (meta.mode === 'scene') return
+  } catch { /* no cache yet — upgrade after the fast set is generated */ }
+  sceneUpgradeQueued.add(videoId)
+  sceneUpgradeQueue.push(videoId)
+  runSceneUpgrades()
+}
+
+function runSceneUpgrades(): void {
+  if (sceneUpgradeRunning) return
+  sceneUpgradeRunning = true
+  const next = async () => {
+    const videoId = sceneUpgradeQueue.shift()
+    if (videoId === undefined) {
+      sceneUpgradeRunning = false
+      return
+    }
+    sceneUpgradeQueued.delete(videoId)
+    try {
+      await new Promise(resolve => setTimeout(resolve, 3000))
+      const data = loadData(true)
+      const video = findVideo(data, videoId)
+      // Still loaded, still missing a scene cache, and not mid-shot-job.
+      if (video && !shotJobs.has(videoId)) {
+        const metaPath = getShotMetaPath(videoId)
+        const current = fs.existsSync(metaPath)
+          ? JSON.parse(fs.readFileSync(metaPath, 'utf-8'))
+          : null
+        if (!current || current.mode !== 'scene') {
+          await generateShots(video, { scene: true })
+        }
+      }
+    } catch { /* skip this video; the cache stays as-is */ }
+    void next()
+  }
+  void next()
 }
 
 function listShots(videoId: string, times: number[]): Array<{ index: number; url: string; time: number }> {

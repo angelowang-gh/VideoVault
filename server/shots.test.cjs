@@ -28,6 +28,9 @@ const compiledServer = ts.transpileModule(fs.readFileSync(sourcePath, 'utf8'), {
 }).outputText
 const execFile = promisify(childProcess.execFile)
 const duration = 3
+// The background scene upgrader would race the cache assertions with a real
+// ffmpeg run; these tests exercise the explicit paths instead.
+process.env.VIDEOVAULT_SCENE_UPGRADE = '0'
 
 async function startServer(tempRoot) {
   let capturedApp
