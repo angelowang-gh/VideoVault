@@ -8,7 +8,7 @@ import { cn } from '@/lib/utils'
 
 const PANEL_WIDTH = 208
 
-// Dropdown for assigning videos to collections (片单). Shows every collection
+// Dropdown for assigning videos to collections. Shows every collection
 // with a check mark when all given videos are already in it; clicking toggles
 // membership. A create field at the bottom makes a new collection and adds to it.
 // The panel renders through a portal with fixed positioning: video cards clip
@@ -73,10 +73,10 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
       if (adding) await addToCollection(id, videoIds)
       else await removeFromCollection(id, videoIds)
       toast(adding
-        ? `已加入片单「${collection.name}」`
-        : `已从片单「${collection.name}」移除`, 'success')
+        ? `Added to collection "${collection.name}"`
+        : `Removed from collection "${collection.name}"`, 'success')
     } catch (err) {
-      toast(`片单更新失败：${(err as Error).message}`, 'error')
+      toast(`Failed to update collection: ${(err as Error).message}`, 'error')
     } finally {
       setBusyId(null)
     }
@@ -89,11 +89,11 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
     try {
       const collection = await createCollection(name)
       if (videoIds.length > 0) await addToCollection(collection.id, videoIds)
-      toast(`已创建片单「${collection.name}」并加入 ${videoIds.length} 个视频`, 'success')
+      toast(`Created collection "${collection.name}" with ${videoIds.length} video(s)`, 'success')
       setNewName('')
       setOpen(false)
     } catch (err) {
-      toast(`创建片单失败：${(err as Error).message}`, 'error')
+      toast(`Failed to create collection: ${(err as Error).message}`, 'error')
     } finally {
       setBusyId(null)
     }
@@ -107,7 +107,7 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
         aria-label={`Add ${videoIds.length === 1 ? 'this video' : `${videoIds.length} videos`} to a collection`}
         aria-haspopup="menu"
         aria-expanded={open}
-        title="加入片单"
+        title="Add to collection"
         onClick={() => (open ? setOpen(false) : openPanel())}
         className={cn(
           'flex items-center gap-1 rounded-md p-1 text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground',
@@ -130,7 +130,7 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
             }}
             className="z-[70] w-52 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in"
           >
-            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">加入片单</p>
+            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Add to collection</p>
             <div className="max-h-48 overflow-y-auto scrollbar-thin">
               {collections.map(collection => {
                 const contained = containedBy(collection.id)
@@ -153,7 +153,7 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
                 )
               })}
               {collections.length === 0 && (
-                <p className="px-2 py-2 text-center text-[11px] text-muted-foreground">还没有片单，在下方创建</p>
+                <p className="px-2 py-2 text-center text-[11px] text-muted-foreground">No collections yet — create one below</p>
               )}
             </div>
             <div className="sticky bottom-0 -mx-1.5 -mb-1.5 mt-1 border-t border-border bg-popover p-1.5">
@@ -166,7 +166,7 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
                     if (e.key === 'Enter') void handleCreate()
                     if (e.key === 'Escape') setOpen(false)
                   }}
-                  placeholder="新片单名称"
+                  placeholder="New collection name"
                   className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
                 />
                 <Button
@@ -175,7 +175,7 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
                   disabled={busyId !== null || !newName.trim()}
                   onClick={() => void handleCreate()}
                 >
-                  {busyId === 'create' ? <Loader2 className="h-3 w-3 animate-spin" /> : '创建'}
+                  {busyId === 'create' ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Create'}
                 </Button>
               </div>
             </div>
@@ -184,7 +184,7 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
               onClick={() => setOpen(false)}
               className="mt-1 flex w-full items-center justify-center gap-1 rounded-md px-2 py-1 text-[10px] text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
             >
-              <X className="h-3 w-3" />关闭
+              <X className="h-3 w-3" />Close
             </button>
           </div>
         </>,

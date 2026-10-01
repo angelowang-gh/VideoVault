@@ -12,7 +12,7 @@ import type { Collection } from '@/lib/types'
 
 // Full-page collection browser: create/rename/delete collections, expand one
 // to reorder or remove its items, click a card to browse the collection in the
-// video grid (which follows the stored item order). "播放全部" opens the first
+// video grid (which follows the stored item order). "Play all" opens the first
 // item in the player with the collection context so playback chains onward.
 export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (id: string) => void }) {
   const {
@@ -40,9 +40,9 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
       setNewName('')
       setShowCreate(false)
       setExpandedId(collection.id)
-      toast(`已创建片单「${collection.name}」`, 'success')
+      toast(`Created collection "${collection.name}"`, 'success')
     } catch (err) {
-      toast(`创建片单失败：${(err as Error).message}`, 'error')
+      toast(`Failed to create collection: ${(err as Error).message}`, 'error')
     }
   }
 
@@ -51,9 +51,9 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
     try {
       await renameCollection(id, editName.trim())
       setEditId(null)
-      toast('片单已重命名', 'success')
+      toast('Collection renamed', 'success')
     } catch (err) {
-      toast(`重命名失败：${(err as Error).message}`, 'error')
+      toast(`Rename failed: ${(err as Error).message}`, 'error')
     }
   }
 
@@ -61,9 +61,9 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
     try {
       await deleteCollection(id)
       setConfirmDeleteId(null)
-      toast('片单已删除（视频文件不受影响）', 'info')
+      toast('Collection deleted (video files are untouched)', 'info')
     } catch (err) {
-      toast(`删除失败：${(err as Error).message}`, 'error')
+      toast(`Delete failed: ${(err as Error).message}`, 'error')
     }
   }
 
@@ -77,7 +77,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
     try {
       await setCollectionOrder(collection.id, videoIds)
     } catch (err) {
-      toast(`排序失败：${(err as Error).message}`, 'error')
+      toast(`Reorder failed: ${(err as Error).message}`, 'error')
     } finally {
       setBusyId(null)
     }
@@ -88,9 +88,9 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
     setBusyId(collection.id)
     try {
       await removeFromCollection(collection.id, [videoId])
-      toast(`已从「${collection.name}」移除 ${name}`, 'success')
+      toast(`Removed "${name}" from "${collection.name}"`, 'success')
     } catch (err) {
-      toast(`移除失败：${(err as Error).message}`, 'error')
+      toast(`Remove failed: ${(err as Error).message}`, 'error')
     } finally {
       setBusyId(null)
     }
@@ -99,7 +99,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
   const playAll = (collection: Collection) => {
     const first = collection.items.map(item => byId.get(item.videoId)).find(Boolean)
     if (!first) {
-      toast('此片单还没有可播放的视频', 'info')
+      toast('This collection has no playable videos', 'info')
       return
     }
     window.open(`/video/${first.id}?collection=${collection.id}`, '_blank', 'noopener')
@@ -121,8 +121,8 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
             className="h-8 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
           />
           <div className="flex gap-2">
-            <Button size="sm" onClick={() => handleRename(collection.id)}>保存</Button>
-            <Button variant="ghost" size="sm" onClick={() => setEditId(null)}>取消</Button>
+            <Button size="sm" onClick={() => handleRename(collection.id)}>Save</Button>
+            <Button variant="ghost" size="sm" onClick={() => setEditId(null)}>Cancel</Button>
           </div>
         </div>
       )
@@ -142,7 +142,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
         >
           <button
             type="button"
-            title={expanded ? '收起' : '展开片单内容'}
+            title={expanded ? 'Collapse' : 'Expand collection'}
             onClick={e => { e.stopPropagation(); setExpandedId(expanded ? null : collection.id) }}
             className="shrink-0 rounded-md p-1 text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
           >
@@ -154,7 +154,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
           <div className="min-w-0 flex-1">
             <p className="truncate text-sm font-medium text-foreground" title={collection.name}>{collection.name}</p>
             <p className="mt-0.5 text-[11px] text-muted-foreground">
-              {count} 个视频
+              {count} video(s)
               <span className="mx-1">·</span>
               {new Date(collection.createdAt).toLocaleDateString()}
             </p>
@@ -167,7 +167,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
               onClick={e => { e.stopPropagation(); playAll(collection) }}
             >
               <Play className="h-3 w-3" />
-              播放全部
+              Play all
             </Button>
             {confirmDeleteId === collection.id ? (
               <button
@@ -175,13 +175,13 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
                 onClick={e => { e.stopPropagation(); handleDelete(collection.id) }}
                 className="rounded-md px-1.5 py-1 text-xs font-medium text-destructive hover:bg-destructive/10 transition-smooth"
               >
-                确认删除?
+                Delete?
               </button>
             ) : (
               <>
                 <button
                   type="button"
-                  title="重命名片单"
+                  title="Rename collection"
                   onClick={e => { e.stopPropagation(); setEditId(collection.id); setEditName(collection.name); setConfirmDeleteId(null) }}
                   className="rounded-md p-1.5 text-muted-foreground opacity-0 hover:bg-surface-hover hover:text-foreground transition-smooth group-hover:opacity-100 focus-visible:opacity-100"
                 >
@@ -189,7 +189,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
                 </button>
                 <button
                   type="button"
-                  title="删除片单"
+                  title="Delete collection"
                   onClick={e => { e.stopPropagation(); setConfirmDeleteId(collection.id) }}
                   className="rounded-md p-1.5 text-muted-foreground opacity-0 hover:bg-destructive/10 hover:text-destructive transition-smooth group-hover:opacity-100 focus-visible:opacity-100"
                 >
@@ -204,7 +204,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
           <div className="border-t border-border p-3 animate-fade-in" onClick={e => e.stopPropagation()}>
             {collection.items.length === 0 ? (
               <p className="py-3 text-center text-xs text-muted-foreground">
-                还没有视频。在视频卡片或批量多选里选择「加入片单」。
+                No videos yet. Use "Add to collection" on a video card or in batch selection.
               </p>
             ) : (
               <ol className="space-y-1.5">
@@ -213,7 +213,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
                   if (!video) {
                     return (
                       <li key={`${item.videoId}-${index}`} className="flex items-center gap-2 rounded-md border border-dashed border-border px-2 py-1.5 text-[11px] text-muted-foreground/60">
-                        #{index + 1} — 视频已不在资料库中
+                        #{index + 1} — video no longer in the library
                       </li>
                     )
                   }
@@ -225,7 +225,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
                         target="_blank"
                         rel="noopener noreferrer"
                         className="relative block h-9 w-16 shrink-0 overflow-hidden rounded bg-surface"
-                        title={`播放 ${video.name}`}
+                        title={`Play ${video.name}`}
                       >
                         <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} />
                       </a>
@@ -233,7 +233,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
                       <span className="flex shrink-0 items-center">
                         <button
                           type="button"
-                          title="上移"
+                          title="Move up"
                           disabled={busyId === collection.id || index === 0}
                           onClick={() => void moveItem(collection, index, -1)}
                           className="rounded p-1 text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground disabled:opacity-25"
@@ -242,7 +242,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
                         </button>
                         <button
                           type="button"
-                          title="下移"
+                          title="Move down"
                           disabled={busyId === collection.id || index === collection.items.length - 1}
                           onClick={() => void moveItem(collection, index, 1)}
                           className="rounded p-1 text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground disabled:opacity-25"
@@ -251,7 +251,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
                         </button>
                         <button
                           type="button"
-                          title="从片单移除"
+                          title="Remove from collection"
                           disabled={busyId === collection.id}
                           onClick={() => void removeItem(collection, item.videoId, video.name)}
                           className="rounded p-1 text-muted-foreground transition-smooth hover:bg-destructive/10 hover:text-destructive disabled:opacity-50"
@@ -280,7 +280,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
         </div>
         <Button variant="outline" size="sm" onClick={() => setShowCreate(!showCreate)}>
           <Plus className="h-3.5 w-3.5 mr-1" />
-          新建片单
+          New Collection
         </Button>
       </div>
 
@@ -289,7 +289,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
           <div className="mb-4 rounded-lg border border-border bg-surface p-4 space-y-3 animate-fade-in">
             <input
               type="text"
-              placeholder="片单名称"
+              placeholder="Collection name"
               value={newName}
               onChange={e => setNewName(e.target.value)}
               onKeyDown={e => e.key === 'Enter' && handleCreate()}
@@ -299,17 +299,17 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
             <div className="flex gap-2">
               <Button size="sm" onClick={handleCreate} disabled={!newName.trim()}>
                 <BookmarkPlus className="h-3.5 w-3.5 mr-1" />
-                创建
+                Create
               </Button>
-              <Button variant="ghost" size="sm" onClick={() => setShowCreate(false)}>取消</Button>
+              <Button variant="ghost" size="sm" onClick={() => setShowCreate(false)}>Cancel</Button>
             </div>
           </div>
         )}
         {collections.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-muted-foreground">
             <ListVideo className="h-8 w-8" />
-            <p className="text-sm">还没有片单</p>
-            <p className="text-xs">用「新建片单」创建，或在视频卡片 / 批量多选里把视频加入片单</p>
+            <p className="text-sm">No collections yet</p>
+            <p className="text-xs">Create one with "New Collection", or add videos from a card / batch selection</p>
           </div>
         ) : (
           <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 300px), 1fr))' }}>

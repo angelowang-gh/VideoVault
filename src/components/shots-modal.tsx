@@ -137,7 +137,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
       await setVideoCover(video.id, shot.index, version)
       setCoverSaved(true)
     } catch (err) {
-      setCoverError(`封面保存失败：${(err as Error).message}`)
+      setCoverError(`Failed to save cover: ${(err as Error).message}`)
     } finally {
       coverSavingRef.current = false
       setSavingCoverIndex(null)
@@ -172,7 +172,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     try {
       const result = await api.assignFaces(video.id, clusterId, detectedFaces)
       await refreshFaces()
-      setAssignedName(result.name ?? '新人物')
+      setAssignedName(result.name ?? 'New person')
     } catch {
       // Keep the choices visible so the user can retry
     } finally {
@@ -188,7 +188,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     let ok = false
     try {
       ok = await confirm(
-        `删除此视频文件？\n将移入回收站：\n${video.path}\n其缩略图、截图与人脸数据也会一并清理。`
+        `Delete this video file?\nIt moves to the recycle bin:\n${video.path}\nIts thumbnails, screenshots and face data are cleaned up too.`
       )
     } finally {
       setConfirmingDelete(false)
@@ -199,13 +199,13 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     try {
       const deleted = await deleteVideos([video.id])
       if (deleted.length === 0) {
-        setDeleteError('文件未能删除（被占用或已不存在），可稍后重试')
+        setDeleteError('The file could not be deleted (locked or already gone) — try again later')
         setDeleting(false)
         return
       }
       onClose()
     } catch (err) {
-      setDeleteError(`删除失败：${(err as Error).message}`)
+      setDeleteError(`Delete failed: ${(err as Error).message}`)
       setDeleting(false)
     }
   }
@@ -219,9 +219,9 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
         <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
           <div className="min-w-0">
             <h3 className="text-sm font-semibold text-foreground">
-              {mode === 'scene' ? '场景章节截图' : '随机截图'}{shots && ` (${shots.length})`}
+              {mode === 'scene' ? 'Scene Chapter Shots' : 'Random Shots'}{shots && ` (${shots.length})`}
               {mode === 'scene' && (
-                <span className="ml-2 rounded bg-primary/15 px-1.5 py-0.5 align-middle text-[10px] font-medium text-primary">场景检测</span>
+                <span className="ml-2 rounded bg-primary/15 px-1.5 py-0.5 align-middle text-[10px] font-medium text-primary">scene detection</span>
               )}
             </h3>
             <p className="mt-0.5 truncate text-xs text-muted-foreground" title={video.name}>{video.name}</p>
@@ -247,16 +247,16 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
               type="button"
               onClick={() => void handleDelete()}
               disabled={deleting || regenerating || savingCoverIndex !== null}
-              aria-label="删除此视频文件"
-              title="将此视频文件移入回收站"
+              aria-label="Delete this video file"
+              title="Move this video file to the recycle bin"
               className="flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium text-red-500 transition-smooth hover:bg-red-500/10 hover:text-red-600 disabled:pointer-events-none disabled:opacity-50"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              {deleting ? '删除中…' : '删除'}
+              {deleting ? 'Deleting…' : 'Delete'}
             </button>
             <button
               onClick={onClose}
-              aria-label="关闭截图"
+              aria-label="Close shots"
               className="rounded-md p-1.5 text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth"
             >
               <X className="h-4 w-4" />
@@ -267,7 +267,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
           <p className="mb-3 text-xs text-muted-foreground">Choose any screenshot as the video cover. Regenerating screenshots will not change your saved cover.</p>
           {coverError && <p role="alert" className="mb-3 text-xs text-destructive">{coverError}</p>}
           {deleteError && <p role="alert" className="mb-3 text-xs text-destructive">{deleteError}</p>}
-          {coverSaved && <p role="status" className="mb-3 text-xs text-primary">封面已更新</p>}
+          {coverSaved && <p role="status" className="mb-3 text-xs text-primary">Cover updated</p>}
           {error ? (
             <div className="flex flex-col items-center gap-3 py-10">
               <p className="text-sm text-muted-foreground">{error}</p>
@@ -287,7 +287,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
                   <button
                     type="button"
                     onClick={() => setSelectedIndex(index)}
-                    aria-label={`放大截图 ${index + 1}，${formatDuration(shot.time)}`}
+                    aria-label={`Zoom shot ${index + 1}, ${formatDuration(shot.time)}`}
                     className="relative block w-full cursor-zoom-in focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
                   >
                     <img
@@ -304,11 +304,11 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
                     type="button"
                     disabled={regenerating || savingCoverIndex !== null || isCover(shot)}
                     onClick={() => handleSetCover(shot)}
-                    aria-label={isCover(shot) ? `截图 ${index + 1} 为当前封面` : `将截图 ${index + 1} 设为封面`}
+                    aria-label={isCover(shot) ? `Shot ${index + 1} is the current cover` : `Set shot ${index + 1} as cover`}
                     className="flex w-full items-center justify-center gap-1 border-t border-border px-2 py-2 text-xs text-primary transition-smooth hover:bg-surface-hover disabled:cursor-default disabled:opacity-60"
                   >
                     {isCover(shot) && <Check className="h-3.5 w-3.5" />}
-                    {savingCoverIndex === shot.index ? '保存中…' : isCover(shot) ? '当前封面' : '设为封面'}
+                    {savingCoverIndex === shot.index ? 'Saving…' : isCover(shot) ? 'Current cover' : 'Set as cover'}
                   </button>
                 </div>
               ))}
@@ -321,26 +321,26 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
           {detectedFaces === null ? (
             <p className="flex items-center gap-2 text-xs text-muted-foreground">
               <span className="h-3.5 w-3.5 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />
-              正在识别演员头像…
+              Detecting actor faces…
             </p>
           ) : detectedFaces.length === 0 ? (
-            <p className="text-xs text-muted-foreground">未检测到人脸</p>
+            <p className="text-xs text-muted-foreground">No faces detected</p>
           ) : assignedName ? (
             <p className="flex items-center gap-1.5 text-xs font-medium text-primary">
               <Check className="h-3.5 w-3.5" />
-              已加入「{assignedName}」专辑
+              Added to the "{assignedName}" album
             </p>
           ) : (
             <div className="flex flex-wrap items-center gap-2">
               {recommendations !== null && recommendations.length === 0 && (
-                <p className="text-xs text-muted-foreground">识别到人脸，但没有与已有人物足够接近的匹配；可创建新人物。</p>
+                <p className="text-xs text-muted-foreground">Faces were detected but none closely match an existing person; you can create a new one.</p>
               )}
               {recommendations?.map(rec => (
                 <button
                   key={rec.clusterId}
                   disabled={assigning}
                   onClick={() => handleAssign(rec.clusterId)}
-                  title={`特征距离 ${rec.distance}（越小越接近）`}
+                  title={`Distance ${rec.distance} (smaller = closer)`}
                   className="flex items-center gap-2 rounded-full border border-border py-1 pl-1 pr-3 transition-smooth hover:border-primary disabled:pointer-events-none disabled:opacity-50"
                 >
                   <img
@@ -356,16 +356,16 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
                 <button
                   disabled={assigning}
                   onClick={() => handleAssign(null)}
-                  title="创建新人物专辑"
+                  title="Create a new people album"
                   className="flex items-center gap-1.5 rounded-full border border-dashed border-muted-foreground/40 py-1 pl-1 pr-3 text-xs text-muted-foreground transition-smooth hover:border-primary hover:text-primary disabled:pointer-events-none disabled:opacity-50"
                 >
                   <img
                     src={detectedFaces[0].thumbDataUrl}
-                    alt="新人物"
+                    alt="New person"
                     className="h-9 w-9 rounded-full border border-border object-cover"
                   />
                   <UserPlus className="h-3.5 w-3.5" />
-                  新人物
+                  New person
                 </button>
               )}
             </div>
@@ -374,7 +374,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
       </div>
       <dialog
         ref={previewRef}
-        aria-label="截图预览"
+        aria-label="Shot preview"
         onCancel={e => { e.preventDefault(); setSelectedIndex(null) }}
         onClick={e => { e.stopPropagation(); if (e.target === e.currentTarget) setSelectedIndex(null) }}
         className="fixed inset-0 m-auto h-[100dvh] max-h-none w-screen max-w-none border-0 bg-black/95 p-0 text-white backdrop:bg-black/80"
@@ -396,12 +396,12 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
                   className="flex items-center gap-1 rounded-md bg-white/15 px-3 py-2 text-xs transition-colors hover:bg-white/25 disabled:cursor-default disabled:opacity-60"
                 >
                   {isCover(selectedShot) && <Check className="h-3.5 w-3.5" />}
-                  {savingCoverIndex === selectedShot.index ? '保存中…' : isCover(selectedShot) ? '当前封面' : '设为封面'}
+                  {savingCoverIndex === selectedShot.index ? 'Saving…' : isCover(selectedShot) ? 'Current cover' : 'Set as cover'}
                 </button>
                 <button
                   type="button"
                   autoFocus
-                  aria-label="关闭大图预览"
+                  aria-label="Close preview"
                   onClick={() => setSelectedIndex(null)}
                   className="shrink-0 rounded-full p-3 transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                 >
@@ -410,12 +410,12 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
               </div>
             </div>
             {coverError && <p role="alert" className="shrink-0 px-4 pb-2 text-xs text-red-300">{coverError}</p>}
-            {coverSaved && <p role="status" className="shrink-0 px-4 pb-2 text-xs text-green-300">封面已更新</p>}
+            {coverSaved && <p role="status" className="shrink-0 px-4 pb-2 text-xs text-green-300">Cover updated</p>}
             <div className="relative flex min-h-0 flex-1 items-center justify-center px-12 sm:px-20">
               <button
                 type="button"
-                aria-label="上一张截图"
-                title="上一张（←）"
+                aria-label="Previous shot"
+                title="Previous (←)"
                 disabled={shotCount < 2}
                 onClick={e => { e.stopPropagation(); setSelectedIndex(index => index === null ? null : (index - 1 + shotCount) % shotCount) }}
                 className="absolute left-1 z-10 rounded-full bg-white/10 p-2 transition-colors hover:bg-white/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white disabled:opacity-30 sm:left-4 sm:p-3"
@@ -431,8 +431,8 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
               />
               <button
                 type="button"
-                aria-label="下一张截图"
-                title="下一张（→）"
+                aria-label="Next shot"
+                title="Next (→)"
                 disabled={shotCount < 2}
                 onClick={e => { e.stopPropagation(); setSelectedIndex(index => index === null ? null : (index + 1) % shotCount) }}
                 className="absolute right-1 z-10 rounded-full bg-white/10 p-2 transition-colors hover:bg-white/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white disabled:opacity-30 sm:right-4 sm:p-3"
@@ -440,7 +440,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
                 <ChevronRight className="h-6 w-6 sm:h-8 sm:w-8" />
               </button>
             </div>
-            <p className="shrink-0 py-3 text-center text-xs text-white/60">← → 切换截图 · Esc 返回</p>
+            <p className="shrink-0 py-3 text-center text-xs text-white/60">← → switch shots · Esc closes</p>
           </div>
         )}
       </dialog>

@@ -8,9 +8,9 @@ import { RenameMergeConfirmDialog, findSameNameClusters } from './person-rename-
 import type { FaceClusterInfo, FaceMergePerson, FaceMergeSuggestion, FaceMergeSuggestionsResult, ClusterNameSuggestion, ClusterNameSuggestionsResult } from '@/lib/types'
 
 const CONFIDENCE_LABELS: Record<ClusterNameSuggestion['confidence'], string> = {
-  high: '高置信',
-  medium: '中置信',
-  low: '低置信',
+  high: 'high confidence',
+  medium: 'medium confidence',
+  low: 'low confidence',
 }
 
 export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) => void }) {
@@ -36,7 +36,7 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
             onClick={() => { setShowNameIdeas(!showNameIdeas); setShowSuggestions(false); setEditMode(false); setEditingId(null) }}
           >
             <Sparkles className="mr-1 h-3.5 w-3.5" />
-            AI 命名建议
+            AI Name Suggestions
           </Button>
           <Button
             variant={showSuggestions ? 'default' : 'outline'}
@@ -45,7 +45,7 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
             onClick={() => { setShowSuggestions(!showSuggestions); setShowNameIdeas(false); setEditMode(false); setEditingId(null) }}
           >
             <Merge className="mr-1 h-3.5 w-3.5" />
-            合并建议
+            Merge Suggestions
           </Button>
           {faceClusters.length > 0 && (
             <Button
@@ -121,32 +121,32 @@ function MergeSuggestions() {
   const confirmMerge = async (sourceId: string, targetId: string, name: string) => {
     await mergeFaceClusters(sourceId, targetId)
     setSelected(null)
-    setMessage({ paths: scanPaths, text: `已合并，保留「${name}」` })
+    setMessage({ paths: scanPaths, text: `Merged — kept "${name}"` })
     setRevision(value => value + 1)
   }
 
   return (
-    <section aria-label="人物合并建议" className="mb-6 rounded-xl border border-primary/30 bg-card p-4">
+    <section aria-label="People merge suggestions" className="mb-6 rounded-xl border border-primary/30 bg-card p-4">
       <div className="flex items-start justify-between gap-3">
         <div>
-          <h3 className="text-sm font-semibold text-foreground">疑似同一人</h3>
-          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">仅比较已加载文件夹中的人脸；建议不代表身份确认，不会自动合并。</p>
+          <h3 className="text-sm font-semibold text-foreground">Possibly the same person</h3>
+          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">Compares faces from loaded folders only; suggestions are not identity claims and nothing merges automatically.</p>
         </div>
         <Button variant="ghost" size="sm" disabled={!current} onClick={() => { setMessage(null); setRevision(value => value + 1) }}>
           <RefreshCw className={cn('mr-1 h-3.5 w-3.5', !current && 'animate-spin')} />
-          重新检查
+          Re-check
         </Button>
       </div>
       {message?.paths === scanPaths && <p role="status" className="mt-3 text-sm text-primary">{message.text}</p>}
       {!current ? (
-        <p role="status" className="py-5 text-sm text-muted-foreground">正在对比人物人脸…</p>
+        <p role="status" className="py-5 text-sm text-muted-foreground">Comparing people…</p>
       ) : current.error ? (
-        <p role="alert" className="py-5 text-sm text-destructive">无法获取合并建议：{current.error}，请重新检查。</p>
+        <p role="alert" className="py-5 text-sm text-destructive">Could not load merge suggestions: {current.error}. Re-check to retry.</p>
       ) : suggestions.length === 0 ? (
-        <p className="py-5 text-sm text-muted-foreground">暂无合并建议；这不代表所有人物都已正确区分。</p>
+        <p className="py-5 text-sm text-muted-foreground">No merge suggestions right now; that does not guarantee every person is correctly separated.</p>
       ) : (
         <>
-          <p className="mt-3 text-xs text-muted-foreground">共 {current.data!.total} 组候选，显示最接近的 {suggestions.length} 组；特征距离越小越接近，并非置信概率。</p>
+          <p className="mt-3 text-xs text-muted-foreground">{current.data!.total} candidate pair(s), showing the closest {suggestions.length}; a smaller distance means more similar — this is not a confidence probability.</p>
           <div className="mt-3 grid gap-3 xl:grid-cols-2">
             {suggestions.map(suggestion => (
               <div key={`${suggestion.left.id}:${suggestion.right.id}`} className="rounded-lg border border-border bg-background/50 p-3">
@@ -155,8 +155,8 @@ function MergeSuggestions() {
                   <MergePersonPreview person={suggestion.right} />
                 </div>
                 <div className="mt-3 flex items-center justify-between gap-2 border-t border-border pt-3">
-                  <span className="text-xs text-muted-foreground">特征距离 {suggestion.distance.toFixed(3)}</span>
-                  <Button variant="outline" size="sm" onClick={() => setSelected(suggestion)}>查看并合并</Button>
+                  <span className="text-xs text-muted-foreground">Distance {suggestion.distance.toFixed(3)}</span>
+                  <Button variant="outline" size="sm" onClick={() => setSelected(suggestion)}>Review & merge</Button>
                 </div>
               </div>
             ))}
@@ -209,10 +209,10 @@ function NameSuggestionsPanel() {
     try {
       await api.applyClusterName(suggestion.clusterId, name, suggestion.clusterName)
       await Promise.all([refreshFaces(), refreshVideos()])
-      setMessage(`已将「${suggestion.clusterName}」命名为「${name}」，其 ${suggestion.videoCount} 个视频的人物标签同步更新`)
+      setMessage(`Renamed "${suggestion.clusterName}" to "${name}"; the person label on its ${suggestion.videoCount} video(s) was updated`)
       setRevision(value => value + 1)
     } catch (err) {
-      setMessage(`应用失败：${(err as Error).message}`)
+      setMessage(`Apply failed: ${(err as Error).message}`)
     } finally {
       setApplyingId(null)
     }
@@ -234,43 +234,43 @@ function NameSuggestionsPanel() {
     }
     await Promise.all([refreshFaces(), refreshVideos()])
     setBulk(null)
-    setMessage(`已批量命名 ${applied}/${targets.length} 个人物`)
+    setMessage(`Bulk-named ${applied}/${targets.length} people`)
     setRevision(value => value + 1)
   }
 
   return (
-    <section aria-label="AI 命名建议" className="mb-6 rounded-xl border border-primary/30 bg-card p-4">
+    <section aria-label="AI name suggestions" className="mb-6 rounded-xl border border-primary/30 bg-card p-4">
       <div className="flex items-start justify-between gap-3">
         <div>
-          <h3 className="text-sm font-semibold text-foreground">AI 命名建议</h3>
+          <h3 className="text-sm font-semibold text-foreground">AI Name Suggestions</h3>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            根据每个人物出现视频的文件名推断姓名：真名会跨视频反复出现，片商前缀与题材词则不会。纯本地分析，不上传任何人脸或视频；应用后会同时重命名人物并更新其视频的人物标签。
+            Infers names from the filenames of the videos each person appears in: real names recur across videos while studio prefixes and genre words do not. Purely local analysis — no faces or videos are uploaded. Applying renames the person and updates their videos' person labels.
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <Button variant="ghost" size="sm" disabled={!current || !!bulk} onClick={() => { setMessage(null); setRevision(value => value + 1) }}>
             <RefreshCw className={cn('mr-1 h-3.5 w-3.5', !current && 'animate-spin')} />
-            重新分析
+            Re-analyze
           </Button>
           <Button variant="outline" size="sm" disabled={!current || bulk !== null || applyingId !== null || highCount === 0} onClick={() => void applyAllHigh()}>
             <Wand2 className="mr-1 h-3.5 w-3.5" />
-            应用全部高置信（{highCount}）
+            Apply all high confidence ({highCount})
           </Button>
         </div>
       </div>
       {bulk && (
         <p role="status" className="mt-3 text-xs text-primary">
-          正在批量命名… {bulk.done}/{bulk.total}
+          Bulk-naming… {bulk.done}/{bulk.total}
         </p>
       )}
       {message && <p role="status" className="mt-3 text-sm text-primary">{message}</p>}
       {!current ? (
-        <p role="status" className="py-5 text-sm text-muted-foreground">正在分析文件名中的姓名线索…</p>
+        <p role="status" className="py-5 text-sm text-muted-foreground">Analyzing filenames for name clues…</p>
       ) : current.error ? (
-        <p role="alert" className="py-5 text-sm text-destructive">无法获取命名建议：{current.error}，请重新分析。</p>
+        <p role="alert" className="py-5 text-sm text-destructive">Could not load name suggestions: {current.error}. Re-analyze to retry.</p>
       ) : suggestions.length === 0 ? (
         <p className="py-5 text-sm text-muted-foreground">
-          暂无可推断的姓名（文件名中没有可识别的演员名，或人物都已命名）。
+          No inferrable names (no recognizable performer names in filenames, or everyone is already named).
         </p>
       ) : (
         <div className="mt-3 space-y-2">
@@ -304,8 +304,8 @@ function NameSuggestionsPanel() {
                     </span>
                   </p>
                   <p className="mt-0.5 text-[11px] text-muted-foreground">
-                    {suggestion.videoCount} 个视频 · 名字出现在其中 {best.inCluster} 个（全库 {best.inLibrary} 次）
-                    {suggestion.candidates.length > 1 && ` · 备选：${suggestion.candidates.slice(1).map(c => c.name).join('、')}`}
+                    {suggestion.videoCount} video(s) · name appears in {best.inCluster} of them ({best.inLibrary} across the library)
+                    {suggestion.candidates.length > 1 && ` · alternatives: ${suggestion.candidates.slice(1).map(c => c.name).join(', ')}`}
                   </p>
                 </div>
                 <Button
@@ -314,7 +314,7 @@ function NameSuggestionsPanel() {
                   disabled={applyingId !== null || bulk !== null}
                   onClick={() => void applyOne(suggestion)}
                 >
-                  {applyingId === suggestion.clusterId ? '应用中…' : '采用'}
+                  {applyingId === suggestion.clusterId ? 'Applying…' : 'Apply'}
                 </Button>
               </div>
             )
@@ -329,11 +329,11 @@ function MergePersonPreview({ person }: { person: FaceMergePerson }) {  return (
     <div className="min-w-0">
       <div className="mb-2 flex flex-wrap gap-2">
         {person.faceUrls.map((url, index) => (
-          <img key={url} src={url} alt={`${person.name} 参考人脸 ${index + 1}`} className="h-16 w-16 shrink-0 rounded-lg border border-border bg-surface object-cover" />
+          <img key={url} src={url} alt={`${person.name} reference face ${index + 1}`} className="h-16 w-16 shrink-0 rounded-lg border border-border bg-surface object-cover" />
         ))}
       </div>
       <p className="truncate text-sm font-medium text-foreground" title={person.name}>{person.name}</p>
-      <p className="mt-1 text-xs text-muted-foreground">{person.videoCount} 个视频 · {person.faceCount} 张人脸</p>
+      <p className="mt-1 text-xs text-muted-foreground">{person.videoCount} video(s) · {person.faceCount} faces</p>
     </div>
   )
 }
@@ -344,7 +344,7 @@ function MergeConfirmation({ suggestion, onClose, onConfirm }: {
   onConfirm: (sourceId: string, targetId: string, name: string) => Promise<void>
 }) {
   const { left, right } = suggestion
-  const isNamed = (person: FaceMergePerson) => !/^Person\s+\d+$/i.test(person.name) && person.name !== '新人物'
+  const isNamed = (person: FaceMergePerson) => !/^Person\s+\d+$/i.test(person.name) && person.name !== 'New person'
   const preferred = isNamed(left) !== isNamed(right) ? (isNamed(left) ? left : right) : (left.videoCount >= right.videoCount ? left : right)
   const [targetId, setTargetId] = useState(preferred.id)
   const [merging, setMerging] = useState(false)
@@ -374,7 +374,7 @@ function MergeConfirmation({ suggestion, onClose, onConfirm }: {
     try {
       await onConfirm(source.id, target.id, target.name)
     } catch (err) {
-      setError(`合并失败：${(err as Error).message}`)
+      setError(`Merge failed: ${(err as Error).message}`)
     } finally {
       submitting.current = false
       setMerging(false)
@@ -391,26 +391,26 @@ function MergeConfirmation({ suggestion, onClose, onConfirm }: {
       className="m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-xl overflow-y-auto rounded-xl border border-border bg-card p-0 text-foreground shadow-card-hover backdrop:bg-black/70"
     >
       <div className="p-5" onClick={e => e.stopPropagation()}>
-        <h3 id="merge-confirm-title" className="text-base font-semibold">确认是同一个人？</h3>
-        <p id="merge-confirm-description" className="mt-2 text-sm text-muted-foreground">请核对两组人脸，并选择要保留的姓名和人物专辑。</p>
+        <h3 id="merge-confirm-title" className="text-base font-semibold">Same person?</h3>
+        <p id="merge-confirm-description" className="mt-2 text-sm text-muted-foreground">Compare the two face sets and pick which name and album to keep.</p>
         <fieldset disabled={merging} className="mt-4 grid grid-cols-2 gap-3">
-          <legend className="mb-2 text-xs text-muted-foreground">保留以下人物</legend>
+          <legend className="mb-2 text-xs text-muted-foreground">Keep this person</legend>
           {[left, right].map(person => (
             <label key={person.id} className={cn('min-w-0 cursor-pointer rounded-lg border p-3', targetId === person.id ? 'border-primary bg-primary/5' : 'border-border')}>
               <div className="mb-3 flex items-center gap-2 text-xs">
                 <input type="radio" name="merge-target" value={person.id} checked={targetId === person.id} onChange={() => setTargetId(person.id)} className="accent-primary" />
-                保留「{person.name}」
+                Keep "{person.name}"
               </div>
               <MergePersonPreview person={person} />
             </label>
           ))}
         </fieldset>
-        <p className="mt-4 break-words text-sm">将「{source.name}」合入「{target.name}」，保留后者的姓名和专辑。</p>
-        <p className="mt-2 text-xs leading-relaxed text-muted-foreground">两个专辑的全部历史人脸记录（含未加载文件夹）都会归入保留的人物；不会删除视频或头像。此操作无法一键撤销，请确认后再合并。</p>
+        <p className="mt-4 break-words text-sm">Merges "{source.name}" into "{target.name}", keeping the latter's name and album.</p>
+        <p className="mt-2 text-xs leading-relaxed text-muted-foreground">All historical face records of both albums (including unloaded folders) move to the kept person; no videos or avatars are deleted. This cannot be undone in one click — review before merging.</p>
         {error && <p role="alert" className="mt-3 text-sm text-destructive">{error}</p>}
         <div className="mt-5 flex justify-end gap-2">
-          <Button ref={cancelRef} variant="outline" disabled={merging} onClick={onClose}>取消</Button>
-          <Button disabled={merging} onClick={submit}>{merging ? '正在合并…' : '确认合并'}</Button>
+          <Button ref={cancelRef} variant="outline" disabled={merging} onClick={onClose}>Cancel</Button>
+          <Button disabled={merging} onClick={submit}>{merging ? 'Merging…' : 'Confirm merge'}</Button>
         </div>
       </div>
     </dialog>

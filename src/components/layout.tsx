@@ -123,7 +123,7 @@ export function Sidebar() {
         {continueCount > 0 && (
           <button
             onClick={() => setFilter('watchFilter', filters.watchFilter === 'continue' ? null : 'continue')}
-            title="上次没看完的视频，按最近播放排序"
+            title="Videos you did not finish, most recently played first"
             className={cn(
               "flex items-center justify-between rounded-lg px-3 py-2 text-sm transition-smooth",
               filters.watchFilter === 'continue'
@@ -133,7 +133,7 @@ export function Sidebar() {
           >
             <span className="flex items-center gap-2">
               <History className="h-4 w-4" />
-              继续观看
+              Continue Watching
             </span>
             <span className="text-xs text-muted-foreground">{continueCount}</span>
           </button>
@@ -141,7 +141,7 @@ export function Sidebar() {
         {recentCount > 0 && (
           <button
             onClick={() => setFilter('watchFilter', filters.watchFilter === 'recent' ? null : 'recent')}
-            title="最近播放过的视频（含已看完）"
+            title="Recently played videos (including finished)"
             className={cn(
               "flex items-center justify-between rounded-lg px-3 py-2 text-sm transition-smooth",
               filters.watchFilter === 'recent'
@@ -151,7 +151,7 @@ export function Sidebar() {
           >
             <span className="flex items-center gap-2">
               <Clock className="h-4 w-4" />
-              最近播放
+              Recently Played
             </span>
             <span className="text-xs text-muted-foreground">{recentCount}</span>
           </button>
@@ -181,7 +181,7 @@ export function Sidebar() {
           </SidebarSection>
         )}
 
-        {/* Series derived from filenames (S01E02 / 第x季第y集), ≥2 episodes */}
+        {/* Series derived from filenames (S01E02 etc), >= 2 episodes */}
         {seriesGroups.length > 0 && (
           <SidebarSection title="Series" icon={Tv} defaultOpen={false}>
             {seriesGroups.map(group => {
@@ -225,7 +225,7 @@ export function Sidebar() {
           <SidebarSection title="Tags" icon={Tag} defaultOpen={false}>
             {filters.selectedTagIds.length >= 2 && (
               <div className="mb-1 flex items-center justify-between rounded-md bg-surface/60 px-3 py-1.5 text-xs text-muted-foreground">
-                <span>匹配方式</span>
+                <span>Match</span>
                 <span className="flex overflow-hidden rounded border border-border">
                   {(['any', 'all'] as const).map(mode => (
                     <button
@@ -236,7 +236,7 @@ export function Sidebar() {
                       className={cn('px-2 py-0.5 transition-smooth',
                         filters.tagMatch === mode ? 'bg-primary text-primary-foreground' : 'hover:bg-surface-hover')}
                     >
-                      {mode === 'any' ? '任意' : '全部'}
+                      {mode === 'any' ? 'Any' : 'All'}
                     </button>
                   ))}
                 </span>
@@ -472,10 +472,10 @@ export function Sidebar() {
               <FilterChip label={`Duplicates: ${filters.duplicateYear === 'unknown' ? 'Unknown Date' : filters.duplicateYear}`} onRemove={() => setFilter('duplicateYear', null)} />
             )}
             {filters.watchFilter === 'continue' && (
-              <FilterChip label="继续观看" onRemove={() => setFilter('watchFilter', null)} />
+              <FilterChip label="Continue Watching" onRemove={() => setFilter('watchFilter', null)} />
             )}
             {filters.watchFilter === 'recent' && (
-              <FilterChip label="最近播放" onRemove={() => setFilter('watchFilter', null)} />
+              <FilterChip label="Recently Played" onRemove={() => setFilter('watchFilter', null)} />
             )}
             {filters.resolution && <FilterChip label={filters.resolution} onRemove={() => setFilter('resolution', null)} />}
             {filters.orientation && <FilterChip label={ORIENTATION_LABELS[filters.orientation]} onRemove={() => setFilter('orientation', null)} />}
@@ -489,7 +489,7 @@ export function Sidebar() {
               return tag ? (
                 <FilterChip
                   key={tagId}
-                  label={`${filters.selectedTagIds.length >= 2 && filters.tagMatch === 'all' ? '全部: ' : ''}${tag.name}`}
+                  label={`${filters.selectedTagIds.length >= 2 && filters.tagMatch === 'all' ? 'All: ' : ''}${tag.name}`}
                   onRemove={() => setFilter('selectedTagIds', filters.selectedTagIds.filter(id => id !== tagId))}
                 />
               ) : null
@@ -546,26 +546,26 @@ function DuplicateControls() {
   if (!scanPaths.length) return null
 
   const progress = `${duplicateScan?.processed ?? 0}/${duplicateScan?.total ?? 0}`
-  const stateLabel = !duplicateScan?.generation ? '等待资料库快照'
-    : duplicateScan.paused ? '已暂停'
-    : duplicateScan.running ? '检查中'
-    : duplicateScan.scope === 'all' ? '队列已结束' : '空闲（未检查全库）'
+  const stateLabel = !duplicateScan?.generation ? 'Waiting for library snapshot'
+    : duplicateScan.paused ? 'Paused'
+    : duplicateScan.running ? 'Scanning'
+    : duplicateScan.scope === 'all' ? 'Queue finished' : 'Idle (full library not checked)'
   const errors = [duplicateControlError, duplicateCheckAllError, duplicateQueueError,
-    duplicateError && `重复检查状态获取失败，将自动重试：${duplicateError}`].filter(Boolean).join('\n')
+    duplicateError && `Duplicate status fetch failed, retrying: ${duplicateError}`].filter(Boolean).join('\n')
   const description = [
-    `${duplicateScan?.scope === 'all' ? '全库' : '当前筛选范围按需'}重复检查：${stateLabel} · ${progress}`,
+    `${duplicateScan?.scope === 'all' ? 'Full-library' : 'On-demand (current scope)'} duplicate check: ${stateLabel} · ${progress}`,
     duplicateScan?.scope === 'all'
-      ? `手动全库检查，资料库共 ${duplicateScan.libraryTotal} 个视频。`
-      : `仅检查当前筛选范围内的同大小候选（${duplicateScopeCount} 个视频），重复结果筛选不会缩小查重范围。`,
-    duplicateScan?.failed ? `${duplicateScan.failed} 个文件未能完成重复检查` : '',
-    !('IntersectionObserver' in window) ? '此浏览器仅支持手动检查全部' : '',
+      ? `Manual full-library check over ${duplicateScan.libraryTotal} video(s).`
+      : `Same-size candidates within the current scope only (${duplicateScopeCount} video(s)); the duplicate filter never shrinks the check scope.`,
+    duplicateScan?.failed ? `${duplicateScan.failed} file(s) could not be checked` : '',
+    !('IntersectionObserver' in window) ? 'This browser only supports manual check-all' : '',
     errors,
   ].filter(Boolean).join('\n')
-  const pauseLabel = duplicateControlBusy ? '正在更新查重状态' : duplicateScan?.paused ? '开启检查（当前筛选）' : '暂停检查'
+  const pauseLabel = duplicateControlBusy ? 'Updating duplicate state' : duplicateScan?.paused ? 'Resume check (current scope)' : 'Pause check'
   const buttonClass = 'flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-40'
 
   return (
-    <div role="group" aria-label="视频查重" className="ml-auto flex shrink-0 items-center gap-0.5 rounded-lg border border-border bg-surface/50 p-0.5">
+    <div role="group" aria-label="Duplicate check" className="ml-auto flex shrink-0 items-center gap-0.5 rounded-lg border border-border bg-surface/50 p-0.5">
       <span
         role="status"
         tabIndex={0}
@@ -585,8 +585,8 @@ function DuplicateControls() {
         aria-busy={duplicateControlBusy || (duplicateScan?.paused && duplicateScopeBusy)}
         aria-label={pauseLabel}
         title={duplicateControlError || (duplicateScan?.paused
-          ? duplicateScopeBusy ? '正在同步当前筛选范围' : duplicateScopeCount ? `开启检查：仅在当前筛选的 ${duplicateScopeCount} 个视频内按需查重` : '当前筛选没有视频可检查'
-          : '暂停检查：保留当前范围内的进度')}
+          ? duplicateScopeBusy ? 'Syncing current scope' : duplicateScopeCount ? `Resume: on-demand check within the ${duplicateScopeCount} filtered video(s)` : 'No videos in the current scope'
+          : 'Pause check: keeps progress within the current scope)')}
         onClick={() => void setDuplicateScanPaused(!duplicateScan?.paused)}
         className={buttonClass}
       >
@@ -598,10 +598,10 @@ function DuplicateControls() {
         type="button"
         disabled={duplicateCheckAllBusy || duplicateControlBusy || duplicateScopeBusy || !duplicateScan?.generation || duplicateScan.paused}
         aria-busy={duplicateCheckAllBusy}
-        aria-label={duplicateCheckAllBusy ? '正在提交全部' : '检查全部'}
+        aria-label={duplicateCheckAllBusy ? 'Submitting check-all' : 'Check all'}
         title={duplicateCheckAllError || (duplicateScan?.paused
-          ? '检查全部：请先继续检查，不会自动解除暂停'
-          : '检查全部：手动提交全库重复检查，不受当前筛选条件限制')}
+          ? 'Check all: resume the check first; this does not unpause automatically'
+          : 'Check all: manually submit a full-library duplicate check, ignoring the current filters)')}
         onClick={checkAllDuplicates}
         className={buttonClass}
       >
@@ -714,12 +714,12 @@ export function TopBar() {
         <Button
           variant={selectionMode ? "default" : "ghost"}
           size="sm"
-          title="批量多选，对选中视频统一设置标签、评分、国家、场景或人物"
+          title="Batch selection: set tags, rating, country, scene or person for the selected videos"
           aria-pressed={selectionMode}
           onClick={() => { if (selectionMode) setSelectedVideoIds([]); setSelectionMode(!selectionMode) }}
         >
           <CheckSquare className="h-4 w-4" />
-          多选
+          Select
         </Button>
         <div className="flex rounded-lg border border-border bg-surface p-0.5">
           <button onClick={() => setViewMode('grid')} className={cn("rounded-md p-1.5 transition-smooth", viewMode === 'grid' ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground")}>
@@ -729,12 +729,12 @@ export function TopBar() {
             <List className="h-4 w-4" />
           </button>
         </div>
-        {/* 随便看看: shuffles the current filter scope; click again for a new batch */}
+        {/* Shuffle: randomizes the current filter scope; click again for a new batch */}
         <div className={cn("flex items-center rounded-lg border border-border bg-surface p-0.5", shuffleSeed !== null && "border-primary/60")}>
           <button
             onClick={reshuffle}
             aria-pressed={shuffleSeed !== null}
-            title={shuffleSeed !== null ? '换一批：重新随机打乱当前范围' : '随便看看：按当前筛选范围随机打乱显示顺序'}
+            title={shuffleSeed !== null ? 'Shuffle again: re-randomize the current scope' : 'Surprise me: shuffle the current filter scope'}
             className={cn(
               "flex items-center gap-1 rounded-md px-2 py-1.5 text-xs transition-smooth",
               shuffleSeed !== null
@@ -743,13 +743,13 @@ export function TopBar() {
             )}
           >
             <Shuffle className="h-4 w-4" />
-            <span className="hidden xl:inline">随便看看</span>
+            <span className="hidden xl:inline">Surprise me</span>
           </button>
           {shuffleSeed !== null && (
             <button
               onClick={() => setShuffleSeed(null)}
-              title="退出随机顺序"
-              aria-label="退出随机顺序"
+              title="Exit shuffle"
+              aria-label="Exit shuffle"
               className="rounded-md p-1.5 text-muted-foreground transition-smooth hover:text-foreground"
             >
               <X className="h-3.5 w-3.5" />

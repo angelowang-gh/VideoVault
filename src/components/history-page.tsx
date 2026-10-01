@@ -16,11 +16,11 @@ function watchSeconds(watch: WatchState): number {
 }
 
 function formatTotalDuration(seconds: number): string {
-  if (seconds < 60) return `${Math.round(seconds)} 秒`
+  if (seconds < 60) return `${Math.round(seconds)} sec`
   const h = Math.floor(seconds / 3600)
   const m = Math.round((seconds % 3600) / 60)
-  if (h > 0) return `${h} 小时 ${m} 分钟`
-  return `${m} 分钟`
+  if (h > 0) return `${h} h ${m} min`
+  return `${m} min`
 }
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000
@@ -39,7 +39,7 @@ export function HistoryPage() {
 
   const handleClear = async () => {
     if (busy || entries.length === 0) return
-    const ok = await confirm(`清空全部 ${entries.length} 条播放记录？\n所有视频的播放进度与已看标记都会被移除，无法撤销。`)
+    const ok = await confirm(`Clear all ${entries.length} history entries?\nEvery video's progress and watched flag will be removed. This cannot be undone.`)
     if (!ok) return
     setBusy(true)
     try {
@@ -64,8 +64,8 @@ export function HistoryPage() {
       <div className="flex h-14 shrink-0 items-center justify-between border-b border-border px-6">
         <div className="flex items-center gap-2">
           <History className="h-4 w-4 text-muted-foreground" />
-          <h2 className="text-sm font-semibold text-foreground">播放历史</h2>
-          <span className="text-xs text-muted-foreground">{entries.length} 条记录</span>
+          <h2 className="text-sm font-semibold text-foreground">Play History</h2>
+          <span className="text-xs text-muted-foreground">{entries.length} entries</span>
         </div>
         <Button
           variant={entries.length > 0 ? 'outline' : 'ghost'}
@@ -74,7 +74,7 @@ export function HistoryPage() {
           onClick={handleClear}
         >
           {busy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1 h-3.5 w-3.5" />}
-          清空历史
+          Clear history
         </Button>
       </div>
 
@@ -82,8 +82,8 @@ export function HistoryPage() {
         {entries.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-muted-foreground">
             <History className="h-8 w-8" />
-            <p className="text-sm">还没有播放记录</p>
-            <p className="text-xs text-muted-foreground">播放过的视频会按时间显示在这里</p>
+            <p className="text-sm">No play history yet</p>
+            <p className="text-xs text-muted-foreground">Played videos will appear here over time</p>
           </div>
         ) : (
           <div className="mx-auto max-w-3xl space-y-6">
@@ -136,18 +136,18 @@ function WatchStats({ entries }: { entries: VideoFile[] }) {
   const maxCount = Math.max(1, ...stats.weeks.map(week => week.count))
 
   return (
-    <section aria-label="观看统计" className="rounded-xl border border-border bg-card p-4">
+    <section aria-label="Watch statistics" className="rounded-xl border border-border bg-card p-4">
       <div className="mb-3 flex items-center gap-2">
         <BarChart3 className="h-4 w-4 text-muted-foreground" />
-        <h3 className="text-sm font-semibold text-foreground">观看统计</h3>
+        <h3 className="text-sm font-semibold text-foreground">Watch Statistics</h3>
       </div>
       <div className="grid grid-cols-3 gap-3">
-        <StatCard label="累计观看时长" value={formatTotalDuration(stats.totalSeconds)} />
-        <StatCard label="已看完" value={`${stats.watchedCount} 部`} hint={`共观看 ${entries.length} 部`} />
-        <StatCard label="本周观看" value={`${stats.weeks[7].count} 部`} />
+        <StatCard label="Total watch time" value={formatTotalDuration(stats.totalSeconds)} />
+        <StatCard label="Watched" value={String(stats.watchedCount)} hint={`of ${entries.length} played`} />
+        <StatCard label="This week" value={String(stats.weeks[7].count)} />
       </div>
       <div className="mt-4">
-        <p className="mb-2 text-xs text-muted-foreground">近 8 周观看趋势</p>
+        <p className="mb-2 text-xs text-muted-foreground">Last 8 weeks</p>
         <div className="flex h-24 items-stretch gap-2">
           {stats.weeks.map((week, i) => {
             const date = new Date(week.start)
@@ -157,7 +157,7 @@ function WatchStats({ entries }: { entries: VideoFile[] }) {
               <div key={week.start} className="flex min-w-0 flex-1 flex-col items-center gap-1">
                 <div className="flex h-20 w-full items-end">
                   <div
-                    title={`${label} 当周观看 ${week.count} 部`}
+                    title={`${label}: ${week.count} played`}
                     className={cn('w-full rounded-t transition-smooth', week.count > 0 ? (active ? 'bg-primary' : 'bg-primary/50') : 'bg-surface')}
                     style={{ height: week.count > 0 ? `${Math.max(8, (week.count / maxCount) * 100)}%` : '4%' }}
                   />
@@ -170,7 +170,7 @@ function WatchStats({ entries }: { entries: VideoFile[] }) {
       </div>
       {stats.top.length > 0 && (
         <div className="mt-4">
-          <p className="mb-2 text-xs text-muted-foreground">观看时长 Top 5</p>
+          <p className="mb-2 text-xs text-muted-foreground">Top 5 by watch time</p>
           <div className="space-y-1.5">
             {stats.top.map(video => (
               <a
@@ -214,7 +214,7 @@ function HistoryRow({ video, busy, onRemove }: { video: VideoFile; busy: boolean
         <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} />
         {watch.watched && (
           <span className="absolute bottom-1 left-1 z-10 rounded bg-primary/90 px-1 py-0.5 text-[8px] font-bold text-primary-foreground">
-            已看完
+            Watched
           </span>
         )}
       </a>
@@ -231,10 +231,10 @@ function HistoryRow({ video, busy, onRemove }: { video: VideoFile; busy: boolean
         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
           <span>{new Date(watch.lastPlayedAt).toLocaleString()}</span>
           {watch.watched ? (
-            <span className="text-primary">已看完</span>
+            <span className="text-primary">Watched</span>
           ) : (
             <span>
-              看到 {formatDuration(watch.position)}
+              Stopped at {formatDuration(watch.position)}
               {watch.duration > 0 ? ` / ${formatDuration(watch.duration)}（${pct}%）` : ''}
             </span>
           )}
@@ -249,7 +249,7 @@ function HistoryRow({ video, busy, onRemove }: { video: VideoFile; busy: boolean
       <button
         onClick={onRemove}
         disabled={busy}
-        title="从历史中移除（清除该视频的进度与已看标记）"
+        title="Remove from history (clears progress and watched flag)"
         className={cn('shrink-0 rounded-md p-2 text-muted-foreground transition-smooth hover:bg-surface hover:text-foreground disabled:opacity-40')}
       >
         <X className="h-4 w-4" />

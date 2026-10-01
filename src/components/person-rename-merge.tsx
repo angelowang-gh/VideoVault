@@ -43,7 +43,7 @@ export function RenameMergeConfirmDialog({ source, targets, newName, onClose, on
     try {
       await action()
     } catch (err) {
-      setError(`操作失败：${(err as Error).message}`)
+      setError(`Operation failed: ${(err as Error).message}`)
     } finally {
       submitting.current = false
       setBusy(null)
@@ -62,18 +62,18 @@ export function RenameMergeConfirmDialog({ source, targets, newName, onClose, on
       className="m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg overflow-y-auto rounded-xl border border-border bg-card p-0 text-foreground shadow-card-hover backdrop:bg-black/70"
     >
       <div className="p-5" onClick={e => e.stopPropagation()}>
-        <h3 id="rename-merge-title" className="text-base font-semibold">检测到同名人物</h3>
+        <h3 id="rename-merge-title" className="text-base font-semibold">Duplicate person name detected</h3>
         <p id="rename-merge-description" className="mt-2 text-sm text-muted-foreground">
-          将「{source.name}」重命名为「{newName}」时，发现已有同名人物。请选择处理方式。
+          While renaming "{source.name}" to "{newName}", an existing person with that name was found. Choose how to proceed.
         </p>
         <fieldset disabled={busy !== null} className="mt-4 grid grid-cols-2 gap-3">
-          <legend className="sr-only">选择要保留的同名人物</legend>
+          <legend className="sr-only">Pick which same-named person to keep</legend>
           <PersonSummary person={source} highlight />
           {targets.length === 1 ? (
             <PersonSummary person={targets[0]} />
           ) : (
             <div className="space-y-2">
-              <p className="text-xs text-muted-foreground">并入以下哪个同名人物：</p>
+              <p className="text-xs text-muted-foreground">Merge into which same-named person:</p>
               {targets.map(candidate => (
                 <label key={candidate.id} className={cn(
                   'flex cursor-pointer items-center gap-2 rounded-lg border p-2',
@@ -89,7 +89,7 @@ export function RenameMergeConfirmDialog({ source, targets, newName, onClose, on
                   <img src={candidate.repFaceUrl} alt={candidate.name} className="h-10 w-10 shrink-0 rounded-full border border-border bg-surface object-cover" />
                   <span className="min-w-0">
                     <span className="block truncate text-sm font-medium text-foreground">{candidate.name}</span>
-                    <span className="block text-xs text-muted-foreground">{candidate.videoIds.length} 个视频 · {candidate.faceCount} 张人脸</span>
+                    <span className="block text-xs text-muted-foreground">{candidate.videoIds.length} video(s) · {candidate.faceCount} faces</span>
                   </span>
                 </label>
               ))}
@@ -98,20 +98,20 @@ export function RenameMergeConfirmDialog({ source, targets, newName, onClose, on
         </fieldset>
         {target && (
           <p className="mt-4 break-words text-sm">
-            确认合并后，「{source.name}」的全部视频与人脸将归入「{target.name}」，并保留该名称。
+            After merging, all videos and faces of "{source.name}" move to "{target.name}", keeping that name.
           </p>
         )}
         <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
-          两个专辑的全部历史记录（含未加载文件夹）都会归入保留的人物，不会删除视频或人脸图片。合并无法一键撤销，请先核对头像是否为同一人。
+          All history of both albums (including unloaded folders) moves to the kept person; no videos or face images are deleted. This cannot be undone in one click — verify the avatars show the same person first.
         </p>
         {error && <p role="alert" className="mt-3 break-words text-sm text-destructive">{error}</p>}
         <div className="mt-5 flex justify-end gap-2">
-          <Button ref={cancelRef} variant="outline" disabled={busy !== null} onClick={onClose}>取消</Button>
+          <Button ref={cancelRef} variant="outline" disabled={busy !== null} onClick={onClose}>Cancel</Button>
           <Button variant="outline" disabled={busy !== null} onClick={run('rename', onRenameOnly)}>
-            {busy === 'rename' ? '正在保存…' : '仅重命名，保留同名'}
+            {busy === 'rename' ? 'Saving…' : 'Rename only, keep both'}
           </Button>
           <Button disabled={busy !== null || !target} onClick={run('merge', () => onMerge(target))}>
-            {busy === 'merge' ? '正在合并…' : '确认合并'}
+            {busy === 'merge' ? 'Merging…' : 'Confirm merge'}
           </Button>
         </div>
       </div>
@@ -125,9 +125,9 @@ function PersonSummary({ person, highlight }: { person: FaceClusterInfo; highlig
       <img src={person.repFaceUrl} alt={person.name} className="mx-auto h-20 w-20 rounded-full border border-border bg-surface object-cover" />
       <p className="mt-2 truncate text-center text-sm font-medium text-foreground" title={person.name}>{person.name}</p>
       <p className="mt-1 text-center text-xs text-muted-foreground">
-        {person.videoIds.length} 个视频 · {person.faceCount} 张人脸
+        {person.videoIds.length} video(s) · {person.faceCount} faces
       </p>
-      {highlight && <p className="mt-1 text-center text-xs text-primary">正在重命名</p>}
+      {highlight && <p className="mt-1 text-center text-xs text-primary">Renaming…</p>}
     </div>
   )
 }

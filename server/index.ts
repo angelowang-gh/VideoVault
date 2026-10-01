@@ -86,7 +86,7 @@ interface FaceCluster {
   createdAt: number
 }
 
-// Ordered manual lists ("片单"), independent from tags: the item order is the
+// Ordered manual lists, independent from tags: the item order is the
 // playback order, so it is stored explicitly instead of being derived.
 interface CollectionItem {
   videoId: string
@@ -2577,8 +2577,8 @@ function restoreFromRecycleBin(name: string, size: number, targetPath: string): 
     child.once('close', code => {
       clearTimeout(timer)
       if (code === 0) resolve(true)
-      else reject(new Error(code === 3 ? '未在回收站中找到匹配的文件（按文件名与大小匹配，可能已被清空或永久删除）'
-        : code === 4 ? '原位置已存在同名文件，无法自动还原。请先处理同名文件，或从系统回收站手动还原。'
+      else reject(new Error(code === 3 ? 'No matching file found in the recycle bin (matched by name and size — it may have been emptied or permanently deleted)'
+        : code === 4 ? 'A file with the same name already exists at the original location. Resolve the conflict or restore manually from the recycle bin.'
         : `recycle-bin restore failed (${code}): ${stderr.trim().slice(0, 200)}`))
     })
   })
@@ -2618,7 +2618,7 @@ app.post('/api/trash/:videoId/restore', async (req, res) => {
       await restoreFromRecycleBin(record.name, record.size, record.path)
       const back = await waitForFile(record.path)
       if (!back) {
-        res.status(409).json({ success: false, error: '还原未完成：文件没有回到原位置（原文件夹可能已不存在，或存在同名冲突）。请从系统回收站手动还原。' })
+        res.status(409).json({ success: false, error: 'Restore did not finish: the file never reappeared at its original location (the folder may be gone, or there is a name conflict). Restore it manually from the recycle bin.' })
         return
       }
     }
@@ -4250,18 +4250,18 @@ app.post('/api/face-clusters/merge', (req, res) => {
 // silently replacing live data with defaults. Optional sections are normalized.
 function validateImportedAppData(raw: unknown): { data: AppData } | { error: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { error: '导入内容必须是一个 JSON 对象' }
+    return { error: 'The import must be a JSON object' }
   }
   const value = raw as Record<string, unknown>
   const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
-  if (!Array.isArray(value.tags)) return { error: '缺少 tags 数组' }
+  if (!Array.isArray(value.tags)) return { error: 'Missing tags array' }
   if (value.tags.some(t => !isRecord(t) || typeof t.id !== 'string' || typeof t.name !== 'string')) {
-    return { error: 'tags 条目必须包含字符串 id 与 name' }
+    return { error: 'tags entries need string id and name' }
   }
-  if (!isRecord(value.videoTags)) return { error: '缺少 videoTags 对象' }
-  if (!isRecord(value.videoMeta)) return { error: '缺少 videoMeta 对象' }
+  if (!isRecord(value.videoTags)) return { error: 'Missing videoTags object' }
+  if (!isRecord(value.videoMeta)) return { error: 'Missing videoMeta object' }
   if (!Array.isArray(value.scanPaths) || value.scanPaths.some(p => typeof p !== 'string')) {
-    return { error: 'scanPaths 必须是字符串数组' }
+    return { error: 'scanPaths must be an array of strings' }
   }
   const data: AppData = {
     tags: (value.tags as Array<{ id: string; name: string; color?: string }>).map(t => ({

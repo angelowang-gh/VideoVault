@@ -21,7 +21,7 @@ function MainPage() {
   // Files that were moved or renamed kept their metadata; tell the user once per scan.
   useEffect(() => {
     if (lastScanMigrations.length > 0) {
-      toast(`检测到 ${lastScanMigrations.length} 个文件被移动或重命名，已自动迁移其标签、评分与观看进度`, 'success')
+      toast(`${lastScanMigrations.length} file(s) were moved or renamed; their tags, ratings and watch progress were migrated`, 'success')
     }
   }, [lastScanMigrations])
 

@@ -228,8 +228,8 @@ export function VideoGrid() {
       <span className="text-xs text-muted-foreground shrink-0">
         {filteredVideos.length} video{filteredVideos.length !== 1 ? 's' : ''}
         {hasMore && (
-          <span className="ml-1" title="向下滚动自动加载更多">
-            （已显示 {renderedCount}，滚动加载更多）
+          <span className="ml-1" title="Scroll down to load more">
+            (showing {renderedCount} — scroll for more)
           </span>
         )}
       </span>
@@ -240,14 +240,14 @@ export function VideoGrid() {
             className="flex items-center gap-1 rounded-md bg-primary/15 px-2 py-1 text-[11px] font-medium text-primary transition-smooth hover:bg-primary/25"
           >
             <CheckSquare className="h-3 w-3" />
-            全选 {displayVideos.length} 个
+            Select all {displayVideos.length}
           </button>
           <button
             onClick={() => setSelectedVideoIds([])}
             className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
           >
             <Square className="h-3 w-3" />
-            清除
+            Clear
           </button>
         </span>
       )}

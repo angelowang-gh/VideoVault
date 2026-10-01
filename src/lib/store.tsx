@@ -155,7 +155,7 @@ const defaultFilters: Filters = {
 }
 
 // Deterministic Fisher-Yates: the same seed keeps one shuffle stable across
-// re-renders, a new seed reshuffles ("换一批").
+// re-renders, a new seed reshuffles ("shuffle again").
 function seededShuffle<T>(list: T[], seed: number): T[] {
   const arr = [...list]
   let s = seed >>> 0 || 1
@@ -447,7 +447,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           if (allRequested || post?.ids === null) {
             allRequested = false
             setDuplicateCheckAllBusy(false)
-            setDuplicateCheckAllError('资料库已更新，请重新点击“检查全部”')
+            setDuplicateCheckAllError('Library updated — click "Check all" again')
           }
         }
         snapshot = data
@@ -477,7 +477,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (allRequested && snapshot.paused) {
         allRequested = false
         setDuplicateCheckAllBusy(false)
-        setDuplicateCheckAllError('检查已暂停，请先点击“继续检查”，再检查全部')
+        setDuplicateCheckAllError('Check is paused — resume it before checking all')
       }
       const kind = needsScope ? 'scope' : allRequested ? 'all' : 'visible'
       const checkingAll = kind === 'all'
@@ -502,7 +502,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ? await api.setVideoDuplicatesScope({ generation, videoIds: selection.ids }, controller.signal)
           : await api.checkVideoDuplicates(ids === null ? { generation, all: true } : { generation, videoIds: ids }, controller.signal)
         if (stale()) return
-        if (kind === 'visible' && result.generation !== generation) throw new ApiError('资料库快照已失效', 409)
+        if (kind === 'visible' && result.generation !== generation) throw new ApiError('Library snapshot went stale', 409)
         if (kind === 'scope') {
           needsScope = false
           setDuplicateScopeBusy(false)
@@ -533,12 +533,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
         if (checkingAll) {
           setDuplicateCheckAllError(conflict
-            ? '资料库已更新，请重新点击“检查全部”'
-            : `检查全部提交失败，请重试：${(error as Error).message}`)
+            ? 'Library updated — click "Check all" again'
+            : `Check-all submit failed, retrying: ${(error as Error).message}`)
         } else {
           setDuplicateQueueError(conflict
-            ? '资料库快照已失效，正在刷新并重试当前筛选范围'
-            : `${kind === 'scope' ? '查重范围更新' : '按需检查提交'}失败，将自动重试：${(error as Error).message}`)
+            ? 'Library snapshot went stale — refreshing and retrying the current scope'
+            : `${kind === 'scope' ? 'Scope update' : 'On-demand submit'} failed, retrying: ${(error as Error).message}`)
         }
       } finally {
         if (post === request) post = null
@@ -599,7 +599,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       checkAll() {
         if (blocked() || !snapshot?.generation || allRequested || post?.ids === null) return
         if (!needsSnapshot && snapshot.paused) {
-          setDuplicateCheckAllError('检查已暂停，请先点击“继续检查”，再检查全部')
+          setDuplicateCheckAllError('Check is paused — resume it before checking all')
           return
         }
         allRequested = true
@@ -663,7 +663,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       })
     } catch (error) {
       if (!controller.signal.aborted && revision === libraryRevision.current) {
-        setDuplicateControlError(`${paused ? '暂停' : '继续'}检查失败，请重试：${(error as Error).message}`)
+        setDuplicateControlError(`${paused ? 'Pause' : 'Resume'} failed, retrying: ${(error as Error).message}`)
       }
     } finally {
       duplicateControlPending.current = false

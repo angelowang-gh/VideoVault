@@ -25,7 +25,7 @@ export interface VideoMeta {
   duration?: number
   durationCategory?: DurationCategory
   device?: string
-  // Parsed from the filename (智能识别) or typed by hand; the filename stays
+  // Parsed from the filename (smart recognition) or typed by hand; the filename stays
   // the fallback display everywhere.
   title?: string
   year?: number
@@ -113,7 +113,7 @@ export interface Tag {
   color: string
 }
 
-// Ordered manual list ("片单"); item order is the playback order.
+// Ordered manual list; item order is the playback order.
 export interface CollectionItem {
   videoId: string
   addedAt: number

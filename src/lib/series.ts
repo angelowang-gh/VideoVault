@@ -2,9 +2,9 @@ import type { SeriesEpisode, SeriesGroup, SeriesInfo, VideoFile } from './types'
 
 // Filename → series membership. Recognized patterns, first match wins:
 //   1. "S01E02" / "s1 e2" (separators tolerated) → season 1, episode 2
-//   2. "第2季 第05集" (集/话/話) → season 2, episode 5
+//   2. "第2季 第05集" (Chinese markers) -> season 2, episode 5
 //   3. "EP05" as a standalone token → season 1, episode 5
-//   4. "第05集" alone → season 1, episode 5
+//   4. "第05集" alone -> season 1, episode 5
 // The series name is the text before the match; when the filename carries only
 // the marker (e.g. "S01E02.mkv"), the parent folder names the show.
 interface SeriesPattern {

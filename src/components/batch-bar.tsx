@@ -30,7 +30,7 @@ export function BatchActionBar() {
   }
 
   const applyMeta = (field: keyof VideoClassification, value: unknown, label: string) => guard(async () => {
-    const ok = await confirm(`将 ${count} 个视频的${label}修改为「${value || '清除'}」？\n这会覆盖每个视频已有的设置。`)
+    const ok = await confirm(`Set ${label} of ${count} video(s) to "${value || '(clear)'}"?\nThis overwrites each video's existing value.`)
     if (!ok) return
     await batchUpdateMeta(Object.fromEntries(selectedVideoIds.map(id => [id, { [field]: value }])))
     setSelectedVideoIds([])
@@ -38,12 +38,12 @@ export function BatchActionBar() {
   })
 
   const applyDelete = () => guard(async () => {
-    const ok = await confirm(`将 ${count} 个视频移入系统回收站？\n文件会从磁盘删除（可在回收站还原），它们的评分、标签、观看记录和截图缓存也会一并清除。`)
+    const ok = await confirm(`Move ${count} video(s) to the recycle bin?\nThe files leave the disk (restorable from the recycle bin); their ratings, tags, watch history and screenshot caches are cleaned up too.`)
     if (!ok) return
     const deleted = await deleteVideos(selectedVideoIds)
     const skipped = count - deleted.length
-    if (skipped > 0) toast(`${skipped} 个视频未能删除（文件被占用或操作被取消）`, 'error')
-    else toast(`已将 ${deleted.length} 个视频移入回收站`, 'success')
+    if (skipped > 0) toast(`${skipped} video(s) could not be deleted (locked or cancelled)`, 'error')
+    else toast(`Moved ${deleted.length} video(s) to the recycle bin`, 'success')
     setSelectedVideoIds([])
     setSelectionMode(false)
   })
@@ -59,34 +59,34 @@ export function BatchActionBar() {
         <div className="flex max-w-[calc(100vw-2rem)] flex-wrap items-center justify-center gap-2 rounded-xl border border-border bg-card/95 px-4 py-2.5 shadow-card-hover backdrop-blur-sm">
           <span className="flex items-center gap-1.5 text-sm font-medium text-foreground">
             <CheckSquare className="h-4 w-4 text-primary" />
-            已选 {count} 个
+            Selected {count}
           </span>
           <span className="mx-1 h-5 w-px bg-border" />
           <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={() => setShowTagDialog(true)}>
             <Tag className="h-3.5 w-3.5 mr-1" />
-            标签…
+            Tags…
           </Button>
           <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={() => setShowCollectionDialog(true)}>
             <BookmarkPlus className="h-3.5 w-3.5 mr-1" />
-            片单…
+            Collections…
           </Button>
           <Button
             variant="outline"
             size="sm"
             disabled={busy || count === 0}
-            title="从文件名离线解析标题和年份，可预览、编辑后批量写入"
+            title="Offline filename parsing for description and year; preview, edit, then batch-apply"
             onClick={() => setShowSuggestDialog(true)}
           >
             <Sparkles className="h-3.5 w-3.5 mr-1" />
-            智能识别
+            Auto-detect
           </Button>
-          <div className="flex items-center gap-0.5" title="批量设置评分">
+          <div className="flex items-center gap-0.5" title="Batch-set rating">
             <Star className="mr-1 h-3.5 w-3.5 text-muted-foreground" />
             {[1, 2, 3, 4, 5].map(i => (
               <button
                 key={i}
                 disabled={busy || count === 0}
-                onClick={() => applyMeta('rating', i, '评分')}
+                onClick={() => applyMeta('rating', i, 'rating')}
                 className="p-0.5 transition-smooth hover:scale-110 disabled:opacity-40"
               >
                 <Star className="h-4 w-4 text-muted-foreground/60 hover:fill-yellow-400 hover:text-yellow-400" />
@@ -94,29 +94,29 @@ export function BatchActionBar() {
             ))}
             <button
               disabled={busy || count === 0}
-              onClick={() => applyMeta('rating', 0, '评分')}
-              title="清除评分"
+              onClick={() => applyMeta('rating', 0, 'rating')}
+              title="Clear rating"
               className="ml-0.5 rounded px-1 text-[10px] text-muted-foreground hover:bg-surface-hover hover:text-foreground disabled:opacity-40"
             >
-              清除
+              Clear
             </button>
           </div>
-          <MetaSelect label="国家" options={countries} disabled={busy || count === 0} onPick={v => applyMeta('country', v, '国家')} />
-          <MetaSelect label="场景" options={scenes} disabled={busy || count === 0} onPick={v => applyMeta('scene', v, '场景')} />
-          <MetaSelect label="人物" options={persons} disabled={busy || count === 0} onPick={v => applyMeta('person', v, '人物')} />
+          <MetaSelect label="Country" options={countries} disabled={busy || count === 0} onPick={v => applyMeta('country', v, 'country')} />
+          <MetaSelect label="Scene" options={scenes} disabled={busy || count === 0} onPick={v => applyMeta('scene', v, 'scene')} />
+          <MetaSelect label="Person" options={persons} disabled={busy || count === 0} onPick={v => applyMeta('person', v, 'person')} />
           <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={() => setShowMoveDialog(true)}>
             <FolderInput className="h-3.5 w-3.5 mr-1" />
-            移动…
+            Move…
           </Button>
           <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={applyDelete} className="text-destructive hover:text-destructive">
             <Trash2 className="h-3.5 w-3.5 mr-1" />
-            删除
+            Delete
           </Button>
           {busy && <Loader2 className="h-4 w-4 animate-spin text-primary" />}
           <span className="mx-1 h-5 w-px bg-border" />
           <button onClick={exit} className="flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground">
             <X className="h-3.5 w-3.5" />
-            退出多选
+            Exit selection
           </button>
         </div>
       </div>
@@ -146,12 +146,12 @@ export function BatchActionBar() {
             try {
               moved = await moveVideos(selectedVideoIds, targetPath)
             } catch (err) {
-              toast(err instanceof Error ? err.message : '移动失败', 'error')
+              toast(err instanceof Error ? err.message : 'Move failed', 'error')
               return
             }
             const failed = count - moved.length
-            if (failed > 0) toast(`${failed} 个视频未能移动（已在目标文件夹或存在同名文件）`, 'error')
-            toast(`已移动 ${moved.length} 个视频到「${targetPath.split(/[/\\]/).filter(Boolean).pop() || targetPath}」`, 'success')
+            if (failed > 0) toast(`${failed} video(s) could not be moved (already in target or name conflict)`, 'error')
+            toast(`Moved ${moved.length} video(s) to "${targetPath.split(/[/\\]/).filter(Boolean).pop() || targetPath}"`, 'success')
             setShowMoveDialog(false)
             setSelectedVideoIds([])
             setSelectionMode(false)
@@ -201,31 +201,31 @@ function BatchCollectionDialog({ count, videoIds, onClose, onDone }: {
     let target = collections.find(c => c.id === selectedId)
     if (name) {
       if (collections.some(c => c.name === name)) {
-        toast(`已存在同名片单「${name}」，请直接选择它`, 'error')
+        toast(`A collection named "${name}" already exists — pick it from the list`, 'error')
         return
       }
-      const ok = await confirm(`创建片单「${name}」并将 ${count} 个视频加入？`)
+      const ok = await confirm(`Create collection "${name}" and add ${count} video(s)?`)
       if (!ok) return
       setBusy(true)
       try {
         target = await createCollection(name)
       } catch (err) {
-        toast(`创建片单失败：${(err as Error).message}`, 'error')
+        toast(`Failed to create collection: ${(err as Error).message}`, 'error')
         setBusy(false)
         return
       }
     } else if (target) {
-      const ok = await confirm(`将 ${count} 个视频加入片单「${target.name}」？\n已在片单中的视频会自动跳过，其余追加到末尾。`)
+      const ok = await confirm(`Add ${count} video(s) to collection "${target.name}"?\nVideos already in it are skipped; the rest are appended.`)
       if (!ok) return
       setBusy(true)
     }
     if (!target) { setBusy(false); return }
     try {
       await addToCollection(target.id, videoIds)
-      toast(`已将 ${count} 个视频加入片单「${target.name}」`, 'success')
+      toast(`Added ${count} video(s) to collection "${target.name}"`, 'success')
       onDone()
     } catch (err) {
-      toast(`加入片单失败：${(err as Error).message}`, 'error')
+      toast(`Failed to add to collection: ${(err as Error).message}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -240,8 +240,8 @@ function BatchCollectionDialog({ count, videoIds, onClose, onDone }: {
       className="m-auto max-h-[85dvh] w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-xl border border-border bg-card p-0 text-foreground shadow-card-hover backdrop:bg-black/70"
     >
       <div className="p-5" onClick={e => e.stopPropagation()}>
-        <h3 id="batch-collection-title" className="text-base font-semibold">加入片单</h3>
-        <p className="mt-1 text-xs text-muted-foreground">对已选的 {count} 个视频生效；片单内的顺序即播放顺序。</p>
+        <h3 id="batch-collection-title" className="text-base font-semibold">Add to collection</h3>
+        <p className="mt-1 text-xs text-muted-foreground">Applies to the {count} selected video(s); the collection order is the playback order.</p>
         <div className="mt-4 max-h-64 space-y-1.5 overflow-y-auto scrollbar-thin">
           {collections.map(collection => (
             <label key={collection.id} className="flex cursor-pointer items-center gap-2 rounded-lg border border-border p-2.5 text-sm hover:border-primary">
@@ -257,7 +257,7 @@ function BatchCollectionDialog({ count, videoIds, onClose, onDone }: {
             </label>
           ))}
           {collections.length === 0 && (
-            <p className="rounded-lg border border-dashed border-border p-3 text-sm text-muted-foreground">还没有片单，在下方输入名称即可创建。</p>
+            <p className="rounded-lg border border-dashed border-border p-3 text-sm text-muted-foreground">No collections yet — type a name below to create one.</p>
           )}
         </div>
         <div className="mt-3 flex items-center gap-2">
@@ -266,14 +266,14 @@ function BatchCollectionDialog({ count, videoIds, onClose, onDone }: {
             value={newName}
             onChange={e => { setNewName(e.target.value); if (e.target.value) setSelectedId('') }}
             onKeyDown={e => e.key === 'Enter' && submit()}
-            placeholder="或新建片单：输入名称"
+            placeholder="Or create a new collection"
             className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
           />
         </div>
         <div className="mt-5 flex justify-end gap-2">
-          <Button variant="outline" disabled={busy} onClick={onClose}>取消</Button>
+          <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
           <Button disabled={busy || (!selectedId && !newName.trim())} onClick={submit}>
-            {busy ? '正在应用…' : '加入'}
+            {busy ? 'Applying…' : 'Add'}
           </Button>
         </div>
       </div>
@@ -295,7 +295,7 @@ function BatchMoveDialog({ count, scanPaths, busy, onClose, onSubmit }: {
   const submit = async () => {
     if (!target) return
     const label = target.split(/[/\\]/).filter(Boolean).pop() || target
-    const ok = await confirm(`将 ${count} 个视频移动到「${label}」？\n同名文件冲突或已在目标文件夹的视频会被跳过。`)
+    const ok = await confirm(`Move ${count} video(s) to "${label}"?\nName conflicts and videos already in the target folder are skipped.`)
     if (!ok) return
     await onSubmit(target)
   }
@@ -309,8 +309,8 @@ function BatchMoveDialog({ count, scanPaths, busy, onClose, onSubmit }: {
       className="m-auto max-h-[85dvh] w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-xl border border-border bg-card p-0 text-foreground shadow-card-hover backdrop:bg-black/70"
     >
       <div className="p-5" onClick={e => e.stopPropagation()}>
-        <h3 id="batch-move-title" className="text-base font-semibold">移动到文件夹</h3>
-        <p className="mt-1 text-xs text-muted-foreground">对已选的 {count} 个视频生效；评分、标签和观看记录会跟着走。</p>
+        <h3 id="batch-move-title" className="text-base font-semibold">Move to folder</h3>
+        <p className="mt-1 text-xs text-muted-foreground">Applies to the {count} selected video(s); ratings, tags and watch history travel along.</p>
         <div className="mt-4 max-h-64 space-y-1.5 overflow-y-auto scrollbar-thin">
           {scanPaths.map(sp => {
             const label = sp.split(/[/\\]/).filter(Boolean).pop() || sp
@@ -328,12 +328,12 @@ function BatchMoveDialog({ count, scanPaths, busy, onClose, onSubmit }: {
             )
           })}
           {scanPaths.length === 0 && (
-            <p className="rounded-lg border border-dashed border-border p-3 text-sm text-muted-foreground">还没有加载任何文件夹。</p>
+            <p className="rounded-lg border border-dashed border-border p-3 text-sm text-muted-foreground">No folders loaded.</p>
           )}
         </div>
         <div className="mt-5 flex justify-end gap-2">
-          <Button variant="outline" disabled={busy} onClick={onClose}>取消</Button>
-          <Button disabled={busy || !target} onClick={submit}>{busy ? '正在移动…' : '移动'}</Button>
+          <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
+          <Button disabled={busy || !target} onClick={submit}>{busy ? 'Moving…' : 'Move'}</Button>
         </div>
       </div>
       {dialog}
@@ -361,7 +361,7 @@ function MetaSelect({ label, options, disabled, onPick }: {
       className="h-8 max-w-28 rounded-lg border border-border bg-background px-2 text-xs text-foreground focus:border-primary focus:outline-none disabled:opacity-40"
     >
       <option value="">{label}…</option>
-      <option value="__clear__">（清除）</option>
+      <option value="__clear__">(clear)</option>
       {options.map(o => <option key={o} value={o}>{o}</option>)}
     </select>
   )
@@ -383,10 +383,10 @@ function BatchTagsDialog({ count, tags, busy, onClose, onSubmit }: {
   }
 
   const submit = async () => {
-    const names = tags.filter(t => selected.includes(t.id)).map(t => t.name).join('、') || '（无）'
+    const names = tags.filter(t => selected.includes(t.id)).map(t => t.name).join(', ') || '(none)'
     const message = mode === 'add'
-      ? `为 ${count} 个视频添加标签：${names}？`
-      : `将 ${count} 个视频的标签替换为：${names}？\n${selected.length === 0 ? '未选择任何标签 = 清空这批视频的全部标签。' : '未选中的现有标签会被移除。'}`
+      ? `Add tags to ${count} video(s): ${names}?`
+      : `Replace tags of ${count} video(s) with: ${names}?\n${selected.length === 0 ? 'No tags selected = clear all tags on these videos.' : 'Existing tags not selected will be removed.'}`
     const ok = await confirm(message)
     if (!ok) return
     await onSubmit(mode, selected)
@@ -401,17 +401,17 @@ function BatchTagsDialog({ count, tags, busy, onClose, onSubmit }: {
       className="m-auto max-h-[85dvh] w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-xl border border-border bg-card p-0 text-foreground shadow-card-hover backdrop:bg-black/70"
     >
       <div className="p-5" onClick={e => e.stopPropagation()}>
-        <h3 id="batch-tags-title" className="text-base font-semibold">批量设置标签</h3>
-        <p className="mt-1 text-xs text-muted-foreground">对已选的 {count} 个视频生效。</p>
+        <h3 id="batch-tags-title" className="text-base font-semibold">Batch-set tags</h3>
+        <p className="mt-1 text-xs text-muted-foreground">Applies to the {count} selected video(s).</p>
         <fieldset disabled={busy} className="mt-4 flex gap-4">
-          <legend className="mb-2 text-xs text-muted-foreground">方式</legend>
+          <legend className="mb-2 text-xs text-muted-foreground">Mode</legend>
           <label className="flex cursor-pointer items-center gap-1.5 text-sm">
             <input type="radio" checked={mode === 'add'} onChange={() => setMode('add')} className="accent-primary" />
-            添加所选标签
+            Add selected tags
           </label>
           <label className="flex cursor-pointer items-center gap-1.5 text-sm">
             <input type="radio" checked={mode === 'replace'} onChange={() => setMode('replace')} className="accent-primary" />
-            替换全部标签
+            Replace all tags
           </label>
         </fieldset>
         <div className="mt-4 max-h-64 space-y-1.5 overflow-y-auto scrollbar-thin">
@@ -427,12 +427,12 @@ function BatchTagsDialog({ count, tags, busy, onClose, onSubmit }: {
             </label>
           ))}
           {tags.length === 0 && (
-            <p className="rounded-lg border border-dashed border-border p-3 text-sm text-muted-foreground">还没有任何标签，请先在设置中创建。</p>
+            <p className="rounded-lg border border-dashed border-border p-3 text-sm text-muted-foreground">No tags yet — create them in Settings first.</p>
           )}
         </div>
         <div className="mt-5 flex justify-end gap-2">
-          <Button variant="outline" disabled={busy} onClick={onClose}>取消</Button>
-          <Button disabled={busy} onClick={submit}>{busy ? '正在应用…' : '应用到所选视频'}</Button>
+          <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
+          <Button disabled={busy} onClick={submit}>{busy ? 'Applying…' : 'Apply to selected'}</Button>
         </div>
       </div>
       {dialog}

@@ -1,7 +1,7 @@
 import type { VideoFile } from './types'
 import { parseSeriesInfo } from './series'
 
-// Offline filename → title/year suggestions (智能识别). Everything runs
+// Offline filename → title/year suggestions (smart recognition). Everything runs
 // locally: strip technical tags and season/episode markers, lift a standalone
 // year out, and clean separators. TMDb-style online scraping can build on
 // these candidates later; nothing here ever touches the network.

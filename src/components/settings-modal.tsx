@@ -95,7 +95,7 @@ function StatsSection() {
     const minutes = Math.round((totalDuration % 3600) / 60)
     return {
       total: videos.length,
-      durationText: `${hours} 小时 ${minutes} 分钟`,
+      durationText: `${hours} h ${minutes} min`,
       unknownDuration,
       totalSize,
       watched,
@@ -109,24 +109,24 @@ function StatsSection() {
     <section>
       <div className="flex items-center gap-2 mb-4">
         <BarChart3 className="h-5 w-5 text-primary" />
-        <h3 className="text-sm font-semibold text-foreground">资料库概览</h3>
+        <h3 className="text-sm font-semibold text-foreground">Library Overview</h3>
       </div>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <StatTile label="视频总数" value={String(stats.total)} />
+        <StatTile label="Total videos" value={String(stats.total)} />
         <StatTile
-          label="总时长"
+          label="Total duration"
           value={stats.durationText}
-          sub={stats.unknownDuration > 0 ? `${stats.unknownDuration} 个视频时长未探测` : undefined}
+          sub={stats.unknownDuration > 0 ? `${stats.unknownDuration} video(s) without a probed duration` : undefined}
         />
-        <StatTile label="总大小" value={formatFileSize(stats.totalSize)} />
+        <StatTile label="Total size" value={formatFileSize(stats.totalSize)} />
         <StatTile
-          label="已看完"
-          value={`${stats.watched} 个`}
-          sub={`占 ${stats.watchedPct}% · ${stats.inProgress} 个观看中`}
+          label="Watched"
+          value={String(stats.watched)}
+          sub={`${stats.watchedPct}% · ${stats.inProgress} in progress`}
         />
       </div>
       <div className="mt-3 rounded-lg border border-border p-3">
-        <p className="mb-2 text-xs text-muted-foreground">评分分布</p>
+        <p className="mb-2 text-xs text-muted-foreground">Rating distribution</p>
         <div className="space-y-1.5">
           {[5, 4, 3, 2, 1, 0].map(rating => {
             const count = stats.ratings[rating] || 0
@@ -134,7 +134,7 @@ function StatsSection() {
             return (
               <div key={rating} className="flex items-center gap-2 text-xs">
                 <span className="w-14 shrink-0 text-muted-foreground">
-                  {rating === 0 ? '未评分' : '★'.repeat(rating)}
+                  {rating === 0 ? 'Unrated' : '★'.repeat(rating)}
                 </span>
                 <div className="h-2 flex-1 overflow-hidden rounded-full bg-surface">
                   <div
@@ -143,7 +143,7 @@ function StatsSection() {
                   />
                 </div>
                 <span className="w-14 shrink-0 text-right text-muted-foreground">
-                  {count} 个 · {pct}%
+                  {count} · {pct}%
                 </span>
               </div>
             )
@@ -174,25 +174,25 @@ function BackupSection() {
     setBusy('export')
     try {
       const result = await api.exportAppData()
-      toast(`已导出 ${result.filename}（${formatFileSize(result.size)}），包含标签、评分、人脸聚类、观看进度与扫描路径`, 'success')
+      toast(`Exported ${result.filename} (${formatFileSize(result.size)}) with tags, ratings, face clusters, watch history and scan paths`, 'success')
     } catch (err) {
-      toast(`导出失败：${(err as Error).message}`, 'error')
+      toast(`Export failed: ${(err as Error).message}`, 'error')
     } finally {
       setBusy(null)
     }
   }
 
   const handleImportFile = async (file: File) => {
-    const ok = await confirm(`用「${file.name}」覆盖当前全部数据？\n导入会整体替换标签、评分、人脸聚类、观看进度与扫描路径；导入前会自动备份当前数据到 data/ 目录。`)
+    const ok = await confirm(`Replace all current data with "${file.name}"?\nThe import replaces tags, ratings, face clusters, watch history and scan paths; the current data is backed up into data/ first.`)
     if (!ok) return
     setBusy('import')
     try {
       const result = await api.importAppData(file)
       await Promise.all([refreshVideos(), refreshTags(), refreshCountries(), refreshScenes(), refreshPersons(), refreshFaces()])
       const counts = result.counts
-      toast(`导入成功：${counts.tags} 个标签 · ${counts.videos} 条视频元数据 · ${counts.faces} 张人脸 · ${counts.watchRecords} 条观看记录${result.backup ? `（原数据已备份为 ${result.backup}）` : ''}`, 'success')
+      toast(`Imported ${counts.tags} tags · ${counts.videos} video metadata entries · ${counts.faces} faces · ${counts.watchRecords} watch records${result.backup ? ` (previous data backed up as ${result.backup})` : ''}`, 'success')
     } catch (err) {
-      toast(`导入失败：${(err as Error).message}`, 'error')
+      toast(`Import failed: ${(err as Error).message}`, 'error')
     } finally {
       setBusy(null)
     }
@@ -202,19 +202,19 @@ function BackupSection() {
     <section>
       <div className="flex items-center gap-2 mb-2">
         <DatabaseBackup className="h-5 w-5 text-primary" />
-        <h3 className="text-sm font-semibold text-foreground">备份与恢复</h3>
+        <h3 className="text-sm font-semibold text-foreground">Backup & Restore</h3>
       </div>
       <p className="text-xs leading-relaxed text-muted-foreground mb-3">
-        导出包含全部数据的 JSON 文件（标签、评分、人脸聚类、观看进度、扫描路径）；导入会用所选文件整体替换当前数据，导入前自动备份到 data/ 目录并保留最近 5 份。缩略图、截图与人脸图片缓存不受影响。
+        Exports a JSON file with all data (tags, ratings, face clusters, watch history, scan paths). Importing replaces the current data with the chosen file; a backup is written into data/ first and the last 5 are kept. Thumbnail, screenshot and face image caches are unaffected.
       </p>
       <div className="flex flex-wrap gap-2">
         <Button variant="outline" size="sm" disabled={busy !== null} onClick={handleExport}>
           {busy === 'export' ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Download className="mr-1 h-3.5 w-3.5" />}
-          导出 app-data.json
+          Export app-data.json
         </Button>
         <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => fileInputRef.current?.click()}>
           {busy === 'import' ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Upload className="mr-1 h-3.5 w-3.5" />}
-          导入备份
+          Import backup
         </Button>
         <input
           ref={fileInputRef}

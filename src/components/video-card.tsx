@@ -20,7 +20,7 @@ function SeriesChip({ video }: { video: VideoFile }) {
   const info = seriesInfoByVideoId.get(video.id)
   if (!info) return null
   return (
-    <span title={`剧集「${info.name}」第 ${info.season} 季第 ${info.episode} 集`} className="flex items-center gap-0.5 rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-medium text-foreground backdrop-blur-sm">
+    <span title={`Series "${info.name}" — season ${info.season}, episode ${info.episode}`} className="flex items-center gap-0.5 rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-medium text-foreground backdrop-blur-sm">
       S{info.season}·E{info.episode}
     </span>
   )
@@ -38,7 +38,7 @@ function WatchProgressBar({ video }: { video: VideoFile }) {
     ? Math.min(100, Math.max(2, (watch.position / watch.duration) * 100))
     : 8
   return (
-    <div title={`上次看到 ${formatDuration(watch.position)}`} className="absolute inset-x-0 bottom-0 z-10 h-[3px] bg-black/50">
+    <div title={`Stopped at ${formatDuration(watch.position)}`} className="absolute inset-x-0 bottom-0 z-10 h-[3px] bg-black/50">
       <div className="h-full bg-primary" style={{ width: `${pct}%` }} />
     </div>
   )
@@ -265,7 +265,7 @@ function DuplicateLinks({ video, className }: VideoCardProps & { className?: str
     try {
       await api.revealVideoFile(copy.id)
     } catch (error) {
-      setError(`无法打开文件位置：${(error as Error).message}`)
+      setError(`Could not open file location: ${(error as Error).message}`)
     } finally {
       opening.current = false
       setOpeningId(null)
@@ -277,7 +277,7 @@ function DuplicateLinks({ video, className }: VideoCardProps & { className?: str
   const keepThisDeleteRest = async () => {
     if (deleting || !copies.length) return
     const ok = await confirm(
-      `保留当前文件，删除其余 ${copies.length} 个重复副本？\n将移入回收站：\n${copies.map(copy => copy.path).join('\n')}`
+      `Keep this file and delete the other ${copies.length} duplicate copy(ies)?\nMoving to the recycle bin:\n${copies.map(copy => copy.path).join('\n')}`
     )
     if (!ok) return
     setDeleting(true)
@@ -285,10 +285,10 @@ function DuplicateLinks({ video, className }: VideoCardProps & { className?: str
     try {
       const deleted = await deleteVideos(copies.map(copy => copy.id))
       if (deleted.length < copies.length) {
-        setError(`${copies.length - deleted.length} 个副本未能删除（文件被占用或已不存在），可稍后重试`)
+        setError(`${copies.length - deleted.length} copy(ies) could not be deleted (locked or already gone) — try again later`)
       }
     } catch (err) {
-      setError(`删除失败：${(err as Error).message}`)
+      setError(`Delete failed: ${(err as Error).message}`)
     } finally {
       setDeleting(false)
     }
@@ -296,31 +296,31 @@ function DuplicateLinks({ video, className }: VideoCardProps & { className?: str
   if (!copies.length) return null
   return (
     <div className={cn('flex max-h-20 flex-wrap items-center gap-x-2 gap-y-1 overflow-y-auto rounded-md bg-black/80 px-2 py-1 text-[11px] text-amber-200 backdrop-blur-sm scrollbar-thin', className)}>
-      <span className="flex items-center gap-1" title="完整文件 SHA-256 相同，不会自动删除或合并">
-        <Copy className="h-3 w-3" />重复文件
+      <span className="flex items-center gap-1" title="Identical SHA-256 checksums; nothing is deleted or merged automatically">
+        <Copy className="h-3 w-3" />Duplicates
       </span>
       <button
         type="button"
         disabled={deleting || openingId !== null}
-        title={`保留当前文件，将其余 ${copies.length} 个副本移入回收站`}
+        title={`Keep this file and move the other ${copies.length} copy(ies) to the recycle bin`}
         onClick={event => { event.preventDefault(); event.stopPropagation(); void keepThisDeleteRest() }}
         className="inline-flex items-center gap-1 rounded-sm bg-red-500/20 px-1.5 py-0.5 text-red-200 underline decoration-red-300/50 underline-offset-2 hover:bg-red-500/40 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-60"
       >
         <Trash2 className="h-3 w-3" />
-        {deleting ? '正在删除…' : copies.length === 1 ? '保留此份' : '保留此份，删其余'}
+        {deleting ? 'Deleting…' : copies.length === 1 ? 'Keep this one' : 'Keep this, delete rest'}
       </button>
       {copies.map((copy, index) => (
         <button
           key={copy.id}
           type="button"
           disabled={deleting || openingId !== null}
-          aria-label={`在资源管理器中定位重复文件：${copy.path}`}
-          title={`打开副本所在文件夹：${copy.path}`}
+          aria-label={`Locate the duplicate file in Explorer: ${copy.path}`}
+          title={`Open the duplicate's folder: ${copy.path}`}
           onClick={event => { event.preventDefault(); event.stopPropagation(); void openCopy(copy) }}
           className="inline-flex items-center gap-1 rounded-sm underline decoration-amber-200/50 underline-offset-2 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-60"
         >
           <FolderOpen className="h-3 w-3" />
-          {openingId === copy.id ? '正在打开…' : copies.length === 1 ? '打开副本' : `副本 ${index + 1}`}
+          {openingId === copy.id ? 'Opening…' : copies.length === 1 ? 'Open copy' : `Copy ${index + 1}`}
         </button>
       ))}
       {error && <span role="alert" className="basis-full break-all text-red-300">{error}</span>}
@@ -384,9 +384,9 @@ export function VideoCard({ video }: VideoCardProps) {
                 </span>
               )}
               {video.watch?.watched && (
-                <span title="已看完" className="flex items-center gap-0.5 rounded-md bg-primary/90 px-1.5 py-0.5 text-[10px] font-bold text-primary-foreground backdrop-blur-sm">
+                <span title="Watched" className="flex items-center gap-0.5 rounded-md bg-primary/90 px-1.5 py-0.5 text-[10px] font-bold text-primary-foreground backdrop-blur-sm">
                   <CircleCheck className="h-2.5 w-2.5" />
-                  已看
+                  Watched
                 </span>
               )}
               <SeriesChip video={video} />
@@ -549,9 +549,9 @@ export function VideoListItem({ video }: VideoCardProps) {
           {device || video.extension}
         </div>
         {video.watch?.watched && (
-          <div title="已看完" className="absolute bottom-1 left-1 z-10 flex items-center gap-0.5 rounded bg-primary/90 px-1 py-0.5 text-[8px] font-bold text-primary-foreground backdrop-blur-sm">
+          <div title="Watched" className="absolute bottom-1 left-1 z-10 flex items-center gap-0.5 rounded bg-primary/90 px-1 py-0.5 text-[8px] font-bold text-primary-foreground backdrop-blur-sm">
             <CircleCheck className="h-2 w-2" />
-            已看
+            Watched
           </div>
         )}
         <WatchProgressBar video={video} />
@@ -750,10 +750,10 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
 
         <div className="min-h-0 space-y-3 overflow-y-auto p-3 sm:p-4 scrollbar-thin">
           <fieldset disabled={busy || editor !== null} className="min-w-0">
-            <legend className="mb-2 text-xs font-medium">视频描述（仅用于搜索，不改变显示的文件名）</legend>
+            <legend className="mb-2 text-xs font-medium">Description (search only; never changes the displayed filename)</legend>
             <div className="grid grid-cols-[1fr_120px] gap-2">
               <label className="min-w-0 space-y-1">
-                <span className="block text-[11px] text-muted-foreground">描述 / 别名（仅用于搜索）</span>
+                <span className="block text-[11px] text-muted-foreground">Description / alias (search only)</span>
                 <input
                   type="text"
                   value={titleDraft}
@@ -762,7 +762,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
                 />
               </label>
               <label className="min-w-0 space-y-1">
-                <span className="block text-[11px] text-muted-foreground">年份</span>
+                <span className="block text-[11px] text-muted-foreground">Year</span>
                 <input
                   type="text"
                   inputMode="numeric"

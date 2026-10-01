@@ -115,7 +115,7 @@ export const api = {
   // Downloads the full app-data through a temporary object URL.
   exportAppData: async (): Promise<{ filename: string; size: number }> => {
     const res = await fetch(`${BASE}/app-data/export`)
-    if (!res.ok) throw new ApiError(`导出失败（HTTP ${res.status}）`, res.status)
+    if (!res.ok) throw new ApiError(`Export failed (HTTP ${res.status})`, res.status)
     const disposition = res.headers.get('Content-Disposition') || ''
     const match = /filename="([^"]+)"/.exec(disposition)
     const blob = await res.blob()
@@ -134,7 +134,7 @@ export const api = {
     try {
       payload = JSON.parse(await file.text())
     } catch {
-      throw new ApiError('文件不是有效的 JSON', 400)
+      throw new ApiError('The file is not valid JSON', 400)
     }
     return request<{ counts: { tags: number; videos: number; faces: number; watchRecords: number }; backup: string | null }>('/app-data/import', {
       method: 'POST',

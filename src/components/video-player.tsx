@@ -21,7 +21,7 @@ type FitMode = 'contain' | 'cover' | 'fill'
 type RatioOption = 'auto' | '16:9' | '4:3' | '3:2' | '1:1' | '2.35:1'
 
 const RATIO_OPTIONS: Array<{ value: RatioOption; label: string }> = [
-  { value: 'auto', label: '原始比例' },
+  { value: 'auto', label: 'Source ratio' },
   { value: '16:9', label: '16:9' },
   { value: '4:3', label: '4:3' },
   { value: '3:2', label: '3:2' },
@@ -30,9 +30,9 @@ const RATIO_OPTIONS: Array<{ value: RatioOption; label: string }> = [
 ]
 
 const FIT_OPTIONS: Array<{ value: FitMode; label: string }> = [
-  { value: 'contain', label: '适应窗口' },
-  { value: 'cover', label: '铺满窗口' },
-  { value: 'fill', label: '拉伸填满' },
+  { value: 'contain', label: 'Fit window' },
+  { value: 'cover', label: 'Fill window' },
+  { value: 'fill', label: 'Stretch' },
 ]
 
 const RATIO_VALUES: Record<Exclude<RatioOption, 'auto'>, number> = {
@@ -139,7 +139,7 @@ function RatioMenu({
     <div className="relative">
       <button
         onClick={() => setOpen(!open)}
-        title="画面比例 / 显示模式"
+        title="Aspect ratio / fit mode"
         className="rounded-md bg-background/70 p-1.5 text-muted-foreground hover:text-foreground transition-smooth"
       >
         <Scaling className="h-4 w-4" />
@@ -148,14 +148,14 @@ function RatioMenu({
         <>
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
           <div className="absolute right-0 top-full z-50 mt-1 w-40 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
-            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">画面比例</p>
+            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Aspect ratio</p>
             {RATIO_OPTIONS.map(opt => (
               <button key={opt.value} onClick={() => onAspectRatio(opt.value)} className={itemCls(aspectRatio === opt.value)}>
                 {opt.label}
               </button>
             ))}
             <div className="mx-2 my-1 border-t border-border" />
-            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">显示模式</p>
+            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Fit mode</p>
             {FIT_OPTIONS.map(opt => (
               <button key={opt.value} onClick={() => onFitMode(opt.value)} className={itemCls(fitMode === opt.value)}>
                 {opt.label}
@@ -182,7 +182,7 @@ function SpeedMenu({ rate, onRate }: {
     <div className="relative">
       <button
         onClick={() => setOpen(!open)}
-        title="播放速度"
+        title="Playback speed"
         className="rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
       >
         {rate}x
@@ -197,7 +197,7 @@ function SpeedMenu({ rate, onRate }: {
                 onClick={() => { onRate(speed); setOpen(false) }}
                 className={itemCls(rate === speed)}
               >
-                {speed === 1 ? '1x（正常）' : `${speed}x`}
+                {speed === 1 ? '1x (normal)' : `${speed}x`}
               </button>
             ))}
           </div>
@@ -225,7 +225,7 @@ function ChapterMenu({ times, onSeek }: {
     <div className="relative">
       <button
         onClick={() => setOpen(!open)}
-        title="章节：按场景切分跳转（Shift+←/→ 上一/下一章）"
+        title="Chapters: jump by scene cuts (Shift+←/→ prev/next)"
         className="flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
       >
         <Milestone className="h-4 w-4" />
@@ -235,7 +235,7 @@ function ChapterMenu({ times, onSeek }: {
         <>
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
           <div className="absolute right-0 top-full z-50 mt-1 max-h-72 w-44 overflow-y-auto scrollbar-thin rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
-            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">场景章节（{times.length}）</p>
+            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Scene chapters ({times.length})</p>
             {times.map((time, i) => (
               <button
                 key={time}
@@ -761,7 +761,7 @@ export function VideoPlayerPage() {
           variant="ghost"
           size="icon"
           className="shrink-0"
-          title="返回"
+          title="Back"
           onClick={() => {
             // window.close() only works on script-opened windows; a normal tab
             // goes back, and a direct entry lands on the library.
@@ -775,7 +775,7 @@ export function VideoPlayerPage() {
           <h2 title={video.name} className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">{video.name}</h2>
           {contextName && (
             <span
-              title={collectionId ? '片单播放：结束后自动连播下一个' : '剧集连播：结束后自动播放下一集'}
+              title={collectionId ? 'Collection playback: auto-advances to the next video' : 'Series playback: auto-advances to the next episode'}
               className="flex shrink-0 items-center gap-1 rounded-md bg-primary/15 px-2 py-0.5 text-[10px] font-medium text-primary"
             >
               {collectionId ? <ListVideo className="h-3 w-3" /> : <Tv className="h-3 w-3" />}
@@ -876,14 +876,14 @@ export function VideoPlayerPage() {
           {resumeInfo && !showRecommend && !upNext && (
             <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/70 backdrop-blur-sm animate-fade-in">
               <div className="mx-4 w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-card-hover animate-scale-in">
-                <h3 className="text-sm font-semibold text-foreground">继续上次播放？</h3>
+                <h3 className="text-sm font-semibold text-foreground">Resume where you left off?</h3>
                 <p className="mt-2 text-sm text-muted-foreground">
-                  上次看到 {formatDuration(resumeInfo.position)}
-                  {resumeInfo.duration > 0 ? `（总时长 ${formatDuration(resumeInfo.duration)}）` : ''}。
+                  You stopped at {formatDuration(resumeInfo.position)}
+                  {resumeInfo.duration > 0 ? ` (total ${formatDuration(resumeInfo.duration)})` : ''}.
                 </p>
                 <div className="mt-4 flex justify-end gap-2">
-                  <Button variant="outline" size="sm" onClick={startFromBeginning}>从头开始</Button>
-                  <Button size="sm" onClick={resumePlayback}>继续播放</Button>
+                  <Button variant="outline" size="sm" onClick={startFromBeginning}>Start over</Button>
+                  <Button size="sm" onClick={resumePlayback}>Resume</Button>
                 </div>
               </div>
             </div>
@@ -894,17 +894,17 @@ export function VideoPlayerPage() {
             <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/85 backdrop-blur-sm animate-fade-in">
               <div className="mx-4 w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-card-hover animate-scale-in text-center">
                 <p className="text-xs text-muted-foreground">
-                  {countdown} 秒后自动播放{collectionId ? '下一个' : '下一集'}
+                  Auto-advancing in {countdown}s{collectionId ? '' : ' to the next episode'}
                 </p>
                 <div className="relative mx-auto mt-3 aspect-video w-56 overflow-hidden rounded-lg border border-border bg-surface">
                   <Thumbnail key={`${upNext.id}:${upNext.meta.cover?.version ?? 0}`} videoId={upNext.id} coverVersion={upNext.meta.cover?.version} />
                 </div>
                 <p className="mt-2 truncate text-sm font-medium text-foreground" title={upNext.name}>{upNext.name}</p>
                 <div className="mt-4 flex justify-center gap-2">
-                  <Button variant="outline" size="sm" onClick={cancelUpNext}>取消，看推荐</Button>
+                  <Button variant="outline" size="sm" onClick={cancelUpNext}>Cancel, show picks</Button>
                   <Button size="sm" onClick={playUpNextNow}>
                     <SkipForward className="h-3.5 w-3.5 mr-1" />
-                    立即播放
+                    Play now
                   </Button>
                 </div>
               </div>
@@ -915,7 +915,7 @@ export function VideoPlayerPage() {
           {showRecommend && (
             <div className="absolute inset-0 z-20 overflow-y-auto scrollbar-thin bg-background/95 backdrop-blur-sm p-5 animate-fade-in">
               <div className="mb-4 flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-foreground">播放完成 · 为你推荐（按标签 / 人物 / 文件夹相关度，未看过优先）</h3>
+                <h3 className="text-sm font-semibold text-foreground">Finished · recommended by tags / people / folder similarity, unwatched first</h3>
                 <button
                   onClick={() => setShowRecommend(false)}
                   className="rounded-md p-1.5 text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth"
@@ -950,14 +950,14 @@ export function VideoPlayerPage() {
                   variant="outline"
                   size="sm"
                   className="gap-1.5"
-                  title="重新随机推荐一批视频"
+                  title="Re-roll the recommendations"
                   onClick={() => {
                     const current = videos.find(v => v.id === videoId)
                     if (current) setRecommendList(pickRecommendations(current, videos, faceClusters))
                   }}
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
-                  换一批
+                  Shuffle
                 </Button>
               </div>
             </div>
@@ -970,7 +970,7 @@ export function VideoPlayerPage() {
             {contextName && (
               <p className="flex shrink-0 items-center gap-1 text-[10px] font-medium text-muted-foreground" title={contextName}>
                 {collectionId ? <ListVideo className="h-3 w-3 shrink-0" /> : <Tv className="h-3 w-3 shrink-0" />}
-                <span className="truncate">{collectionId ? '片单' : '剧集'}：{contextName}</span>
+                <span className="truncate">{collectionId ? 'Collection' : 'Series'}: {contextName}</span>
               </p>
             )}
             {playlist.map(v => (
@@ -994,7 +994,7 @@ export function VideoPlayerPage() {
             <span className="text-xs text-muted-foreground">Watched:</span>
             <button
               onClick={handleToggleWatched}
-              title={video.watch?.watched ? '标记为未看（清除进度）' : '标记为已看'}
+              title={video.watch?.watched ? 'Mark as unwatched (clears progress)' : 'Mark as watched'}
               className="flex items-center gap-1 transition-smooth hover:scale-110"
             >
               {video.watch?.watched ? (
@@ -1003,7 +1003,7 @@ export function VideoPlayerPage() {
                 <Circle className="h-4 w-4 text-muted-foreground/60 hover:text-primary" />
               )}
               <span className={cn('text-xs', video.watch?.watched ? 'text-primary' : 'text-muted-foreground')}>
-                {video.watch?.watched ? '已看' : '未看'}
+                {video.watch?.watched ? 'Watched' : 'Unwatched'}
               </span>
             </button>
           </div>
@@ -1110,7 +1110,7 @@ function NavThumb({ video, active, onClick }: { video: VideoFile; active: boolea
       <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} className="object-contain group-hover:scale-105" />
       {active && (
         <span className="pointer-events-none absolute left-1 top-1 z-10 rounded bg-primary px-1.5 py-0.5 text-[10px] font-bold text-primary-foreground">
-          正在播放
+          Now playing
         </span>
       )}
       <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-background/95 via-background/60 to-transparent px-1.5 pb-1 pt-4">
@@ -1299,7 +1299,7 @@ function PersonSelect({
         <ChevronDown className="h-3 w-3 shrink-0" />
       </button>
       <button type="button" onClick={() => { setOpen(false); setShowNameSuggestions(true) }} className="shrink-0 rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-surface-hover hover:text-primary">
-        姓名建议
+        Name suggestions
       </button>
       {showNameSuggestions && <PersonNameSuggestionsDialog key={video.id} video={video} onClose={() => setShowNameSuggestions(false)} />}
       {open && (
@@ -1331,7 +1331,7 @@ function PersonSelect({
                   <span className="flex-1 truncate text-left">{c.name}</span>
                   {isDetected && (
                     <span
-                      title="此视频中识别到该人物"
+                      title="This person was detected in this video"
                       className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary"
                     />
                   )}

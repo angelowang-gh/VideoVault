@@ -298,17 +298,17 @@ test('import validation rejects malformed payloads and leaves stored data unchan
   }
 
   const cases = [
-    [JSON.stringify([]), '导入内容必须是一个 JSON 对象'],
-    [JSON.stringify({ videoTags: {}, videoMeta: {}, scanPaths: [] }), '缺少 tags 数组'],
-    [JSON.stringify({ tags: 'x', videoTags: {}, videoMeta: {}, scanPaths: [] }), '缺少 tags 数组'],
-    [JSON.stringify({ tags: ['x'], videoTags: {}, videoMeta: {}, scanPaths: [] }), 'tags 条目必须包含字符串 id 与 name'],
-    [JSON.stringify({ tags: [{ id: 1, name: 'x' }], videoTags: {}, videoMeta: {}, scanPaths: [] }), 'tags 条目必须包含字符串 id 与 name'],
-    [JSON.stringify({ tags: [{ id: 'a' }], videoTags: {}, videoMeta: {}, scanPaths: [] }), 'tags 条目必须包含字符串 id 与 name'],
-    [JSON.stringify({ tags: [], videoMeta: {}, scanPaths: [] }), '缺少 videoTags 对象'],
-    [JSON.stringify({ tags: [], videoTags: {}, scanPaths: [] }), '缺少 videoMeta 对象'],
-    [JSON.stringify({ tags: [], videoTags: {}, videoMeta: [], scanPaths: [] }), '缺少 videoMeta 对象'],
-    [JSON.stringify({ tags: [], videoTags: {}, videoMeta: {}, scanPaths: 'x' }), 'scanPaths 必须是字符串数组'],
-    [JSON.stringify({ tags: [], videoTags: {}, videoMeta: {}, scanPaths: ['ok', 42] }), 'scanPaths 必须是字符串数组'],
+    [JSON.stringify([]), 'The import must be a JSON object'],
+    [JSON.stringify({ videoTags: {}, videoMeta: {}, scanPaths: [] }), 'Missing tags array'],
+    [JSON.stringify({ tags: 'x', videoTags: {}, videoMeta: {}, scanPaths: [] }), 'Missing tags array'],
+    [JSON.stringify({ tags: ['x'], videoTags: {}, videoMeta: {}, scanPaths: [] }), 'tags entries need string id and name'],
+    [JSON.stringify({ tags: [{ id: 1, name: 'x' }], videoTags: {}, videoMeta: {}, scanPaths: [] }), 'tags entries need string id and name'],
+    [JSON.stringify({ tags: [{ id: 'a' }], videoTags: {}, videoMeta: {}, scanPaths: [] }), 'tags entries need string id and name'],
+    [JSON.stringify({ tags: [], videoMeta: {}, scanPaths: [] }), 'Missing videoTags object'],
+    [JSON.stringify({ tags: [], videoTags: {}, scanPaths: [] }), 'Missing videoMeta object'],
+    [JSON.stringify({ tags: [], videoTags: {}, videoMeta: [], scanPaths: [] }), 'Missing videoMeta object'],
+    [JSON.stringify({ tags: [], videoTags: {}, videoMeta: {}, scanPaths: 'x' }), 'scanPaths must be an array of strings'],
+    [JSON.stringify({ tags: [], videoTags: {}, videoMeta: {}, scanPaths: ['ok', 42] }), 'scanPaths must be an array of strings'],
   ]
   for (const [rawBody, expectedError] of cases) {
     const response = await f.server.request('POST', '/api/app-data/import', { rawBody })
@@ -321,7 +321,7 @@ test('import validation rejects malformed payloads and leaves stored data unchan
   const oversized = JSON.stringify({ ...minimalPayload(), scanPaths: [42], padding: 'x'.repeat(2.5 * 1024 * 1024) })
   const oversizedResponse = await f.server.request('POST', '/api/app-data/import', { rawBody: oversized })
   assert.equal(oversizedResponse.status, 400, 'large bodies must be parsed, not rejected as 413')
-  assert.deepEqual(oversizedResponse.body, { success: false, error: 'scanPaths 必须是字符串数组' })
+  assert.deepEqual(oversizedResponse.body, { success: false, error: 'scanPaths must be an array of strings' })
 
   assert.deepEqual(backupFiles(f.dataDir), backupsBefore, 'rejected imports must not create backups')
   assert.deepEqual(await f.exportData(), before, 'rejected imports must not change stored data')

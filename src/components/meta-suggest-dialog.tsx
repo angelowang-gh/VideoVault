@@ -7,7 +7,7 @@ import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import type { VideoFile } from '@/lib/types'
 
-// 智能识别: parse title/year from filenames for the selected videos, preview
+// Smart recognition: parse title/year from filenames for the selected videos, preview
 // everything in an editable table, and apply the checked rows in one batch.
 // Purely offline filename parsing; the user confirms every write.
 export function MetaSuggestDialog({ videos, onClose }: {
@@ -49,18 +49,18 @@ export function MetaSuggestDialog({ videos, onClose }: {
       if (Object.keys(update).length > 0) updates[id] = update
     }
     if (Object.keys(updates).length === 0) {
-      toast('没有可应用的内容（标题为空的行会被跳过）', 'error')
+      toast('Nothing to apply (rows with an empty description are skipped)', 'error')
       return
     }
-    const ok = await confirm(`为 ${Object.keys(updates).length} 个视频写入识别出的标题/年份？\n已有值会被覆盖，之后仍可手动修改。`)
+    const ok = await confirm(`Write the parsed description/year to ${Object.keys(updates).length} video(s)?\nExisting values are overwritten and can be edited later.`)
     if (!ok) return
     setBusy(true)
     try {
       await batchUpdateMeta(updates)
-      toast(`已更新 ${Object.keys(updates).length} 个视频的标题/年份`, 'success')
+      toast(`Updated ${Object.keys(updates).length} video(s)`, 'success')
       onClose()
     } catch (err) {
-      toast(`写入失败：${(err as Error).message}`, 'error')
+      toast(`Write failed: ${(err as Error).message}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -77,10 +77,10 @@ export function MetaSuggestDialog({ videos, onClose }: {
       <div className="p-5" onClick={e => e.stopPropagation()}>
         <h3 id="meta-suggest-title" className="flex items-center gap-2 text-base font-semibold">
           <Sparkles className="h-4 w-4 text-primary" />
-          智能识别：从文件名解析标题/年份
+          Smart Recognition: parse description/year from filenames
         </h3>
         <p className="mt-1 text-xs text-muted-foreground">
-          完全离线的本地解析（剥离 S01E02、分辨率、压制标签等，提取年份）。勾选的行才会写入，随时可手动改。
+          Fully offline parsing (strips S01E02, resolution and release tags; extracts the year). Results are search-only and never change displayed filenames; only checked rows are written, and everything stays editable.
         </p>
         <div className="mt-4 max-h-[50dvh] space-y-1.5 overflow-y-auto scrollbar-thin pr-1">
           {videos.map(video => {
@@ -104,14 +104,14 @@ export function MetaSuggestDialog({ videos, onClose }: {
                   <input
                     type="text"
                     value={row.title}
-                    placeholder="描述（解析的标题，仅用于搜索）"
+                    placeholder="Description (parsed title, search only)"
                     onChange={e => setRows(prev => new Map(prev).set(video.id, { ...row, title: e.target.value }))}
                     className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
                   />
                   <input
                     type="text"
                     value={row.year}
-                    placeholder="年份"
+                    placeholder="Year"
                     inputMode="numeric"
                     onChange={e => setRows(prev => new Map(prev).set(video.id, { ...row, year: e.target.value.replace(/[^\d]/g, '') }))}
                     className="h-8 w-20 shrink-0 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
@@ -122,12 +122,12 @@ export function MetaSuggestDialog({ videos, onClose }: {
           })}
         </div>
         <div className="mt-4 flex items-center justify-between gap-2">
-          <span className="text-[11px] text-muted-foreground">已选 {checkedIds.length} / {videos.length} 行</span>
+          <span className="text-[11px] text-muted-foreground">{checkedIds.length} / {videos.length} rows checked</span>
           <div className="flex gap-2">
-            <Button variant="outline" disabled={busy} onClick={onClose}>取消</Button>
+            <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
             <Button disabled={busy || checkedIds.length === 0} onClick={apply}>
               {busy && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}
-              应用到所选视频
+              Apply to selected
             </Button>
           </div>
         </div>

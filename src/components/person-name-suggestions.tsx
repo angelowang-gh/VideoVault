@@ -5,10 +5,10 @@ import type { PersonNameEvidence, PersonNameSuggestions, VideoFile } from '@/lib
 import { Button } from './ui/button'
 
 const sourceLabels: Record<PersonNameEvidence['kind'], string> = {
-  filename: '文件名',
-  subtitle: '字幕',
-  providedText: '补充文字',
-  manualLabel: '人工标签',
+  filename: 'filename',
+  subtitle: 'subtitle',
+  providedText: 'provided text',
+  manualLabel: 'manual label',
 }
 
 export function PersonNameSuggestionsDialog({ video, onClose }: { video: VideoFile; onClose: () => void }) {
@@ -74,9 +74,9 @@ export function PersonNameSuggestionsDialog({ video, onClose }: { video: VideoFi
         expectedPerson: expectedPerson.current,
         ...(target ? { clusterId: target.id, expectedClusterName: target.name } : {}),
       })
-      setSaved(result.cluster ? `已保存「${result.person}」，并重命名你选择的人物专辑。` : `已保存视频人物标签「${result.person}」。`)
+      setSaved(result.cluster ? `Saved "${result.person}" and renamed the album you selected.` : `Saved the video's person label as "${result.person}".`)
     } catch (err) {
-      setSaveError(`保存失败：${(err as Error).message}。若资料已变化，请关闭后重新打开。`)
+      setSaveError(`Save failed: ${(err as Error).message}. If the library changed, close and reopen this dialog.`)
     } finally {
       submitting.current = false
       setSaving(false)
@@ -95,51 +95,51 @@ export function PersonNameSuggestionsDialog({ video, onClose }: { video: VideoFi
       <div className="p-4 sm:p-5">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <h3 id={titleId} className="text-base font-semibold">候选姓名 · 仅文字线索</h3>
+            <h3 id={titleId} className="text-base font-semibold">Name Candidates · text clues only</h3>
             <p className="mt-1 break-words text-xs text-muted-foreground">{video.name}</p>
           </div>
-          <Button ref={closeRef} variant="ghost" size="sm" disabled={saving} onClick={onClose}>关闭</Button>
+          <Button ref={closeRef} variant="ghost" size="sm" disabled={saving} onClick={onClose}>Close</Button>
         </div>
-        <p className="mt-3 text-xs leading-relaxed text-muted-foreground">候选来自文件名、同名 SRT/VTT 字幕、人工标签或补充文字，不识别人脸，也不证明截图人物的身份。只有点击确认才会保存。</p>
+        <p className="mt-3 text-xs leading-relaxed text-muted-foreground">Candidates come from the filename, same-name SRT/VTT subtitles, manual labels or supplied text. No face recognition — this never proves who is in the screenshots. Nothing is saved until you confirm.</p>
         {!scopeValid ? (
-          <p role="alert" className="mt-4 text-sm text-destructive">资料库范围已变化，请关闭后从当前视频重新打开。</p>
+          <p role="alert" className="mt-4 text-sm text-destructive">The library scope changed. Close this dialog and reopen it from the video.</p>
         ) : saved ? (
           <p role="status" className="mt-4 text-sm text-primary">{saved}</p>
         ) : (
           <>
             <fieldset disabled={saving} className="mt-4 space-y-3">
               <label className="block text-xs">
-                补充字幕或片尾演员表文字（可选）
+                Supplied subtitle or credits text (optional)
                 <textarea
                   value={text}
                   maxLength={20000}
                   onChange={e => { setText(e.target.value); setName(''); setSaveError('') }}
-                  placeholder={'例如：主演：张三、李四\nCast: Alice Smith, Bob Jones'}
+                  placeholder={'e.g. Cast: Alice Smith, Bob Jones\n主演: 张三, 李四'}
                   className="mt-2 min-h-24 w-full resize-y rounded-md border border-border bg-background px-3 py-2 text-sm focus:border-primary focus:outline-none"
                 />
               </label>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs text-muted-foreground">仅本地处理，不上传文字或截图。{text.length} / 20000</p>
-                <Button variant="outline" size="sm" disabled={!current} onClick={analyze}>重新提取候选</Button>
+                <p className="text-xs text-muted-foreground">Local only — no text or screenshots are uploaded. {text.length} / 20000</p>
+                <Button variant="outline" size="sm" disabled={!current} onClick={analyze}>Re-extract candidates</Button>
               </div>
-              <p className="text-xs leading-relaxed text-muted-foreground">匹配已有姓名词条；新名字只从“主演：”“演员：”“Cast:”等明确标注提取。普通对白不会被直接猜成人名。</p>
+              <p className="text-xs leading-relaxed text-muted-foreground">Matches known name entries; new names are only taken from explicit credits like "Cast:" or "主演:". Regular dialogue is never guessed as a name.</p>
             </fieldset>
 
             {!current ? (
-              <p role="status" className="my-4 text-sm text-muted-foreground">正在读取文字线索…</p>
+              <p role="status" className="my-4 text-sm text-muted-foreground">Reading text clues…</p>
             ) : current.error ? (
-              <p role="alert" className="my-4 text-sm text-destructive">无法获取候选：{current.error}，请重新提取。</p>
+              <p role="alert" className="my-4 text-sm text-destructive">Could not load candidates: {current.error}. Re-extract to retry.</p>
             ) : textChanged ? (
-              <p role="status" className="my-4 text-sm text-muted-foreground">文字已更改，请重新提取候选。</p>
+              <p role="status" className="my-4 text-sm text-muted-foreground">Text changed — re-extract the candidates.</p>
             ) : current.data && (
               <>
-                <p className="mb-2 mt-4 text-xs text-muted-foreground">已读取 {current.data.scannedSources} 个文字来源 · {current.data.candidates.length} 个候选</p>
+                <p className="mb-2 mt-4 text-xs text-muted-foreground">Read {current.data.scannedSources} source(s) · {current.data.candidates.length} candidate(s)</p>
                 {current.data.warnings.map((warning, index) => <p key={index} className="mb-2 break-words text-xs text-muted-foreground">{warning}</p>)}
                 {current.data.candidates.length === 0 ? (
-                  <p className="rounded-lg border border-dashed border-border p-3 text-sm text-muted-foreground">暂无明确姓名线索。可补充演员表文字，或在下方手动填写；不会自动套用其他视频的人名。</p>
+                  <p className="rounded-lg border border-dashed border-border p-3 text-sm text-muted-foreground">No explicit name clues. Supply credits text or fill the name manually below; names from other videos are never applied automatically.</p>
                 ) : (
                   <fieldset disabled={saving} className="max-h-64 space-y-2 overflow-y-auto scrollbar-thin">
-                    <legend className="mb-2 text-xs">选择候选并核对原文</legend>
+                    <legend className="mb-2 text-xs">Pick a candidate and verify the source text</legend>
                     {current.data.candidates.map(candidate => (
                       <label key={candidate.name} className="block cursor-pointer rounded-lg border border-border p-3 hover:border-primary">
                         <span className="flex items-center gap-2 text-sm font-medium">
@@ -158,11 +158,11 @@ export function PersonNameSuggestionsDialog({ video, onClose }: { video: VideoFi
                 )}
                 <fieldset disabled={saving} className="mt-4 space-y-3 border-t border-border pt-4">
                   <label className="block text-xs">
-                    确认姓名（可手动修改）
+                    Confirm the name (editable)
                     <input value={name} maxLength={80} onChange={e => { setName(e.target.value); setSaveError('') }} className="mt-2 h-9 w-full rounded-md border border-border bg-background px-3 text-sm focus:border-primary focus:outline-none" />
                   </label>
                   <label className="block text-xs">
-                    同时重命名人物专辑（可选，必须由你选择）
+                    Also rename a people album (optional, your choice)
                     <select
                       value={target?.id ?? ''}
                       onChange={e => {
@@ -172,22 +172,22 @@ export function PersonNameSuggestionsDialog({ video, onClose }: { video: VideoFi
                       }}
                       className="mt-2 h-9 w-full rounded-md border border-border bg-background px-2 text-sm"
                     >
-                      <option value="">不重命名专辑，仅保存视频人物标签</option>
-                      {faceClusters.map(c => <option key={c.id} value={c.id}>{c.name} · {c.videoIds.length} 个视频 · {c.id.slice(0, 8)}</option>)}
+                      <option value="">Do not rename an album — save the video label only</option>
+                      {faceClusters.map(c => <option key={c.id} value={c.id}>{c.name} · {c.videoIds.length} video(s) · {c.id.slice(0, 8)}</option>)}
                     </select>
                   </label>
-                  {!targetValid && <p role="alert" className="text-xs text-destructive">所选专辑已变化，请重新选择。</p>}
+                  {!targetValid && <p role="alert" className="text-xs text-destructive">The selected album changed — pick again.</p>}
                   <p className="break-words text-xs leading-relaxed text-muted-foreground">
-                    确认后将此视频的人物标签{expectedPerson.current ? `从「${expectedPerson.current}」改为` : '设为'}「{name.trim() || '未选择'}」。
-                    {target ? `同时将「${target.name}」专辑重命名；其全部历史记录（含未加载文件夹）共用此名称，不会合并专辑或重新分配人脸。` : '不会修改任何人物专辑。'}
+                    After confirming, this video\'s person label {expectedPerson.current ? `changes from "${expectedPerson.current}" to` : 'becomes'} "{name.trim() || '(none)'}".
+                    {target ? `Album "${target.name}" is also renamed; all its history (including unloaded folders) shares the name. Albums are not merged and faces are not reassigned.` : 'No people album is modified.'}
                   </p>
                 </fieldset>
               </>
             )}
             {saveError && <p role="alert" className="mt-3 break-words text-sm text-destructive">{saveError}</p>}
             <div className="mt-5 flex justify-end gap-2">
-              <Button variant="outline" disabled={saving} onClick={onClose}>取消</Button>
-              <Button disabled={saving || !current?.data || textChanged || !name.trim() || !targetValid} onClick={confirm}>{saving ? '正在保存…' : '确认并保存'}</Button>
+              <Button variant="outline" disabled={saving} onClick={onClose}>Cancel</Button>
+              <Button disabled={saving || !current?.data || textChanged || !name.trim() || !targetValid} onClick={confirm}>{saving ? 'Saving…' : 'Confirm & save'}</Button>
             </div>
           </>
         )}

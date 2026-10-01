@@ -6,7 +6,7 @@ import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 
-// 应用内回收站: videos deleted to the Windows recycle bin, listed here with
+// In-app trash: videos deleted to the Windows recycle bin, listed here with
 // one-click restore (the file returns to its original path and its tags,
 // rating, watch progress and collection membership come back with it).
 export function TrashPage() {
@@ -20,9 +20,9 @@ export function TrashPage() {
     setBusyId(videoId)
     try {
       await restoreFromTrash(videoId)
-      toast(`已还原「${name}」到原位置`, 'success')
+      toast(`Restored "${name}" to its original location`, 'success')
     } catch (err) {
-      toast(`还原失败：${(err as Error).message}`, 'error')
+      toast(`Restore failed: ${(err as Error).message}`, 'error')
     } finally {
       setBusyId(null)
     }
@@ -30,14 +30,14 @@ export function TrashPage() {
 
   const discard = async (videoId: string, name: string) => {
     if (busyId) return
-    const ok = await confirm(`移除「${name}」的还原记录？\n文件仍留在系统回收站中，但其标签、评分与观看进度将无法再通过本应用恢复。`)
+    const ok = await confirm(`Remove the restore record for "${name}"?\nThe file stays in the recycle bin, but its tags, rating and watch progress can no longer be restored by this app.`)
     if (!ok) return
     setBusyId(videoId)
     try {
       await discardTrashRecord(videoId)
-      toast('已移除还原记录', 'info')
+      toast('Restore record removed', 'info')
     } catch (err) {
-      toast(`操作失败：${(err as Error).message}`, 'error')
+      toast(`Operation failed: ${(err as Error).message}`, 'error')
     } finally {
       setBusyId(null)
     }
@@ -45,7 +45,7 @@ export function TrashPage() {
 
   const restoreAll = async () => {
     if (restoringAll || trashItems.length === 0) return
-    const ok = await confirm(`还原全部 ${trashItems.length} 个视频到原位置？`)
+    const ok = await confirm(`Restore all ${trashItems.length} video(s) to their original locations?`)
     if (!ok) return
     setRestoringAll(true)
     let restored = 0
@@ -59,8 +59,8 @@ export function TrashPage() {
       }
     }
     setRestoringAll(false)
-    if (failed > 0) toast(`已还原 ${restored} 个，${failed} 个失败（可稍后重试或从系统回收站手动还原）`, 'error')
-    else toast(`已还原全部 ${restored} 个视频`, 'success')
+    if (failed > 0) toast(`Restored ${restored}, ${failed} failed (retry later or restore manually from the recycle bin)`, 'error')
+    else toast(`Restored all ${restored} video(s)`, 'success')
   }
 
   return (
@@ -68,13 +68,13 @@ export function TrashPage() {
       <div className="flex h-14 shrink-0 items-center justify-between border-b border-border px-6">
         <div className="flex items-center gap-2">
           <Trash2 className="h-4 w-4 text-muted-foreground" />
-          <h2 className="text-sm font-semibold text-foreground">回收站</h2>
+          <h2 className="text-sm font-semibold text-foreground">Trash</h2>
           <span className="text-xs text-muted-foreground">{trashItems.length}</span>
         </div>
         {trashItems.length > 0 && (
           <Button variant="outline" size="sm" disabled={restoringAll} onClick={restoreAll}>
             {restoringAll ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5 mr-1" />}
-            全部还原
+            Restore all
           </Button>
         )}
       </div>
@@ -83,8 +83,8 @@ export function TrashPage() {
         {trashItems.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-muted-foreground">
             <Video className="h-8 w-8" />
-            <p className="text-sm">回收站是空的</p>
-            <p className="text-xs">删除视频会先进入系统回收站，并在这里保留一条可还原的记录（含标签、评分与观看进度）</p>
+            <p className="text-sm">Trash is empty</p>
+            <p className="text-xs">Deleted videos first go to the system recycle bin; a restorable record (with tags, rating and watch progress) is kept here</p>
           </div>
         ) : (
           <div className="space-y-2">
@@ -99,7 +99,7 @@ export function TrashPage() {
                   <p className="mt-0.5 text-[11px] text-muted-foreground">
                     {formatFileSize(item.size)}
                     <span className="mx-1">·</span>
-                    删除于 {new Date(item.deletedAt).toLocaleString()}
+                    Deleted {new Date(item.deletedAt).toLocaleString()}
                   </p>
                 </div>
                 <span className="flex shrink-0 items-center gap-1.5">
@@ -110,14 +110,14 @@ export function TrashPage() {
                     onClick={() => restore(item.videoId, item.name)}
                   >
                     {busyId === item.videoId ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5 mr-1" />}
-                    还原
+                    Restore
                   </Button>
                   <Button
                     variant="ghost"
                     size="sm"
                     className="text-destructive hover:text-destructive"
                     disabled={busyId !== null || restoringAll}
-                    title="仅移除还原记录，文件仍在系统回收站"
+                    title="Remove the restore record only; the file stays in the recycle bin"
                     onClick={() => discard(item.videoId, item.name)}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
