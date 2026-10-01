@@ -567,6 +567,9 @@ export function VideoPlayerPage() {
     const rect = el.getBoundingClientRect()
     if (e.clientY - rect.top < rect.height - 64) { clearHoverPreview(); return }
     const x = e.clientX - rect.left
+    // The left edge of the control strip (play/pause, prev, volume) must stay
+    // bubble-free: a preview there sits right on top of the pause button.
+    if (x < 80) { clearHoverPreview(); return }
     const insetLeft = Math.min(64, rect.width * 0.05)
     const insetRight = Math.min(190, rect.width * 0.14)
     const fraction = Math.min(1, Math.max(0, (x - insetLeft) / Math.max(1, rect.width - insetLeft - insetRight)))
