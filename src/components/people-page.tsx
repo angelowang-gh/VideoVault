@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
-import { Pencil, Check, X, Users, Film, Merge, RefreshCw, Sparkles, Wand2 } from 'lucide-react'
+import { Pencil, Check, X, Users, User, Film, Merge, RefreshCw, Sparkles, Wand2 } from 'lucide-react'
 import { Button } from './ui/button'
 import { cn } from '@/lib/utils'
 import { RenameMergeConfirmDialog, findSameNameClusters } from './person-rename-merge'
@@ -464,7 +464,7 @@ function PersonCard({ cluster, editMode, editing, onStartEdit, onStopEdit, onOpe
     <img
       src={cluster.repFaceUrl}
       alt={cluster.name}
-      className="h-20 w-20 shrink-0 rounded-full border-2 border-border bg-surface-hover object-cover transition-smooth group-hover:border-primary"
+      className="h-32 w-32 shrink-0 rounded-full border-2 border-border bg-surface-hover object-cover transition-smooth group-hover:border-primary"
     />
   )
 
@@ -521,11 +521,15 @@ function PersonCard({ cluster, editMode, editing, onStartEdit, onStopEdit, onOpe
     >
       {avatar}
       {nameBlock}
-      <div className="flex items-center gap-1 text-[10px] text-muted-foreground">
-        <Film className="h-2.5 w-2.5" />
-        {cluster.videoIds.length} videos
-        <span className="mx-1">·</span>
-        {cluster.faceCount} faces
+      <div className="flex items-center gap-2 text-[10px] text-muted-foreground">
+        <span className="flex items-center gap-0.5" title="Videos">
+          <Film className="h-3 w-3" />
+          {cluster.videoIds.length}
+        </span>
+        <span className="flex items-center gap-0.5" title="Faces">
+          <User className="h-3 w-3" />
+          {cluster.faceCount}
+        </span>
       </div>
       {conflict && (
         <RenameMergeConfirmDialog
