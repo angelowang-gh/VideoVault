@@ -5,7 +5,7 @@ import { formatFileSize, formatDuration } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import type { Rating, VideoFile, FaceClusterInfo, VideoShot } from '@/lib/types'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
-import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling, Circle, CircleCheck, ListVideo, SkipForward, Tv, Milestone } from 'lucide-react'
+import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling, Circle, CircleCheck, ListVideo, SkipForward, Tv, Milestone, RefreshCw } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { TagBadge } from './tag-badge'
@@ -891,7 +891,7 @@ export function VideoPlayerPage() {
                   <X className="h-4 w-4" />
                 </button>
               </div>
-              <div className="grid grid-cols-5 gap-3">
+              <div className="grid gap-3 grid-cols-[repeat(auto-fill,minmax(min(100%,190px),1fr))]">
                 {recommendList.map(v => (
                   <a
                     key={v.id}
@@ -912,6 +912,21 @@ export function VideoPlayerPage() {
                     </div>
                   </a>
                 ))}
+              </div>
+              <div className="mt-5 flex justify-center">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="gap-1.5"
+                  title="重新随机推荐一批视频"
+                  onClick={() => {
+                    const current = videos.find(v => v.id === videoId)
+                    if (current) setRecommendList(pickRecommendations(current, videos, faceClusters))
+                  }}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  换一批
+                </Button>
               </div>
             </div>
           )}
