@@ -227,6 +227,11 @@ export function VideoGrid() {
     <div className="mb-2 flex items-center gap-3 flex-wrap">
       <span className="text-xs text-muted-foreground shrink-0">
         {filteredVideos.length} video{filteredVideos.length !== 1 ? 's' : ''}
+        {hasMore && (
+          <span className="ml-1" title="向下滚动自动加载更多">
+            （已显示 {renderedCount}，滚动加载更多）
+          </span>
+        )}
       </span>
       {selectionMode && (
         <span className="flex items-center gap-1">
