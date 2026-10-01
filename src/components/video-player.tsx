@@ -314,6 +314,17 @@ export function VideoPlayerPage() {
   // while they load or when the video has none.
   const [shots, setShots] = useState<VideoShot[] | null>(null)
   const [hoverPreview, setHoverPreview] = useState<{ time: number; x: number; width: number } | null>(null)
+  // The preview bubble sits right above the native control strip; showing it
+  // instantly on every brush-over blocked the pause button. It now appears
+  // only after a short dwell and hides the moment a press starts anywhere.
+  const hoverDelayTimer = useRef<number | null>(null)
+  const clearHoverPreview = () => {
+    if (hoverDelayTimer.current !== null) {
+      window.clearTimeout(hoverDelayTimer.current)
+      hoverDelayTimer.current = null
+    }
+    setHoverPreview(null)
+  }
 
   // Display fit / aspect ratio state
   const [fitMode, setFitMode] = useState<FitMode>('contain')
@@ -552,18 +563,35 @@ export function VideoPlayerPage() {
   // only and never swallows clicks (pointer-events: none).
   const handleTimelineHover = (e: ReactMouseEvent<HTMLVideoElement>) => {
     const el = videoRef.current
-    if (!el || !el.duration || Number.isNaN(el.duration)) { setHoverPreview(null); return }
+    if (!el || !el.duration || Number.isNaN(el.duration)) { clearHoverPreview(); return }
     const rect = el.getBoundingClientRect()
-    if (e.clientY - rect.top < rect.height - 64) { setHoverPreview(null); return }
+    if (e.clientY - rect.top < rect.height - 64) { clearHoverPreview(); return }
     const x = e.clientX - rect.left
     const insetLeft = Math.min(64, rect.width * 0.05)
     const insetRight = Math.min(190, rect.width * 0.14)
     const fraction = Math.min(1, Math.max(0, (x - insetLeft) / Math.max(1, rect.width - insetLeft - insetRight)))
-    setHoverPreview({ time: fraction * el.duration, x, width: rect.width })
+    const next = { time: fraction * el.duration, x, width: rect.width }
+    // Already visible: follow the pointer. Otherwise dwell briefly first, so
+    // moving straight to the pause button never summons the bubble.
+    if (hoverPreview) setHoverPreview(next)
+    else if (hoverDelayTimer.current === null) {
+      hoverDelayTimer.current = window.setTimeout(() => {
+        hoverDelayTimer.current = null
+        setHoverPreview(next)
+      }, 350)
+    } else {
+      // Keep the pending position fresh while the delay runs.
+      window.clearTimeout(hoverDelayTimer.current)
+      hoverDelayTimer.current = window.setTimeout(() => {
+        hoverDelayTimer.current = null
+        setHoverPreview(next)
+      }, 350)
+    }
   }
 
   useEffect(() => () => {
     if (surfaceClickTimer.current !== null) window.clearTimeout(surfaceClickTimer.current)
+    if (hoverDelayTimer.current !== null) window.clearTimeout(hoverDelayTimer.current)
   }, [videoId])
 
   // Marking unwatched stops and rewinds the player, so later pagehide saves
@@ -796,7 +824,8 @@ export function VideoPlayerPage() {
             onClick={handleSurfaceClick}
             onDoubleClick={handleSurfaceDoubleClick}
             onMouseMove={handleTimelineHover}
-            onMouseLeave={() => setHoverPreview(null)}
+            onMouseLeave={clearHoverPreview}
+            onPointerDown={clearHoverPreview}
             onLoadedMetadata={e => {
               const v = e.currentTarget
               if (v.videoWidth && v.videoHeight) setNaturalAspect(v.videoWidth / v.videoHeight)
@@ -824,7 +853,7 @@ export function VideoPlayerPage() {
           {hoverPreview && hoverShot && (
             <div
               className="pointer-events-none absolute z-10 flex -translate-x-1/2 flex-col items-center"
-              style={{ left: Math.min(Math.max(hoverPreview.x, 92), Math.max(92, hoverPreview.width - 92)), bottom: 76 }}
+              style={{ left: Math.min(Math.max(hoverPreview.x, 92), Math.max(92, hoverPreview.width - 92)), bottom: 96 }}
             >
               <img src={hoverShot.url} alt="" className="w-44 rounded-md border border-border shadow-card-hover" />
               <span className="mt-1 rounded bg-black/80 px-1.5 py-0.5 text-[11px] tabular-nums text-white">
