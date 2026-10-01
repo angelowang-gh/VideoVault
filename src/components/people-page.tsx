@@ -70,10 +70,20 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
           </div>
         ) : (
           <div
-            className="grid gap-5"
-            style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))' }}
+            className="grid gap-3"
+            style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(132px, 1fr))' }}
           >
-            {faceClusters.map(c => (
+            {[...faceClusters]
+              .sort((a, b) => {
+                // Named people first (alphabetical); auto-generated "Person N"
+                // placeholders last (numerical).
+                const unnamed = (name: string) => /^Person\s+\d+$/i.test(name)
+                const ua = unnamed(a.name) ? 1 : 0
+                const ub = unnamed(b.name) ? 1 : 0
+                if (ua !== ub) return ua - ub
+                return a.name.localeCompare(b.name, undefined, { numeric: true })
+              })
+              .map(c => (
               <PersonCard
                 key={c.id}
                 cluster={c}
@@ -454,7 +464,7 @@ function PersonCard({ cluster, editMode, editing, onStartEdit, onStopEdit, onOpe
     <img
       src={cluster.repFaceUrl}
       alt={cluster.name}
-      className="h-32 w-32 shrink-0 rounded-full border-2 border-border bg-surface-hover object-cover transition-smooth group-hover:border-primary"
+      className="h-20 w-20 shrink-0 rounded-full border-2 border-border bg-surface-hover object-cover transition-smooth group-hover:border-primary"
     />
   )
 
@@ -488,7 +498,7 @@ function PersonCard({ cluster, editMode, editing, onStartEdit, onStopEdit, onOpe
     </div>
   ) : (
     <div className="flex w-full items-center justify-center gap-1.5">
-      <span className="truncate text-sm font-medium text-foreground">{cluster.name}</span>
+      <span className="truncate text-xs font-medium text-foreground">{cluster.name}</span>
       {editMode && (
         <button
           onClick={e => { e.stopPropagation(); startEdit() }}
@@ -504,15 +514,15 @@ function PersonCard({ cluster, editMode, editing, onStartEdit, onStopEdit, onOpe
   return (
     <div
       className={cn(
-        "group flex flex-col items-center gap-3 rounded-xl border border-border bg-card p-5 transition-smooth",
+        "group flex flex-col items-center gap-2 rounded-xl border border-border bg-card p-3 transition-smooth",
         !editMode && "cursor-pointer hover:border-primary/50 hover:shadow-card-hover"
       )}
       onClick={!editMode ? onOpen : undefined}
     >
       {avatar}
       {nameBlock}
-      <div className="flex items-center gap-1 text-xs text-muted-foreground">
-        <Film className="h-3 w-3" />
+      <div className="flex items-center gap-1 text-[10px] text-muted-foreground">
+        <Film className="h-2.5 w-2.5" />
         {cluster.videoIds.length} videos
         <span className="mx-1">·</span>
         {cluster.faceCount} faces
