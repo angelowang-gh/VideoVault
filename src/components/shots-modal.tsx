@@ -14,7 +14,7 @@ interface ShotsModalProps {
 }
 
 export function ShotsModal({ video, onClose }: ShotsModalProps) {
-  const { refreshFaces, setVideoCover, deleteVideos } = useApp()
+  const { refreshFaces, setVideoCover, deleteVideos, faceClusters } = useApp()
   const { confirm, dialog } = useConfirm()
   const [shots, setShots] = useState<VideoShot[] | null>(null)
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null)
@@ -368,6 +368,33 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
                   New person
                 </button>
               )}
+              {recommendations !== null && faceClusters.length > 0 && (() => {
+                const suggested = new Set(recommendations.map(rec => rec.clusterId))
+                const others = faceClusters
+                  .filter(cluster => !suggested.has(cluster.id))
+                  .sort((a, b) => b.videoIds.length - a.videoIds.length)
+                if (others.length === 0) return null
+                return (
+                  <select
+                    aria-label="Assign to an existing person from the library"
+                    title="Assign these faces to any person already in the library"
+                    disabled={assigning}
+                    value=""
+                    onChange={e => {
+                      const clusterId = e.target.value
+                      if (clusterId) void handleAssign(clusterId)
+                    }}
+                    className="h-9 max-w-52 rounded-full border border-dashed border-muted-foreground/40 bg-transparent px-3 text-xs text-muted-foreground transition-smooth hover:border-primary hover:text-primary disabled:pointer-events-none disabled:opacity-50"
+                  >
+                    <option value="">Assign to existing person…</option>
+                    {others.map(cluster => (
+                      <option key={cluster.id} value={cluster.id}>
+                        {cluster.name} ({cluster.videoIds.length})
+                      </option>
+                    ))}
+                  </select>
+                )
+              })()}
             </div>
           )}
         </div>
