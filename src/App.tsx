@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { BrowserRouter, Routes, Route } from 'react-router-dom'
 import { AppProvider, useApp } from '@/lib/store'
-import { Sidebar, TopBar, MainTabs, type MainTab } from '@/components/layout'
+import { Sidebar, TopBar, MainTabs, useSidebarNav, type MainTab } from '@/components/layout'
 import { VideoGrid } from '@/components/video-grid'
 import { PeoplePage } from '@/components/people-page'
 import { TagsPage } from '@/components/tags-page'
@@ -57,14 +57,16 @@ function MainPage() {
     setFaceContext(() => new Set(faceProcessedIds), () => { refreshFaces() })
   }, [faceProcessedIds, refreshFaces])
 
+  const nav = useSidebarNav()
+
   return (
     <div className="flex h-screen overflow-hidden bg-background">
-      <Sidebar />
+      <Sidebar nav={nav} />
       <main className="flex flex-1 min-h-0 min-w-0 flex-col">
         <MainTabs tab={tab} onChange={setTab} showSettings={showSettings} onCloseSettings={closeSettings} trashCount={trashItems.length} />
         {tab === 'videos' ? (
           <>
-            <TopBar />
+            <TopBar nav={nav} />
             <VideoGrid />
           </>
         ) : tab === 'people' ? (

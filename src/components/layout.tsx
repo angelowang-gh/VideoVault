@@ -1,15 +1,43 @@
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect, useCallback } from 'react'
 import { useApp } from '@/lib/store'
 import { RESOLUTION_OPTIONS, ORIENTATION_LABELS, DURATION_OPTIONS, DURATION_LABELS, type Orientation } from '@/lib/types'
 import {
   Search, Grid3X3, List, Settings, Film, FolderOpen, Plus, RefreshCw,
   Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users, ChevronDown, X, Tag, Calendar,
   Pause, Play, ScanSearch, LoaderCircle, Copy, History, Clock, CheckSquare, ScanFace,
-  ListVideo, Shuffle, Tv, Trash2,
+  ListVideo, Shuffle, Tv, Trash2, Menu, PanelLeft, PanelLeftClose,
 } from 'lucide-react'
 import { Button } from './ui/button'
 import { getTagColorStyle } from './tag-badge'
 import { cn } from '@/lib/utils'
+
+// --- Sidebar navigation state (desktop collapse + mobile drawer) ---
+
+export interface SidebarNav {
+  /** Desktop only: the sidebar is collapsed to zero width. */
+  collapsed: boolean
+  toggleCollapsed: () => void
+  /** Mobile only: the sidebar is open as a floating drawer. */
+  mobileOpen: boolean
+  openMobile: () => void
+  closeMobile: () => void
+}
+
+export function useSidebarNav(): SidebarNav {
+  const [collapsed, setCollapsed] = useState(() => {
+    try { return localStorage.getItem('videovault-sidebar-collapsed') === '1' } catch { return false }
+  })
+  const [mobileOpen, setMobileOpen] = useState(false)
+  const toggleCollapsed = useCallback(() => {
+    setCollapsed(prev => {
+      try { localStorage.setItem('videovault-sidebar-collapsed', prev ? '0' : '1') } catch { /* private mode */ }
+      return !prev
+    })
+  }, [])
+  const openMobile = useCallback(() => setMobileOpen(true), [])
+  const closeMobile = useCallback(() => setMobileOpen(false), [])
+  return { collapsed, toggleCollapsed, mobileOpen, openMobile, closeMobile }
+}
 
 // --- Collapsible sidebar section ---
 function SidebarSection({ title, icon: Icon, children, defaultOpen = true }: {
@@ -21,6 +49,7 @@ function SidebarSection({ title, icon: Icon, children, defaultOpen = true }: {
       <button
         onClick={() => setOpen(!open)}
         aria-expanded={open}
+        data-keep-drawer
         className="flex w-full items-center gap-2 px-2 py-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground transition-smooth"
       >
         <Icon className="h-3.5 w-3.5" />
@@ -67,7 +96,7 @@ function StarRating({ value, size = 14 }: { value: number; size?: number }) {
 }
 
 // --- Sidebar ---
-export function Sidebar() {
+export function Sidebar({ nav }: { nav?: SidebarNav }) {
   const {
     filters, setFilter, clearFilters,
     setShowSettings, videos, scanPaths, faceClusters, tags, tagCounts,
@@ -76,6 +105,15 @@ export function Sidebar() {
     durationCounts, countryCounts, sceneCounts, personCounts, pathCounts, yearCounts, yearDuplicateCounts,
     continueCount, recentCount,
   } = useApp()
+  const { mobileOpen, closeMobile } = nav ?? {}
+
+  // Esc dismisses the mobile drawer.
+  useEffect(() => {
+    if (!mobileOpen) return
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') closeMobile?.() }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [mobileOpen, closeMobile])
 
   const years = Object.keys(yearCounts).sort((a, b) => {
     if (a === 'unknown') return 1
@@ -89,15 +127,60 @@ export function Sidebar() {
     filters.collectionId || filters.seriesKey
 
   return (
-    <aside className="flex h-full w-64 shrink-0 flex-col border-r border-border bg-sidebar">
+    <>
+      {/* Mobile backdrop; the drawer slides over the content instead of pushing it */}
+      {nav?.mobileOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-black/60 backdrop-blur-sm md:hidden"
+          onClick={nav.closeMobile}
+          aria-hidden="true"
+        />
+      )}
+      <aside
+        className={cn(
+          'flex h-full w-64 shrink-0 flex-col border-r border-border bg-sidebar',
+          nav && 'fixed inset-y-0 left-0 z-50 transition-transform duration-200 ease-in-out md:static md:z-auto md:transition-[width] md:duration-200',
+          nav && (nav.mobileOpen ? 'translate-x-0 shadow-card-hover' : '-translate-x-full md:translate-x-0 md:shadow-none'),
+          nav?.collapsed && 'md:w-0 md:overflow-hidden md:border-r-0',
+        )}
+        onClick={e => {
+          // Tapping any navigation action on mobile reads the result in the
+          // grid, so the drawer gets out of the way; section toggles and the
+          // header keep it open.
+          const target = e.target as HTMLElement
+          if (nav?.mobileOpen && target.closest('button, a, select') && !target.closest('[data-keep-drawer]')) nav.closeMobile()
+        }}
+      >
+        <div className="flex h-full w-64 shrink-0 flex-col">
       {/* Logo */}
-      <div className="flex items-center gap-3 px-5 py-4">
+      <div className="flex items-center gap-3 px-5 py-4" data-keep-drawer>
         <div className="flex h-9 w-9 items-center justify-center rounded-lg gradient-primary shadow-glow">
           <Film className="h-5 w-5 text-primary-foreground" />
         </div>
         <div>
           <h1 className="text-base font-bold text-foreground tracking-tight">VideoVault</h1>
           <p className="text-xs text-muted-foreground">{videos.length} videos</p>
+        </div>
+        <div className="ml-auto flex items-center gap-1">
+          <button
+            type="button"
+            onClick={closeMobile}
+            aria-label="Close navigation"
+            title="Close navigation"
+            className="rounded-md p-1.5 text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth md:hidden"
+          >
+            <PanelLeftClose className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={nav?.toggleCollapsed}
+            aria-label="Collapse navigation"
+            aria-expanded={!(nav?.collapsed ?? false)}
+            title="Collapse sidebar"
+            className="hidden rounded-md p-1.5 text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth md:inline-flex"
+          >
+            <PanelLeftClose className="h-4 w-4" />
+          </button>
         </div>
       </div>
 
@@ -523,7 +606,9 @@ export function Sidebar() {
           Settings
         </Button>
       </div>
-    </aside>
+        </div>
+      </aside>
+    </>
   )
 }
 
@@ -679,7 +764,7 @@ export function MainTabs({ tab, onChange, showSettings, onCloseSettings, trashCo
 }
 
 // --- TopBar ---
-export function TopBar() {
+export function TopBar({ nav }: { nav?: SidebarNav }) {
   const { filters, setFilter, viewMode, setViewMode, refreshVideos, setShowSettings, selectionMode, setSelectionMode, setSelectedVideoIds, shuffleSeed, setShuffleSeed, reshuffle } = useApp()
   const [isRefreshing, setIsRefreshing] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -696,6 +781,18 @@ export function TopBar() {
 
   return (
     <header className="flex h-14 items-center gap-4 border-b border-border bg-background px-6">
+      {nav && (
+        <>
+          <Button variant="ghost" size="icon" className="md:hidden shrink-0" title="Open navigation" aria-label="Open navigation" onClick={nav.openMobile}>
+            <Menu className="h-4 w-4" />
+          </Button>
+          {nav.collapsed && (
+            <Button variant="ghost" size="icon" className="hidden md:inline-flex shrink-0" title="Show navigation" aria-label="Show navigation" onClick={nav.toggleCollapsed}>
+              <PanelLeft className="h-4 w-4" />
+            </Button>
+          )}
+        </>
+      )}
       <div className="relative flex-1 max-w-md">
         <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
         <input
