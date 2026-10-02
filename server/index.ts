@@ -1805,65 +1805,6 @@ app.post('/api/videos/:videoId/reveal', async (req, res) => {
   }
 })
 
-// Open the original file with whatever player Windows associates with it.
-// The browser cannot decode every container/codec the library can index, so
-// this hands playback back to the OS instead of leaving a dead player page.
-app.post('/api/videos/:videoId/open', async (req, res) => {
-  // CORS alone does not prevent a foreign page from launching a local application.
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Open is only available to local clients' })
-    return
-  }
-  if (!req.is('application/json')) {
-    res.status(415).json({ success: false, error: 'A JSON request is required' })
-    return
-  }
-  const { videoId } = req.params
-  const body = req.body === undefined ? {} : req.body
-  if (!/^v_[a-z0-9]{1,16}$/.test(videoId) || !body || typeof body !== 'object'
-    || Array.isArray(body) || Object.keys(body).length > 0) {
-    res.status(400).json({ success: false, error: 'Provide a valid video id and an empty JSON object, not a file path' })
-    return
-  }
-  if (process.platform !== 'win32') {
-    res.status(501).json({ success: false, error: 'Opening with the system player is only supported on Windows' })
-    return
-  }
-  try {
-    const data = loadData(true)
-    const video = findVideo(data, videoId)
-    if (!video) {
-      res.status(404).json({ success: false, error: 'Video not found in loaded folders' })
-      return
-    }
-    const absolutePath = path.resolve(video.path)
-    const root = data.scanPaths.map(scanPath => path.resolve(scanPath)).find(scanPath => isInsideVideoRoot(absolutePath, scanPath))
-    try {
-      if (!root) throw new Error('Inactive video')
-      await fs.promises.lstat(absolutePath)
-      if (scanPathsKey(loadData(true).scanPaths) !== scanPathsKey(data.scanPaths)) throw new Error('Loaded folders changed')
-    } catch {
-      res.status(404).json({ success: false, error: 'Video is missing, changed, or outside loaded folders' })
-      return
-    }
-    // start treats its first quoted argument as the console title, hence the
-    // empty title; verbatim args keep cmd from interpreting characters like &
-    // inside filenames that hold no spaces.
-    const child = spawn('cmd.exe', ['/d', '/c', 'start', '""', `"${absolutePath}"`], {
-      shell: false, windowsVerbatimArguments: true, stdio: 'ignore', detached: true, windowsHide: true,
-    })
-    child.once('error', () => {
-      if (!res.headersSent) res.status(500).json({ success: false, error: 'The system player could not be started' })
-    })
-    child.once('spawn', () => {
-      child.unref()
-      res.json({ success: true, data: null })
-    })
-  } catch {
-    res.status(500).json({ success: false, error: 'The system player could not be started' })
-  }
-})
-
 // Get all scanned videos
 app.get('/api/videos', (_req, res) => {
   const data = loadData()

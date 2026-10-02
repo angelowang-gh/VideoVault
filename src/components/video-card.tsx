@@ -4,13 +4,13 @@ import { useApp } from '@/lib/store'
 import { formatFileSize, formatDuration } from '@/lib/utils'
 import type { VideoFile, VideoClassification, VideoMeta, VideoShot } from '@/lib/types'
 import { RESOLUTION_OPTIONS, ORIENTATION_OPTIONS, DURATION_OPTIONS, ORIENTATION_LABELS, DURATION_LABELS, isLegacyCodec } from '@/lib/types'
-import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2, CircleCheck, Trash2, MonitorPlay, AlertTriangle } from 'lucide-react'
+import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2, CircleCheck, Trash2, AlertTriangle } from 'lucide-react'
 import { TagBadge, ColorPicker, getTagColorStyle } from './tag-badge'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
-import { api, getThumbnailUrl, getVideoStreamUrl, isLocalClient } from '@/lib/api'
+import { api, getThumbnailUrl, isLocalClient } from '@/lib/api'
 import { maybeProcessFaces } from '@/lib/thumbnail'
 import { useVideoDevice } from '@/lib/device'
 import { ShotsModal } from './shots-modal'
@@ -314,23 +314,18 @@ function DuplicateLinks({ video, className }: VideoCardProps & { className?: str
   )
 }
 
-// Hands playback to a system player for containers/codecs the browser can't
-// decode: on the host machine the server launches its default player; on a LAN
-// device the video stream is handed to that device's own player instead.
-function OpenExternalButton({ videoId, videoName, variant }: { videoId: string; videoName: string; variant: 'card' | 'list' }) {
+// Opens the file's folder in Windows Explorer with the file selected (host
+// machines only — a LAN device cannot browse the server's folders).
+function RevealFolderButton({ videoId, videoName, variant }: { videoId: string; videoName: string; variant: 'card' | 'list' }) {
   const [opening, setOpening] = useState(false)
-  const openExternal = async () => {
+  if (!isLocalClient) return null
+  const reveal = async () => {
     if (opening) return
     setOpening(true)
     try {
-      if (isLocalClient) {
-        await api.openVideoExternal(videoId)
-        toast('Opened in the system player', 'success')
-      } else {
-        window.open(getVideoStreamUrl(videoId), '_blank', 'noopener')
-      }
+      await api.revealVideoFile(videoId)
     } catch (error) {
-      toast(`Could not open in the system player: ${(error as Error).message}`, 'error')
+      toast(`Could not open the folder: ${(error as Error).message}`, 'error')
     } finally {
       setOpening(false)
     }
@@ -338,10 +333,10 @@ function OpenExternalButton({ videoId, videoName, variant }: { videoId: string; 
   return (
     <button
       type="button"
-      aria-label={`Open ${videoName} in the system player`}
-      title="Open in system player (plays formats the browser can't decode)"
+      aria-label={`Open the folder of ${videoName} in Explorer`}
+      title="Open this file's folder in Explorer"
       disabled={opening}
-      onClick={event => { event.preventDefault(); event.stopPropagation(); void openExternal() }}
+      onClick={event => { event.preventDefault(); event.stopPropagation(); void reveal() }}
       className={cn(
         'shrink-0 text-muted-foreground transition-smooth hover:text-foreground',
         variant === 'card' ? 'rounded-md p-1 hover:bg-surface-hover' : 'rounded-md p-2 hover:bg-surface',
@@ -349,7 +344,7 @@ function OpenExternalButton({ videoId, videoName, variant }: { videoId: string; 
     >
       {opening
         ? <Loader2 className={cn('animate-spin', variant === 'card' ? 'h-3.5 w-3.5' : 'h-4 w-4')} />
-        : <MonitorPlay className={variant === 'card' ? 'h-3.5 w-3.5' : 'h-4 w-4'} />}
+        : <FolderOpen className={variant === 'card' ? 'h-3.5 w-3.5' : 'h-4 w-4'} />}
     </button>
   )
 }
@@ -571,7 +566,7 @@ export function VideoCard({ video }: VideoCardProps) {
             {new Date(video.lastModified).toLocaleDateString()}
           </span>
           <div className="ml-auto flex shrink-0 items-center gap-1.5">
-            <OpenExternalButton videoId={video.id} videoName={video.name} variant="card" />
+            <RevealFolderButton videoId={video.id} videoName={video.name} variant="card" />
             <button
               onClick={() => setShowShots(true)}
               className="flex items-center gap-1 transition-smooth hover:text-primary hover:underline underline-offset-2"
@@ -731,7 +726,7 @@ export function VideoListItem({ video }: VideoCardProps) {
 
       {/* Actions */}
       <div className="flex shrink-0 items-center gap-0.5">
-        <OpenExternalButton videoId={video.id} videoName={video.name} variant="list" />
+        <RevealFolderButton videoId={video.id} videoName={video.name} variant="list" />
         <AddToCollectionButton videoIds={[video.id]} />
         <button
           type="button"

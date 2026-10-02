@@ -204,12 +204,12 @@ test('a cross-origin forgery from a LAN client is rejected without saving', asyn
   assert.equal(f.server.state.getState().videoMeta[f.id]?.rating, undefined, 'rejected writes must not save')
 })
 
-test('process-launching routes stay restricted to the host machine', async t => {
+test('file-touching routes stay restricted to the host machine', async t => {
   const f = await fixture(t)
-  const response = await f.server.request('POST', `/api/videos/${f.id}/open`, {
-    body: {},
+  const response = await f.server.request('POST', '/api/videos/batch-delete', {
+    body: { videoIds: [f.id] },
     remoteAddress: LAN_CLIENT,
   })
   assert.equal(response.status, 403)
-  assert.deepEqual(response.body, { success: false, error: 'Open is only available to local clients' })
+  assert.match(response.body.error, /only available to local clients/)
 })

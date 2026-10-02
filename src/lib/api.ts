@@ -45,10 +45,6 @@ export const api = {
     method: 'POST',
     body: JSON.stringify({}),
   }),
-  openVideoExternal: (videoId: string) => request<null>(`/videos/${videoId}/open`, {
-    method: 'POST',
-    body: JSON.stringify({}),
-  }),
   getRemuxProgress: (videoId: string) => request<{ running: boolean; percent: number; speed: number | null; done?: boolean; error?: string }>(`/videos/${videoId}/remux-progress`),
   convertVideo: (videoId: string) => request<{ started: boolean }>(`/videos/${videoId}/convert`, { method: 'POST', body: JSON.stringify({}) }),
   batchConvert: (videoIds: string[]) =>

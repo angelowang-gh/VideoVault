@@ -5,7 +5,7 @@ import { formatFileSize, formatDuration } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import type { Rating, VideoFile, FaceClusterInfo, VideoShot } from '@/lib/types'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
-import { ArrowLeft, Tag, Star, Monitor, MonitorPlay, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling, Circle, CircleCheck, ListVideo, SkipForward, Tv, Milestone, RefreshCw } from 'lucide-react'
+import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling, Circle, CircleCheck, ListVideo, SkipForward, Tv, Milestone, RefreshCw, FolderOpen } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
@@ -385,19 +385,13 @@ export function VideoPlayerPage() {
     return () => { stopped = true; clearInterval(timer) }
   }, [remuxing, videoId])
 
-  const openInSystemPlayer = async () => {
-    if (!video) return
-    // On a LAN device the system player is the device's own: hand it the raw
-    // stream instead of asking the server to launch its player.
-    if (!isLocalClient) {
-      window.open(getVideoStreamUrl(video.id), '_blank', 'noopener')
-      return
-    }
+  const revealFolder = async () => {
+    if (!video || !isLocalClient) return
     try {
-      await api.openVideoExternal(video.id)
-      toast('Opened in the system player', 'success')
+      await api.revealVideoFile(video.id)
+      toast("Opened the file's folder in Explorer", 'success')
     } catch (error) {
-      toast(`Could not open in the system player: ${(error as Error).message}`, 'error')
+      toast(`Could not open the folder: ${(error as Error).message}`, 'error')
     }
   }
 
@@ -925,13 +919,15 @@ export function VideoPlayerPage() {
             <ChapterMenu times={chapterTimes} onSeek={seekToTime} />
             <SpeedMenu rate={playbackRate} onRate={changePlaybackRate} />
             <RatioMenu fitMode={fitMode} aspectRatio={aspectRatio} onFitMode={setFitMode} onAspectRatio={setAspectRatio} />
-            <button
-              onClick={() => void openInSystemPlayer()}
-              title="Open in system player (plays formats this browser can't decode)"
-              className="rounded-md bg-background/70 px-1.5 py-1.5 text-muted-foreground hover:text-foreground transition-smooth"
-            >
-              <MonitorPlay className="h-4 w-4" />
-            </button>
+            {isLocalClient && (
+              <button
+                onClick={() => void revealFolder()}
+                title="Open this file's folder in Explorer"
+                className="rounded-md bg-background/70 px-1.5 py-1.5 text-muted-foreground hover:text-foreground transition-smooth"
+              >
+                <FolderOpen className="h-4 w-4" />
+              </button>
+            )}
           </div>
 
           {/* Resume prompt */}
@@ -967,23 +963,25 @@ export function VideoPlayerPage() {
             </div>
           )}
 
-          {/* Decode-failure fallback: hand playback to the OS player */}
+          {/* Decode-failure fallback: point at the folder, playback via the OS player */}
           {decodeFailed && !showRecommend && (
             <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/85 backdrop-blur-sm animate-fade-in">
               <div className="mx-4 w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-card-hover text-center animate-scale-in">
-                <MonitorPlay className="mx-auto h-8 w-8 text-muted-foreground" />
+                <FolderOpen className="mx-auto h-8 w-8 text-muted-foreground" />
                 <h3 className="mt-2 text-sm font-semibold text-foreground">This browser can't decode this file</h3>
                 <p className="mt-2 text-sm text-muted-foreground">
                   {video.meta.codec
-                    ? `The video codec (${video.meta.codec.toUpperCase()}) can't be decoded by browsers, so converting the container can't help. Open it with your system player instead.`
-                    : 'The container or codec (e.g. HEVC, AVI, WMV) isn\'t supported here. Open it with your system player instead.'}
+                    ? `The video codec (${video.meta.codec.toUpperCase()}) can't be decoded by browsers, so converting the container can't help. Open its folder in Explorer and play it with your own player.`
+                    : 'The container or codec (e.g. HEVC, AVI, WMV) isn\'t supported here. Open its folder in Explorer and play it with your own player.'}
                 </p>
                 <div className="mt-4 flex justify-center gap-2">
                   <Button variant="outline" size="sm" onClick={() => { setDecodeRetry(n => n + 1); setUseRemux(false); setDecodeFailed(false) }}>Try again</Button>
-                  <Button size="sm" onClick={() => void openInSystemPlayer()}>
-                    <MonitorPlay className="mr-1 h-3.5 w-3.5" />
-                    Open in system player
-                  </Button>
+                  {isLocalClient && (
+                    <Button size="sm" onClick={() => void revealFolder()}>
+                      <FolderOpen className="mr-1 h-3.5 w-3.5" />
+                      Open folder in Explorer
+                    </Button>
+                  )}
                 </div>
               </div>
             </div>
