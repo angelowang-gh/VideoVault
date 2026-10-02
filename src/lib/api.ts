@@ -183,6 +183,8 @@ export const api = {
     request<void>(`/trash/${videoId}`, { method: 'DELETE' }),
   purgeTrashItem: (videoId: string) =>
     request<{ purged: number }>(`/trash/${videoId}/purge`, { method: 'POST', body: JSON.stringify({}) }),
+  revealTrashFolder: (videoId: string) =>
+    request<null>(`/trash/${videoId}/reveal`, { method: 'POST', body: JSON.stringify({}) }),
   getOrphans: () => request<{ entries: OrphanEntry[] }>('/library/orphans'),
   cleanupOrphans: (ids: string[]) =>
     request<{ cleaned: number; backupsScrubbed: number }>('/library/orphans/cleanup', {

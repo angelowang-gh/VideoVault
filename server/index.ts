@@ -2873,10 +2873,46 @@ app.delete('/api/trash/:videoId', (req, res) => {
   res.json({ success: true })
 })
 
+// Opens the folder that held a recycled file in Windows Explorer — the file
+// itself lives in the recycle bin, so the parent folder is what remains to
+// inspect. Host-only by design.
+app.post('/api/trash/:videoId/reveal', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Reveal is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { videoId } = req.params
+  const record = recentlyDeleted.find(entry => entry.videoId === videoId)
+  if (!record) {
+    res.status(404).json({ success: false, error: 'Trash record not found' })
+    return
+  }
+  if (process.platform !== 'win32') {
+    res.status(501).json({ success: false, error: 'Reveal is only supported on Windows' })
+    return
+  }
+  const folder = path.dirname(path.resolve(record.path))
+  if (!fs.existsSync(folder)) {
+    res.status(404).json({ success: false, error: 'The folder no longer exists' })
+    return
+  }
+  const child = spawn('C:\\Windows\\explorer.exe', [folder], { shell: false, stdio: 'ignore', detached: true })
+  child.once('error', () => {
+    if (!res.headersSent) res.status(500).json({ success: false, error: 'Windows Explorer could not be started' })
+  })
+  child.once('spawn', () => {
+    child.unref()
+    res.json({ success: true, data: null })
+  })
+})
+
 // Destroys the recycled file permanently: the recycle bin entry is purged from
 // disk (unrecoverable) and the restore record is removed. Host-only by design.
-app.post('/api/trash/:videoId/purge', async (req, res) => {
-  if (!isLocalControlRequest(req)) {
+app.post('/api/trash/:videoId/purge', async (req, res) => {  if (!isLocalControlRequest(req)) {
     res.status(403).json({ success: false, error: 'Purging is only available to local clients' })
     return
   }

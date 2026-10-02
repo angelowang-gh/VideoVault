@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { useApp } from '@/lib/store'
+import { api } from '@/lib/api'
 import { formatFileSize } from '@/lib/utils'
 import { Loader2, RotateCcw, Trash2, Video, XCircle } from 'lucide-react'
 import { Button } from './ui/button'
@@ -59,6 +60,14 @@ export function TrashPage() {
     }
   }
 
+  const revealFolder = async (videoId: string, name: string) => {
+    try {
+      await api.revealTrashFolder(videoId)
+    } catch (err) {
+      toast(`Could not open the folder of "${name}": ${(err as Error).message}`, 'error')
+    }
+  }
+
   const restoreAll = async () => {
     if (restoringAll || trashItems.length === 0) return
     const ok = await confirm(`Restore all ${trashItems.length} video(s) to their original locations?`)
@@ -109,9 +118,14 @@ export function TrashPage() {
                 <Trash2 className="h-4 w-4 shrink-0 text-muted-foreground" />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-medium text-foreground" title={item.name}>{item.name}</p>
-                  <p className="mt-0.5 truncate text-[11px] text-muted-foreground" title={item.path}>
+                  <button
+                    type="button"
+                    title={`Open the folder in Explorer: ${item.path}`}
+                    onClick={() => void revealFolder(item.videoId, item.name)}
+                    className="mt-0.5 block max-w-full truncate text-left text-[11px] text-muted-foreground hover:text-primary hover:underline underline-offset-2 transition-smooth cursor-pointer"
+                  >
                     {item.path}
-                  </p>
+                  </button>
                   <p className="mt-0.5 text-[11px] text-muted-foreground">
                     {formatFileSize(item.size)}
                     <span className="mx-1">·</span>

@@ -35,6 +35,8 @@ function generateVideoId(filePath) {
 
 async function startServer(tempRoot) {
   let capturedApp
+  const remotes = new Map()
+  let requestNumber = 0
   const writes = []
   const observedFs = Object.create(fs)
   for (const method of ['writeFileSync', 'writeFile']) {
@@ -82,7 +84,15 @@ async function startServer(tempRoot) {
   const closeDatabase = typeof module.exports.__closeDatabase === 'function'
     ? module.exports.__closeDatabase
     : null
-  const server = http.createServer(capturedApp)
+  // One-shot header lets fixtures spoof req.socket.remoteAddress, mirroring
+  // how a LAN client would reach the endpoints.
+  const server = http.createServer((req, res) => {
+    const remote = remotes.get(req.headers['x-fixture-request'])
+    remotes.delete(req.headers['x-fixture-request'])
+    delete req.headers['x-fixture-request']
+    if (remote) Object.defineProperty(req.socket, 'remoteAddress', { value: remote })
+    capturedApp(req, res)
+  })
   await new Promise((resolve, reject) => {
     server.once('error', reject)
     server.listen(0, '127.0.0.1', resolve)
@@ -100,14 +110,20 @@ async function startServer(tempRoot) {
         server.closeAllConnections()
       })
     },
-    request(method, route, body) {
+    request(method, route, body, { remoteAddress, headers } = {}) {
       return new Promise((resolve, reject) => {
         const payload = body === undefined ? undefined : JSON.stringify(body)
+        const key = String(++requestNumber)
+        if (remoteAddress) remotes.set(key, remoteAddress)
         const req = http.request({
           hostname: '127.0.0.1', port, path: route, method, agent: false,
-          headers: payload === undefined ? {} : {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(payload),
+          headers: {
+            ...(payload === undefined ? {} : {
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(payload),
+            }),
+            ...headers,
+            'x-fixture-request': key,
           },
         }, res => {
           const chunks = []
@@ -209,6 +225,21 @@ test('discarding a record removes only the restore entry', async t => {
   assert.equal(fs.existsSync(f.videoPath), false, 'discarding leaves the file in the recycle bin')
 
   await f.api('DELETE', `/api/trash/${f.id}`, undefined, 404)
+})
+
+test('trash reveal refuses unknown ids, missing folders and remote clients', async t => {
+  const f = await fixture(t)
+  await f.api('POST', '/api/videos/batch-delete', { videoIds: [f.id] })
+
+  await f.api('POST', `/api/trash/v_unknown/reveal`, {}, 404)
+
+  // The folder of the recycled file is gone: nothing left to open.
+  fs.rmSync(f.library, { recursive: true, force: true, maxRetries: 3 })
+  await f.api('POST', `/api/trash/${f.id}/reveal`, {}, 404)
+
+  const remote = await f.server.request('POST', `/api/trash/${f.id}/reveal`, {},
+    { remoteAddress: '192.0.2.15', headers: { Origin: 'http://evil.example' } })
+  assert.equal(remote.status, 403)
 })
 
 test('purging destroys the recycle bin entry and removes the restore record', async t => {
