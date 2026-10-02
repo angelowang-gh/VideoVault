@@ -5,9 +5,10 @@ import { formatFileSize, formatDuration } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import type { Rating, VideoFile, FaceClusterInfo, VideoShot } from '@/lib/types'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
-import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling, Circle, CircleCheck, ListVideo, SkipForward, Tv, Milestone, RefreshCw } from 'lucide-react'
+import { ArrowLeft, Tag, Star, Monitor, MonitorPlay, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling, Circle, CircleCheck, ListVideo, SkipForward, Tv, Milestone, RefreshCw } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
+import { toast } from './ui/toast'
 import { TagBadge } from './tag-badge'
 import { Thumbnail } from './video-card'
 import { PersonNameSuggestionsDialog } from './person-name-suggestions'
@@ -351,6 +352,25 @@ export function VideoPlayerPage() {
   const videosRef = useRef(videos)
   videosRef.current = videos
   const videoId = video?.id
+
+  // The browser cannot decode every container/codec the library indexes (HEVC,
+  // AVI, WMV...); when the <video> element errors out, offer the OS player.
+  const [decodeFailed, setDecodeFailed] = useState(false)
+  const [decodeRetry, setDecodeRetry] = useState(0)
+  useEffect(() => {
+    setDecodeFailed(false)
+    setDecodeRetry(0)
+  }, [videoId])
+
+  const openInSystemPlayer = async () => {
+    if (!video) return
+    try {
+      await api.openVideoExternal(video.id)
+      toast('Opened in the system player', 'success')
+    } catch (error) {
+      toast(`Could not open in the system player: ${(error as Error).message}`, 'error')
+    }
+  }
 
   // Hidden face-detection streams would compete with playback for disk seeks
   // and bandwidth; pause the background jobs for as long as the player is open.
@@ -820,7 +840,7 @@ export function VideoPlayerPage() {
         <div ref={containerRef} className="relative flex-1 bg-black flex items-center justify-center min-w-0 min-h-0">
           <video
             ref={videoRef}
-            key={video.id}
+            key={`${video.id}#${decodeRetry}`}
             controls
             autoPlay
             style={videoStyle}
@@ -829,7 +849,9 @@ export function VideoPlayerPage() {
             onMouseMove={handleTimelineHover}
             onMouseLeave={clearHoverPreview}
             onPointerDown={clearHoverPreview}
+            onError={() => setDecodeFailed(true)}
             onLoadedMetadata={e => {
+              setDecodeFailed(false)
               const v = e.currentTarget
               if (v.videoWidth && v.videoHeight) setNaturalAspect(v.videoWidth / v.videoHeight)
             }}
@@ -870,6 +892,13 @@ export function VideoPlayerPage() {
             <ChapterMenu times={chapterTimes} onSeek={seekToTime} />
             <SpeedMenu rate={playbackRate} onRate={changePlaybackRate} />
             <RatioMenu fitMode={fitMode} aspectRatio={aspectRatio} onFitMode={setFitMode} onAspectRatio={setAspectRatio} />
+            <button
+              onClick={() => void openInSystemPlayer()}
+              title="Open in system player (plays formats this browser can't decode)"
+              className="rounded-md bg-background/70 px-1.5 py-1.5 text-muted-foreground hover:text-foreground transition-smooth"
+            >
+              <MonitorPlay className="h-4 w-4" />
+            </button>
           </div>
 
           {/* Resume prompt */}
@@ -884,6 +913,26 @@ export function VideoPlayerPage() {
                 <div className="mt-4 flex justify-end gap-2">
                   <Button variant="outline" size="sm" onClick={startFromBeginning}>Start over</Button>
                   <Button size="sm" onClick={resumePlayback}>Resume</Button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Decode-failure fallback: hand playback to the OS player */}
+          {decodeFailed && !showRecommend && (
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/85 backdrop-blur-sm animate-fade-in">
+              <div className="mx-4 w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-card-hover text-center animate-scale-in">
+                <MonitorPlay className="mx-auto h-8 w-8 text-muted-foreground" />
+                <h3 className="mt-2 text-sm font-semibold text-foreground">This browser can't decode this file</h3>
+                <p className="mt-2 text-sm text-muted-foreground">
+                  The container or codec (e.g. HEVC, AVI, WMV) isn't supported here. Open it with your system player instead.
+                </p>
+                <div className="mt-4 flex justify-center gap-2">
+                  <Button variant="outline" size="sm" onClick={() => setDecodeRetry(n => n + 1)}>Try again</Button>
+                  <Button size="sm" onClick={() => void openInSystemPlayer()}>
+                    <MonitorPlay className="mr-1 h-3.5 w-3.5" />
+                    Open in system player
+                  </Button>
                 </div>
               </div>
             </div>

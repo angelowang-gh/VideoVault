@@ -3,10 +3,11 @@ import { useApp } from '@/lib/store'
 import { formatFileSize, formatDuration } from '@/lib/utils'
 import type { VideoFile, VideoClassification, VideoMeta, VideoShot } from '@/lib/types'
 import { RESOLUTION_OPTIONS, ORIENTATION_OPTIONS, DURATION_OPTIONS, ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
-import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2, CircleCheck, Trash2 } from 'lucide-react'
+import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2, CircleCheck, Trash2, MonitorPlay } from 'lucide-react'
 import { TagBadge, ColorPicker, getTagColorStyle } from './tag-badge'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
+import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
 import { api, getThumbnailUrl } from '@/lib/api'
 import { maybeProcessFaces } from '@/lib/thumbnail'
@@ -329,6 +330,40 @@ function DuplicateLinks({ video, className }: VideoCardProps & { className?: str
   )
 }
 
+// Hands playback to the OS player for containers/codecs the browser can't decode.
+function OpenExternalButton({ videoId, videoName, variant }: { videoId: string; videoName: string; variant: 'card' | 'list' }) {
+  const [opening, setOpening] = useState(false)
+  const openExternal = async () => {
+    if (opening) return
+    setOpening(true)
+    try {
+      await api.openVideoExternal(videoId)
+      toast('Opened in the system player', 'success')
+    } catch (error) {
+      toast(`Could not open in the system player: ${(error as Error).message}`, 'error')
+    } finally {
+      setOpening(false)
+    }
+  }
+  return (
+    <button
+      type="button"
+      aria-label={`Open ${videoName} in the system player`}
+      title="Open in system player (plays formats the browser can't decode)"
+      disabled={opening}
+      onClick={event => { event.preventDefault(); event.stopPropagation(); void openExternal() }}
+      className={cn(
+        'shrink-0 text-muted-foreground transition-smooth hover:text-foreground',
+        variant === 'card' ? 'rounded-md p-1 hover:bg-surface-hover' : 'rounded-md p-2 hover:bg-surface',
+      )}
+    >
+      {opening
+        ? <Loader2 className={cn('animate-spin', variant === 'card' ? 'h-3.5 w-3.5' : 'h-4 w-4')} />
+        : <MonitorPlay className={variant === 'card' ? 'h-3.5 w-3.5' : 'h-4 w-4'} />}
+    </button>
+  )
+}
+
 export function VideoCard({ video }: VideoCardProps) {
   const { tags, seriesInfoByVideoId } = useApp()
   const [showTagDialog, setShowTagDialog] = useState(false)
@@ -455,13 +490,16 @@ export function VideoCard({ video }: VideoCardProps) {
             <Clock className="h-3 w-3" />
             {new Date(video.lastModified).toLocaleDateString()}
           </span>
-          <button
-            onClick={() => setShowShots(true)}
-            className="ml-auto flex items-center gap-1 transition-smooth hover:text-primary hover:underline underline-offset-2"
-          >
-            <Images className="h-3 w-3" />
-            Shots
-          </button>
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            <OpenExternalButton videoId={video.id} videoName={video.name} variant="card" />
+            <button
+              onClick={() => setShowShots(true)}
+              className="flex items-center gap-1 transition-smooth hover:text-primary hover:underline underline-offset-2"
+            >
+              <Images className="h-3 w-3" />
+              Shots
+            </button>
+          </div>
         </div>
 
         {/* Star rating */}
@@ -613,6 +651,7 @@ export function VideoListItem({ video }: VideoCardProps) {
 
       {/* Actions */}
       <div className="flex shrink-0 items-center gap-0.5">
+        <OpenExternalButton videoId={video.id} videoName={video.name} variant="list" />
         <AddToCollectionButton videoIds={[video.id]} />
         <button
           type="button"

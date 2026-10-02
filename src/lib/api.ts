@@ -45,6 +45,10 @@ export const api = {
     method: 'POST',
     body: JSON.stringify({}),
   }),
+  openVideoExternal: (videoId: string) => request<null>(`/videos/${videoId}/open`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  }),
 
   updateVideoTags: (videoId: string, tagIds: string[]) =>
     request<{ id: string; tagIds: string[] }>(`/videos/${videoId}/tags`, {
