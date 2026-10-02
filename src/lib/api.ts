@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ConvertQueueStatus } from './types'
 
 const BASE = '/api'
 
@@ -49,7 +49,14 @@ export const api = {
     method: 'POST',
     body: JSON.stringify({}),
   }),
-  getRemuxProgress: (videoId: string) => request<{ running: boolean; percent: number; speed: number | null }>(`/videos/${videoId}/remux-progress`),
+  getRemuxProgress: (videoId: string) => request<{ running: boolean; percent: number; speed: number | null; done?: boolean; error?: string }>(`/videos/${videoId}/remux-progress`),
+  convertVideo: (videoId: string) => request<{ started: boolean }>(`/videos/${videoId}/convert`, { method: 'POST', body: JSON.stringify({}) }),
+  batchConvert: (videoIds: string[]) =>
+    request<{ queued: number; skipped: Array<{ videoId: string; reason: string }> }>('/videos/batch-convert', {
+      method: 'POST',
+      body: JSON.stringify({ videoIds }),
+    }),
+  getConvertQueue: () => request<ConvertQueueStatus>('/videos/convert-queue'),
 
   updateVideoTags: (videoId: string, tagIds: string[]) =>
     request<{ id: string; tagIds: string[] }>(`/videos/${videoId}/tags`, {

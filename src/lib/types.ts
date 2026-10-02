@@ -59,6 +59,13 @@ export interface OrphanEntry {
   kinds: string[]
 }
 
+// Live state of the background transcode queue.
+export interface ConvertQueueStatus {
+  running: boolean
+  current: { videoId: string; name: string; percent: number; speed: number | null; error: string | null } | null
+  pending: Array<{ videoId: string; name: string }>
+}
+
 // A video deleted to the Windows recycle bin, kept restorable in-app.
 export interface TrashItem {
   videoId: string

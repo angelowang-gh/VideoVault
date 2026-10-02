@@ -10,6 +10,7 @@ import { HistoryPage } from '@/components/history-page'
 import { TrashPage } from '@/components/trash-page'
 import { VideoPlayerPage } from '@/components/video-player'
 import { SettingsPanel } from '@/components/settings-modal'
+import { ConvertQueueIndicator } from '@/components/convert-queue-indicator'
 import { ToastContainer, toast } from '@/components/ui/toast'
 import { setDimensionFlushCallback, setFaceContext } from '@/lib/thumbnail'
 
@@ -98,6 +99,7 @@ function MainPage() {
           <SettingsPanel />
         )}
       </main>
+      <ConvertQueueIndicator />
       <ToastContainer />
     </div>
   )

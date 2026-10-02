@@ -1,10 +1,12 @@
 import { useState } from 'react'
 import { useApp } from '@/lib/store'
-import { CheckSquare, Tag, Star, X, Loader2, FolderInput, Trash2, BookmarkPlus, Sparkles } from 'lucide-react'
+import { api } from '@/lib/api'
+import { CheckSquare, Tag, Star, X, Loader2, FolderInput, Trash2, BookmarkPlus, Sparkles, MonitorPlay } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { MetaSuggestDialog } from './meta-suggest-dialog'
+import { isLegacyCodec } from '@/lib/types'
 import type { VideoClassification } from '@/lib/types'
 
 export function BatchActionBar() {
@@ -23,6 +25,17 @@ export function BatchActionBar() {
   if (!selectionMode) return null
 
   const count = selectedVideoIds.length
+  // Legacy-codec selection members that the batch converter can actually use.
+  const legacySelected = videos.filter(v => selectedVideoIds.includes(v.id) && isLegacyCodec(v.meta.codec))
+
+  const batchConvertLegacy = () => guard(async () => {
+    if (legacySelected.length === 0) return
+    const ok = await confirm(`Convert ${legacySelected.length} legacy-codec video(s) into browser-playable copies?\nEach source folder receives a "<name> (web).mp4" file (H.264, constant quality). The queue converts one video at a time in the background — large libraries can take hours, and the server must stay running.`)
+    if (!ok) return
+    const { queued, skipped } = await api.batchConvert(legacySelected.map(v => v.id))
+    if (skipped.length > 0) toast(`${queued} queued, ${skipped.length} skipped (${skipped[0].reason}${skipped.length > 1 ? ' …' : ''})`, 'info')
+    else toast(`${queued} video(s) queued for conversion`, 'success')
+  })
   const guard = async (action: () => Promise<void>) => {
     if (busy || count === 0) return
     setBusy(true)
@@ -80,6 +93,18 @@ export function BatchActionBar() {
             <Sparkles className="h-3.5 w-3.5 mr-1" />
             Auto-detect
           </Button>
+          {legacySelected.length > 0 && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={busy || count === 0}
+              title={`Convert ${legacySelected.length} legacy-codec video(s) into browser-playable (web).mp4 copies next to their files`}
+              onClick={() => void batchConvertLegacy()}
+            >
+              <MonitorPlay className="h-3.5 w-3.5 mr-1" />
+              Convert to web copy
+            </Button>
+          )}
           <div className="flex items-center gap-0.5" title="Batch-set rating">
             <Star className="mr-1 h-3.5 w-3.5 text-muted-foreground" />
             {[1, 2, 3, 4, 5].map(i => (

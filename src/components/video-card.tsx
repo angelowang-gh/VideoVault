@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useId } from 'react'
+import type { MouseEvent as ReactMouseEvent } from 'react'
 import { useApp } from '@/lib/store'
 import { formatFileSize, formatDuration } from '@/lib/utils'
 import type { VideoFile, VideoClassification, VideoMeta, VideoShot } from '@/lib/types'
@@ -353,6 +354,98 @@ function OpenExternalButton({ videoId, videoName, variant }: { videoId: string; 
   )
 }
 
+// The amber format badge on legacy-codec files doubles as the convert button:
+// clicking it writes a browser-playable H.264 copy ("<name> (web).mp4") next
+// to the source file. The transcode runs server-side and can outlive this
+// component (scrolling away, reload) — the badge re-adopts a running job and
+// polls progress until it settles.
+function LegacyCodecBadge({ video, variant }: { video: VideoFile; variant: 'card' | 'list' }) {
+  const { refreshVideos } = useApp()
+  const { confirm, dialog } = useConfirm()
+  const codec = video.meta.codec!.toUpperCase()
+  const [converting, setConverting] = useState(false)
+  const [progress, setProgress] = useState<{ percent: number; speed: number | null } | null>(null)
+
+  // Adopt a conversion that is already running server-side.
+  useEffect(() => {
+    let stopped = false
+    api.getRemuxProgress(video.id).then(p => {
+      if (!stopped && p.running && !stopped) setConverting(true)
+    }).catch(() => {})
+    return () => { stopped = true }
+  }, [video.id])
+
+  // Poll while converting; settle on done/error.
+  useEffect(() => {
+    if (!converting) return
+    let stopped = false
+    const poll = () => {
+      api.getRemuxProgress(video.id).then(p => {
+        if (stopped) return
+        setProgress({ percent: p.percent, speed: p.speed })
+        if (!p.running) {
+          setConverting(false)
+          if (p.error) {
+            toast(`Conversion failed: ${p.error}`, 'error')
+          } else {
+            toast(`Converted "${video.name}" — the (web).mp4 copy is ready`, 'success')
+            void refreshVideos()
+          }
+        }
+      }).catch(() => {})
+    }
+    poll()
+    const timer = setInterval(poll, 1000)
+    return () => { stopped = true; clearInterval(timer) }
+  }, [converting, video.id, video.name, refreshVideos])
+
+  const convert = async (e: ReactMouseEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    if (converting) return
+    const target = `${video.name.replace(/\.[^.]+$/, '')} (web).mp4`
+    const ok = await confirm(`Convert "${video.name}" to a browser-playable H.264 copy?\nThe copy "${target}" will be written next to the original file. Long videos can take several minutes.`)
+    if (!ok) return
+    try {
+      await api.convertVideo(video.id)
+      setConverting(true)
+    } catch (err) {
+      toast(`Conversion failed: ${(err as Error).message}`, 'error')
+    }
+  }
+
+  const label = converting
+    ? `${progress ? `${progress.percent}%` : codec}`
+    : `${video.extension}·${codec}`
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={e => { void convert(e) }}
+        disabled={converting}
+        title={converting
+          ? `Converting to a browser-playable copy — ${progress ? `${progress.percent}%${progress.speed ? ` · ${progress.speed}x` : ''}` : 'starting…'}`
+          : `Legacy codec ${codec} — click to convert into a browser-playable H.264 copy next to this file`}
+        className={cn(
+          'inline-block truncate rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider backdrop-blur-sm transition-smooth',
+          variant === 'card'
+            ? 'max-w-[160px] pointer-events-auto'
+            : 'absolute top-1 right-1 max-w-[110px] px-1 py-0.5 text-[9px]',
+          converting
+            ? 'bg-amber-400/90 text-black cursor-progress'
+            : 'bg-amber-500/90 text-black hover:bg-amber-400 cursor-pointer',
+        )}
+      >
+        {converting && <Loader2 className="mr-0.5 inline h-2.5 w-2.5 animate-spin" />}
+        <AlertTriangle className="mr-0.5 inline h-2.5 w-2.5" />
+        {label}
+      </button>
+      {dialog}
+    </>
+  )
+}
+
 export function VideoCard({ video }: VideoCardProps) {
   const { tags, seriesInfoByVideoId } = useApp()
   const [showTagDialog, setShowTagDialog] = useState(false)
@@ -414,13 +507,7 @@ export function VideoCard({ video }: VideoCardProps) {
               <SeriesChip video={video} />
             </div>
             {isLegacyCodec(video.meta.codec) ? (
-              <span
-                title={`Legacy codec ${video.meta.codec!.toUpperCase()} — browsers can't decode it; playback falls back to the system player`}
-                className="inline-block max-w-[160px] truncate rounded-md bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-black backdrop-blur-sm"
-              >
-                <AlertTriangle className="mr-0.5 inline h-2.5 w-2.5" />
-                {video.extension}·{video.meta.codec}
-              </span>
+              <LegacyCodecBadge video={video} variant="card" />
             ) : device ? (
               <span
                 title={device}
@@ -569,12 +656,7 @@ export function VideoListItem({ video }: VideoCardProps) {
           </div>
         )}
         {isLegacyCodec(video.meta.codec) ? (
-          <div
-            title={`Legacy codec ${video.meta.codec!.toUpperCase()} — browsers can't decode it; playback falls back to the system player`}
-            className="absolute top-1 right-1 max-w-[110px] truncate rounded bg-amber-500/90 px-1 py-0.5 text-[9px] font-bold uppercase text-black backdrop-blur-sm"
-          >
-            {video.extension}·{video.meta.codec}
-          </div>
+          <LegacyCodecBadge video={video} variant="list" />
         ) : (
           <div
             title={device || undefined}

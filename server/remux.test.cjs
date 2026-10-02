@@ -232,3 +232,70 @@ test('a legacy-codec AVI refuses remux instantly instead of producing an unplaya
   assert.match(response.text, /MPEG4/)
   assert.ok(!fs.existsSync(path.join(f.dataDir, 'remuxed', `${id}.mp4`)), 'no unplayable twin may be written')
 })
+
+test('convert transcodes a legacy AVI into a web copy next to the source', async t => {
+  const f = await fixture(t, ['xvid.avi'])
+  const id = generateVideoId(path.join(f.dirA, 'xvid.avi'))
+  // The badge only renders for files the prober knows carry a legacy codec.
+  const probe = await f.server.request('GET', `/api/videos/${id}/device`)
+  assert.equal(probe.status, 200)
+  assert.equal(f.server.state.getState().videoMeta[id].codec, 'mpeg4')
+
+  const started = await f.server.request('POST', `/api/videos/${id}/convert`, { body: {} })
+  assert.equal(started.status, 200, started.text)
+
+  // Poll until the job settles (a 0.4s clip converts in a second or two).
+  let data
+  for (let i = 0; i < 60; i++) {
+    await new Promise(resolve => setTimeout(resolve, 250))
+    const response = await f.server.request('GET', `/api/videos/${id}/remux-progress`)
+    data = JSON.parse(response.text).data
+    if (data.running === false) break
+  }
+  assert.ok(data, 'progress was polled')
+  assert.equal(data.error, undefined, JSON.stringify(data))
+
+  const outPath = path.join(f.dirA, 'xvid (web).mp4')
+  assert.ok(fs.existsSync(outPath), 'the (web).mp4 copy must be written next to the source')
+  assert.equal(fs.readFileSync(outPath).subarray(4, 8).toString('ascii'), 'ftyp', 'the copy must be an MP4')
+
+  // A second convert is refused: the copy already exists.
+  const again = await f.server.request('POST', `/api/videos/${id}/convert`, { body: {} })
+  assert.equal(again.status, 409)
+  assert.match(again.text, /already exists/)
+})
+
+test('batch-convert queues the legacy videos, skips the rest, and stamps source mtimes', async t => {
+  const f = await fixture(t, ['one.avi', 'two.avi', 'keep.mp4'])
+  const idOf = name => generateVideoId(path.join(f.dirA, name))
+  const ids = [idOf('one.avi'), idOf('two.avi'), idOf('keep.mp4')]
+
+  const started = await f.server.request('POST', '/api/videos/batch-convert', { body: { videoIds: ids } })
+  assert.equal(started.status, 200, started.text)
+  const result = JSON.parse(started.text).data
+  assert.equal(result.queued, 2, 'the two legacy AVIs are queued')
+  assert.equal(result.skipped.length, 1, 'the browser-friendly mp4 is skipped')
+  assert.match(result.skipped[0].reason, /browser-friendly/)
+
+  // Poll the queue until it drains (two 0.4s clips convert in a few seconds).
+  let queue
+  for (let i = 0; i < 80; i++) {
+    await new Promise(resolve => setTimeout(resolve, 250))
+    queue = JSON.parse((await f.server.request('GET', '/api/videos/convert-queue')).text).data
+    if (!queue.running && queue.pending.length === 0) break
+  }
+  assert.ok(queue, 'queue was polled')
+  assert.equal(queue.running, false)
+  assert.equal(queue.pending.length, 0)
+
+  for (const name of ['one.avi', 'two.avi']) {
+    const outPath = path.join(f.dirA, name.replace(/\.avi$/, ' (web).mp4'))
+    assert.ok(fs.existsSync(outPath), `the (web).mp4 copy for ${name} must exist`)
+    assert.equal(fs.readFileSync(outPath).subarray(4, 8).toString('ascii'), 'ftyp')
+    // The copy carries the source's modification time so it lands in the
+    // original's month group instead of "today".
+    const srcMtime = fs.statSync(path.join(f.dirA, name)).mtimeMs
+    const outMtime = fs.statSync(outPath).mtimeMs
+    assert.ok(Math.abs(outMtime - srcMtime) < 2000, `mtime must match the source for ${name}`)
+  }
+})

@@ -3706,9 +3706,10 @@ function getRemuxPath(videoId: string): string {
   return path.join(REMUX_DIR, `${videoId}.mp4`)
 }
 
-// Live remux progress (% of the source duration + encoder speed), surfaced
-// through /api/videos/:videoId/remux-progress while the conversion runs.
-const remuxProgress = new Map<string, { percent: number; speed: number | null; running: boolean }>()
+// Live remux/convert progress (% of the source duration + encoder speed),
+// surfaced through /api/videos/:videoId/remux-progress while a job runs.
+// `done`/`error` mark how a finished job ended.
+const remuxProgress = new Map<string, { percent: number; speed: number | null; running: boolean; done?: boolean; error?: string }>()
 
 const remuxJobs = new Map<string, Promise<boolean>>()
 
@@ -3752,7 +3753,10 @@ function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number 
           }
         })
         proc.on('close', code => {
-          remuxProgress.set(videoId, { percent: 100, speed: null, running: false })
+          remuxProgress.set(videoId, {
+            percent: 100, speed: null, running: false,
+            ...(code === 0 ? { done: true } : { error: `ffmpeg exited with code ${code}` }),
+          })
           finish(code === 0)
         })
         proc.on('error', err => {
@@ -4291,6 +4295,224 @@ app.get('/api/videos/:videoId/remux-progress', (req, res) => {
   }
   const progress = remuxProgress.get(videoId) ?? { percent: 0, speed: null, running: false }
   res.json({ success: true, data: progress })
+})
+
+// --- On-demand transcode: a legacy-codec video becomes a browser-playable
+// H.264 copy written next to the source file as "<name> (web).mp4" ---
+
+const CONVERT_SUFFIX = ' (web).mp4'
+
+// --- Sequential batch conversion queue ---
+// Single-badge converts and batch selections all go through the same queue so
+// only one CPU-bound transcode runs at a time.
+
+interface ConvertQueueItem {
+  videoId: string
+  name: string
+  srcPath: string
+  outPath: string
+  tmpPath: string
+  duration?: number
+}
+
+const convertPending: ConvertQueueItem[] = []
+let convertCurrent: ConvertQueueItem | null = null
+let convertRunning = false
+
+function enqueueConvert(item: ConvertQueueItem): void {
+  fs.mkdirSync(path.dirname(item.tmpPath), { recursive: true })
+  convertPending.push(item)
+  pumpConvertQueue()
+}
+
+function pumpConvertQueue(): void {
+  if (convertRunning) return
+  const item = convertPending.shift()
+  if (!item) return
+  convertRunning = true
+  convertCurrent = item
+  void (async () => {
+    remuxProgress.set(item.videoId, { percent: 0, speed: null, running: true })
+    await runTranscode(item.videoId, item.srcPath, item.tmpPath, item.duration)
+    const status = remuxProgress.get(item.videoId)
+    try {
+      if (status?.done && fs.existsSync(item.tmpPath) && fs.statSync(item.tmpPath).size > 0) {
+        moveVideoFile(item.tmpPath, item.outPath)
+        // Stamp the copy with the source's modification time so it lands in
+        // the same month group as the original instead of "today".
+        const srcStat = fs.statSync(item.srcPath)
+        fs.utimesSync(item.outPath, srcStat.atime, srcStat.mtime)
+        noteLibraryChanged()
+      } else {
+        try { if (fs.existsSync(item.tmpPath)) fs.unlinkSync(item.tmpPath) } catch { /* best effort */ }
+        if (!status?.error) remuxProgress.set(item.videoId, { percent: 0, speed: null, running: false, error: 'Conversion failed' })
+      }
+    } catch (err) {
+      remuxProgress.set(item.videoId, { percent: 0, speed: null, running: false, error: (err as Error).message })
+    }
+    convertRunning = false
+    convertCurrent = null
+    pumpConvertQueue()
+  })()
+}
+
+function convertQueueSnapshot() {
+  const current = convertCurrent
+  const progress = current ? remuxProgress.get(current.videoId) : undefined
+  return {
+    running: convertRunning,
+    current: current && progress
+      ? {
+          videoId: current.videoId,
+          name: current.name,
+          percent: progress.percent,
+          speed: progress.speed,
+          error: progress.error ?? null,
+        }
+      : null,
+    pending: convertPending.map(item => ({ videoId: item.videoId, name: item.name })),
+  }
+}
+
+// Validation shared by the single and batch convert endpoints: returns the
+// queue item, or the reason the video cannot be converted.
+async function buildConvertItem(data: AppData, videoId: string): Promise<ConvertQueueItem | string> {
+  const video = findVideo(data, videoId)
+  if (!video) return 'Video not found in loaded folders'
+  // The codec may not be probed yet — a batch click must not silently skip
+  // files just because nobody opened their cards before.
+  if (typeof data.videoMeta[videoId]?.codec !== 'string') await captureVideoCodec(videoId, video.path)
+  const codec = data.videoMeta[videoId]?.codec
+  if (!codec || !LEGACY_VIDEO_CODECS.has(codec)) return `Codec ${codec || 'unknown'} is already browser-friendly — no conversion needed`
+  const outPath = path.join(path.dirname(path.resolve(video.path)), `${video.name.replace(/\.[^.]+$/, '')}${CONVERT_SUFFIX}`)
+  if (fs.existsSync(outPath)) return `The converted copy already exists: ${path.basename(outPath)}`
+  if (convertPending.some(item => item.videoId === videoId) || convertCurrent?.videoId === videoId) return 'Already queued for conversion'
+  return {
+    videoId,
+    name: video.name,
+    srcPath: video.path,
+    outPath,
+    tmpPath: path.join(DATA_DIR, 'convert', `${videoId}.mp4`),
+    duration: data.videoMeta[videoId]?.duration,
+  }
+}
+
+function runTranscode(videoId: string, srcPath: string, outPath: string, durationSeconds: number | undefined): Promise<void> {
+  return new Promise(resolve => {
+    const launch = () => {
+      if (activeFfmpeg >= FFMPEG_MAX_CONCURRENT) {
+        ffmpegWaiters.push(launch)
+        return
+      }
+      if (!ffmpegPath) {
+        remuxProgress.set(videoId, { percent: 0, speed: null, running: false, error: 'ffmpeg is unavailable' })
+        resolve()
+        return
+      }
+      activeFfmpeg++
+      let buffer = ''
+      // CRF 19 + veryfast: constant visual quality at a workable speed; the
+      // H.264/AAC pair is what every browser decodes.
+      const proc = spawn(ffmpegPath, [
+        '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
+        '-i', srcPath, '-c:v', 'libx264', '-crf', '19', '-preset', 'veryfast',
+        '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', '-f', 'mp4', outPath,
+      ], { windowsHide: true })
+      proc.stdout?.on('data', (d: Buffer) => {
+        buffer += d.toString()
+        const lines = buffer.split('\n')
+        buffer = lines.pop() ?? ''
+        const get = (key: string) => lines.find(l => l.startsWith(`${key}=`))
+        const outTime = get('out_time_ms') ?? get('out_time_us')
+        const speedMatch = get('speed')?.match(/([\d.]+)x/)
+        if (outTime !== undefined || speedMatch) {
+          // ffmpeg's out_time_ms is misnamed: the value is microseconds.
+          const seconds = outTime !== undefined ? Number(outTime.split('=')[1]) / 1e6 : undefined
+          const percent = seconds !== undefined && durationSeconds
+            ? Math.min(99, Math.max(0, Math.round(seconds / durationSeconds * 100)))
+            : 0
+          remuxProgress.set(videoId, { percent, speed: speedMatch ? Number(speedMatch[1]) : null, running: true })
+        }
+      })
+      proc.on('close', code => {
+        remuxProgress.set(videoId, {
+          percent: 100, speed: null, running: false,
+          ...(code === 0 ? { done: true } : { error: `ffmpeg exited with code ${code}` }),
+        })
+        finish()
+      })
+      proc.on('error', err => {
+        console.error('[ffmpeg spawn error]', err.message)
+        remuxProgress.set(videoId, { percent: 0, speed: null, running: false, error: err.message })
+        finish()
+      })
+      function finish() {
+        activeFfmpeg--
+        const next = ffmpegWaiters.shift()
+        if (next) next()
+        resolve()
+      }
+    }
+    launch()
+  })
+}
+
+// Long-running: the endpoint only enqueues the job; the card badge polls
+// /remux-progress until it settles. Host-only — it writes into the library
+// folders.
+app.post('/api/videos/:videoId/convert', async (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Converting is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { videoId } = req.params
+  if (!/^v_[a-z0-9]{1,16}$/.test(videoId)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const item = await buildConvertItem(loadData(), videoId)
+  if (typeof item === 'string') {
+    res.status(409).json({ success: false, error: item })
+    return
+  }
+  enqueueConvert(item)
+  res.json({ success: true, data: { started: true, queuedBehind: convertPending.length } })
+})
+
+// Batch conversion: every eligible selected video is queued (one transcode at
+// a time); ineligible ones are skipped with a reason.
+app.post('/api/videos/batch-convert', async (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Converting is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const ids = (req.body ?? {}).videoIds
+  if (!Array.isArray(ids) || ids.length === 0
+    || ids.some((id: unknown) => typeof id !== 'string' || !/^v_[a-z0-9]{1,16}$/.test(id))) {
+    res.status(400).json({ success: false, error: 'A non-empty videoIds array of valid video ids is required' })
+    return
+  }
+  const data = loadData(true)
+  let queued = 0
+  const skipped: Array<{ videoId: string; reason: string }> = []
+  for (const videoId of ids as string[]) {
+    const item = await buildConvertItem(data, videoId)
+    if (typeof item === 'string') skipped.push({ videoId, reason: item })
+    else { enqueueConvert(item); queued++ }
+  }
+  res.json({ success: true, data: { queued, skipped } })
+})
+
+app.get('/api/videos/convert-queue', (req, res) => {
+  res.json({ success: true, data: convertQueueSnapshot() })
 })
 
 // --- Random preview screenshots ---
