@@ -357,9 +357,16 @@ export function VideoPlayerPage() {
   // AVI, WMV...); when the <video> element errors out, offer the OS player.
   const [decodeFailed, setDecodeFailed] = useState(false)
   const [decodeRetry, setDecodeRetry] = useState(0)
+  // First error: one automatic retry through the server's lossless MP4 remux
+  // (FLV/MKV/AVI wrappers whose streams the browser actually understands).
+  // Only a remuxed stream that still fails raises the fallback panel.
+  const [useRemux, setUseRemux] = useState(false)
+  const [remuxing, setRemuxing] = useState(false)
   useEffect(() => {
     setDecodeFailed(false)
     setDecodeRetry(0)
+    setUseRemux(false)
+    setRemuxing(false)
   }, [videoId])
 
   const openInSystemPlayer = async () => {
@@ -855,13 +862,17 @@ export function VideoPlayerPage() {
             onMouseMove={handleTimelineHover}
             onMouseLeave={clearHoverPreview}
             onPointerDown={clearHoverPreview}
-            onError={() => setDecodeFailed(true)}
+            onError={() => {
+              if (!useRemux) { setUseRemux(true); setRemuxing(true) }
+              else { setRemuxing(false); setDecodeFailed(true) }
+            }}
             onLoadedMetadata={e => {
               setDecodeFailed(false)
+              setRemuxing(false)
               const v = e.currentTarget
               if (v.videoWidth && v.videoHeight) setNaturalAspect(v.videoWidth / v.videoHeight)
             }}
-            src={getVideoStreamUrl(video.id)}
+            src={`${getVideoStreamUrl(video.id)}${useRemux ? '?remux=1' : ''}`}
             onEnded={() => {
               const el = videoRef.current
               const duration = el?.duration && !Number.isNaN(el.duration) ? el.duration : 0
@@ -924,6 +935,19 @@ export function VideoPlayerPage() {
             </div>
           )}
 
+          {/* Lossless remux in flight after the native container failed */}
+          {remuxing && !decodeFailed && !showRecommend && (
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/70 backdrop-blur-sm animate-fade-in">
+              <div className="mx-4 w-full max-w-sm rounded-xl border border-border bg-card p-5 text-center shadow-card-hover animate-scale-in">
+                <div className="mx-auto h-6 w-6 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />
+                <h3 className="mt-3 text-sm font-semibold text-foreground">Preparing a compatible stream…</h3>
+                <p className="mt-2 text-xs text-muted-foreground">
+                  Remuxing the container to MP4 without re-encoding. Large files take a moment; this happens only once.
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* Decode-failure fallback: hand playback to the OS player */}
           {decodeFailed && !showRecommend && (
             <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/85 backdrop-blur-sm animate-fade-in">
@@ -934,7 +958,7 @@ export function VideoPlayerPage() {
                   The container or codec (e.g. HEVC, AVI, WMV) isn't supported here. Open it with your system player instead.
                 </p>
                 <div className="mt-4 flex justify-center gap-2">
-                  <Button variant="outline" size="sm" onClick={() => setDecodeRetry(n => n + 1)}>Try again</Button>
+                  <Button variant="outline" size="sm" onClick={() => { setDecodeRetry(n => n + 1); setUseRemux(false); setDecodeFailed(false) }}>Try again</Button>
                   <Button size="sm" onClick={() => void openInSystemPlayer()}>
                     <MonitorPlay className="mr-1 h-3.5 w-3.5" />
                     Open in system player

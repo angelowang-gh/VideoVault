@@ -22,6 +22,7 @@ VideoVault 是一个基于 Web 的本地视频库管理应用。它扫描你指�
 - **评分与元数据**：星级评分，支持按国家、场景、人物三个维度归类整理
 - **独立播放页**：点击视频在新标签页打开播放器；支持 `←` / `→` 方向键，每次快退 / 快进 5 秒；单击画面暂停 / 播放，双击进入 / 退出全屏
 - **系统播放器兜底**：卡片、列表与播放页均可一键用系统默认播放器打开视频；浏览器解不出的编码（如 HEVC、AVI、WMV）在播放页会自动弹出兜底面板。主机上由服务端拉起 Windows 默认播放器；局域网设备上则把视频流地址交给该设备自己的播放器（如 VLC）
+- **FLV/MKV/AVI 网页直接播放**：FLV、MKV、AVI、MPG、TS 等容器首次播放时，服务端自动做一次无损重封装（`-c copy`，不重新编码、秒级完成）并缓存为 MP4，之后浏览器直接播放；编码本身不被浏览器支持的视频（VP6、WMV 等）则回退到系统播放器
 - **播放历史**：独立历史页按时间列出看过的视频（播放时间 + 看到的位置），支持逐条移除与一键清空；设置页提供资料库概览（总数、总时长、总大小、已看比例、评分分布）
 - **片单（收藏夹）**：自建有序播放列表，与标签互不影响；视频卡片、播放页或批量多选一键加入，片单页支持重命名、删除、上下移排序与逐条移除，侧边栏点击即按片单顺序浏览，「播放全部」在播放页自动连播
 - **剧集分组**：自动解析文件名中的 `S01E02` / `第x季第y集` / `EP03` 标记（无标题时取所在文件夹名），两个及以上同名片聚合为剧集；侧边栏一键筛选、卡片显示 `S1·E2` 角标，播放页结束后自动连播下一集（10 秒倒计时，可取消改看推荐）
@@ -47,6 +48,7 @@ VideoVault 是一个基于 Web 的本地视频库管理应用。它扫描你指�
                                                 │  thumbnails/   │  自动缩略图与自选封面
                                                 │    shots/      │  视频截图
                                                 │    faces/      │  人脸头像
+                                                │   remuxed/     │  浏览器兼容播放的 MP4 重封装缓存
                                                 └────────────────┘
 ```
 
@@ -191,10 +193,10 @@ npm run dev:server
 npm run build
 
 # 完整回归测试
-node --test src/lib/store.test.cjs server/app-data-backup.test.cjs server/batch-tags.test.cjs server/collections.test.cjs server/duplicates.test.cjs server/external-player.test.cjs server/folder-isolation.test.cjs server/migrate-meta.test.cjs server/person-names.test.cjs server/shots.test.cjs server/trash.test.cjs server/video-files.test.cjs server/watch-state.test.cjs
+node --test src/lib/store.test.cjs server/app-data-backup.test.cjs server/batch-tags.test.cjs server/collections.test.cjs server/duplicates.test.cjs server/external-player.test.cjs server/folder-isolation.test.cjs server/lan-access.test.cjs server/migrate-meta.test.cjs server/person-names.test.cjs server/remux.test.cjs server/shots.test.cjs server/trash.test.cjs server/video-files.test.cjs server/watch-state.test.cjs
 ```
 
-测试覆盖查重队列与筛选、内容查重、目录数据边界、截图封面、文字姓名候选、观看进度状态、批量标签、移动重命名迁移、回收站、片单、数据备份导入以及系统播放器打开端点。测试使用隔离数据；Windows 环境若无创建符号链接的权限，相关用例会跳过。
+测试覆盖查重队列与筛选、内容查重、目录数据边界、截图封面、文字姓名候选、观看进度状态、批量标签、移动重命名迁移、回收站、片单、数据备份导入、系统播放器打开端点、局域网写入策略以及容器重封装。测试使用隔离数据；Windows 环境若无创建符号链接的权限，相关用例会跳过。
 
 `npm run preview` 仅预览构建后的前端，不会自动启动后端；API 服务仍需单独运行。当前没有 `npm test` 脚本，请使用上面的 `node --test` 命令。
 

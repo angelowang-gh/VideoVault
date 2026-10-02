@@ -36,6 +36,7 @@ const LEGACY_SNAPSHOT_FILE = path.join(DATA_DIR, 'library-snapshot.json')
 const THUMB_DIR = path.join(DATA_DIR, 'thumbnails')
 const FACES_DIR = path.join(DATA_DIR, 'faces')
 const SHOTS_DIR = path.join(DATA_DIR, 'shots')
+const REMUX_DIR = path.join(DATA_DIR, 'remuxed')
 
 // Video extensions
 const VIDEO_EXTENSIONS = new Set([
@@ -2364,6 +2365,7 @@ function purgeVideoData(data: AppData, videoId: string) {
     try { fs.rmSync(path.join(THUMB_DIR, `${videoId}${suffix}`), { force: true }) } catch { /* best effort */ }
   }
   try { fs.rmSync(path.join(SHOTS_DIR, videoId), { recursive: true, force: true }) } catch { /* best effort */ }
+  try { fs.rmSync(getRemuxPath(videoId), { force: true }) } catch { /* best effort */ }
   persistVideoPurge(videoId, [...affectedClusters])
 }
 
@@ -3090,7 +3092,7 @@ function parseRangeHeader(header: string | undefined, fileSize: number): RangeSp
 }
 
 // --- Video streaming ---
-app.get('/video-stream/:videoId', (req, res) => {
+app.get('/video-stream/:videoId', async (req, res) => {
   const { videoId } = req.params
   // Hot path: an index lookup plus one stat — no full scan walk, no entry
   // decoration, no ensureDataDir or defaults write.
@@ -3100,21 +3102,43 @@ app.get('/video-stream/:videoId', (req, res) => {
     return
   }
 
-  const fileSize = fs.statSync(resolved.path).size
-  const range = parseRangeHeader(req.headers.range, fileSize)
-  if (range === 'unsatisfiable') {
-    res.writeHead(416, { 'Content-Range': `bytes */${fileSize}`, 'Accept-Ranges': 'bytes' })
-    res.end()
-    return
-  }
-
+  let servePath = resolved.path
   const mimeTypes: Record<string, string> = {
     mp4: 'video/mp4', mkv: 'video/x-matroska', avi: 'video/x-msvideo',
     mov: 'video/quicktime', wmv: 'video/x-ms-wmv', flv: 'video/x-flv',
     webm: 'video/webm', m4v: 'video/x-m4v', mpg: 'video/mpeg',
     mpeg: 'video/mpeg', '3gp': 'video/3gpp', ts: 'video/mp2t',
   }
-  const contentType = mimeTypes[resolved.extension] || 'video/mp4'
+  let contentType = mimeTypes[resolved.extension] || 'video/mp4'
+
+  // A generated MP4 twin always beats the original container; ?remux=1 asks
+  // for one to be created on the spot (the browser retries with this flag
+  // after the native container failed to decode).
+  const remuxedPath = getRemuxPath(videoId)
+  if (REMUX_EXTENSIONS.has(resolved.extension) && fs.existsSync(remuxedPath)) {
+    servePath = remuxedPath
+    contentType = 'video/mp4'
+  } else if (req.query.remux === '1') {
+    if (!REMUX_EXTENSIONS.has(resolved.extension)) {
+      res.status(409).json({ success: false, error: 'This file already uses a browser-friendly container; remuxing cannot help' })
+      return
+    }
+    const ok = await remuxToMp4(videoId, resolved.path)
+    if (!ok) {
+      res.status(409).json({ success: false, error: 'The streams in this file cannot be remuxed into a browser-compatible container' })
+      return
+    }
+    servePath = remuxedPath
+    contentType = 'video/mp4'
+  }
+
+  const fileSize = fs.statSync(servePath).size
+  const range = parseRangeHeader(req.headers.range, fileSize)
+  if (range === 'unsatisfiable') {
+    res.writeHead(416, { 'Content-Range': `bytes */${fileSize}`, 'Accept-Ranges': 'bytes' })
+    res.end()
+    return
+  }
 
   if (range) {
     const { start, end } = range
@@ -3125,10 +3149,10 @@ app.get('/video-stream/:videoId', (req, res) => {
       'Content-Length': chunkSize,
       'Content-Type': contentType,
     })
-    streamFile(resolved.path, res, { start, end })
+    streamFile(servePath, res, { start, end })
   } else {
     res.writeHead(200, { 'Content-Length': fileSize, 'Content-Type': contentType })
-    streamFile(resolved.path, res)
+    streamFile(servePath, res)
   }
 })
 
@@ -3260,6 +3284,11 @@ function migrateVideoData(data: AppData, oldId: string, newId: string) {
   const toDir = path.join(SHOTS_DIR, newId)
   if (fs.existsSync(fromDir) && !fs.existsSync(toDir)) {
     try { fs.renameSync(fromDir, toDir) } catch { /* keep the cache under the old id */ }
+  }
+  const fromRemux = getRemuxPath(oldId)
+  const toRemux = getRemuxPath(newId)
+  if (fs.existsSync(fromRemux) && !fs.existsSync(toRemux)) {
+    try { fs.renameSync(fromRemux, toRemux) } catch { /* keep the cache under the old id */ }
   }
   persistVideoMigration(oldId, newId)
 }
@@ -3398,6 +3427,46 @@ function runFfmpeg(args: string[]): Promise<boolean> {
     }
     launch()
   })
+}
+
+// --- On-demand container remux ---
+// Browsers only demux a handful of containers (MP4/WebM). Files in Flash-era
+// or other wrappers (FLV, MKV, AVI, MPEG-PS/TS...) usually still carry
+// H.264/AAC streams the browser CAN decode, so a lossless `-c copy` remux into
+// MP4 makes them playable without re-encoding. Streams whose codecs themselves
+// are unsupported (WMV3...) fail the remux and the client falls back to the
+// system player. Generated once per video into data/remuxed/<id>.mp4.
+const REMUX_EXTENSIONS = new Set([
+  'flv', 'mkv', 'avi', 'wmv', 'asf', 'divx', 'mpg', 'mpeg', 'mpe', 'ts', 'm2ts', 'vob', '3gp', '3g2',
+])
+
+function getRemuxPath(videoId: string): string {
+  return path.join(REMUX_DIR, `${videoId}.mp4`)
+}
+
+const remuxJobs = new Map<string, Promise<boolean>>()
+
+function remuxToMp4(videoId: string, videoPath: string): Promise<boolean> {
+  const pending = remuxJobs.get(videoId)
+  if (pending) return pending
+  const job = (async () => {
+    const outPath = getRemuxPath(videoId)
+    if (fs.existsSync(outPath) && fs.statSync(outPath).size > 0) return true
+    fs.mkdirSync(REMUX_DIR, { recursive: true })
+    const tmpPath = `${outPath}.tmp-${Date.now()}.mp4`
+    // faststart moves the index to the head so playback starts from the first
+    // range request instead of hunting the moov atom at the tail.
+    const ok = await runFfmpeg(['-i', videoPath, '-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', tmpPath])
+    if (ok && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
+      fs.renameSync(tmpPath, outPath)
+      return true
+    }
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath) } catch { /* retried next request */ }
+    return false
+  })()
+  remuxJobs.set(videoId, job)
+  job.finally(() => remuxJobs.delete(videoId))
+  return job
 }
 
 // --- Container metadata probing ---
