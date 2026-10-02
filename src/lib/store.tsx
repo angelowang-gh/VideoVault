@@ -132,6 +132,7 @@ interface AppContextType extends AppState {
   refreshTrash: () => Promise<void>
   restoreFromTrash: (videoId: string) => Promise<void>
   discardTrashRecord: (videoId: string) => Promise<void>
+  purgeTrashItem: (videoId: string) => Promise<{ purged: number }>
 }
 
 const defaultFilters: Filters = {
@@ -758,6 +759,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setState(s => ({ ...s, trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
   }, [])
 
+  const purgeTrashItem = useCallback(async (videoId: string) => {
+    const result = await api.purgeTrashItem(videoId)
+    setState(s => ({ ...s, trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
+    return result
+  }, [])
+
   const createCollection = useCallback(async (name: string) => {
     const collection = await api.createCollection(name)
     setState(s => ({ ...s, collections: [...s.collections, collection] }))
@@ -1119,7 +1126,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       yearDuplicateCounts, duplicateScopeCount: filtered.length,
       collections: state.collections, collectionCounts, seriesGroups: seriesIndex.groups, seriesInfoByVideoId,
       shuffleSeed: state.shuffleSeed, setShuffleSeed, reshuffle,
-      trashItems: state.trashItems, refreshTrash, restoreFromTrash, discardTrashRecord,
+      trashItems: state.trashItems, refreshTrash, restoreFromTrash, discardTrashRecord, purgeTrashItem,
     }}>
       {children}
     </AppContext.Provider>

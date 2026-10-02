@@ -181,6 +181,8 @@ export const api = {
     request<{ videoId: string; path: string; name: string }>(`/trash/${videoId}/restore`, { method: 'POST', body: JSON.stringify({}) }),
   discardTrashRecord: (videoId: string) =>
     request<void>(`/trash/${videoId}`, { method: 'DELETE' }),
+  purgeTrashItem: (videoId: string) =>
+    request<{ purged: number }>(`/trash/${videoId}/purge`, { method: 'POST', body: JSON.stringify({}) }),
 
   getTags: () => request<Tag[]>('/tags'),
   createTag: (name: string, color: string) =>

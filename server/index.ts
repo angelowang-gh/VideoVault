@@ -2369,6 +2369,60 @@ function purgeVideoData(data: AppData, videoId: string) {
   persistVideoPurge(videoId, [...affectedClusters])
 }
 
+// Permanently destroys a recycled file: locates the $I/$R metadata pair that
+// Windows stores for the original path and removes both, freeing the space and
+// making the file unrecoverable. Returns how many bin entries were purged
+// (0 when the user already emptied the recycle bin).
+function purgeFromRecycleBin(originalPath: string): Promise<number> {
+  const target = originalPath.replace(/'/g, "''")
+  const script = [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    `$target = '${target}'`,
+    `$binRoot = Join-Path ($target.Substring(0,2)) '$Recycle.Bin'`,
+    '$purged = 0',
+    `Get-ChildItem -LiteralPath $binRoot -Force -Recurse -Filter '$I*' | ForEach-Object {`,
+    '  $iPath = $_.FullName',
+    '  $bytes = [System.IO.File]::ReadAllBytes($iPath)',
+    '  if (-not $bytes -or $bytes.Length -lt 32) { return }',
+    '  $version = [BitConverter]::ToInt64($bytes, 0)',
+    '  if ($version -ge 2) {',
+    '    $nameLen = [BitConverter]::ToInt32($bytes, 24)',
+    '    if ($bytes.Length -lt 28 + $nameLen * 2) { return }',
+    '    $orig = [System.Text.Encoding]::Unicode.GetString($bytes, 28, $nameLen * 2).TrimEnd([char]0)',
+    '  } else {',
+    '    $orig = ([System.Text.Encoding]::ASCII.GetString($bytes, 24, $bytes.Length - 24)).TrimEnd([char]0)',
+    '  }',
+    '  if ($orig -ieq $target) {',
+    "    Remove-Item -LiteralPath $iPath.Replace('$I', '$R') -Force",
+    '    Remove-Item -LiteralPath $iPath -Force',
+    '    $script:purged++',
+    '  }',
+    '}',
+    "Write-Output ('PURGED ' + $purged)",
+  ].join('\r\n')
+  return new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true })
+    const timer = setTimeout(() => {
+      child.kill()
+      reject(new Error('recycle-bin purge timed out'))
+    }, 120000)
+    let stdout = ''
+    let stderr = ''
+    child.stdout?.on('data', (d: Buffer) => { stdout += d.toString() })
+    child.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
+    child.on('close', () => {
+      clearTimeout(timer)
+      if (stderr.trim()) console.error('[purge]', stderr.trim())
+      const match = stdout.match(/PURGED (\d+)/)
+      resolve(match ? Number(match[1]) : 0)
+    })
+    child.on('error', (err: Error) => {
+      clearTimeout(timer)
+      reject(err)
+    })
+  })
+}
+
 // Cross-device renames fail, so a move falls back to copy + verify + unlink.
 function moveVideoFile(from: string, to: string) {
   try {
@@ -2730,6 +2784,33 @@ app.delete('/api/trash/:videoId', (req, res) => {
   }
   deleteDeletedRow(videoId)
   res.json({ success: true })
+})
+
+// Destroys the recycled file permanently: the recycle bin entry is purged from
+// disk (unrecoverable) and the restore record is removed. Host-only by design.
+app.post('/api/trash/:videoId/purge', async (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Purging is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { videoId } = req.params
+  const record = recentlyDeleted.find(entry => entry.videoId === videoId)
+  if (!record) {
+    res.status(404).json({ success: false, error: 'Trash record not found' })
+    return
+  }
+  try {
+    const purged = await purgeFromRecycleBin(record.path)
+    recentlyDeleted = recentlyDeleted.filter(entry => entry.videoId !== videoId)
+    deleteDeletedRow(videoId)
+    res.json({ success: true, data: { purged } })
+  } catch (err) {
+    res.status(500).json({ success: false, error: `Purge failed: ${(err as Error).message}` })
+  }
 })
 
 // --- Countries & Scenes lists ---

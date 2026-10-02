@@ -210,6 +210,18 @@ test('discarding a record removes only the restore entry', async t => {
   await f.api('DELETE', `/api/trash/${f.id}`, undefined, 404)
 })
 
+test('purging destroys the recycle bin entry and removes the restore record', async t => {
+  const f = await fixture(t)
+  await f.api('POST', '/api/videos/batch-delete', { videoIds: [f.id] })
+  assert.equal(fs.existsSync(f.videoPath), false, 'the file is in the recycle bin before the purge')
+
+  const purged = await f.api('POST', `/api/trash/${f.id}/purge`, {})
+  assert.equal(purged.purged, 1, 'the recycle bin entry must be located and destroyed')
+  assert.equal((await f.api('GET', '/api/trash')).items.length, 0, 'the record is consumed by the purge')
+
+  await f.api('POST', `/api/trash/${f.id}/purge`, {}, 404)
+})
+
 test('trash endpoints reject unknown ids and remote clients', async t => {
   const f = await fixture(t)
 

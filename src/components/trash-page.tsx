@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useApp } from '@/lib/store'
 import { formatFileSize } from '@/lib/utils'
-import { Loader2, RotateCcw, Trash2, Video } from 'lucide-react'
+import { Loader2, RotateCcw, Trash2, Video, XCircle } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
@@ -10,7 +10,7 @@ import { toast } from './ui/toast'
 // one-click restore (the file returns to its original path and its tags,
 // rating, watch progress and collection membership come back with it).
 export function TrashPage() {
-  const { trashItems, restoreFromTrash, discardTrashRecord } = useApp()
+  const { trashItems, restoreFromTrash, discardTrashRecord, purgeTrashItem } = useApp()
   const { confirm, dialog } = useConfirm()
   const [busyId, setBusyId] = useState<string | null>(null)
   const [restoringAll, setRestoringAll] = useState(false)
@@ -38,6 +38,22 @@ export function TrashPage() {
       toast('Restore record removed', 'info')
     } catch (err) {
       toast(`Operation failed: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const purge = async (videoId: string, name: string, path: string) => {
+    if (busyId) return
+    const ok = await confirm(`Permanently delete "${name}" from disk?\n${path}\nThe recycle bin entry is destroyed and the file becomes unrecoverable. This cannot be undone.`)
+    if (!ok) return
+    setBusyId(videoId)
+    try {
+      const { purged } = await purgeTrashItem(videoId)
+      if (purged > 0) toast(`"${name}" was permanently deleted from disk`, 'success')
+      else toast(`"${name}" was not found in the recycle bin (it may have been emptied already); the restore record was removed`, 'info')
+    } catch (err) {
+      toast(`Purge failed: ${(err as Error).message}`, 'error')
     } finally {
       setBusyId(null)
     }
@@ -111,6 +127,17 @@ export function TrashPage() {
                   >
                     {busyId === item.videoId ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5 mr-1" />}
                     Restore
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="text-destructive hover:text-destructive"
+                    disabled={busyId !== null || restoringAll}
+                    title="Permanently delete the file from disk (purges its recycle bin entry; cannot be undone)"
+                    onClick={() => purge(item.videoId, item.name, item.path)}
+                  >
+                    {busyId === item.videoId ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <XCircle className="h-3.5 w-3.5 mr-1" />}
+                    Delete permanently
                   </Button>
                   <Button
                     variant="ghost"
