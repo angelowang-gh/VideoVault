@@ -1,4 +1,5 @@
 import { useCallback, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Button } from './button'
 
 export function ConfirmDialog({
@@ -13,7 +14,10 @@ export function ConfirmDialog({
   onCancel: () => void
 }) {
   if (!open) return null
-  return (
+  // Portal to the body: callers inside video cards sit in the virtualized
+  // grid's transformed rows, which would otherwise position and clip this
+  // fixed overlay inside the card.
+  return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm animate-fade-in">
       <div className="w-full max-w-sm rounded-xl border border-border bg-card p-6 shadow-card-hover animate-scale-in">
         <p className="text-sm text-foreground mb-6 whitespace-pre-line">{message}</p>
@@ -22,7 +26,8 @@ export function ConfirmDialog({
           <Button size="sm" onClick={onConfirm}>Confirm</Button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   )
 }
 

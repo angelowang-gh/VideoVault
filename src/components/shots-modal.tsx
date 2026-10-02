@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { api } from '@/lib/api'
 import { useApp } from '@/lib/store'
 import { loadFaceModels, detectFacesInCanvas, dedupeFaces, type DetectedFace } from '@/lib/face-detect'
@@ -210,7 +211,11 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     }
   }
 
-  return (
+  // Portal to the body: video cards live inside the virtualized grid's
+  // transformed rows, which would otherwise become the containing block for
+  // this fixed overlay — shrinking it to the row and trapping it under the
+  // card's overflow-hidden clip.
+  return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm p-2 sm:p-4 animate-fade-in" onClick={onClose}>
       <div
         className="flex max-h-[92dvh] w-full max-w-[1440px] flex-col rounded-xl border border-border bg-card shadow-card-hover animate-scale-in"
@@ -483,6 +488,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
       {/* The confirm overlay must not bubble its clicks to the modal backdrop,
           which closes this modal and would orphan the pending confirm. */}
       <span onClick={e => e.stopPropagation()}>{dialog}</span>
-    </div>
+    </div>,
+    document.body,
   )
 }

@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import { useApp } from '@/lib/store'
 import { SORT_OPTIONS } from '@/lib/types'
 import type { SortField, VideoFile } from '@/lib/types'
@@ -9,10 +9,12 @@ import { Film, FolderPlus, ArrowUpDown, ArrowUp, ArrowDown, Calendar, ChevronDow
 import { Button } from './ui/button'
 import { cn } from '@/lib/utils'
 
-const INITIAL_BATCH_SIZE = 24
-const BATCH_SIZE = 24
-
 const UNKNOWN_MONTH_KEY = 'unknown'
+
+// Mirrors the CSS the grid used to rely on: minmax(min(100%, 320px), 1fr) with gap-3.
+const MIN_CARD_WIDTH = 320
+const GRID_GAP = 12
+const ROW_OVERSCAN = 5
 
 interface MonthGroup {
   key: string
@@ -51,26 +53,106 @@ function groupByMonth(videos: VideoFile[]): MonthGroup[] {
     })
 }
 
+// Flat windowing rows: the sort bar, one header per month, then either card
+// chunks of `cols` (grid) or single items (list). Only rows near the viewport
+// are mounted, so a ten-thousand-video library costs about a screenful of cards.
+type GridRow =
+  | { kind: 'sortbar'; key: string }
+  | { kind: 'header'; key: string; groupKey: string; label: string; collapsed: boolean; total: number }
+  | { kind: 'cards'; key: string; label: string; videos: VideoFile[] }
+  | { kind: 'item'; key: string; label: string; video: VideoFile }
+
+function rowLabel(row: GridRow): string | null {
+  return row.kind === 'header' || row.kind === 'cards' || row.kind === 'item' ? row.label : null
+}
+
+function estimateRowSize(row: GridRow, cols: number, listWidth: number): number {
+  switch (row.kind) {
+    case 'sortbar': return 44
+    case 'header': return 40
+    case 'item': return 94
+    case 'cards': {
+      const cardWidth = listWidth > 0 ? (listWidth - (cols - 1) * GRID_GAP) / cols : MIN_CARD_WIDTH
+      return Math.round((cardWidth * 9) / 16) + 108
+    }
+  }
+}
+
 export function VideoGrid() {
   const {
     filteredVideos, viewMode, loading, filters, tags, setShowSettings, scanPaths,
     sortField, sortDirection, setSortField, setSortDirection,
     selectionMode, selectedVideoIds, setSelectedVideoIds,
   } = useApp()
-  const [renderedCount, setRenderedCount] = useState(INITIAL_BATCH_SIZE)
   const [collapsedMonths, setCollapsedMonths] = useState<Set<string>>(new Set())
-  const scrollContainerRef = useRef<HTMLDivElement>(null)
-  const loadMoreRef = useRef<HTMLDivElement>(null)
+  const [listWidth, setListWidth] = useState(0)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const resizeObserverRef = useRef<ResizeObserver | null>(null)
   const anchorIdRef = useRef<string | null>(null)
   const filteredVideoIds = filteredVideos.map(video => video.id).join('|')
 
   // Display order: month groups newest-first; within a month the active sort applies.
-  const fullGroups = groupByMonth(filteredVideos)
-  const displayVideos = fullGroups.flatMap(g => g.videos)
-  const renderedVideos = displayVideos.slice(0, renderedCount)
-  const renderedGroups = groupByMonth(renderedVideos)
-  const fullCountMap = new Map(fullGroups.map(g => [g.key, g.videos.length]))
-  const hasMore = renderedCount < displayVideos.length
+  const fullGroups = useMemo(() => groupByMonth(filteredVideos), [filteredVideos])
+  const fullCountMap = useMemo(() => new Map(fullGroups.map(g => [g.key, g.videos.length])), [fullGroups])
+  const displayVideos = useMemo(() => fullGroups.flatMap(g => g.videos), [fullGroups])
+
+  const cols = listWidth > 0
+    ? Math.max(1, Math.floor((listWidth + GRID_GAP) / (MIN_CARD_WIDTH + GRID_GAP)))
+    : 1
+
+  const rows = useMemo<GridRow[]>(() => {
+    const out: GridRow[] = [{ kind: 'sortbar', key: 'sortbar' }]
+    for (const group of fullGroups) {
+      const collapsed = collapsedMonths.has(group.key)
+      out.push({
+        kind: 'header',
+        key: `h:${group.key}`,
+        groupKey: group.key,
+        label: group.label,
+        collapsed,
+        total: fullCountMap.get(group.key) ?? group.videos.length,
+      })
+      if (collapsed) continue
+      if (viewMode === 'list') {
+        for (const video of group.videos) {
+          out.push({ kind: 'item', key: `i:${video.id}`, label: group.label, video })
+        }
+      } else {
+        for (let i = 0; i < group.videos.length; i += cols) {
+          out.push({ kind: 'cards', key: `r:${group.key}:${i}`, label: group.label, videos: group.videos.slice(i, i + cols) })
+        }
+      }
+    }
+    return out
+  }, [fullGroups, fullCountMap, collapsedMonths, viewMode, cols])
+
+  // Measure the windowed content area (width drives the card column count).
+  const attachList = useCallback((el: HTMLDivElement | null) => {
+    resizeObserverRef.current?.disconnect()
+    resizeObserverRef.current = null
+    if (!el) return
+    setListWidth(el.clientWidth)
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(entries => {
+      const width = entries[0]?.contentRect.width ?? el.clientWidth
+      setListWidth(Math.round(width))
+    })
+    observer.observe(el)
+    resizeObserverRef.current = observer
+  }, [])
+
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: index => estimateRowSize(rows[index], cols, listWidth),
+    getItemKey: index => rows[index].key,
+    overscan: ROW_OVERSCAN,
+  })
+
+  // A new filter result or view mode starts reading from the top.
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: 0 })
+  }, [filteredVideoIds, viewMode])
 
   const handleSelectClick = (id: string, shift: boolean) => {
     // Shift selects the visible range from the last clicked card (month-group order).
@@ -130,32 +212,6 @@ export function VideoGrid() {
       return next
     })
   }
-
-  useEffect(() => {
-    setRenderedCount(INITIAL_BATCH_SIZE)
-  }, [filteredVideoIds, viewMode])
-
-  useEffect(() => {
-    if (!hasMore) return
-
-    const container = scrollContainerRef.current
-    const trigger = loadMoreRef.current
-    if (!container || !trigger) return
-
-    if (!('IntersectionObserver' in window)) {
-      setRenderedCount(filteredVideos.length)
-      return
-    }
-
-    const observer = new IntersectionObserver(([entry]) => {
-      if (entry.isIntersecting) {
-        setRenderedCount(count => Math.min(count + BATCH_SIZE, filteredVideos.length))
-      }
-    }, { root: container, rootMargin: '600px 0px' })
-
-    observer.observe(trigger)
-    return () => observer.disconnect()
-  }, [filteredVideos.length, hasMore, renderedCount, viewMode])
 
   const handleSortChange = (field: SortField) => {
     if (field === sortField && field !== 'default') {
@@ -225,13 +281,8 @@ export function VideoGrid() {
 
   const sortBar = (
     <div className="mb-2 flex items-center gap-3 flex-wrap">
-      <span className="text-xs text-muted-foreground shrink-0">
+      <span className="text-xs text-muted-foreground">
         {filteredVideos.length} video{filteredVideos.length !== 1 ? 's' : ''}
-        {hasMore && (
-          <span className="ml-1" title="Scroll down to load more">
-            (showing {renderedCount} — scroll for more)
-          </span>
-        )}
       </span>
       {selectionMode && (
         <span className="flex items-center gap-1">
@@ -275,55 +326,85 @@ export function VideoGrid() {
     </div>
   )
 
-  const renderMonthGroups = (childrenClassName: string, renderVideo: (video: VideoFile) => ReactNode) => (
-    <div className="space-y-3">
-      {renderedGroups.map(group => {
-        const collapsed = collapsedMonths.has(group.key)
-        const total = fullCountMap.get(group.key) ?? group.videos.length
+  const renderRowContent = (row: GridRow) => {
+    switch (row.kind) {
+      case 'sortbar':
+        return sortBar
+      case 'header': {
+        const collapsed = row.collapsed
         return (
-          <section key={group.key}>
+          <div className="pb-1 pt-1.5">
             <button
               type="button"
-              onClick={() => toggleMonth(group.key)}
-              className="sticky top-0 z-10 -mx-1 flex w-full items-center gap-2 rounded-md bg-background/95 px-2 py-1.5 backdrop-blur-sm transition-smooth hover:bg-surface-hover"
+              onClick={() => toggleMonth(row.groupKey)}
+              className="-mx-1 flex w-full items-center gap-2 rounded-md px-2 py-1.5 transition-smooth hover:bg-surface-hover"
             >
               {collapsed
                 ? <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
                 : <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />}
               <Calendar className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-              <span className="text-sm font-semibold text-foreground">{group.label}</span>
+              <span className="text-sm font-semibold text-foreground">{row.label}</span>
               <span className="text-xs text-muted-foreground">
-                {total} video{total !== 1 ? 's' : ''}
+                {row.total} video{row.total !== 1 ? 's' : ''}
               </span>
             </button>
-            {!collapsed && (
-              <div className={cn('mt-2', childrenClassName)}>
-                {group.videos.map(video => renderVideo(video))}
-              </div>
-            )}
-          </section>
+          </div>
         )
-      })}
-    </div>
-  )
-
-  if (viewMode === 'list') {
-    return (
-      <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-y-auto scrollbar-thin p-3">
-        {sortBar}
-        {renderMonthGroups('space-y-1.5', renderVideo)}
-        {hasMore && <div ref={loadMoreRef} className="h-px" aria-hidden="true" />}
-        <BatchActionBar />
-      </div>
-    )
+      }
+      case 'cards':
+        return (
+          <div className="pb-3">
+            <div className="grid gap-3" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
+              {row.videos.map(video => renderVideo(video))}
+            </div>
+          </div>
+        )
+      case 'item':
+        return <div className="pb-1.5">{renderVideo(row.video)}</div>
+    }
   }
 
+  // The month a scroll position sits in, shown as a floating chip once the
+  // in-flow header has scrolled away (absolute rows cannot be position:sticky).
+  const virtualItems = virtualizer.getVirtualItems()
+  const firstVisible = virtualItems[0]
+  const chipRow = firstVisible && firstVisible.index > 0 ? rows[firstVisible.index] : null
+  const chipLabel = chipRow && chipRow.kind !== 'header' ? rowLabel(chipRow) : null
+
   return (
-    <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-y-auto scrollbar-thin p-3">
-      {sortBar}
-      {renderMonthGroups('grid grid-cols-[repeat(auto-fill,minmax(min(100%,320px),1fr))] gap-3', renderVideo)}
-      {hasMore && <div ref={loadMoreRef} className="h-px" aria-hidden="true" />}
-      <BatchActionBar />
+    <div className="relative min-h-0 flex-1">
+      <div ref={scrollRef} className="h-full overflow-y-auto scrollbar-thin p-3">
+        <div
+          ref={attachList}
+          style={{ height: virtualizer.getTotalSize(), position: 'relative', width: '100%' }}
+        >
+          {virtualItems.map(virtualRow => (
+            <div
+              key={virtualRow.key}
+              data-index={virtualRow.index}
+              ref={virtualizer.measureElement}
+              style={{
+                position: 'absolute',
+                top: 0,
+                left: 0,
+                width: '100%',
+                transform: `translateY(${virtualRow.start}px)`,
+              }}
+            >
+              {renderRowContent(rows[virtualRow.index])}
+            </div>
+          ))}
+        </div>
+        <BatchActionBar />
+      </div>
+      {chipLabel && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute left-1/2 top-2 z-20 -translate-x-1/2 rounded-full border border-border bg-background/90 px-3 py-1 text-xs font-medium text-foreground shadow-card backdrop-blur-sm animate-fade-in"
+        >
+          {chipLabel}
+        </div>
+      )}
     </div>
   )
 }

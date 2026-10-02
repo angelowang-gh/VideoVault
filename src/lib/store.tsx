@@ -265,15 +265,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           v.meta.title,
           v.meta.year ? String(v.meta.year) : '',
           ...v.tagIds.map(tid => tagNamesById[tid]),
-          v.meta.person, v.meta.country, v.meta.scene,
+          v.meta.person, v.meta.country, v.meta.scene, v.meta.device,
         ].filter(Boolean).join('\n').toLowerCase()
         if (!haystack.includes(query)) {
           // Miss on the raw text: try pinyin (full and initials) for the
-          // fields users actually type, i.e. the filename and the person.
+          // fields users actually type: filename, description and person.
           const nameKeys = getPinyinKeys(v.name)
           const personKeys = v.meta.person ? getPinyinKeys(v.meta.person) : null
+          const titleKeys = v.meta.title ? getPinyinKeys(v.meta.title) : null
           const pinyinHit = nameKeys.full.includes(query) || nameKeys.initials.includes(query)
             || (!!personKeys && (personKeys.full.includes(query) || personKeys.initials.includes(query)))
+            || (!!titleKeys && (titleKeys.full.includes(query) || titleKeys.initials.includes(query)))
           if (!pinyinHit) return false
         }
       }
