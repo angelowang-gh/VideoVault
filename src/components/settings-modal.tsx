@@ -1,13 +1,106 @@
 import { useMemo, useRef, useState } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
-import { X, FolderPlus, Trash2, Plus, FolderOpen, Globe, Clapperboard, Users, ScanFace, GitMerge, BarChart3, DatabaseBackup, Download, Upload, Loader2 } from 'lucide-react'
+import { X, FolderPlus, Trash2, Plus, FolderOpen, Globe, Clapperboard, Users, ScanFace, GitMerge, BarChart3, DatabaseBackup, Download, Upload, Loader2, FileWarning, ScanSearch } from 'lucide-react'
 import { Button } from './ui/button'
 import { RenameMergeConfirmDialog, findSameNameClusters } from './person-rename-merge'
 import { useConfirm } from './ui/confirm'
 import { formatFileSize } from '@/lib/utils'
 import { toast } from './ui/toast'
-import type { FaceClusterInfo } from '@/lib/types'
+import type { FaceClusterInfo, OrphanEntry } from '@/lib/types'
+
+function OrphanDataSection() {
+  const { confirm, dialog } = useConfirm()
+  const [scanning, setScanning] = useState(false)
+  const [entries, setEntries] = useState<OrphanEntry[] | null>(null)
+  const [cleaning, setCleaning] = useState<string | null>(null)
+
+  const scan = async () => {
+    setScanning(true)
+    try {
+      const { entries } = await api.getOrphans()
+      setEntries(entries)
+      if (entries.length === 0) toast('No orphaned data found — the library is clean', 'success')
+    } catch (err) {
+      toast(`Scan failed: ${(err as Error).message}`, 'error')
+    } finally {
+      setScanning(false)
+    }
+  }
+
+  const clean = async (ids: string[], label: string) => {
+    const ok = await confirm(`Permanently clean ${label} from the library?\nTheir metadata (tags, ratings, watch progress, faces) and cached images will be removed. This cannot be undone.`)
+    if (!ok) return
+    setCleaning(ids.join(','))
+    try {
+      await api.cleanupOrphans(ids)
+      setEntries(e => (e ? e.filter(entry => !ids.includes(entry.id)) : e))
+      toast(`Cleaned ${ids.length} orphaned entr${ids.length === 1 ? 'y' : 'ies'}`, 'success')
+    } catch (err) {
+      toast(`Cleanup failed: ${(err as Error).message}`, 'error')
+    } finally {
+      setCleaning(null)
+    }
+  }
+
+  return (
+    <section>
+      <div className="flex items-center gap-2 mb-2">
+        <FileWarning className="h-5 w-5 text-primary" />
+        <h3 className="text-sm font-semibold text-foreground">Orphaned Data</h3>
+      </div>
+      <p className="text-xs leading-relaxed text-muted-foreground mb-3">
+        Lists records (tags, ratings, watch progress, face data) and cached images whose video file no longer exists on disk — leftovers from files deleted or moved outside the app. Cleaning them is permanent; live videos and recycle-bin records are never touched.
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button variant="outline" size="sm" disabled={scanning || cleaning !== null} onClick={() => void scan()}>
+          {scanning ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <ScanSearch className="mr-1 h-3.5 w-3.5" />}
+          Scan for orphaned data
+        </Button>
+        {entries && entries.length > 0 && (
+          <Button
+            variant="outline"
+            size="sm"
+            className="text-destructive hover:text-destructive"
+            disabled={cleaning !== null}
+            onClick={() => clean(entries.map(entry => entry.id), `all ${entries.length} orphaned entries`)}
+          >
+            {cleaning === entries.map(entry => entry.id).join(',') ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1 h-3.5 w-3.5" />}
+            Clean all {entries.length}
+          </Button>
+        )}
+        {entries && entries.length === 0 && <span className="text-xs text-muted-foreground">Nothing to clean.</span>}
+      </div>
+      {entries && entries.length > 0 && (
+        <div className="mt-3 space-y-1.5 max-h-64 overflow-y-auto scrollbar-thin">
+          {entries.map(entry => (
+            <div key={entry.id} className="flex items-center gap-3 rounded-lg border border-border bg-surface px-2.5 py-2">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-xs font-medium text-foreground" title={entry.name}>{entry.name}</p>
+                <p className="truncate text-[11px] text-muted-foreground" title={entry.path ?? entry.id}>
+                  {entry.path ?? entry.id}
+                  {entry.size !== null && entry.size > 0 ? ` · ${formatFileSize(entry.size)}` : ''}
+                  <span className="ml-2 rounded bg-surface-hover px-1 text-[10px] uppercase">{entry.kinds.join('/')}</span>
+                </p>
+              </div>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-destructive hover:text-destructive shrink-0"
+                disabled={cleaning !== null}
+                title="Clean this orphaned entry"
+                onClick={() => clean([entry.id], `"${entry.name}"`)}
+              >
+                {cleaning === entry.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
+      {dialog}
+    </section>
+  )
+}
 
 export function SettingsPanel() {
   const {
@@ -26,6 +119,9 @@ export function SettingsPanel() {
 
           {/* Backup & restore */}
           <BackupSection />
+
+          {/* Orphaned data */}
+          <OrphanDataSection />
 
           {/* Scan Paths */}
           <ScanPathsSection

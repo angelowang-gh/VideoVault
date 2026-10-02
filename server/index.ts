@@ -2423,6 +2423,93 @@ function purgeFromRecycleBin(originalPath: string): Promise<number> {
   })
 }
 
+// --- Orphaned data: records and caches whose video no longer exists on disk ---
+
+function listOnDiskVideoIds(): Set<string> {
+  const onDisk = new Set<string>()
+  const data = loadData(true)
+  for (const scanPath of data.scanPaths) {
+    if (fs.existsSync(scanPath)) {
+      for (const entry of scanDirectoryRaw(scanPath)) onDisk.add(entry.id)
+    }
+  }
+  return onDisk
+}
+
+function listOrphanEntries(): Array<{ id: string; name: string; path: string | null; size: number | null; kinds: string[] }> {
+  const onDisk = listOnDiskVideoIds()
+  const data = loadData()
+  // Trash records are intentional: their files live in the recycle bin.
+  const recycled = new Set(recentlyDeleted.map(entry => entry.videoId))
+  const labels = readLibrarySnapshotRows()
+  const kindsOf = new Map<string, Set<string>>()
+  const add = (id: string, kind: string) => {
+    if (onDisk.has(id) || recycled.has(id)) return
+    const kinds = kindsOf.get(id)
+    if (kinds) kinds.add(kind)
+    else kindsOf.set(id, new Set([kind]))
+  }
+  for (const id of Object.keys(data.videoMeta)) add(id, 'meta')
+  for (const id of Object.keys(data.videoTags)) add(id, 'tags')
+  for (const id of Object.keys(data.watchState)) add(id, 'watch')
+  for (const id of Object.keys(data.faceProcessed)) add(id, 'faces')
+  for (const face of Object.values(data.faces)) if (face) add(face.videoId, 'faces')
+  try {
+    for (const file of fs.readdirSync(THUMB_DIR)) {
+      const id = file.replace(/\.cover\.jpg$/, '').replace(/\.jpg$/, '')
+      if (id !== file) add(id, file.endsWith('.cover.jpg') ? 'cover' : 'thumbnail')
+    }
+  } catch { /* no cache dir yet */ }
+  try {
+    for (const file of fs.readdirSync(REMUX_DIR)) {
+      if (file.endsWith('.mp4')) add(file.replace(/\.mp4$/, ''), 'remux')
+    }
+  } catch { /* no cache dir yet */ }
+  try {
+    for (const dir of fs.readdirSync(SHOTS_DIR, { withFileTypes: true })) {
+      if (dir.isDirectory()) add(dir.name, 'shots')
+    }
+  } catch { /* no cache dir yet */ }
+  return [...kindsOf.entries()]
+    .map(([id, kinds]) => ({
+      id,
+      name: labels[id]?.name ?? id,
+      path: labels[id]?.path ?? null,
+      size: labels[id]?.size ?? null,
+      kinds: [...kinds].sort(),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name))
+}
+
+function deleteSnapshotRow(videoId: string): void {
+  db.prepare('DELETE FROM library_snapshot WHERE video_id = ?').run(videoId)
+}
+
+// A permanent delete must not survive in the daily backups either: open each
+// backup and drop every row referencing the video. Best-effort — a backup that
+// cannot be opened is skipped and logged. Returns how many backups were
+// scrubbed.
+function scrubVideoFromBackups(videoIds: string[]): number {
+  let scrubbed = 0
+  for (const name of listDbBackups()) {
+    try {
+      const backupDb = new Database(path.join(DATA_DIR, name))
+      backupDb.transaction(() => {
+        for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'library_snapshot']) {
+          backupDb.prepare(`DELETE FROM ${table} WHERE video_id = ?`).run(videoIds)
+        }
+        backupDb.prepare('DELETE FROM faces WHERE video_id = ?').run(videoIds)
+        backupDb.prepare('DELETE FROM collection_items WHERE video_id = ?').run(videoIds)
+      })()
+      backupDb.close()
+      scrubbed++
+    } catch (err) {
+      console.error('[backup scrub]', name, err instanceof Error ? err.message : err)
+    }
+  }
+  return scrubbed
+}
+
 // Cross-device renames fail, so a move falls back to copy + verify + unlink.
 function moveVideoFile(from: string, to: string) {
   try {
@@ -2805,12 +2892,52 @@ app.post('/api/trash/:videoId/purge', async (req, res) => {
   }
   try {
     const purged = await purgeFromRecycleBin(record.path)
+    // The metadata and caches must not survive either — this is the point of
+    // the purge. The daily backups get scrubbed as well, so "archaeology" in
+    // videovault.db.bak-* finds nothing.
+    purgeVideoData(loadData(), videoId)
+    const backupsScrubbed = scrubVideoFromBackups([videoId])
     recentlyDeleted = recentlyDeleted.filter(entry => entry.videoId !== videoId)
     deleteDeletedRow(videoId)
-    res.json({ success: true, data: { purged } })
+    res.json({ success: true, data: { purged, backupsScrubbed } })
   } catch (err) {
     res.status(500).json({ success: false, error: `Purge failed: ${(err as Error).message}` })
   }
+})
+
+// --- Orphaned data report + cleanup ---
+
+app.get('/api/library/orphans', (req, res) => {
+  res.json({ success: true, data: { entries: listOrphanEntries() } })
+})
+
+app.post('/api/library/orphans/cleanup', (req, res) => {
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Cleanup is only available to the host machine or same-origin clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const ids = (req.body ?? {}).ids
+  if (!Array.isArray(ids) || ids.length === 0
+    || ids.some((id: unknown) => typeof id !== 'string' || !/^v_[a-z0-9]{1,16}$/.test(id))) {
+    res.status(400).json({ success: false, error: 'A non-empty ids array of valid video ids is required' })
+    return
+  }
+  const data = loadData(true)
+  const onDisk = listOnDiskVideoIds()
+  const cleaned: string[] = []
+  for (const id of ids as string[]) {
+    if (onDisk.has(id)) continue // a live video is never a cleanup target
+    purgeVideoData(data, id)
+    deleteSnapshotRow(id)
+    cleaned.push(id)
+  }
+  const backupsScrubbed = cleaned.length > 0 ? scrubVideoFromBackups(cleaned) : 0
+  if (cleaned.length > 0) noteLibraryChanged()
+  res.json({ success: true, data: { cleaned: cleaned.length, backupsScrubbed } })
 })
 
 // --- Countries & Scenes lists ---

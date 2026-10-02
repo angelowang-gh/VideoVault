@@ -50,6 +50,15 @@ export function isLegacyCodec(codec?: string): boolean {
   return !!codec && LEGACY_VIDEO_CODECS.has(codec)
 }
 
+// A record/cache entry whose video no longer exists on disk.
+export interface OrphanEntry {
+  id: string
+  name: string
+  path: string | null
+  size: number | null
+  kinds: string[]
+}
+
 // A video deleted to the Windows recycle bin, kept restorable in-app.
 export interface TrashItem {
   videoId: string

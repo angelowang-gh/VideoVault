@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry } from './types'
 
 const BASE = '/api'
 
@@ -183,6 +183,12 @@ export const api = {
     request<void>(`/trash/${videoId}`, { method: 'DELETE' }),
   purgeTrashItem: (videoId: string) =>
     request<{ purged: number }>(`/trash/${videoId}/purge`, { method: 'POST', body: JSON.stringify({}) }),
+  getOrphans: () => request<{ entries: OrphanEntry[] }>('/library/orphans'),
+  cleanupOrphans: (ids: string[]) =>
+    request<{ cleaned: number; backupsScrubbed: number }>('/library/orphans/cleanup', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
 
   getTags: () => request<Tag[]>('/tags'),
   createTag: (name: string, color: string) =>

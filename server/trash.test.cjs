@@ -89,6 +89,7 @@ async function startServer(tempRoot) {
   })
   const port = server.address().port
   return {
+    state: module.exports.__test,
     writes,
     resetIO() { writes.length = 0 },
     async stop() {
@@ -212,12 +213,28 @@ test('discarding a record removes only the restore entry', async t => {
 
 test('purging destroys the recycle bin entry and removes the restore record', async t => {
   const f = await fixture(t)
+  // A daily backup taken while the video is alive is the "archaeology" copy a
+  // later purge must scrub.
+  const backupPath = f.server.state.backupDatabaseFile()
+  assert.ok(backupPath, 'a daily backup was created')
+  const Database = projectRequire('better-sqlite3')
+  const beforeDb = new Database(backupPath)
+  const before = beforeDb.prepare('SELECT COUNT(*) AS n FROM video_meta WHERE video_id = ?').get(f.id)
+  beforeDb.close()
+  assert.ok(before.n >= 1, 'the backup holds the video rows while the video exists')
+
   await f.api('POST', '/api/videos/batch-delete', { videoIds: [f.id] })
   assert.equal(fs.existsSync(f.videoPath), false, 'the file is in the recycle bin before the purge')
 
   const purged = await f.api('POST', `/api/trash/${f.id}/purge`, {})
   assert.equal(purged.purged, 1, 'the recycle bin entry must be located and destroyed')
+  assert.ok(purged.backupsScrubbed >= 1, 'the daily backup must be scrubbed')
   assert.equal((await f.api('GET', '/api/trash')).items.length, 0, 'the record is consumed by the purge')
+
+  const check = new Database(backupPath)
+  const after = check.prepare('SELECT COUNT(*) AS n FROM video_meta WHERE video_id = ?').get(f.id)
+  check.close()
+  assert.equal(after.n, 0, 'the backup no longer holds the video rows')
 
   await f.api('POST', `/api/trash/${f.id}/purge`, {}, 404)
 })

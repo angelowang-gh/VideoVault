@@ -11,7 +11,8 @@ VideoVault 是一个基于 Web 的本地视频库管理应用。它扫描你指�
 - **场景章节截图**：首次浏览会立即生成快速随机截图（不阻塞播放与浏览）；随后后台逐个（串行、只解码关键帧）升级为 FFmpeg 场景检测章节（`select='gt(scene,0.4)'`，最多 36 张、宽 1280 像素），每个切点即一个真实章节；连续镜头视频无有效切点时保持随机截图。支持点击放大、左右切换和手动设为封面；截图面板的「重新生成」会当场执行场景检测
 - **章节跳转**：播放器右上角章节菜单按场景列出全部章节（Shift+←/→ 快捷键上一/下一章），比均匀截图定位快得多
 - **智能识别**：批量多选中一键从文件名离线解析描述与年份（剥离 S01E02、分辨率、压制标签等），预览表格可逐行编辑后确认写入；识别结果仅用于搜索命中，不改变视频显示的文件名；也可在视频编辑对话框手动填写描述
-- **应用内回收站**：删除的视频进入系统回收站，同时在「回收站」标签页保留一条还原记录；一键还原会把文件放回原位置，并恢复其标签、评分、观看进度与片单归属。记录上还可选「Delete permanently」——把该文件的回收站条目从磁盘上彻底销毁（不可恢复，仅主机可用，需确认）
+- **应用内回收站**：删除的视频进入系统回收站，同时在「回收站」标签页保留一条还原记录；一键还原会把文件放回原位置，并恢复其标签、评分、观看进度与片单归属。记录上还可选「Delete permanently」——把该文件的回收站条目从磁盘上彻底销毁（不可恢复，仅主机可用，需确认），并同步抹除每日备份中该视频的残留记录
+- **孤儿数据报告**：设置页可扫描"有记录但文件已不存在"的条目（标签、评分、观看进度、人脸数据与缩略图/截图/重封装缓存），逐条或一键清理；在册视频与回收站记录永不受影响
 - **按需查重**：预览缩略图时，在当前筛选范围内检查同大小候选；完整 SHA-256 相同才确认重复，支持暂停、恢复及手动全库检查
 - **重复结果筛选**：年份总数后显示已确认重复的视频数量，点击即可筛选；缩略图左下角提供副本链接，可在 Windows 资源管理器中定位文件
 - **观看进度**：播放器每 5 秒上报播放位置，关闭页面也不丢失；重开视频时提示从上次位置继续，卡片显示未看完进度条与「已看」标识，侧边栏提供「继续观看」和「最近播放」入口
@@ -193,10 +194,10 @@ npm run dev:server
 npm run build
 
 # 完整回归测试
-node --test src/lib/store.test.cjs server/app-data-backup.test.cjs server/batch-tags.test.cjs server/collections.test.cjs server/duplicates.test.cjs server/external-player.test.cjs server/folder-isolation.test.cjs server/lan-access.test.cjs server/migrate-meta.test.cjs server/person-names.test.cjs server/remux.test.cjs server/shots.test.cjs server/trash.test.cjs server/video-files.test.cjs server/watch-state.test.cjs
+node --test src/lib/store.test.cjs server/app-data-backup.test.cjs server/batch-tags.test.cjs server/collections.test.cjs server/duplicates.test.cjs server/external-player.test.cjs server/folder-isolation.test.cjs server/lan-access.test.cjs server/migrate-meta.test.cjs server/orphans.test.cjs server/person-names.test.cjs server/remux.test.cjs server/shots.test.cjs server/trash.test.cjs server/video-files.test.cjs server/watch-state.test.cjs
 ```
 
-测试覆盖查重队列与筛选、内容查重、目录数据边界、截图封面、文字姓名候选、观看进度状态、批量标签、移动重命名迁移、回收站、片单、数据备份导入、系统播放器打开端点、局域网写入策略以及容器重封装。测试使用隔离数据；Windows 环境若无创建符号链接的权限，相关用例会跳过。
+测试覆盖查重队列与筛选、内容查重、目录数据边界、截图封面、文字姓名候选、观看进度状态、批量标签、移动重命名迁移、回收站、彻底删除与备份抹除、片单、数据备份导入、系统播放器打开端点、局域网写入策略、容器重封装以及孤儿数据报告。测试使用隔离数据；Windows 环境若无创建符号链接的权限，相关用例会跳过。
 
 `npm run preview` 仅预览构建后的前端，不会自动启动后端；API 服务仍需单独运行。当前没有 `npm test` 脚本，请使用上面的 `node --test` 命令。
 
