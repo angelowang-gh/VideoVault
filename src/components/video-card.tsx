@@ -48,6 +48,13 @@ function WatchProgressBar({ video }: { video: VideoFile }) {
 // Cache failures by URL so a newly selected cover can still load.
 const failedThumbUrls = new Set<string>()
 
+// Thumbnails already decoded this session. The grid's virtualization bounds
+// how many cards stay mounted, so the <img> can remain mounted for its card's
+// whole lifetime — and a card that is unmounted by a far scroll and comes back
+// shows its image immediately (the browser re-decodes from cache) instead of
+// flashing the spinner again.
+const loadedThumbUrls = new Set<string>()
+
 // --- Hover shot preview (video-site style browsing) ---
 
 // One shots list per video per session; null marks "no shots" so hovering a
@@ -70,8 +77,7 @@ function preloadShot(url: string): Promise<void> {
 export function Thumbnail({ videoId, coverVersion, className }: { videoId: string; coverVersion?: number; className?: string }) {
   const { registerVisibleDuplicateVideo } = useApp()
   const thumbnailUrl = getThumbnailUrl(videoId, coverVersion)
-  const [inView, setInView] = useState(false)
-  const [loaded, setLoaded] = useState(false)
+  const [loaded, setLoaded] = useState(() => loadedThumbUrls.has(thumbnailUrl))
   const [failed, setFailed] = useState(() => failedThumbUrls.has(thumbnailUrl))
   const containerRef = useRef<HTMLDivElement>(null)
   // previewGen invalidates any in-flight loop on leave/unmount; the timer ref
@@ -158,31 +164,10 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
     }
   }, [videoId, registerVisibleDuplicateVideo])
 
-  // Mount the <img> only near the viewport and unmount it when scrolled away,
-  // so decoded bitmaps are freed instead of accumulating across the library.
+  // Kick off background face detection once the thumbnail has actually loaded
   useEffect(() => {
-    if (failed) return
-
-    if (!('IntersectionObserver' in window)) {
-      setInView(true)
-      return
-    }
-
-    const el = containerRef.current
-    if (!el) return
-
-    const observer = new IntersectionObserver(([entry]) => {
-      setInView(entry.isIntersecting)
-    }, { rootMargin: '300px 0px' })
-
-    observer.observe(el)
-    return () => observer.disconnect()
-  }, [failed])
-
-  // Kick off background face detection once the thumbnail is near the viewport
-  useEffect(() => {
-    if (inView && !failed) maybeProcessFaces(videoId)
-  }, [inView, failed, videoId])
+    if (loaded && !failed) maybeProcessFaces(videoId)
+  }, [loaded, failed, videoId])
 
   if (failed) {
     return (
@@ -202,19 +187,17 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
         preview && "preview-active",
       )}
     >
-      {inView && (
-        <img
-          src={thumbnailUrl}
-          alt=""
-          onLoad={() => setLoaded(true)}
-          onError={() => { failedThumbUrls.add(thumbnailUrl); setFailed(true) }}
-          className={cn(
-            "absolute inset-0 h-full w-full object-cover transition-smooth",
-            loaded ? "opacity-100" : "opacity-0",
-            className,
-          )}
-        />
-      )}
+      <img
+        src={thumbnailUrl}
+        alt=""
+        onLoad={() => { loadedThumbUrls.add(thumbnailUrl); setLoaded(true) }}
+        onError={() => { failedThumbUrls.add(thumbnailUrl); setFailed(true) }}
+        className={cn(
+          "absolute inset-0 h-full w-full object-cover transition-smooth",
+          loaded ? "opacity-100" : "opacity-0",
+          className,
+        )}
+      />
       {preview && (
         <img
           key={preview.url}
@@ -228,7 +211,7 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
           <div className="h-full bg-amber-400" style={{ width: `${((preview.idx + 1) / preview.total) * 100}%` }} />
         </div>
       )}
-      {(!inView || !loaded) && <div className="h-6 w-6 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />}
+      {!loaded && <div className="h-6 w-6 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />}
     </div>
   )
 }
