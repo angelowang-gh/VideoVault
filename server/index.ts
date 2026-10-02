@@ -1620,6 +1620,27 @@ function isLocalControlRequest(req: express.Request): boolean {
   }
 }
 
+// Metadata writes are also trusted from same-origin LAN clients: the SPA
+// served by this very server (a phone at http://192.168.x.x:3001) either sends
+// no Origin header (same-origin PUT) or one whose host matches the request's
+// Host. A foreign page driving a visitor's browser cross-origin carries a
+// mismatching Origin and is rejected, closing the CSRF route the local-only
+// guard used to close. Process-launching and file-touching routes keep the
+// strict local rule.
+function isTrustedWriteRequest(req: express.Request): boolean {
+  if (isLocalControlRequest(req)) return true
+  const origin = req.get('Origin')
+  if (origin === undefined) return true
+  try {
+    const url = new URL(origin)
+    return ['http:', 'https:'].includes(url.protocol)
+      && url.host === req.get('Host')
+      && url.origin === origin
+  } catch {
+    return false
+  }
+}
+
 app.post('/api/video-duplicates/check', (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
   if (!isLocalControlRequest(req)) {
@@ -1985,8 +2006,8 @@ app.get('/api/collections', (_req, res) => {
 })
 
 app.post('/api/collections', (req, res) => {
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Collection changes are only available to local clients' })
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Collection changes are only available to the host machine or same-origin clients' })
     return
   }
   if (!req.is('application/json')) {
@@ -2006,8 +2027,8 @@ app.post('/api/collections', (req, res) => {
 })
 
 app.put('/api/collections/:id', (req, res) => {
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Collection changes are only available to local clients' })
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Collection changes are only available to the host machine or same-origin clients' })
     return
   }
   if (!req.is('application/json')) {
@@ -2028,8 +2049,8 @@ app.put('/api/collections/:id', (req, res) => {
 })
 
 app.delete('/api/collections/:id', (req, res) => {
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Collection changes are only available to local clients' })
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Collection changes are only available to the host machine or same-origin clients' })
     return
   }
   const data = loadData()
@@ -2045,8 +2066,8 @@ app.delete('/api/collections/:id', (req, res) => {
 
 // Append videos to the end of a collection, keeping the item order unique.
 app.post('/api/collections/:id/videos', (req, res) => {
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Collection changes are only available to local clients' })
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Collection changes are only available to the host machine or same-origin clients' })
     return
   }
   if (!req.is('application/json')) {
@@ -2073,8 +2094,8 @@ app.post('/api/collections/:id/videos', (req, res) => {
 })
 
 app.delete('/api/collections/:id/videos', (req, res) => {
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Collection changes are only available to local clients' })
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Collection changes are only available to the host machine or same-origin clients' })
     return
   }
   if (!req.is('application/json')) {
@@ -2097,8 +2118,8 @@ app.delete('/api/collections/:id/videos', (req, res) => {
 
 // Replace the whole ordered item list: powers reordering and clearing.
 app.put('/api/collections/:id/videos', (req, res) => {
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Collection changes are only available to local clients' })
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Collection changes are only available to the host machine or same-origin clients' })
     return
   }
   if (!req.is('application/json')) {
@@ -2142,8 +2163,8 @@ app.put('/api/videos/:id/tags', (req, res) => {
 })
 
 app.put('/api/videos/:id/classification', (req, res) => {
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Video editing is only available to local clients' })
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Video editing is only available to the host machine or same-origin clients' })
     return
   }
   if (!req.is('application/json')) {
@@ -2219,8 +2240,8 @@ app.post('/api/videos/batch-meta', (req, res) => {
 
 // Batch tag assignment for the multi-select tooling: union into or replace each video's tags.
 app.post('/api/videos/batch-tags', (req, res) => {
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Video editing is only available to local clients' })
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Video editing is only available to the host machine or same-origin clients' })
     return
   }
   if (!req.is('application/json')) {
@@ -2471,8 +2492,8 @@ function isWatchComplete(position: number, duration: number): boolean {
 }
 
 app.put('/api/videos/:id/progress', (req, res) => {
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Progress updates are only available to local clients' })
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Progress updates are only available to the host machine or same-origin clients' })
     return
   }
   if (!req.is('application/json')) {
@@ -2507,8 +2528,8 @@ app.put('/api/videos/:id/progress', (req, res) => {
 })
 
 app.put('/api/videos/:id/watched', (req, res) => {
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Watch state changes are only available to local clients' })
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Watch state changes are only available to the host machine or same-origin clients' })
     return
   }
   if (!req.is('application/json')) {
@@ -2547,8 +2568,8 @@ app.put('/api/videos/:id/watched', (req, res) => {
 
 // Clear the entire play history: every position, watched flag and timestamp.
 app.post('/api/watch-state/clear', (req, res) => {
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Watch state changes are only available to local clients' })
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Watch state changes are only available to the host machine or same-origin clients' })
     return
   }
   if (!req.is('application/json')) {
