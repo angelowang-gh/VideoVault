@@ -362,12 +362,28 @@ export function VideoPlayerPage() {
   // Only a remuxed stream that still fails raises the fallback panel.
   const [useRemux, setUseRemux] = useState(false)
   const [remuxing, setRemuxing] = useState(false)
+  const [remuxStatus, setRemuxStatus] = useState<{ percent: number; speed: number | null } | null>(null)
   useEffect(() => {
     setDecodeFailed(false)
     setDecodeRetry(0)
     setUseRemux(false)
     setRemuxing(false)
+    setRemuxStatus(null)
   }, [videoId])
+
+  // Live feedback while the server converts the container.
+  useEffect(() => {
+    if (!remuxing || !video) { setRemuxStatus(null); return }
+    let stopped = false
+    const poll = () => {
+      api.getRemuxProgress(video.id)
+        .then(p => { if (!stopped) setRemuxStatus({ percent: p.percent, speed: p.speed }) })
+        .catch(() => {})
+    }
+    poll()
+    const timer = setInterval(poll, 1000)
+    return () => { stopped = true; clearInterval(timer) }
+  }, [remuxing, videoId])
 
   const openInSystemPlayer = async () => {
     if (!video) return
@@ -941,9 +957,12 @@ export function VideoPlayerPage() {
               <div className="mx-4 w-full max-w-sm rounded-xl border border-border bg-card p-5 text-center shadow-card-hover animate-scale-in">
                 <div className="mx-auto h-6 w-6 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />
                 <h3 className="mt-3 text-sm font-semibold text-foreground">Preparing a compatible stream…</h3>
-                <p className="mt-2 text-xs text-muted-foreground">
-                  Remuxing the container to MP4 without re-encoding. Large files take a moment; this happens only once.
+                <p className="mt-2 text-xs tabular-nums text-muted-foreground" aria-live="polite">
+                  {remuxStatus && (remuxStatus.percent > 0 || remuxStatus.speed)
+                    ? `Remuxing to MP4 (no re-encoding) — ${remuxStatus.percent}%${remuxStatus.speed ? ` · ${remuxStatus.speed}x speed` : ''}`
+                    : 'Remuxing the container to MP4 without re-encoding…'}
                 </p>
+                <p className="mt-1 text-[10px] text-muted-foreground">Large files take a while; this happens only once per video.</p>
               </div>
             </div>
           )}
@@ -955,7 +974,9 @@ export function VideoPlayerPage() {
                 <MonitorPlay className="mx-auto h-8 w-8 text-muted-foreground" />
                 <h3 className="mt-2 text-sm font-semibold text-foreground">This browser can't decode this file</h3>
                 <p className="mt-2 text-sm text-muted-foreground">
-                  The container or codec (e.g. HEVC, AVI, WMV) isn't supported here. Open it with your system player instead.
+                  {video.meta.codec
+                    ? `The video codec (${video.meta.codec.toUpperCase()}) can't be decoded by browsers, so converting the container can't help. Open it with your system player instead.`
+                    : 'The container or codec (e.g. HEVC, AVI, WMV) isn\'t supported here. Open it with your system player instead.'}
                 </p>
                 <div className="mt-4 flex justify-center gap-2">
                   <Button variant="outline" size="sm" onClick={() => { setDecodeRetry(n => n + 1); setUseRemux(false); setDecodeFailed(false) }}>Try again</Button>

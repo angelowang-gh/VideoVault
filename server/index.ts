@@ -3123,7 +3123,16 @@ app.get('/video-stream/:videoId', async (req, res) => {
       res.status(409).json({ success: false, error: 'This file already uses a browser-friendly container; remuxing cannot help' })
       return
     }
-    const ok = await remuxToMp4(videoId, resolved.path)
+    // A legacy codec survives any remux — refuse fast instead of converting
+    // gigabytes into another unplayable file.
+    if (typeof loadData().videoMeta[videoId]?.codec !== 'string') await captureVideoCodec(videoId, resolved.path)
+    const codec = loadData().videoMeta[videoId]?.codec
+    if (typeof codec === 'string' && LEGACY_VIDEO_CODECS.has(codec)) {
+      res.status(409).json({ success: false, error: `The video codec (${codec.toUpperCase()}) cannot be decoded by browsers, so remuxing cannot help — use the system player` })
+      return
+    }
+    const duration = loadData().videoMeta[videoId]?.duration
+    const ok = await remuxToMp4(videoId, resolved.path, duration)
     if (!ok) {
       res.status(409).json({ success: false, error: 'The streams in this file cannot be remuxed into a browser-compatible container' })
       return
@@ -3440,13 +3449,26 @@ const REMUX_EXTENSIONS = new Set([
   'flv', 'mkv', 'avi', 'wmv', 'asf', 'divx', 'mpg', 'mpeg', 'mpe', 'ts', 'm2ts', 'vob', '3gp', '3g2',
 ])
 
+// Codecs no browser can decode even inside a friendly container. Remuxing a
+// file that carries one produces an equally unplayable file, so the attempt is
+// refused up front. Keep in sync with LEGACY_VIDEO_CODECS in src/lib/types.ts.
+const LEGACY_VIDEO_CODECS = new Set([
+  'vp6', 'vp6f', 'vp6a', 'h263', 'h263i', 'flv1', 'wmv1', 'wmv2', 'wmv3',
+  'wmv3image', 'wmva', 'vc1', 'mpeg4', 'msmpeg4v1', 'msmpeg4v2', 'msmpeg4v3',
+  'rv30', 'rv40', 'theora', 'indeo3', 'indeo4', 'indeo5',
+])
+
 function getRemuxPath(videoId: string): string {
   return path.join(REMUX_DIR, `${videoId}.mp4`)
 }
 
+// Live remux progress (% of the source duration + encoder speed), surfaced
+// through /api/videos/:videoId/remux-progress while the conversion runs.
+const remuxProgress = new Map<string, { percent: number; speed: number | null; running: boolean }>()
+
 const remuxJobs = new Map<string, Promise<boolean>>()
 
-function remuxToMp4(videoId: string, videoPath: string): Promise<boolean> {
+function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number | undefined): Promise<boolean> {
   const pending = remuxJobs.get(videoId)
   if (pending) return pending
   const job = (async () => {
@@ -3454,9 +3476,55 @@ function remuxToMp4(videoId: string, videoPath: string): Promise<boolean> {
     if (fs.existsSync(outPath) && fs.statSync(outPath).size > 0) return true
     fs.mkdirSync(REMUX_DIR, { recursive: true })
     const tmpPath = `${outPath}.tmp-${Date.now()}.mp4`
-    // faststart moves the index to the head so playback starts from the first
-    // range request instead of hunting the moov atom at the tail.
-    const ok = await runFfmpeg(['-i', videoPath, '-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', tmpPath])
+    const ok = await new Promise<boolean>(resolve => {
+      const launch = () => {
+        if (activeFfmpeg >= FFMPEG_MAX_CONCURRENT) {
+          ffmpegWaiters.push(launch)
+          return
+        }
+        if (!ffmpegPath) { resolve(false); return }
+        activeFfmpeg++
+        let buffer = ''
+        // faststart moves the index to the head so playback starts from the
+        // first range request; -progress reports out_time for the UI.
+        const proc = spawn(ffmpegPath, [
+          '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
+          '-i', videoPath, '-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', tmpPath,
+        ], { windowsHide: true })
+        proc.stdout?.on('data', (d: Buffer) => {
+          buffer += d.toString()
+          const lines = buffer.split('\n')
+          buffer = lines.pop() ?? ''
+          const get = (key: string) => lines.find(l => l.startsWith(`${key}=`))
+          const outTime = get('out_time_ms') ?? get('out_time_us')
+          const speedMatch = get('speed')?.match(/([\d.]+)x/)
+          if (outTime !== undefined || speedMatch) {
+            // ffmpeg's out_time_ms is misnamed: the value is microseconds.
+            const seconds = outTime !== undefined ? Number(outTime.split('=')[1]) / 1e6 : undefined
+            const percent = seconds !== undefined && durationSeconds
+              ? Math.min(99, Math.max(0, Math.round(seconds / durationSeconds * 100)))
+              : 0
+            remuxProgress.set(videoId, { percent, speed: speedMatch ? Number(speedMatch[1]) : null, running: true })
+          }
+        })
+        proc.on('close', code => {
+          remuxProgress.set(videoId, { percent: 100, speed: null, running: false })
+          finish(code === 0)
+        })
+        proc.on('error', err => {
+          console.error('[ffmpeg spawn error]', err.message)
+          remuxProgress.delete(videoId)
+          finish(false)
+        })
+        function finish(ok: boolean) {
+          activeFfmpeg--
+          const next = ffmpegWaiters.shift()
+          if (next) next()
+          resolve(ok)
+        }
+      }
+      launch()
+    })
     if (ok && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
       fs.renameSync(tmpPath, outPath)
       return true
@@ -3967,6 +4035,18 @@ app.get('/api/videos/:videoId/device', async (req, res) => {
   fresh.videoMeta[videoId] = meta
   persistVideoMeta(videoId)
   res.json({ success: true, data: { device: info.device || null } })
+})
+
+// Pollable remux progress for the player's "Preparing a compatible stream"
+// overlay. Silent while no remux is running.
+app.get('/api/videos/:videoId/remux-progress', (req, res) => {
+  const { videoId } = req.params
+  if (!/^\w+$/.test(videoId)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const progress = remuxProgress.get(videoId) ?? { percent: 0, speed: null, running: false }
+  res.json({ success: true, data: progress })
 })
 
 // --- Random preview screenshots ---

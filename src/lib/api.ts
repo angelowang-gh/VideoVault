@@ -49,6 +49,7 @@ export const api = {
     method: 'POST',
     body: JSON.stringify({}),
   }),
+  getRemuxProgress: (videoId: string) => request<{ running: boolean; percent: number; speed: number | null }>(`/videos/${videoId}/remux-progress`),
 
   updateVideoTags: (videoId: string, tagIds: string[]) =>
     request<{ id: string; tagIds: string[] }>(`/videos/${videoId}/tags`, {

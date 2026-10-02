@@ -137,6 +137,18 @@ function makeRealFlv(dir, name, videoCodec = 'libx264') {
   return out
 }
 
+// A real Xvid-style AVI (MPEG-4 Part 2): a codec browsers cannot decode.
+function makeRealAvi(dir, name) {
+  const out = path.join(dir, name)
+  const result = spawnSync(ffmpegPath, [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', 'testsrc=duration=0.4:size=128x72:rate=10',
+    '-c:v', 'mpeg4', '-q:v', '5', out,
+  ], { timeout: 30000 })
+  assert.equal(result.status, 0, `ffmpeg could not generate the test AVI: ${result.stderr}`)
+  return out
+}
+
 async function fixture(t, files, { videoCodec = 'libx264' } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-remux-'))
   let server
@@ -149,6 +161,7 @@ async function fixture(t, files, { videoCodec = 'libx264' } = {}) {
   fs.mkdirSync(dirA)
   for (const name of files) {
     if (name.endsWith('.flv')) fs.copyFileSync(makeRealFlv(path.join(os.tmpdir()), 'seed.flv', videoCodec), path.join(dirA, name))
+    else if (name.endsWith('.avi')) fs.copyFileSync(makeRealAvi(path.join(os.tmpdir()), 'seed.avi'), path.join(dirA, name))
     else fs.writeFileSync(path.join(dirA, name), Buffer.alloc(2048, 7))
   }
   fs.rmSync(path.join(os.tmpdir(), 'seed.flv'), { force: true })
@@ -209,4 +222,13 @@ test('the probe records the video codec so cards can badge legacy ones', async t
   assert.equal(response.status, 200, response.text)
   const meta = f.server.state.getState().videoMeta[id]
   assert.equal(meta.codec, 'flv1', 'the probed codec must be stored for the legacy badge')
+})
+
+test('a legacy-codec AVI refuses remux instantly instead of producing an unplayable MP4', async t => {
+  const f = await fixture(t, ['xvid.avi'])
+  const id = generateVideoId(path.join(f.dirA, 'xvid.avi'))
+  const response = await f.server.request('GET', `/video-stream/${id}?remux=1`)
+  assert.equal(response.status, 409, response.text)
+  assert.match(response.text, /MPEG4/)
+  assert.ok(!fs.existsSync(path.join(f.dataDir, 'remuxed', `${id}.mp4`)), 'no unplayable twin may be written')
 })
