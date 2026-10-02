@@ -1,5 +1,5 @@
 import { useApp } from '@/lib/store'
-import { api, getVideoStreamUrl } from '@/lib/api'
+import { api, getVideoStreamUrl, isLocalClient } from '@/lib/api'
 import { setFaceProcessingPaused } from '@/lib/thumbnail'
 import { formatFileSize, formatDuration } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
@@ -364,6 +364,12 @@ export function VideoPlayerPage() {
 
   const openInSystemPlayer = async () => {
     if (!video) return
+    // On a LAN device the system player is the device's own: hand it the raw
+    // stream instead of asking the server to launch its player.
+    if (!isLocalClient) {
+      window.open(getVideoStreamUrl(video.id), '_blank', 'noopener')
+      return
+    }
     try {
       await api.openVideoExternal(video.id)
       toast('Opened in the system player', 'success')

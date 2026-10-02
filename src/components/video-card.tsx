@@ -9,7 +9,7 @@ import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
-import { api, getThumbnailUrl } from '@/lib/api'
+import { api, getThumbnailUrl, getVideoStreamUrl, isLocalClient } from '@/lib/api'
 import { maybeProcessFaces } from '@/lib/thumbnail'
 import { useVideoDevice } from '@/lib/device'
 import { ShotsModal } from './shots-modal'
@@ -330,15 +330,21 @@ function DuplicateLinks({ video, className }: VideoCardProps & { className?: str
   )
 }
 
-// Hands playback to the OS player for containers/codecs the browser can't decode.
+// Hands playback to a system player for containers/codecs the browser can't
+// decode: on the host machine the server launches its default player; on a LAN
+// device the video stream is handed to that device's own player instead.
 function OpenExternalButton({ videoId, videoName, variant }: { videoId: string; videoName: string; variant: 'card' | 'list' }) {
   const [opening, setOpening] = useState(false)
   const openExternal = async () => {
     if (opening) return
     setOpening(true)
     try {
-      await api.openVideoExternal(videoId)
-      toast('Opened in the system player', 'success')
+      if (isLocalClient) {
+        await api.openVideoExternal(videoId)
+        toast('Opened in the system player', 'success')
+      } else {
+        window.open(getVideoStreamUrl(videoId), '_blank', 'noopener')
+      }
     } catch (error) {
       toast(`Could not open in the system player: ${(error as Error).message}`, 'error')
     } finally {

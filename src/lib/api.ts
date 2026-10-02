@@ -243,6 +243,12 @@ export function getVideoStreamUrl(videoId: string): string {
   return `/video-stream/${videoId}`
 }
 
+// Whether the app itself runs on the machine that hosts the server. On the
+// host, "open in system player" asks the server to launch its default player;
+// on a LAN device that makes no sense — the device's own player is handed the
+// video stream instead.
+export const isLocalClient = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
+
 export function getThumbnailUrl(videoId: string, coverVersion?: number): string {
   return `/api/thumbnails/${videoId}${coverVersion ? `?v=${coverVersion}` : ''}`
 }
