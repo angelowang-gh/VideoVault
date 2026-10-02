@@ -390,8 +390,6 @@ export function VideoCard({ video }: VideoCardProps) {
       <div className="relative aspect-video">
         <a
           href={playerUrl}
-          target="_blank"
-          rel="noopener noreferrer"
           className="absolute inset-0 block bg-surface cursor-pointer overflow-hidden"
         >
           <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} className="group-hover:scale-105" />
@@ -470,8 +468,6 @@ export function VideoCard({ video }: VideoCardProps) {
         <div className="flex items-start justify-between gap-1">
           <a
             href={playerUrl}
-            target="_blank"
-            rel="noopener noreferrer"
             className="block text-xs font-medium text-foreground line-clamp-1 cursor-pointer hover:text-primary transition-smooth"
             title={video.name}
           >
@@ -575,8 +571,6 @@ export function VideoListItem({ video }: VideoCardProps) {
       {/* Mini thumbnail */}
       <a
         href={playerUrl}
-        target="_blank"
-        rel="noopener noreferrer"
         className="relative block h-16 w-28 shrink-0 rounded-lg bg-surface overflow-hidden cursor-pointer"
       >
         <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} />
@@ -622,8 +616,6 @@ export function VideoListItem({ video }: VideoCardProps) {
       <div className="flex-1 min-w-0">
         <a
           href={playerUrl}
-          target="_blank"
-          rel="noopener noreferrer"
           className="text-sm font-medium text-foreground line-clamp-1 cursor-pointer hover:text-primary transition-smooth block"
         >
           {video.name}

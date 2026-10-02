@@ -222,8 +222,6 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
                       <span className="w-6 shrink-0 text-center text-[11px] tabular-nums text-muted-foreground">{index + 1}</span>
                       <a
                         href={`/video/${video.id}?collection=${collection.id}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
                         className="relative block h-9 w-16 shrink-0 overflow-hidden rounded bg-surface"
                         title={`Play ${video.name}`}
                       >

@@ -176,8 +176,6 @@ function WatchStats({ entries }: { entries: VideoFile[] }) {
               <a
                 key={video.id}
                 href={`/video/${video.id}`}
-                target="_blank"
-                rel="noopener noreferrer"
                 className="flex items-center gap-3 rounded-lg border border-border bg-surface/50 p-1.5 transition-smooth hover:bg-surface-hover"
               >
                 <span className="relative block h-10 w-16 shrink-0 overflow-hidden rounded-md bg-surface">
@@ -210,7 +208,7 @@ function HistoryRow({ video, busy, onRemove }: { video: VideoFile; busy: boolean
   const pct = watch.duration > 0 ? Math.min(100, Math.round((watch.position / watch.duration) * 100)) : 0
   return (
     <div className="group flex items-center gap-4 rounded-xl border border-border bg-card p-3 transition-smooth hover:bg-surface-hover">
-      <a href={playerUrl} target="_blank" rel="noopener noreferrer" className="relative block h-16 w-28 shrink-0 overflow-hidden rounded-lg bg-surface">
+      <a href={playerUrl} className="relative block h-16 w-28 shrink-0 overflow-hidden rounded-lg bg-surface">
         <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} />
         {watch.watched && (
           <span className="absolute bottom-1 left-1 z-10 rounded bg-primary/90 px-1 py-0.5 text-[8px] font-bold text-primary-foreground">
@@ -221,8 +219,6 @@ function HistoryRow({ video, busy, onRemove }: { video: VideoFile; busy: boolean
       <div className="min-w-0 flex-1">
         <a
           href={playerUrl}
-          target="_blank"
-          rel="noopener noreferrer"
           title={video.name}
           className="block truncate text-sm font-medium text-foreground hover:text-primary transition-smooth"
         >

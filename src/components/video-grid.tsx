@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { UIEvent } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { useApp } from '@/lib/store'
 import { SORT_OPTIONS } from '@/lib/types'
@@ -10,6 +11,21 @@ import { Button } from './ui/button'
 import { cn } from '@/lib/utils'
 
 const UNKNOWN_MONTH_KEY = 'unknown'
+
+// The library's scroll position survives in-page navigation to the player and
+// back (sessionStorage keeps it across a full reload too).
+const LIBRARY_SCROLL_KEY = 'videovault-library-scroll'
+
+function readSavedLibraryScroll(): number {
+  try {
+    const saved = Number(sessionStorage.getItem(LIBRARY_SCROLL_KEY))
+    return Number.isFinite(saved) && saved > 0 ? saved : 0
+  } catch { return 0 }
+}
+
+function saveLibraryScroll(top: number) {
+  try { sessionStorage.setItem(LIBRARY_SCROLL_KEY, String(Math.round(top))) } catch { /* private mode */ }
+}
 
 // Mirrors the CSS the grid used to rely on: minmax(min(100%, 320px), 1fr) with gap-3.
 const MIN_CARD_WIDTH = 320
@@ -86,10 +102,34 @@ export function VideoGrid() {
   } = useApp()
   const [collapsedMonths, setCollapsedMonths] = useState<Set<string>>(new Set())
   const [listWidth, setListWidth] = useState(0)
-  const scrollRef = useRef<HTMLDivElement>(null)
+  const scrollRef = useRef<HTMLDivElement | null>(null)
   const resizeObserverRef = useRef<ResizeObserver | null>(null)
   const anchorIdRef = useRef<string | null>(null)
   const filteredVideoIds = filteredVideos.map(video => video.id).join('|')
+
+  // Restore the position the library was left at when the user navigated to
+  // the player. The scroll div only mounts once videos are loaded, so the
+  // restore lives in its ref callback rather than a mount effect.
+  const restoreScrollRef = useRef(readSavedLibraryScroll())
+  const attachScroll = useCallback((el: HTMLDivElement | null) => {
+    scrollRef.current = el
+    if (el && restoreScrollRef.current > 0) {
+      el.scrollTop = restoreScrollRef.current
+      restoreScrollRef.current = 0
+    }
+  }, [])
+  // Save on scroll (throttled) and once more on unmount for the trailing gap.
+  const lastScrollSaveRef = useRef(0)
+  const handleLibraryScroll = useCallback((e: UIEvent<HTMLDivElement>) => {
+    const now = Date.now()
+    if (now - lastScrollSaveRef.current < 150) return
+    lastScrollSaveRef.current = now
+    saveLibraryScroll(e.currentTarget.scrollTop)
+  }, [])
+  useEffect(() => () => {
+    const el = scrollRef.current
+    if (el) saveLibraryScroll(el.scrollTop)
+  }, [])
 
   // Display order: month groups newest-first; within a month the active sort applies.
   const fullGroups = useMemo(() => groupByMonth(filteredVideos), [filteredVideos])
@@ -149,8 +189,11 @@ export function VideoGrid() {
     overscan: ROW_OVERSCAN,
   })
 
-  // A new filter result or view mode starts reading from the top.
+  // A new filter result or view mode starts reading from the top — but not on
+  // mount, where the saved scroll position takes precedence instead.
+  const skipScrollResetRef = useRef(true)
   useEffect(() => {
+    if (skipScrollResetRef.current) { skipScrollResetRef.current = false; return }
     scrollRef.current?.scrollTo({ top: 0 })
   }, [filteredVideoIds, viewMode])
 
@@ -373,7 +416,7 @@ export function VideoGrid() {
 
   return (
     <div className="relative min-h-0 flex-1">
-      <div ref={scrollRef} className="h-full overflow-y-auto scrollbar-thin p-3">
+      <div ref={attachScroll} onScroll={handleLibraryScroll} className="h-full overflow-y-auto scrollbar-thin p-3">
         <div
           ref={attachList}
           style={{ height: virtualizer.getTotalSize(), position: 'relative', width: '100%' }}
