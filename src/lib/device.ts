@@ -45,13 +45,27 @@ function requestDevice(videoId: string) {
 
 // Returns the capture device string, or null while it is unknown/absent.
 // Videos whose meta already carries a persisted device ('' = probed, none)
-// skip the queue entirely.
+// skip the queue entirely — but if the codec is still unknown they nudge the
+// server once: /device records it opportunistically and the legacy-codec
+// badge appears on the next library refresh.
+const codecQueued = new Set<string>()
+
+function requestCodecProbe(videoId: string) {
+  if (codecQueued.has(videoId)) return
+  codecQueued.add(videoId)
+  api.getVideoDevice(videoId).catch(() => {}).finally(() => codecQueued.delete(videoId))
+}
+
 export function useVideoDevice(video: VideoFile): string | null {
   const known = video.meta.device
+  const needsCodec = video.meta.codec === undefined
   const [device, setDevice] = useState<string | null>(known || null)
 
   useEffect(() => {
-    if (known !== undefined) return
+    if (known !== undefined) {
+      if (needsCodec) requestCodecProbe(video.id)
+      return
+    }
     let mounted = true
     const listener = (d: string | null) => { if (mounted) setDevice(d) }
     const cached = cache.get(video.id)
@@ -66,7 +80,7 @@ export function useVideoDevice(video: VideoFile): string | null {
       mounted = false
       listeners.get(video.id)?.delete(listener)
     }
-  }, [video.id, known])
+  }, [video.id, known, needsCodec])
 
   return device
 }

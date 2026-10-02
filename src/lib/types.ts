@@ -25,6 +25,8 @@ export interface VideoMeta {
   duration?: number
   durationCategory?: DurationCategory
   device?: string
+  // Probed from the file by the server (first video stream's codec name).
+  codec?: string
   // Parsed from the filename (smart recognition) or typed by hand; the filename stays
   // the fallback display everywhere.
   title?: string
@@ -33,6 +35,19 @@ export interface VideoMeta {
   country: string
   scene: string
   person: string
+}
+
+// Codecs no browser can decode (Flash-era and other legacy formats). Files
+// carrying them always fall back to the system player — remuxing the container
+// cannot help — so the format badge calls them out.
+export const LEGACY_VIDEO_CODECS = new Set([
+  'vp6', 'vp6f', 'vp6a', 'h263', 'h263i', 'flv1', 'wmv1', 'wmv2', 'wmv3',
+  'wmv3image', 'wmva', 'vc1', 'mpeg4', 'msmpeg4v1', 'msmpeg4v2', 'msmpeg4v3',
+  'rv30', 'rv40', 'theora', 'indeo3', 'indeo4', 'indeo5',
+])
+
+export function isLegacyCodec(codec?: string): boolean {
+  return !!codec && LEGACY_VIDEO_CODECS.has(codec)
 }
 
 // A video deleted to the Windows recycle bin, kept restorable in-app.

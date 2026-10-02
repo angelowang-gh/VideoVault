@@ -2,8 +2,8 @@ import { useState, useEffect, useRef, useId } from 'react'
 import { useApp } from '@/lib/store'
 import { formatFileSize, formatDuration } from '@/lib/utils'
 import type { VideoFile, VideoClassification, VideoMeta, VideoShot } from '@/lib/types'
-import { RESOLUTION_OPTIONS, ORIENTATION_OPTIONS, DURATION_OPTIONS, ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
-import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2, CircleCheck, Trash2, MonitorPlay } from 'lucide-react'
+import { RESOLUTION_OPTIONS, ORIENTATION_OPTIONS, DURATION_OPTIONS, ORIENTATION_LABELS, DURATION_LABELS, isLegacyCodec } from '@/lib/types'
+import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2, CircleCheck, Trash2, MonitorPlay, AlertTriangle } from 'lucide-react'
 import { TagBadge, ColorPicker, getTagColorStyle } from './tag-badge'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
@@ -432,7 +432,15 @@ export function VideoCard({ video }: VideoCardProps) {
               )}
               <SeriesChip video={video} />
             </div>
-            {device ? (
+            {isLegacyCodec(video.meta.codec) ? (
+              <span
+                title={`Legacy codec ${video.meta.codec!.toUpperCase()} — browsers can't decode it; playback falls back to the system player`}
+                className="inline-block max-w-[160px] truncate rounded-md bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-black backdrop-blur-sm"
+              >
+                <AlertTriangle className="mr-0.5 inline h-2.5 w-2.5" />
+                {video.extension}·{video.meta.codec}
+              </span>
+            ) : device ? (
               <span
                 title={device}
                 className="inline-block max-w-[160px] truncate rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground backdrop-blur-sm"
@@ -583,15 +591,24 @@ export function VideoListItem({ video }: VideoCardProps) {
             {video.meta.resolution}
           </div>
         )}
-        <div
-          title={device || undefined}
-          className={cn(
-            'absolute top-1 right-1 max-w-[110px] truncate rounded bg-background/80 px-1 py-0.5 text-[9px] text-muted-foreground backdrop-blur-sm',
-            device ? 'font-medium' : 'font-bold uppercase',
-          )}
-        >
-          {device || video.extension}
-        </div>
+        {isLegacyCodec(video.meta.codec) ? (
+          <div
+            title={`Legacy codec ${video.meta.codec!.toUpperCase()} — browsers can't decode it; playback falls back to the system player`}
+            className="absolute top-1 right-1 max-w-[110px] truncate rounded bg-amber-500/90 px-1 py-0.5 text-[9px] font-bold uppercase text-black backdrop-blur-sm"
+          >
+            {video.extension}·{video.meta.codec}
+          </div>
+        ) : (
+          <div
+            title={device || undefined}
+            className={cn(
+              'absolute top-1 right-1 max-w-[110px] truncate rounded bg-background/80 px-1 py-0.5 text-[9px] text-muted-foreground backdrop-blur-sm',
+              device ? 'font-medium' : 'font-bold uppercase',
+            )}
+          >
+            {device || video.extension}
+          </div>
+        )}
         {video.watch?.watched && (
           <div title="Watched" className="absolute bottom-1 left-1 z-10 flex items-center gap-0.5 rounded bg-primary/90 px-1 py-0.5 text-[8px] font-bold text-primary-foreground backdrop-blur-sm">
             <CircleCheck className="h-2 w-2" />

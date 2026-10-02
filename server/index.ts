@@ -3476,6 +3476,8 @@ function remuxToMp4(videoId: string, videoPath: string): Promise<boolean> {
 interface ProbeInfo {
   duration?: number
   device?: string
+  /** First video stream's codec name (h264, vp6f, mpeg4...). */
+  codec?: string
 }
 
 const probeJobs = new Map<string, Promise<ProbeInfo>>()
@@ -3486,6 +3488,10 @@ function parseProbeOutput(stderr: string): ProbeInfo {
   if (durationMatch) {
     result.duration = Number(durationMatch[1]) * 3600 + Number(durationMatch[2]) * 60 + Number(durationMatch[3])
   }
+  // "Stream #0:0[0x1](und): Video: vp6f, yuv420p, ..." — the bare codec name
+  // sits right after "Video:" before any profile parentheses.
+  const codecMatch = stderr.match(/:\s*Video:\s*([a-zA-Z0-9_]+)/)
+  if (codecMatch) result.codec = codecMatch[1].toLowerCase()
   const make = stderr.match(/^\s*make\s*:\s*(.+)$/mi)?.[1]?.trim()
   const model = stderr.match(/^\s*model\s*:\s*(.+)$/mi)?.[1]?.trim()
   if (make && model && make.toLowerCase() !== model.toLowerCase()) {
@@ -3534,6 +3540,24 @@ function probeVideoInfoCached(videoId: string, videoPath: string): Promise<Probe
   probeJobs.set(videoId, job)
   job.finally(() => probeJobs.delete(videoId))
   return job
+}
+
+// Records the container's video codec once per video so the UI can annotate
+// codecs browsers cannot decode (VP6/H.263...). Fire-and-forget from the
+// thumbnail path; the write bumps the library version so clients pick the
+// badge up on their next refresh.
+function captureVideoCodec(videoId: string, videoPath: string): Promise<void> {
+  if (typeof loadData().videoMeta[videoId]?.codec === 'string') return Promise.resolve()
+  return probeVideoInfoCached(videoId, videoPath).then(info => {
+    if (!info.codec) return
+    const fresh = loadData()
+    const meta = { ...(fresh.videoMeta[videoId] || { ...defaultMeta }) }
+    if (typeof meta.codec === 'string') return
+    meta.codec = info.codec
+    fresh.videoMeta[videoId] = meta
+    persistVideoMeta(videoId)
+    noteLibraryChanged()
+  }, () => { /* probe failed; retried on a later thumbnail request */ })
 }
 
 async function writeThumbnailFrame(videoPath: string, seekPos: number | null, outPath: string, width = THUMB_WIDTH): Promise<boolean> {
@@ -3862,6 +3886,16 @@ app.get('/api/thumbnails/:videoId', async (req, res) => {
   const coverPath = getCoverPath(videoId)
   const thumbPath = getThumbPath(videoId)
 
+  // Every visible card passes here; opportunistically fill in the codec once
+  // so the legacy-codec badge can appear without a full-library scan. Only
+  // remux-list containers need the annotation — native containers (mp4...)
+  // never fall back.
+  const probedMeta = loadData().videoMeta[videoId]
+  if (typeof probedMeta?.codec !== 'string') {
+    const video = findVideo(loadData(), videoId)
+    if (video && REMUX_EXTENSIONS.has(video.extension)) void captureVideoCodec(videoId, video.path)
+  }
+
   if (!fs.existsSync(coverPath) && !fs.existsSync(thumbPath)) {
     const data = loadData()
     const video = findVideo(data, videoId)
@@ -3914,6 +3948,8 @@ app.get('/api/videos/:videoId/device', async (req, res) => {
 
   const existing = data.videoMeta[videoId]?.device
   if (typeof existing === 'string') {
+    // Device already probed; the codec may still be missing on older entries.
+    if (typeof data.videoMeta[videoId]?.codec !== 'string') void captureVideoCodec(videoId, video.path)
     res.json({ success: true, data: { device: existing || null } })
     return
   }
@@ -3923,6 +3959,7 @@ app.get('/api/videos/:videoId/device', async (req, res) => {
   const fresh = loadData()
   const meta = { ...(fresh.videoMeta[videoId] || { ...defaultMeta }) }
   meta.device = info.device || ''
+  if (info.codec && typeof meta.codec !== 'string') meta.codec = info.codec
   if (!meta.duration && info.duration) {
     meta.duration = info.duration
     meta.durationCategory = classifyDuration(info.duration)
