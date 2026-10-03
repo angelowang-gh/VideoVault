@@ -1,0 +1,337 @@
+import fs from 'fs'
+import path from 'path'
+import chokidar, { type FSWatcher } from 'chokidar'
+import type { AppData, VideoInfo, VideoMeta, WatchState } from './types'
+import { VIDEO_EXTENSIONS, SHOTS_DIR, THUMB_DIR, getThumbPath, getCoverPath, getFaceThumbPath, getRemuxPath, getHlsDir } from './paths'
+import { defaultMeta, loadData, persistVideoPurge } from './data'
+
+// --- Helpers ---
+
+function generateVideoId(filePath: string): string {
+  let hash = 0
+  for (let i = 0; i < filePath.length; i++) {
+    const char = filePath.charCodeAt(i)
+    hash = ((hash << 5) - hash) + char
+    hash = hash & hash
+  }
+  return 'v_' + Math.abs(hash).toString(36)
+}
+
+// Mirror of the frontend duration classifier, used when the server fills
+// in duration itself (e.g. during device probing).
+function classifyDuration(seconds: number): string {
+  const minutes = seconds / 60
+  if (minutes < 1) return '<1min'
+  if (minutes < 5) return '1-5min'
+  if (minutes < 10) return '5-10min'
+  if (minutes < 30) return '10-30min'
+  if (minutes < 60) return '30-60min'
+  return '>60min'
+}
+// --- Library scan cache ---
+// A recursive scan stats every file below a scan path. Repeating it on every
+// request blocked the event loop for seconds on larger libraries, and the video
+// endpoint re-scanned on every range request issued while seeking. Cache the raw
+// file entries (no tags / meta / watch state) per scan path and decorate them on
+// each call, so metadata updates never invalidate the cache.
+export interface RawVideoEntry {
+  id: string
+  name: string
+  path: string
+  size: number
+  extension: string
+  lastModified: number
+}
+
+export interface ScanCacheEntry {
+  entries: RawVideoEntry[]
+  rootSignature: string
+}
+
+const scanCache = new Map<string, ScanCacheEntry>()
+
+// Signature of the whole tree below a scan path: one readdir per directory plus
+// a stat per directory, but no per-file stats, so it stays far cheaper than the
+// full scan it guards. Directory mtimes change whenever a direct child is
+// created, deleted or renamed, so every add, delete and move anywhere below the
+// scan path is caught immediately. The signature stays a plain string: it is
+// only ever compared, never digested.
+function computeRootSignature(dirPath: string): string | null {
+  try {
+    let signature = ''
+    const visit = (dir: string, prefix: string) => {
+      const items = fs.readdirSync(dir, { withFileTypes: true })
+      for (const item of items) {
+        if (item.isDirectory()) {
+          const sub = path.join(dir, item.name)
+          let mtimeMs = 0
+          try { mtimeMs = fs.statSync(sub).mtimeMs } catch { /* unreadable: the name still distinguishes it */ }
+          signature += `${prefix}${item.name}|d|${mtimeMs}\n`
+          visit(sub, `${prefix}${item.name}/`)
+        } else {
+          signature += `${prefix}${item.name}|${item.isFile() ? 'f' : 'o'}\n`
+        }
+      }
+    }
+    visit(dirPath, '')
+    return signature
+  } catch {
+    return null
+  }
+}
+
+function getCachedEntries(dirPath: string): RawVideoEntry[] | null {
+  const cached = scanCache.get(dirPath)
+  const signature = computeRootSignature(dirPath)
+  // An unreadable path counts as changed, so stale entries never outlive it.
+  if (signature === null || !cached || signature !== cached.rootSignature) {
+    scanCache.delete(dirPath)
+    return null
+  }
+  return cached.entries
+}
+
+function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
+  const cached = getCachedEntries(dirPath)
+  if (cached) return cached
+
+  const entries: RawVideoEntry[] = []
+
+  function walk(dir: string) {
+    try {
+      const items = fs.readdirSync(dir, { withFileTypes: true })
+      for (const entry of items) {
+        const fullPath = path.join(dir, entry.name)
+        if (entry.isDirectory()) {
+          walk(fullPath)
+        } else if (entry.isFile()) {
+          const ext = path.extname(entry.name).toLowerCase()
+          if (VIDEO_EXTENSIONS.has(ext)) {
+            const stat = fs.statSync(fullPath)
+            entries.push({
+              id: generateVideoId(fullPath),
+              name: entry.name,
+              path: fullPath,
+              size: stat.size,
+              extension: ext.slice(1),
+              lastModified: stat.mtimeMs,
+            })
+          }
+        }
+      }
+    } catch {
+      // Skip directories we can't read
+    }
+  }
+
+  walk(dirPath)
+  scanCache.set(dirPath, {
+    entries,
+    rootSignature: computeRootSignature(dirPath) ?? '',
+  })
+  return entries
+}
+
+// Drop cached entries for one scan path (or all of them when omitted).
+function invalidateScanCache(dirPath?: string): void {
+  if (dirPath) scanCache.delete(dirPath)
+  else scanCache.clear()
+  videoRawIndex = null
+}
+// --- Library watching ---
+// The scan signature already catches tree changes lazily, but clients only
+// refetch when told to. Watching the scan paths turns every add/delete/move
+// into a version bump that the client polls and follows with a refresh.
+let libraryVersion = 0
+let libraryWatchedKey = ''
+let libraryWatcher: FSWatcher | null = null
+let libraryChangeTimer: NodeJS.Timeout | null = null
+
+// Bursts (a move, a batch delete, a download finishing) settle before the
+// version bumps, so one change window costs a single client refresh.
+function noteLibraryChanged(): void {
+  if (libraryChangeTimer) return
+  const timer = setTimeout(() => {
+    libraryChangeTimer = null
+    invalidateScanCache()
+    libraryVersion++
+  }, 800)
+  // The bump must never delay shutdown or test exit by itself.
+  timer.unref?.()
+  libraryChangeTimer = timer
+}
+
+// Watching starts only once the production listener is up. The VM-based tests
+// stub app.listen, so the chokidar handles never exist in test runners (and
+// with persistent handles they would otherwise keep those runners alive).
+let productionListening = false
+
+function syncLibraryWatchers(scanPaths: string[]): void {
+  if (!productionListening) return
+  const key = JSON.stringify(scanPaths)
+  if (key === libraryWatchedKey) return
+  libraryWatchedKey = key
+  const closing = libraryWatcher
+  libraryWatcher = null
+  void closing?.close().catch(() => {})
+  if (!scanPaths.length) return
+  const watcher = chokidar.watch(scanPaths, {
+    ignoreInitial: true,
+    depth: 16,
+    // Express already holds the event loop, so the watcher does not need to
+    // keep it alive; persistent handles would otherwise pin test runners.
+    persistent: false,
+    awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 100 },
+  })
+  const relevant = new Set(['add', 'change', 'unlink', 'addDir', 'unlinkDir'])
+  watcher.on('all', (event: string) => {
+    if (relevant.has(event)) noteLibraryChanged()
+  })
+  watcher.on('error', (err: unknown) => console.error('[watch]', err instanceof Error ? err.message : err))
+  libraryWatcher = watcher
+}
+function scanDirectory(
+  dirPath: string,
+  videoTags: Record<string, string[]>,
+  videoMeta: Record<string, VideoMeta>,
+  watchState?: Record<string, WatchState>,
+): VideoInfo[] {
+  return scanDirectoryRaw(dirPath).map(entry => ({
+    id: entry.id,
+    name: entry.name,
+    path: entry.path,
+    size: entry.size,
+    extension: entry.extension,
+    lastModified: entry.lastModified,
+    tagIds: videoTags[entry.id] || [],
+    meta: videoMeta[entry.id] || { ...defaultMeta },
+    watch: watchState?.[entry.id] ?? null,
+  }))
+}
+
+function getActiveVideoIds(data: AppData): Set<string> {
+  const ids = new Set<string>()
+  for (const scanPath of data.scanPaths) {
+    for (const video of scanDirectory(scanPath, data.videoTags, data.videoMeta)) {
+      ids.add(video.id)
+    }
+  }
+  return ids
+}
+function purgeVideoData(data: AppData, videoId: string) {
+  delete data.videoMeta[videoId]
+  delete data.videoTags[videoId]
+  delete data.watchState[videoId]
+  delete data.faceProcessed[videoId]
+  for (const collection of data.collections ?? []) {
+    collection.items = collection.items.filter(item => item.videoId !== videoId)
+  }
+  const removedFaces = Object.entries(data.faces)
+    .filter(([, face]) => face && face.videoId === videoId)
+    .map(([faceId]) => faceId)
+  const affectedClusters = new Set<string>()
+  for (const faceId of removedFaces) {
+    const face = data.faces[faceId]
+    if (face) affectedClusters.add(face.clusterId)
+    delete data.faces[faceId]
+    try { fs.rmSync(getFaceThumbPath(faceId), { force: true }) } catch { /* best effort */ }
+  }
+  for (const cluster of Object.values(data.faceClusters)) {
+    if (cluster) cluster.faceIds = cluster.faceIds.filter(id => !removedFaces.includes(id))
+  }
+  for (const suffix of ['.jpg', '.cover.jpg']) {
+    try { fs.rmSync(path.join(THUMB_DIR, `${videoId}${suffix}`), { force: true }) } catch { /* best effort */ }
+  }
+  try { fs.rmSync(path.join(SHOTS_DIR, videoId), { recursive: true, force: true }) } catch { /* best effort */ }
+  try { fs.rmSync(getRemuxPath(videoId), { force: true }) } catch { /* best effort */ }
+  try { fs.rmSync(getHlsDir(videoId), { recursive: true, force: true }) } catch { /* best effort */ }
+  hlsHook.forgetProgress(videoId)
+  persistVideoPurge(videoId, [...affectedClusters])
+}
+// Cross-device renames fail, so a move falls back to copy + verify + unlink.
+function moveVideoFile(from: string, to: string) {
+  try {
+    fs.renameSync(from, to)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err
+    fs.copyFileSync(from, to)
+    if (fs.statSync(from).size !== fs.statSync(to).size) {
+      try { fs.rmSync(to, { force: true }) } catch { /* best effort */ }
+      throw new Error('cross-drive copy could not be verified')
+    }
+    fs.rmSync(from, { force: true })
+  }
+}
+// --- Raw video lookup index ---
+// Shared by /video-stream (hit per range request) and findVideo (hit by
+// thumbnails, shots, progress and every other per-video endpoint). Resolving
+// an id through scanDirectory costs a decorated walk of every scan path —
+// hundreds of milliseconds of synchronous event-loop blocking per call on
+// large libraries, which stalled playback behind the background
+// face-detection streams and thumbnail generation. An index hit whose file
+// still stats is served immediately; any miss or vanished file falls back to
+// exactly one fresh scan, keeping the freshness of a per-request scan for
+// moves, renames, new files and removed scan paths.
+let videoRawIndex: Map<string, RawVideoEntry> | null = null
+
+function getVideoRawIndex(): Map<string, RawVideoEntry> {
+  if (!videoRawIndex) {
+    videoRawIndex = new Map()
+    for (const scanPath of loadData(true).scanPaths) {
+      if (fs.existsSync(scanPath)) {
+        for (const entry of scanDirectoryRaw(scanPath)) videoRawIndex.set(entry.id, entry)
+      }
+    }
+  }
+  return videoRawIndex
+}
+
+// Index hit plus a live file answers immediately; anything else rebuilds once
+// from a fresh scan before giving up.
+function lookupVideoRaw(videoId: string): RawVideoEntry | null {
+  const statEntry = (entry: RawVideoEntry | undefined): RawVideoEntry | null => {
+    if (!entry) return null
+    try {
+      return fs.statSync(entry.path).isFile() ? entry : null
+    } catch {
+      return null
+    }
+  }
+  const hit = statEntry(videoRawIndex?.get(videoId))
+  if (hit) return hit
+  videoRawIndex = null
+  return statEntry(getVideoRawIndex().get(videoId))
+}
+
+function findVideo(data: AppData, videoId: string): VideoInfo | null {
+  const raw = lookupVideoRaw(videoId)
+  if (!raw) return null
+  return {
+    id: raw.id,
+    name: raw.name,
+    path: raw.path,
+    size: raw.size,
+    extension: raw.extension,
+    lastModified: raw.lastModified,
+    tagIds: data.videoTags[raw.id] || [],
+    meta: data.videoMeta[raw.id] || { ...defaultMeta },
+    watch: data.watchState?.[raw.id] ?? null,
+  }
+}
+
+// Registered by routes/stream.ts: lets cache migration and purge stop a
+// running live transcode and drop its progress entry without a
+// route-to-route import cycle.
+export const hlsHook: {
+  abandon: (videoId: string, reason: string) => void
+  forgetProgress: (videoId: string) => void
+} = { abandon: () => {}, forgetProgress: () => {} }
+
+export function markProductionListening(): void { productionListening = true }
+export function getLibraryVersion(): number { return libraryVersion }
+
+export {
+  generateVideoId, classifyDuration, scanDirectoryRaw, invalidateScanCache, scanDirectory,
+  getActiveVideoIds, noteLibraryChanged, syncLibraryWatchers, purgeVideoData, moveVideoFile,
+  lookupVideoRaw, findVideo,
+}

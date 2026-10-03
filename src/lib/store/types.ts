@@ -1,0 +1,155 @@
+import type {
+  VideoFile, Tag, Collection, TrashItem, SeriesGroup, SeriesInfo, VideoMeta,
+  VideoClassification, Resolution, Orientation, Rating, DurationCategory,
+  SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation,
+  PersonNameConfirmationResult, VideoDuplicatesResult, VideoMigration,
+} from '../types'
+
+export type WatchFilter = 'continue' | 'recent'
+
+export interface Filters {
+  searchQuery: string
+  selectedTagIds: string[]
+  tagMatch: 'any' | 'all'
+  selectedPath: string | null
+  year: string | null
+  duplicateYear: string | null
+  watchFilter: WatchFilter | null
+  resolution: Resolution | null
+  orientation: Orientation | null
+  rating: Rating | null
+  duration: DurationCategory | null
+  country: string | null
+  scene: string | null
+  person: string | null
+  faceClusterId: string | null
+  collectionId: string | null
+  seriesKey: string | null
+}
+
+export interface AppState {
+  videos: VideoFile[]
+  tags: Tag[]
+  collections: Collection[]
+  trashItems: TrashItem[]
+  scanPaths: string[]
+  countries: string[]
+  scenes: string[]
+  persons: string[]
+  faceClusters: FaceClusterInfo[]
+  faceProcessedIds: string[]
+  loading: boolean
+  filters: Filters
+  sortField: SortField
+  sortDirection: SortDirection
+  viewMode: 'grid' | 'list'
+  showSettings: boolean
+  selectionMode: boolean
+  selectedVideoIds: string[]
+  lastScanMigrations: VideoMigration[]
+  shuffleSeed: number | null
+}
+
+export interface AppContextType extends AppState {
+  duplicatesByVideoId: Record<string, VideoFile[]>
+  duplicateScan: VideoDuplicatesResult | null
+  duplicateError: string | null
+  duplicateControlBusy: boolean
+  duplicateScopeBusy: boolean
+  duplicateControlError: string | null
+  duplicateQueueError: string | null
+  duplicateCheckAllBusy: boolean
+  duplicateCheckAllError: string | null
+  registerVisibleDuplicateVideo: (videoId: string) => () => void
+  checkAllDuplicates: () => void
+  setDuplicateScanPaused: (paused: boolean) => Promise<void>
+  setFilter: <K extends keyof Filters>(key: K, value: Filters[K]) => void
+  clearFilters: () => void
+  setViewMode: (mode: 'grid' | 'list') => void
+  setSortField: (field: SortField) => void
+  setSortDirection: (dir: SortDirection) => void
+  setShowSettings: (show: boolean) => void
+  refreshVideos: () => Promise<void>
+  refreshTags: () => Promise<void>
+  addTag: (name: string, color: string) => Promise<Tag>
+  updateTag: (id: string, name: string, color: string) => Promise<void>
+  deleteTag: (id: string) => Promise<void>
+  refreshCollections: () => Promise<void>
+  createCollection: (name: string) => Promise<Collection>
+  renameCollection: (id: string, name: string) => Promise<void>
+  deleteCollection: (id: string) => Promise<void>
+  addToCollection: (id: string, videoIds: string[]) => Promise<void>
+  removeFromCollection: (id: string, videoIds: string[]) => Promise<void>
+  setCollectionOrder: (id: string, videoIds: string[]) => Promise<void>
+  updateVideoTags: (videoId: string, tagIds: string[]) => Promise<void>
+  updateVideoClassification: (videoId: string, tagIds: string[], meta: Partial<VideoClassification>) => Promise<void>
+  updateVideoMeta: (videoId: string, meta: Partial<VideoMeta>) => Promise<void>
+  setVideoCover: (videoId: string, shotIndex: number, shotVersion: number) => Promise<void>
+  confirmPersonName: (videoId: string, confirmation: PersonNameConfirmation) => Promise<PersonNameConfirmationResult>
+  batchUpdateMeta: (updates: Record<string, Partial<VideoMeta>>) => Promise<void>
+  batchUpdateTags: (videoIds: string[], mode: 'add' | 'replace', tagIds: string[]) => Promise<void>
+  deleteVideos: (videoIds: string[]) => Promise<string[]>
+  moveVideos: (videoIds: string[], targetPath: string) => Promise<Array<{ oldId: string; newId: string; name: string }>>
+  saveProgress: (videoId: string, position: number, duration: number) => Promise<void>
+  setVideoWatched: (videoId: string, watched: boolean) => Promise<void>
+  clearWatchHistory: () => Promise<number>
+  setSelectionMode: (on: boolean) => void
+  setSelectedVideoIds: (ids: string[]) => void
+  continueCount: number
+  recentCount: number
+  addScanPath: (path: string) => Promise<void>
+  removeScanPath: (path: string) => Promise<void>
+  updateCountries: (list: string[]) => Promise<void>
+  updateScenes: (list: string[]) => Promise<void>
+  updatePersons: (list: string[]) => Promise<void>
+  refreshCountries: () => Promise<void>
+  refreshScenes: () => Promise<void>
+  refreshPersons: () => Promise<void>
+  refreshFaces: () => Promise<void>
+  renameFaceCluster: (id: string, name: string) => Promise<void>
+  deleteFaceCluster: (id: string) => Promise<void>
+  mergeFaceClusters: (sourceId: string, targetId: string) => Promise<void>
+  filteredVideos: VideoFile[]
+  resolutionCounts: Record<string, number>
+  orientationCounts: Record<string, number>
+  ratingCounts: Record<number, number>
+  durationCounts: Record<string, number>
+  countryCounts: Record<string, number>
+  sceneCounts: Record<string, number>
+  personCounts: Record<string, number>
+  tagCounts: Record<string, number>
+  pathCounts: Record<string, number>
+  yearCounts: Record<string, number>
+  yearDuplicateCounts: Record<string, number>
+  duplicateScopeCount: number
+  collectionCounts: Record<string, number>
+  seriesGroups: SeriesGroup[]
+  seriesInfoByVideoId: Map<string, SeriesInfo>
+  shuffleSeed: number | null
+  setShuffleSeed: (seed: number | null) => void
+  reshuffle: () => void
+  refreshTrash: () => Promise<void>
+  restoreFromTrash: (videoId: string) => Promise<void>
+  discardTrashRecord: (videoId: string) => Promise<void>
+  purgeTrashItem: (videoId: string) => Promise<{ purged: number }>
+}
+
+export const defaultFilters: Filters = {
+  searchQuery: '',
+  selectedTagIds: [],
+  tagMatch: 'any',
+  selectedPath: null,
+  year: null,
+  duplicateYear: null,
+  watchFilter: null,
+  resolution: null,
+  orientation: null,
+  rating: null,
+  duration: null,
+  country: null,
+  scene: null,
+  person: null,
+  faceClusterId: null,
+  collectionId: null,
+  seriesKey: null,
+}

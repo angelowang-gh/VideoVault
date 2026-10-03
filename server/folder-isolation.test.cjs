@@ -11,18 +11,10 @@ const vm = require('node:vm')
 
 const projectRoot = path.resolve(__dirname, '..')
 const projectRequire = createRequire(path.join(projectRoot, 'package.json'))
-const ts = projectRequire('typescript')
 const express = projectRequire('express')
 const sourcePath = path.join(projectRoot, 'server', 'index.ts')
 // Compile the real entry point in memory; never import its production listener.
-const compiledServer = ts.transpileModule(fs.readFileSync(sourcePath, 'utf8'), {
-  fileName: sourcePath,
-  compilerOptions: {
-    module: ts.ModuleKind.CommonJS,
-    target: ts.ScriptTarget.ES2022,
-    esModuleInterop: true,
-  },
-}).outputText
+const compiledServer = require('./server-bundle.cjs')
 const thumbBytes = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
   'base64',

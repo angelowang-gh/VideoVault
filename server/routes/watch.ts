@@ -1,0 +1,107 @@
+import express from 'express'
+import type { WatchState } from '../core/types'
+import { app } from '../app'
+import { loadData, persistWatch, clearWatchRows } from '../core/data'
+import { isTrustedWriteRequest } from '../core/access'
+
+// --- Watch state (progress + watched) ---
+
+// Near the end counts as finished, so slightly inaccurate browser durations still complete.
+function isWatchComplete(position: number, duration: number): boolean {
+  if (!(duration > 0)) return false
+  return position / duration >= 0.95 || duration - position <= 5
+}
+
+app.put('/api/videos/:id/progress', (req, res) => {
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Progress updates are only available to the host machine or same-origin clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { id } = req.params
+  if (!/^v_[a-z0-9]{1,16}$/.test(id)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const body = req.body ?? {}
+  const { position, duration } = body
+  if (!Number.isFinite(position) || position < 0 || position > 2592000
+    || (duration !== undefined && (!Number.isFinite(duration) || duration <= 0 || duration > 2592000))) {
+    res.status(400).json({ success: false, error: 'Valid position and optional duration are required' })
+    return
+  }
+  const data = loadData()
+  const previous = data.watchState[id]
+  const safeDuration = duration ?? previous?.duration ?? 0
+  const watched = (Number.isFinite(safeDuration) && isWatchComplete(position, safeDuration)) || previous?.watched === true
+  const state: WatchState = {
+    position,
+    duration: safeDuration,
+    watched,
+    lastPlayedAt: Date.now(),
+  }
+  data.watchState[id] = state
+  persistWatch(id)
+  res.json({ success: true, data: state })
+})
+
+app.put('/api/videos/:id/watched', (req, res) => {
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Watch state changes are only available to the host machine or same-origin clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { id } = req.params
+  if (!/^v_[a-z0-9]{1,16}$/.test(id)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const { watched } = req.body ?? {}
+  if (typeof watched !== 'boolean') {
+    res.status(400).json({ success: false, error: 'watched boolean is required' })
+    return
+  }
+  const data = loadData()
+  if (!watched) {
+    // Marking unwatched clears progress and removes the video from history views.
+    delete data.watchState[id]
+    persistWatch(id)
+    res.json({ success: true, data: null })
+    return
+  }
+  const previous = data.watchState[id]
+  const state: WatchState = {
+    position: previous?.position ?? 0,
+    duration: previous?.duration ?? 0,
+    watched: true,
+    lastPlayedAt: previous?.lastPlayedAt ?? Date.now(),
+  }
+  data.watchState[id] = state
+  persistWatch(id)
+  res.json({ success: true, data: state })
+})
+
+// Clear the entire play history: every position, watched flag and timestamp.
+app.post('/api/watch-state/clear', (req, res) => {
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Watch state changes are only available to the host machine or same-origin clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const data = loadData()
+  const cleared = Object.keys(data.watchState).length
+  if (cleared > 0) {
+    data.watchState = {}
+    clearWatchRows()
+  }
+  res.json({ success: true, data: { cleared } })
+})

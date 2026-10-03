@@ -1,0 +1,1174 @@
+import fs from 'fs'
+import path from 'path'
+import { spawn } from 'child_process'
+import express from 'express'
+import ffmpegPath from 'ffmpeg-static'
+import type { AppData, VideoInfo } from '../core/types'
+import { v4 as uuidv4 } from 'uuid'
+import { app } from '../app'
+import { defaultMeta, loadData, persistVideoMeta } from '../core/data'
+import { DATA_DIR, REMUX_DIR, HLS_DIR, SHOTS_DIR, THUMB_DIR, ensureDataDir, getThumbPath, getCoverPath, getRemuxPath, getHlsDir } from '../core/paths'
+import {
+  lookupVideoRaw, findVideo, moveVideoFile, noteLibraryChanged, invalidateScanCache, hlsHook,
+} from '../core/scan'
+import {
+  streamFile, parseRangeHeader, THUMB_WIDTH, runFfmpeg, runFfmpegCollect, captureVideoCodec, probeVideoInfoCached,
+  acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch,
+} from '../core/media'
+import { isLocalControlRequest } from '../core/access'
+
+// --- Video streaming ---
+app.get('/video-stream/:videoId', async (req, res) => {
+  const { videoId } = req.params
+  // Hot path: an index lookup plus one stat — no full scan walk, no entry
+  // decoration, no ensureDataDir or defaults write.
+  const resolved = lookupVideoRaw(videoId)
+  if (!resolved) {
+    res.status(404).json({ success: false, error: 'Video not found' })
+    return
+  }
+
+  let servePath = resolved.path
+  const mimeTypes: Record<string, string> = {
+    mp4: 'video/mp4', mkv: 'video/x-matroska', avi: 'video/x-msvideo',
+    mov: 'video/quicktime', wmv: 'video/x-ms-wmv', flv: 'video/x-flv',
+    webm: 'video/webm', m4v: 'video/x-m4v', mpg: 'video/mpeg',
+    mpeg: 'video/mpeg', '3gp': 'video/3gpp', ts: 'video/mp2t',
+  }
+  let contentType = mimeTypes[resolved.extension] || 'video/mp4'
+
+  // A generated MP4 twin always beats the original container; ?remux=1 asks
+  // for one to be created on the spot (the browser retries with this flag
+  // after the native container failed to decode).
+  const remuxedPath = getRemuxPath(videoId)
+  if (REMUX_EXTENSIONS.has(resolved.extension) && fs.existsSync(remuxedPath)) {
+    servePath = remuxedPath
+    contentType = 'video/mp4'
+  } else if (req.query.remux === '1') {
+    if (!REMUX_EXTENSIONS.has(resolved.extension)) {
+      res.status(409).json({ success: false, error: 'This file already uses a browser-friendly container; remuxing cannot help' })
+      return
+    }
+    // A legacy codec survives any remux — refuse fast instead of converting
+    // gigabytes into another unplayable file.
+    if (typeof loadData().videoMeta[videoId]?.codec !== 'string') await captureVideoCodec(videoId, resolved.path)
+    const codec = loadData().videoMeta[videoId]?.codec
+    if (typeof codec === 'string' && LEGACY_VIDEO_CODECS.has(codec)) {
+      res.status(409).json({ success: false, error: `The video codec (${codec.toUpperCase()}) cannot be decoded by browsers, so remuxing cannot help — use the system player` })
+      return
+    }
+    const duration = loadData().videoMeta[videoId]?.duration
+    const ok = await remuxToMp4(videoId, resolved.path, duration)
+    if (!ok) {
+      res.status(409).json({ success: false, error: 'The streams in this file cannot be remuxed into a browser-compatible container' })
+      return
+    }
+    servePath = remuxedPath
+    contentType = 'video/mp4'
+  }
+
+  const fileSize = fs.statSync(servePath).size
+  const range = parseRangeHeader(req.headers.range, fileSize)
+  if (range === 'unsatisfiable') {
+    res.writeHead(416, { 'Content-Range': `bytes */${fileSize}`, 'Accept-Ranges': 'bytes' })
+    res.end()
+    return
+  }
+
+  if (range) {
+    const { start, end } = range
+    const chunkSize = end - start + 1
+    res.writeHead(206, {
+      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+      'Accept-Ranges': 'bytes',
+      'Content-Length': chunkSize,
+      'Content-Type': contentType,
+    })
+    streamFile(servePath, res, { start, end })
+  } else {
+    res.writeHead(200, { 'Content-Length': fileSize, 'Content-Type': contentType })
+    streamFile(servePath, res)
+  }
+})
+// --- HLS live-transcode playback ---
+// The manifest request doubles as the transcode trigger: the first fetcher
+// starts ffmpeg and waits for the first segment, later fetchers join the run
+// in progress. Both routes refresh the job's idle clock — their traffic is
+// what proves somebody is still watching.
+
+app.get('/video-stream/:videoId/hls/index.m3u8', (req, res) => {
+  void requestHlsManifest(res, req.params.videoId)
+})
+
+app.get('/video-stream/:videoId/hls/:file', (req, res) => {
+  const { videoId } = req.params
+  const file = String(req.params.file)
+  // Only run-token segment names are served; anything else (and any path
+  // separator) is a miss. .ts.tmp files stay invisible for the same reason.
+  if (!/^seg[a-z0-9]+_\d{5}\.ts$/i.test(file)) {
+    res.status(404).json({ success: false, error: 'Not found' })
+    return
+  }
+  touchHlsActivity(videoId)
+  const segPath = path.join(getHlsDir(videoId), file)
+  let stat: fs.Stats
+  try {
+    stat = fs.statSync(segPath)
+    if (!stat.isFile()) throw new Error('not a file')
+  } catch {
+    // Normal mid-transcode: the manifest listed a segment ffmpeg has not
+    // finished; hls.js retries on its own schedule.
+    res.status(404).json({ success: false, error: 'Segment not ready' })
+    return
+  }
+  res.writeHead(200, {
+    'Content-Type': 'video/mp2t',
+    'Content-Length': stat.size,
+    // Segment content for a given run-token URL never changes (temp_file +
+    // atomic rename), so aggressive caching is safe — even across rewinds.
+    'Cache-Control': 'public, max-age=31536000, immutable',
+  })
+  streamFile(segPath, res)
+})
+
+// Pollable live-transcode status for the player's progress chip. Polling also
+// counts as watching: it refreshes the idle clock like manifest/segment reads.
+app.get('/api/videos/:videoId/hls-status', (req, res) => {
+  const { videoId } = req.params
+  if (!lookupVideoRaw(videoId)) {
+    res.status(404).json({ success: false, error: 'Video not found' })
+    return
+  }
+  touchHlsActivity(videoId)
+  const progress = hlsProgress.get(videoId)
+  if (progress) {
+    res.json({ success: true, data: progress })
+    return
+  }
+  res.json({
+    success: true,
+    data: { running: false, percent: 0, speed: null, done: hlsManifestCompleted(videoId) },
+  })
+})
+const thumbJobs = new Map<string, Promise<boolean>>()
+// --- On-demand container remux ---
+// Browsers only demux a handful of containers (MP4/WebM). Files in Flash-era
+// or other wrappers (FLV, MKV, AVI, MPEG-PS/TS...) usually still carry
+// H.264/AAC streams the browser CAN decode, so a lossless `-c copy` remux into
+// MP4 makes them playable without re-encoding. Streams whose codecs themselves
+// are unsupported (WMV3...) fail the remux and the client falls back to the
+// system player. Generated once per video into data/remuxed/<id>.mp4.
+const REMUX_EXTENSIONS = new Set([
+  'flv', 'mkv', 'avi', 'wmv', 'asf', 'divx', 'mpg', 'mpeg', 'mpe', 'ts', 'm2ts', 'vob', '3gp', '3g2',
+])
+
+// Codecs no browser can decode even inside a friendly container. Remuxing a
+// file that carries one produces an equally unplayable file, so the attempt is
+// refused up front. Keep in sync with LEGACY_VIDEO_CODECS in src/lib/types.ts.
+const LEGACY_VIDEO_CODECS = new Set([
+  'vp6', 'vp6f', 'vp6a', 'h263', 'h263i', 'flv1', 'wmv1', 'wmv2', 'wmv3',
+  'wmv3image', 'wmva', 'vc1', 'mpeg4', 'msmpeg4v1', 'msmpeg4v2', 'msmpeg4v3',
+  'rv30', 'rv40', 'theora', 'indeo3', 'indeo4', 'indeo5',
+])
+
+// Live remux/convert progress (% of the source duration + encoder speed),
+// surfaced through /api/videos/:videoId/remux-progress while a job runs.
+// `done`/`error` mark how a finished job ended.
+const remuxProgress = new Map<string, { percent: number; speed: number | null; running: boolean; done?: boolean; error?: string }>()
+
+const remuxJobs = new Map<string, Promise<boolean>>()
+
+function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number | undefined): Promise<boolean> {
+  const pending = remuxJobs.get(videoId)
+  if (pending) return pending
+  const job = (async () => {
+    const outPath = getRemuxPath(videoId)
+    if (fs.existsSync(outPath) && fs.statSync(outPath).size > 0) return true
+    fs.mkdirSync(REMUX_DIR, { recursive: true })
+    const tmpPath = `${outPath}.tmp-${Date.now()}.mp4`
+    const ok = await new Promise<boolean>(resolve => {
+      const launch = () => {
+        if (!acquireFfmpegSlot()) {
+          deferFfmpegLaunch(launch)
+          return
+        }
+        if (!ffmpegPath) { releaseFfmpegSlot(); resolve(false); return }
+        let buffer = ''
+        // faststart moves the index to the head so playback starts from the
+        // first range request; -progress reports out_time for the UI.
+        const proc = spawn(ffmpegPath, [
+          '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
+          '-i', videoPath, '-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', tmpPath,
+        ], { windowsHide: true })
+        proc.stdout?.on('data', (d: Buffer) => {
+          buffer += d.toString()
+          const lines = buffer.split('\n')
+          buffer = lines.pop() ?? ''
+          const get = (key: string) => lines.find(l => l.startsWith(`${key}=`))
+          const outTime = get('out_time_ms') ?? get('out_time_us')
+          const speedMatch = get('speed')?.match(/([\d.]+)x/)
+          if (outTime !== undefined || speedMatch) {
+            // ffmpeg's out_time_ms is misnamed: the value is microseconds.
+            const seconds = outTime !== undefined ? Number(outTime.split('=')[1]) / 1e6 : undefined
+            const percent = seconds !== undefined && durationSeconds
+              ? Math.min(99, Math.max(0, Math.round(seconds / durationSeconds * 100)))
+              : 0
+            remuxProgress.set(videoId, { percent, speed: speedMatch ? Number(speedMatch[1]) : null, running: true })
+          }
+        })
+        proc.on('close', code => {
+          remuxProgress.set(videoId, {
+            percent: 100, speed: null, running: false,
+            ...(code === 0 ? { done: true } : { error: `ffmpeg exited with code ${code}` }),
+          })
+          finish(code === 0)
+        })
+        proc.on('error', err => {
+          console.error('[ffmpeg spawn error]', err.message)
+          remuxProgress.delete(videoId)
+          finish(false)
+        })
+        function finish(ok: boolean) {
+          releaseFfmpegSlot()
+          resolve(ok)
+        }
+      }
+      launch()
+    })
+    if (ok && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
+      fs.renameSync(tmpPath, outPath)
+      return true
+    }
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath) } catch { /* retried next request */ }
+    return false
+  })()
+  remuxJobs.set(videoId, job)
+  job.finally(() => remuxJobs.delete(videoId))
+  return job
+}
+// --- On-the-fly HLS transcoding ("transcode while playing") ---
+// Files whose video codec no browser can decode (HEVC, WMV, MPEG-4 part 2...)
+// are transcoded into an HLS EVENT playlist — H.264/AAC in short MPEG-TS
+// segments — that grows while ffmpeg works: playback starts as soon as the
+// first segments exist and keeps pulling segments behind the transcode
+// frontier. When the source ends, ffmpeg appends #EXT-X-ENDLIST and the
+// directory stays on disk as a VOD cache, so every later play is plain VOD
+// with the whole timeline seekable. A run nobody watches (no manifest,
+// segment or status request for a while) is killed and its partial output
+// discarded — an unfinished EVENT playlist can never complete, so keeping it
+// would only waste disk. Segment names carry a per-run token so stale browser
+// caches from an abandoned run can never be mixed into a later one.
+const HLS_SEGMENT_SECONDS = 4
+let hlsIdleMs = 90_000
+
+export interface HlsProgress { percent: number; speed: number | null; running: boolean; done?: boolean; error?: string }
+const hlsProgress = new Map<string, HlsProgress>()
+
+export interface HlsJob {
+  videoId: string
+  runId: string
+  dir: string
+  proc: ReturnType<typeof spawn> | null
+  launched: boolean
+  settled: boolean
+  abortReason: string | null
+  lastActivity: number
+  idleTimer: NodeJS.Timeout | null
+}
+const hlsJobs = new Map<string, HlsJob>()
+
+function hlsManifestPath(videoId: string): string {
+  return path.join(getHlsDir(videoId), 'index.m3u8')
+}
+
+// A completed transcode is a self-contained VOD: ffmpeg only writes
+// #EXT-X-ENDLIST once the whole source has been converted.
+function hlsManifestCompleted(videoId: string): boolean {
+  try {
+    return fs.readFileSync(hlsManifestPath(videoId), 'utf8').includes('#EXT-X-ENDLIST')
+  } catch {
+    return false
+  }
+}
+
+function touchHlsActivity(videoId: string): void {
+  const job = hlsJobs.get(videoId)
+  if (job) job.lastActivity = Date.now()
+}
+
+// Wipes the only state a finished-but-never-completed run can leave: a
+// directory whose EVENT playlist has no ENDLIST. Called before a fresh
+// transcode starts and once at server startup.
+function removeUnfinishedHlsDir(videoId: string): void {
+  try { fs.rmSync(getHlsDir(videoId), { recursive: true, force: true }) } catch { /* best effort */ }
+  hlsProgress.delete(videoId)
+}
+
+function settleHlsJob(job: HlsJob, ok: boolean, error?: string): void {
+  if (job.settled) return
+  job.settled = true
+  if (job.idleTimer) { clearInterval(job.idleTimer); job.idleTimer = null }
+  if (hlsJobs.get(job.videoId) === job) hlsJobs.delete(job.videoId)
+  if (ok && hlsManifestCompleted(job.videoId)) {
+    hlsProgress.set(job.videoId, { percent: 100, speed: null, running: false, done: true })
+  } else {
+    removeUnfinishedHlsDir(job.videoId)
+    hlsProgress.set(job.videoId, { percent: 0, speed: null, running: false, error: error ?? 'Transcoding failed' })
+  }
+}
+
+function abandonHlsJob(job: HlsJob, reason: string): void {
+  if (job.settled) return
+  job.abortReason = reason
+  try { job.proc?.kill() } catch { /* already gone */ }
+  // When no process was ever spawned (still waiting for a pool slot) nobody
+  // else settles the job; with one, the close handler carries the reason.
+  if (!job.launched) settleHlsJob(job, false, reason)
+}
+
+function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: number | undefined): HlsJob {
+  const existing = hlsJobs.get(videoId)
+  if (existing) return existing
+  const dir = getHlsDir(videoId)
+  fs.mkdirSync(dir, { recursive: true })
+  const job: HlsJob = {
+    videoId, runId: Date.now().toString(36), dir,
+    proc: null, launched: false, settled: false, abortReason: null,
+    lastActivity: Date.now(), idleTimer: null,
+  }
+  hlsJobs.set(videoId, job)
+  hlsProgress.set(videoId, { percent: 0, speed: null, running: true })
+
+  const launch = () => {
+    if (job.settled) return // abandoned while queued
+    if (!ffmpegPath) { settleHlsJob(job, false, 'ffmpeg is unavailable'); return }
+    if (!acquireFfmpegSlot()) { deferFfmpegLaunch(launch); return }
+    job.launched = true
+    let released = false
+    const releasePool = () => {
+      if (released) return
+      released = true
+      releaseFfmpegSlot()
+    }
+    // CRF 19 + veryfast matches the batch convert; the two chained scalers cap
+    // landscape width and portrait height at 1920 without ever upscaling, so
+    // even 4K sources stay near realtime on the host CPU.
+    const proc = spawn(ffmpegPath, [
+      '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
+      '-i', srcPath,
+      '-map', '0:v:0', '-map', '0:a:0?',
+      '-c:v', 'libx264', '-crf', '19', '-preset', 'veryfast',
+      '-vf', "scale=w='trunc(min(iw,1920)/2)*2':h=-2,scale=w=-2:h='trunc(min(ih,1920)/2)*2'",
+      '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
+      '-sn', '-dn',
+      '-force_key_frames', `expr:gte(t,n_forced*${HLS_SEGMENT_SECONDS})`,
+      '-f', 'hls',
+      '-hls_time', String(HLS_SEGMENT_SECONDS),
+      '-hls_list_size', '0',
+      '-hls_playlist_type', 'event',
+      '-hls_segment_type', 'mpegts',
+      '-hls_flags', 'independent_segments+temp_file',
+      '-hls_segment_filename', path.join(dir, `seg${job.runId}_%05d.ts`),
+      '-start_number', '0',
+      path.join(dir, 'index.m3u8'),
+    ], { windowsHide: true })
+    job.proc = proc
+    job.idleTimer = setInterval(() => {
+      if (Date.now() - job.lastActivity > hlsIdleMs) {
+        console.log('[hls] abandoning idle transcode:', videoId)
+        abandonHlsJob(job, 'Live transcoding stopped because nobody was watching')
+      }
+      // The tick scales with the idle window so tests can shrink both.
+    }, Math.max(250, Math.min(15_000, hlsIdleMs / 3)))
+    let buffer = ''
+    proc.stdout?.on('data', (d: Buffer) => {
+      buffer += d.toString()
+      const lines = buffer.split('\n')
+      buffer = lines.pop() ?? ''
+      const get = (key: string) => lines.find(l => l.startsWith(`${key}=`))
+      const outTime = get('out_time_ms') ?? get('out_time_us')
+      const speedMatch = get('speed')?.match(/([\d.]+)x/)
+      if (outTime !== undefined || speedMatch) {
+        // ffmpeg's out_time_ms is misnamed: the value is microseconds.
+        const seconds = outTime !== undefined ? Number(outTime.split('=')[1]) / 1e6 : undefined
+        const percent = seconds !== undefined && durationSeconds
+          ? Math.min(99, Math.max(0, Math.round(seconds / durationSeconds * 100)))
+          : 0
+        hlsProgress.set(videoId, { percent, speed: speedMatch ? Number(speedMatch[1]) : null, running: true })
+      }
+    })
+    proc.on('close', code => {
+      releasePool()
+      if (job.settled) return // abandoned — cleanup already ran
+      if (code === 0) settleHlsJob(job, true)
+      else {
+        // Surface ffmpeg's actual complaint; the partial output is unusable.
+        const tail = stderrTail.split('\n').filter(Boolean).slice(-3).join(' | ')
+        settleHlsJob(job, false, job.abortReason ?? `ffmpeg exited with code ${code}${tail ? `: ${tail}` : ''}`)
+      }
+    })
+    let stderrTail = ''
+    proc.stderr?.on('data', (d: Buffer) => {
+      stderrTail = (stderrTail + d.toString()).slice(-2000)
+    })
+    proc.on('error', err => {
+      console.error('[hls spawn error]', err.message)
+      releasePool()
+      if (!job.settled) settleHlsJob(job, false, job.abortReason ?? err.message)
+    })
+  }
+  launch()
+  return job
+}
+
+// A directory left behind by a crashed server or an abandoned run holds an
+// EVENT playlist that can never finish — wipe it so a fresh play re-transcodes.
+function ensureFreshHlsState(videoId: string): void {
+  if (hlsJobs.has(videoId)) return
+  if (!fs.existsSync(getHlsDir(videoId))) return
+  if (!hlsManifestCompleted(videoId)) removeUnfinishedHlsDir(videoId)
+}
+
+async function answerHlsManifest(res: express.Response, videoId: string): Promise<void> {
+  const manifestPath = hlsManifestPath(videoId)
+  // The playlist is rewritten in place on every segment completion, so one
+  // unlucky read can land mid-write; retry briefly before giving up.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const text = fs.readFileSync(manifestPath, 'utf8')
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.apple.mpegurl',
+        'Content-Length': Buffer.byteLength(text),
+        // Manifests change while the transcode runs; segments carry their own
+        // immutable caching, so a manifest must never be cached.
+        'Cache-Control': 'no-store',
+      })
+      res.end(text)
+      return
+    } catch {
+      if (attempt >= 2) {
+        res.status(404).json({ success: false, error: 'The HLS stream for this video is not ready' })
+        return
+      }
+      await new Promise(resolve => setTimeout(resolve, 60))
+    }
+  }
+}
+
+async function requestHlsManifest(res: express.Response, videoId: string): Promise<void> {
+  const resolved = lookupVideoRaw(videoId)
+  if (!resolved) {
+    res.status(404).json({ success: false, error: 'Video not found' })
+    return
+  }
+  if (hlsManifestCompleted(videoId)) {
+    await answerHlsManifest(res, videoId)
+    return
+  }
+  ensureFreshHlsState(videoId)
+  const duration = loadData().videoMeta[videoId]?.duration
+  const job = startHlsTranscode(videoId, resolved.path, duration)
+  touchHlsActivity(videoId)
+  // Gate the first answer on the first finished segment: a manifest with no
+  // segments yet is valid HLS but sends the player into a stall-retry loop.
+  // The settled check comes second — a short source can legitimately finish
+  // before this poll notices, which is just a completed VOD.
+  const deadline = Date.now() + 30_000
+  const firstSegment = path.join(job.dir, `seg${job.runId}_00000.ts`)
+  while (Date.now() < deadline) {
+    if (fs.existsSync(firstSegment)) {
+      await answerHlsManifest(res, videoId)
+      return
+    }
+    // The player is right here waiting for the stream — that is activity too,
+    // or a slow-to-start run would be abandoned mid-startup.
+    touchHlsActivity(videoId)
+    if (job.settled) {
+      const reason = hlsProgress.get(videoId)?.error ?? 'The live transcode could not start'
+      res.status(503).json({ success: false, error: reason })
+      return
+    }
+    await new Promise(resolve => setTimeout(resolve, 200))
+  }
+  res.status(503).json({ success: false, error: 'The live transcode is still starting' })
+}
+async function writeThumbnailFrame(videoPath: string, seekPos: number | null, outPath: string, width = THUMB_WIDTH): Promise<boolean> {
+  const args = seekPos !== null ? ['-ss', seekPos.toFixed(1)] : []
+  args.push('-i', videoPath, '-frames:v', '1', '-vf', `scale=${width}:-2`, '-q:v', '4', outPath)
+  const ok = await runFfmpeg(args)
+  return ok && fs.existsSync(outPath) && fs.statSync(outPath).size > 0
+}
+
+function ensureThumbnail(video: VideoInfo): Promise<boolean> {
+  const thumbPath = getThumbPath(video.id)
+  if (fs.existsSync(thumbPath)) return Promise.resolve(true)
+
+  const pending = thumbJobs.get(video.id)
+  if (pending) return pending
+
+  const job = (async () => {
+    const duration = video.meta.duration
+    const candidates: Array<number | null> = duration && duration > 4
+      ? [Math.min(duration * 0.25, duration - 2)]
+      : duration
+        ? [1]
+        : [30, null]
+    for (const pos of candidates) {
+      // Keep a .jpg extension: ffmpeg infers the output format from it
+      const tmpPath = `${thumbPath.slice(0, -4)}.tmp.jpg`
+      try {
+        if (await writeThumbnailFrame(video.path, pos, tmpPath)) {
+          fs.renameSync(tmpPath, thumbPath)
+          return true
+        }
+      } finally {
+        fs.rmSync(tmpPath, { force: true })
+      }
+    }
+    return false
+  })()
+
+  thumbJobs.set(video.id, job)
+  job.finally(() => thumbJobs.delete(video.id))
+  return job
+}
+// --- Random preview screenshots ---
+const SHOT_COUNT = 36
+const SHOT_WIDTH = 1280
+type ShotGeneration = { times: number[]; mode: 'scene' | 'random' } | null
+const shotJobs = new Map<string, Promise<ShotGeneration>>()
+
+function getShotsDir(videoId: string): string {
+  return path.join(SHOTS_DIR, videoId)
+}
+
+function getShotMetaPath(videoId: string): string {
+  return path.join(getShotsDir(videoId), 'meta.json')
+}
+
+function randomShotTimes(duration: number): number[] {
+  const lo = Math.min(0.5, duration)
+  const hi = Math.max(lo, duration - 0.5)
+  const times: number[] = []
+  for (let i = 0; i < SHOT_COUNT; i++) {
+    times.push(lo + Math.random() * (hi - lo))
+  }
+  return times.sort((a, b) => a - b)
+}
+
+// Detect real scene cuts: sample at low fps and scaled-down, keep frames whose
+// difference from the previous one exceeds the scene threshold. Runs a full
+// decode, so it is slower than the random fallback — the ffmpeg pool and the
+// per-video shot cache bound the cost.
+const SCENE_THRESHOLD = 0.4
+// Continuous camera recordings rarely produce hard cuts; a single lonely cut
+// makes no chapter, so anything below two cuts falls back to random shots.
+const SCENE_MIN_CUTS = 2
+
+async function detectSceneCutTimes(videoPath: string): Promise<number[] | null> {
+  // skip_frame nokey decodes keyframes only: an order of magnitude less work
+  // than a full decode. Cut granularity then follows the GOP spacing, which is
+  // fine for chapter marks.
+  const args = [
+    '-hide_banner', '-nostats', '-skip_frame', 'nokey', '-i', videoPath,
+    '-an', '-sn', '-dn',
+    '-vf', `scale=320:-2,select='gt(scene,${SCENE_THRESHOLD})',showinfo`,
+    '-f', 'null', '-',
+  ]
+  const parseCuts = (output: string): number[] => {
+    const times: number[] = []
+    const pattern = /pts_time:([0-9]+(?:\.[0-9]+)?)/g
+    let match: RegExpExecArray | null
+    while ((match = pattern.exec(output)) !== null) {
+      const time = Number(match[1])
+      if (Number.isFinite(time) && time >= 0) times.push(time)
+    }
+    times.sort((a, b) => a - b)
+    // Collapse cuts reported within half a second of each other.
+    const collapsed: number[] = []
+    for (const time of times) {
+      if (!collapsed.length || time - collapsed[collapsed.length - 1] > 0.5) collapsed.push(time)
+    }
+    return collapsed
+  }
+  return runFfmpegCollect(args, 120000).then(output => {
+    const cuts = parseCuts(output)
+    return cuts.length >= SCENE_MIN_CUTS ? cuts : null
+  }, () => null)
+}
+
+async function generateShots(video: VideoInfo, options: { scene: boolean }): Promise<ShotGeneration> {
+  let duration = video.meta.duration
+  if (!duration || !isFinite(duration) || duration <= 0) {
+    const info = await probeVideoInfoCached(video.id, video.path)
+    duration = info.duration
+  }
+  if (!duration || !isFinite(duration) || duration <= 0) return null
+
+  const dir = getShotsDir(video.id)
+  fs.rmSync(dir, { recursive: true, force: true })
+  fs.mkdirSync(dir, { recursive: true })
+  // Scene detection decodes the file; it only runs when explicitly requested
+  // or from the serialized background upgrader — never on the browse path.
+  const detected = options.scene ? await detectSceneCutTimes(video.path) : null
+  const scene = !!detected
+  const times = scene ? capShotTimes(detected!) : randomShotTimes(duration)
+  await Promise.all(times.map((t, i) => captureShot(video.path, t, path.join(dir, `${i + 1}.jpg`))))
+  if (!times.some((_, i) => fs.existsSync(path.join(dir, `${i + 1}.jpg`)))) return null
+  fs.writeFileSync(getShotMetaPath(video.id), JSON.stringify({ times, width: SHOT_WIDTH, mode: scene ? 'scene' : 'random', generatedAt: Date.now() }))
+  return { times, mode: scene ? 'scene' : 'random' }
+}
+
+// More cuts than shot slots: keep an evenly spaced subset so chapters span
+// the whole video instead of clustering in its first minutes.
+function capShotTimes(times: number[]): number[] {
+  if (times.length <= SHOT_COUNT) return times
+  const picked: number[] = []
+  for (let i = 0; i < SHOT_COUNT; i++) {
+    picked.push(times[Math.round(i * (times.length - 1) / (SHOT_COUNT - 1))])
+  }
+  return [...new Set(picked)]
+}
+
+async function captureShot(videoPath: string, seekPos: number, outPath: string): Promise<boolean> {
+  const tmpPath = outPath.replace(/\.jpg$/, '.tmp.jpg')
+  try {
+    if (await writeThumbnailFrame(videoPath, seekPos, tmpPath, SHOT_WIDTH)) {
+      fs.renameSync(tmpPath, outPath)
+      return true
+    }
+    return false
+  } finally {
+    fs.rmSync(tmpPath, { force: true })
+  }
+}
+
+
+
+function ensureShots(video: VideoInfo): Promise<ShotGeneration> {
+  const metaPath = getShotMetaPath(video.id)
+  if (fs.existsSync(metaPath)) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'))
+      // Scene caches may hold fewer than SHOT_COUNT shots; the legacy random
+      // format still requires the full count so stale partial caches rebuild.
+      const isScene = meta.mode === 'scene'
+      const countOk = isScene ? meta.times.length >= 1 : meta.times.length === SHOT_COUNT
+      if (Array.isArray(meta.times) && countOk && meta.width === SHOT_WIDTH) {
+        return Promise.resolve({ times: meta.times, mode: isScene ? 'scene' : 'random' })
+      }
+    } catch {
+      // Fall through and regenerate
+    }
+  }
+  const pending = shotJobs.get(video.id)
+  if (pending) return pending
+  // The browse path must stay fast: generate the quick random set now and let
+  // the background upgrader replace it with scene chapters later.
+  const job = generateShots(video, { scene: false })
+  shotJobs.set(video.id, job)
+  job.finally(() => shotJobs.delete(video.id))
+  enqueueSceneUpgrade(video.id)
+  return job
+}
+
+async function regenerateShots(video: VideoInfo): Promise<ShotGeneration> {
+  // Wait out any in-flight generation before starting a fresh one
+  const pending = shotJobs.get(video.id)
+  if (pending) await pending.catch(() => {})
+  const job = generateShots(video, { scene: true })
+  shotJobs.set(video.id, job)
+  job.finally(() => shotJobs.delete(video.id))
+  return job
+}
+// --- Background scene upgrade ---
+// Browsing must never trigger a full-video decode (it starves playback of disk
+// bandwidth), but chapters should still materialize without a manual click.
+// A serialized worker upgrades one video at a time, long after the fast random
+// set has been served.
+const sceneUpgradeQueue: string[] = []
+const sceneUpgradeQueued = new Set<string>()
+let sceneUpgradeRunning = false
+
+function enqueueSceneUpgrade(videoId: string): void {
+  // Test runners (and anyone who prefers it) can disable the upgrader.
+  if (process.env.VIDEOVAULT_SCENE_UPGRADE === '0') return
+  if (sceneUpgradeQueued.has(videoId)) return
+  // Already scene-based: nothing to upgrade.
+  try {
+    const meta = JSON.parse(fs.readFileSync(getShotMetaPath(videoId), 'utf-8'))
+    if (meta.mode === 'scene') return
+  } catch { /* no cache yet — upgrade after the fast set is generated */ }
+  sceneUpgradeQueued.add(videoId)
+  sceneUpgradeQueue.push(videoId)
+  runSceneUpgrades()
+}
+
+function runSceneUpgrades(): void {
+  if (sceneUpgradeRunning) return
+  sceneUpgradeRunning = true
+  const next = async () => {
+    const videoId = sceneUpgradeQueue.shift()
+    if (videoId === undefined) {
+      sceneUpgradeRunning = false
+      return
+    }
+    sceneUpgradeQueued.delete(videoId)
+    try {
+      await new Promise(resolve => setTimeout(resolve, 3000))
+      const data = loadData(true)
+      const video = findVideo(data, videoId)
+      // Still loaded, still missing a scene cache, and not mid-shot-job.
+      if (video && !shotJobs.has(videoId)) {
+        const metaPath = getShotMetaPath(videoId)
+        const current = fs.existsSync(metaPath)
+          ? JSON.parse(fs.readFileSync(metaPath, 'utf-8'))
+          : null
+        if (!current || current.mode !== 'scene') {
+          await generateShots(video, { scene: true })
+        }
+      }
+    } catch { /* skip this video; the cache stays as-is */ }
+    void next()
+  }
+  void next()
+}
+
+function listShots(videoId: string, times: number[]): Array<{ index: number; url: string; time: number }> {
+  const dir = getShotsDir(videoId)
+  const shots: Array<{ index: number; url: string; time: number }> = []
+  times.forEach((time, i) => {
+    if (fs.existsSync(path.join(dir, `${i + 1}.jpg`))) {
+      shots.push({ index: i + 1, url: `/api/shots/${videoId}/${i + 1}`, time })
+    }
+  })
+  return shots
+}
+
+function readShotsVersion(videoId: string): number {
+  try {
+    const meta = JSON.parse(fs.readFileSync(getShotMetaPath(videoId), 'utf-8'))
+    return typeof meta.generatedAt === 'number' ? meta.generatedAt : 0
+  } catch {
+    return 0
+  }
+}
+
+app.put('/api/videos/:videoId/cover', (req, res) => {
+  const { videoId } = req.params
+  if (!/^\w+$/.test(videoId)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const { shotIndex, shotVersion } = req.body || {}
+  if (!Number.isInteger(shotIndex) || shotIndex < 1 || shotIndex > SHOT_COUNT) {
+    res.status(400).json({ success: false, error: 'Invalid shot index' })
+    return
+  }
+  if (typeof shotVersion !== 'number' || !Number.isFinite(shotVersion) || !Number.isInteger(shotVersion) || shotVersion <= 0) {
+    res.status(400).json({ success: false, error: 'Invalid shot version' })
+    return
+  }
+
+  let tmpPath: string | undefined
+  try {
+    const data = loadData(true)
+    const video = findVideo(data, videoId)
+    if (!video || !fs.existsSync(video.path)) {
+      res.status(404).json({ success: false, error: 'Video not found' })
+      return
+    }
+    if (shotJobs.has(videoId) || readShotsVersion(videoId) !== shotVersion) {
+      res.status(409).json({ success: false, error: 'Screenshots have changed or are being generated' })
+      return
+    }
+    const shotPath = path.join(getShotsDir(videoId), `${shotIndex}.jpg`)
+    if (!fs.existsSync(shotPath)) {
+      res.status(404).json({ success: false, error: 'Screenshot not found' })
+      return
+    }
+
+    const previousCover = data.videoMeta[videoId]?.cover
+    const cover = { version: Math.max(Date.now(), (previousCover?.version || 0) + 1), shotIndex, shotVersion }
+    fs.mkdirSync(THUMB_DIR, { recursive: true })
+    tmpPath = path.join(THUMB_DIR, `${videoId}.cover.${uuidv4()}.tmp.jpg`)
+    // Keep the chosen bytes independent of screenshot regeneration and auto thumbnails.
+    fs.copyFileSync(shotPath, tmpPath)
+    fs.renameSync(tmpPath, getCoverPath(videoId))
+    data.videoMeta[videoId] = { ...(data.videoMeta[videoId] || { ...defaultMeta }), cover }
+    persistVideoMeta(videoId)
+    res.json({ success: true, data: cover })
+  } catch {
+    res.status(500).json({ success: false, error: 'Cover could not be saved' })
+  } finally {
+    if (tmpPath) {
+      try { fs.rmSync(tmpPath, { force: true }) } catch (error) { console.error('[cover cleanup]', error) }
+    }
+  }
+})
+app.get('/api/thumbnails/:videoId', async (req, res) => {
+  const { videoId } = req.params
+  if (!/^\w+$/.test(videoId)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const coverPath = getCoverPath(videoId)
+  const thumbPath = getThumbPath(videoId)
+
+  // Every visible card passes here; opportunistically fill in the codec once
+  // so the legacy-codec badge can appear without a full-library scan. Only
+  // remux-list containers need the annotation — native containers (mp4...)
+  // never fall back.
+  const probedMeta = loadData().videoMeta[videoId]
+  if (typeof probedMeta?.codec !== 'string') {
+    const video = findVideo(loadData(), videoId)
+    if (video && REMUX_EXTENSIONS.has(video.extension)) void captureVideoCodec(videoId, video.path)
+  }
+
+  if (!fs.existsSync(coverPath) && !fs.existsSync(thumbPath)) {
+    const data = loadData()
+    const video = findVideo(data, videoId)
+    if (!video || !fs.existsSync(video.path)) {
+      res.status(404).json({ success: false, error: 'Video not found' })
+      return
+    }
+    await ensureThumbnail(video)
+  }
+
+  // A cover selected while automatic generation was awaiting must still win.
+  const imagePath = fs.existsSync(coverPath) ? coverPath : thumbPath
+  if (fs.existsSync(imagePath)) {
+    res.setHeader('Content-Type', 'image/jpeg')
+    res.setHeader('Cache-Control', 'public, max-age=604800')
+    streamFile(imagePath, res)
+  } else {
+    res.status(404).json({ success: false, error: 'Thumbnail could not be generated' })
+  }
+})
+
+app.post('/api/thumbnails/:videoId', (req, res) => {
+  const { videoId } = req.params
+  if (!/^\w+$/.test(videoId)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const { dataUrl } = req.body
+  if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
+    res.status(400).json({ success: false, error: 'Invalid image data' })
+    return
+  }
+  ensureDataDir()
+  const base64 = dataUrl.split(',')[1]
+  if (!base64) { res.status(400).json({ success: false, error: 'Invalid data URL' }); return }
+  const thumbPath = getThumbPath(videoId)
+  fs.writeFileSync(thumbPath, Buffer.from(base64, 'base64'))
+  res.json({ success: true })
+})
+// Pollable remux progress for the player's "Preparing a compatible stream"
+// overlay. Silent while no remux is running.
+app.get('/api/videos/:videoId/remux-progress', (req, res) => {
+  const { videoId } = req.params
+  if (!/^\w+$/.test(videoId)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const progress = remuxProgress.get(videoId) ?? { percent: 0, speed: null, running: false }
+  res.json({ success: true, data: progress })
+})
+// --- On-demand transcode: a legacy-codec video becomes a browser-playable
+// H.264 copy written next to the source file as "<name> (web).mp4" ---
+
+const CONVERT_SUFFIX = ' (web).mp4'
+
+// --- Sequential batch conversion queue ---
+// Single-badge converts and batch selections all go through the same queue so
+// only one CPU-bound transcode runs at a time.
+
+export interface ConvertQueueItem {
+  videoId: string
+  name: string
+  srcPath: string
+  outPath: string
+  tmpPath: string
+  duration?: number
+}
+
+const convertPending: ConvertQueueItem[] = []
+let convertCurrent: ConvertQueueItem | null = null
+let convertRunning = false
+
+function enqueueConvert(item: ConvertQueueItem): void {
+  fs.mkdirSync(path.dirname(item.tmpPath), { recursive: true })
+  convertPending.push(item)
+  pumpConvertQueue()
+}
+
+function pumpConvertQueue(): void {
+  if (convertRunning) return
+  const item = convertPending.shift()
+  if (!item) return
+  convertRunning = true
+  convertCurrent = item
+  void (async () => {
+    remuxProgress.set(item.videoId, { percent: 0, speed: null, running: true })
+    await runTranscode(item.videoId, item.srcPath, item.tmpPath, item.duration)
+    const status = remuxProgress.get(item.videoId)
+    try {
+      if (status?.done && fs.existsSync(item.tmpPath) && fs.statSync(item.tmpPath).size > 0) {
+        moveVideoFile(item.tmpPath, item.outPath)
+        // Stamp the copy with the source's modification time so it lands in
+        // the same month group as the original instead of "today".
+        const srcStat = fs.statSync(item.srcPath)
+        fs.utimesSync(item.outPath, srcStat.atime, srcStat.mtime)
+        noteLibraryChanged()
+      } else {
+        try { if (fs.existsSync(item.tmpPath)) fs.unlinkSync(item.tmpPath) } catch { /* best effort */ }
+        if (!status?.error) remuxProgress.set(item.videoId, { percent: 0, speed: null, running: false, error: 'Conversion failed' })
+      }
+    } catch (err) {
+      remuxProgress.set(item.videoId, { percent: 0, speed: null, running: false, error: (err as Error).message })
+    }
+    convertRunning = false
+    convertCurrent = null
+    pumpConvertQueue()
+  })()
+}
+
+function convertQueueSnapshot() {
+  const current = convertCurrent
+  const progress = current ? remuxProgress.get(current.videoId) : undefined
+  return {
+    running: convertRunning,
+    current: current && progress
+      ? {
+          videoId: current.videoId,
+          name: current.name,
+          percent: progress.percent,
+          speed: progress.speed,
+          error: progress.error ?? null,
+        }
+      : null,
+    pending: convertPending.map(item => ({ videoId: item.videoId, name: item.name })),
+  }
+}
+
+// Validation shared by the single and batch convert endpoints: returns the
+// queue item, or the reason the video cannot be converted.
+async function buildConvertItem(data: AppData, videoId: string): Promise<ConvertQueueItem | string> {
+  const video = findVideo(data, videoId)
+  if (!video) return 'Video not found in loaded folders'
+  // The codec may not be probed yet — a batch click must not silently skip
+  // files just because nobody opened their cards before.
+  if (typeof data.videoMeta[videoId]?.codec !== 'string') await captureVideoCodec(videoId, video.path)
+  const codec = data.videoMeta[videoId]?.codec
+  if (!codec || !LEGACY_VIDEO_CODECS.has(codec)) return `Codec ${codec || 'unknown'} is already browser-friendly — no conversion needed`
+  const outPath = path.join(path.dirname(path.resolve(video.path)), `${video.name.replace(/\.[^.]+$/, '')}${CONVERT_SUFFIX}`)
+  if (fs.existsSync(outPath)) return `The converted copy already exists: ${path.basename(outPath)}`
+  if (convertPending.some(item => item.videoId === videoId) || convertCurrent?.videoId === videoId) return 'Already queued for conversion'
+  return {
+    videoId,
+    name: video.name,
+    srcPath: video.path,
+    outPath,
+    tmpPath: path.join(DATA_DIR, 'convert', `${videoId}.mp4`),
+    duration: data.videoMeta[videoId]?.duration,
+  }
+}
+
+function runTranscode(videoId: string, srcPath: string, outPath: string, durationSeconds: number | undefined): Promise<void> {
+  return new Promise(resolve => {
+    const launch = () => {
+      if (!acquireFfmpegSlot()) {
+        deferFfmpegLaunch(launch)
+        return
+      }
+      if (!ffmpegPath) {
+        releaseFfmpegSlot()
+        remuxProgress.set(videoId, { percent: 0, speed: null, running: false, error: 'ffmpeg is unavailable' })
+        resolve()
+        return
+      }
+      let buffer = ''
+      // CRF 19 + veryfast: constant visual quality at a workable speed; the
+      // H.264/AAC pair is what every browser decodes.
+      const proc = spawn(ffmpegPath, [
+        '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
+        '-i', srcPath, '-c:v', 'libx264', '-crf', '19', '-preset', 'veryfast',
+        '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', '-f', 'mp4', outPath,
+      ], { windowsHide: true })
+      proc.stdout?.on('data', (d: Buffer) => {
+        buffer += d.toString()
+        const lines = buffer.split('\n')
+        buffer = lines.pop() ?? ''
+        const get = (key: string) => lines.find(l => l.startsWith(`${key}=`))
+        const outTime = get('out_time_ms') ?? get('out_time_us')
+        const speedMatch = get('speed')?.match(/([\d.]+)x/)
+        if (outTime !== undefined || speedMatch) {
+          // ffmpeg's out_time_ms is misnamed: the value is microseconds.
+          const seconds = outTime !== undefined ? Number(outTime.split('=')[1]) / 1e6 : undefined
+          const percent = seconds !== undefined && durationSeconds
+            ? Math.min(99, Math.max(0, Math.round(seconds / durationSeconds * 100)))
+            : 0
+          remuxProgress.set(videoId, { percent, speed: speedMatch ? Number(speedMatch[1]) : null, running: true })
+        }
+      })
+      proc.on('close', code => {
+        remuxProgress.set(videoId, {
+          percent: 100, speed: null, running: false,
+          ...(code === 0 ? { done: true } : { error: `ffmpeg exited with code ${code}` }),
+        })
+        finish()
+      })
+      proc.on('error', err => {
+        console.error('[ffmpeg spawn error]', err.message)
+        remuxProgress.set(videoId, { percent: 0, speed: null, running: false, error: err.message })
+        finish()
+      })
+      function finish() {
+        releaseFfmpegSlot()
+        resolve()
+      }
+    }
+    launch()
+  })
+}
+
+// Long-running: the endpoint only enqueues the job; the card badge polls
+// /remux-progress until it settles. Host-only — it writes into the library
+// folders.
+app.post('/api/videos/:videoId/convert', async (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Converting is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { videoId } = req.params
+  if (!/^v_[a-z0-9]{1,16}$/.test(videoId)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const item = await buildConvertItem(loadData(), videoId)
+  if (typeof item === 'string') {
+    res.status(409).json({ success: false, error: item })
+    return
+  }
+  enqueueConvert(item)
+  res.json({ success: true, data: { started: true, queuedBehind: convertPending.length } })
+})
+
+// Batch conversion: every eligible selected video is queued (one transcode at
+// a time); ineligible ones are skipped with a reason.
+app.post('/api/videos/batch-convert', async (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Converting is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const ids = (req.body ?? {}).videoIds
+  if (!Array.isArray(ids) || ids.length === 0
+    || ids.some((id: unknown) => typeof id !== 'string' || !/^v_[a-z0-9]{1,16}$/.test(id))) {
+    res.status(400).json({ success: false, error: 'A non-empty videoIds array of valid video ids is required' })
+    return
+  }
+  const data = loadData(true)
+  let queued = 0
+  const skipped: Array<{ videoId: string; reason: string }> = []
+  for (const videoId of ids as string[]) {
+    const item = await buildConvertItem(data, videoId)
+    if (typeof item === 'string') skipped.push({ videoId, reason: item })
+    else { enqueueConvert(item); queued++ }
+  }
+  res.json({ success: true, data: { queued, skipped } })
+})
+
+app.get('/api/videos/convert-queue', (req, res) => {
+  res.json({ success: true, data: convertQueueSnapshot() })
+})
+// --- Random preview screenshots ---
+async function handleShotsRequest(req: express.Request, res: express.Response, regenerate: boolean) {
+  const videoId = String(req.params.videoId)
+  if (!/^\w+$/.test(videoId)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const data = loadData()
+  const video = findVideo(data, videoId)
+  if (!video || !fs.existsSync(video.path)) {
+    res.status(404).json({ success: false, error: 'Video not found' })
+    return
+  }
+  const generation = regenerate ? await regenerateShots(video) : await ensureShots(video)
+  if (!generation) {
+    res.status(500).json({ success: false, error: 'Screenshots could not be generated' })
+    return
+  }
+  res.json({ success: true, data: {
+    shots: listShots(videoId, generation.times),
+    version: readShotsVersion(videoId),
+    mode: generation.mode,
+  } })
+}
+
+app.get('/api/videos/:videoId/shots', (req, res) => handleShotsRequest(req, res, false))
+app.post('/api/videos/:videoId/shots', (req, res) => handleShotsRequest(req, res, true))
+
+app.get('/api/shots/:videoId/:index', (req, res) => {
+  const { videoId, index } = req.params
+  if (!/^\w+$/.test(videoId)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const idx = parseInt(index, 10)
+  if (!Number.isInteger(idx) || idx < 1 || idx > SHOT_COUNT) {
+    res.status(400).json({ success: false, error: 'Invalid shot index' })
+    return
+  }
+  const shotPath = path.join(SHOTS_DIR, videoId, `${idx}.jpg`)
+  if (!fs.existsSync(shotPath)) {
+    res.status(404).json({ success: false, error: 'Screenshot not found' })
+    return
+  }
+  res.setHeader('Content-Type', 'image/jpeg')
+  res.setHeader('Cache-Control', 'public, max-age=604800')
+  streamFile(shotPath, res)
+})
+
+// The startup sweep and shutdown kill live here because the HLS state they
+// touch is module-private; the entry point calls them at the same spots the
+// single-file version did.
+export function cleanupStaleHlsDirs(): void {
+  try {
+    for (const entry of fs.readdirSync(HLS_DIR, { withFileTypes: true })) {
+      if (entry.isDirectory() && !hlsManifestCompleted(entry.name)) {
+        try { fs.rmSync(path.join(HLS_DIR, entry.name), { recursive: true, force: true }) } catch { /* best effort */ }
+      }
+    }
+  } catch { /* no hls cache dir yet */ }
+}
+
+export function killAllHlsTranscodes(): void {
+  for (const job of hlsJobs.values()) {
+    if (job.idleTimer) clearInterval(job.idleTimer)
+    try { job.proc?.kill() } catch { /* already gone */ }
+  }
+}
+
+hlsHook.abandon = (videoId, reason) => {
+  const job = hlsJobs.get(videoId)
+  if (job) abandonHlsJob(job, reason)
+}
+hlsHook.forgetProgress = videoId => { hlsProgress.delete(videoId) }
+
+export function setHlsIdleMs(ms: number): void { hlsIdleMs = ms }
+export function stopAllHlsJobs(): void {
+  for (const job of [...hlsJobs.values()]) abandonHlsJob(job, 'Server stopped')
+}
+export async function waitHlsIdle(): Promise<void> {
+  while (hlsJobs.size > 0) await new Promise(resolve => setTimeout(resolve, 100))
+}

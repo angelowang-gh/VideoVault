@@ -1,0 +1,819 @@
+import fs from 'fs'
+import path from 'path'
+import express from 'express'
+import { v4 as uuidv4 } from 'uuid'
+import type { AppData, FaceCluster, FaceRecord, VideoInfo } from '../core/types'
+import { app } from '../app'
+import { defaultMeta, loadData, persistFaces, persistSetting, persistVideoMeta } from '../core/data'
+import { getFaceThumbPath, saveFaceThumb } from '../core/paths'
+import { getActiveVideoIds, scanDirectory, findVideo } from '../core/scan'
+import { streamFile } from '../core/media'
+
+// --- Face clustering helpers ---
+const FACE_DISTANCE_THRESHOLD = 0.55
+// Suggestions require explicit confirmation and do not change automatic matching.
+const FACE_MERGE_SUGGESTION_THRESHOLD = 0.65
+
+function isValidFaceDescriptor(descriptor: unknown): descriptor is number[] {
+  if (!Array.isArray(descriptor) || descriptor.length !== 128) return false
+  for (const value of descriptor) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return false
+  }
+  return true
+}
+
+function computeFaceCentroid(descriptors: number[][]): number[] {
+  if (descriptors.length === 0) return []
+  return descriptors[0].map((_, i) =>
+    descriptors.reduce((sum, descriptor) => sum + descriptor[i] / descriptors.length, 0)
+  )
+}
+
+function compareStableIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function euclideanDistance(a: number[], b: number[]): number {
+  let sum = 0
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    const d = a[i] - b[i]
+    sum += d * d
+  }
+  return Math.sqrt(sum)
+}
+
+function getActiveFaceClusters(data: AppData, videoIds: Set<string>, calculateCentroid = true): FaceCluster[] {
+  return Object.values(data.faceClusters).flatMap(cluster => {
+    const faces = cluster.faceIds
+      .map(id => data.faces[id])
+      .filter(face => face && videoIds.has(face.videoId))
+    if (faces.length === 0) return []
+    return [{
+      ...cluster,
+      faceIds: faces.map(face => face.id),
+      centroid: calculateCentroid ? faces[0].descriptor.map((_, i) =>
+        faces.reduce((sum, face) => sum + face.descriptor[i], 0) / faces.length
+      ) : [],
+    }]
+  })
+}
+
+export interface FaceMergePerson {
+  id: string
+  name: string
+  faceCount: number
+  videoCount: number
+  faceUrls: string[]
+}
+
+export interface FaceMergeSuggestion {
+  left: FaceMergePerson
+  right: FaceMergePerson
+  distance: number
+}
+
+function selectRepresentativeFaces(faces: FaceRecord[], centroid: number[]): FaceRecord[] {
+  // Sorting first also resolves ties in each subsequent greedy selection.
+  const remaining = [...faces].sort((a, b) => compareStableIds(a.id, b.id))
+  const selected: FaceRecord[] = []
+  while (remaining.length > 0 && selected.length < 3) {
+    let bestIndex = 0
+    let bestScore = -Infinity
+    for (let i = 0; i < remaining.length; i++) {
+      const descriptor = remaining[i].descriptor
+      const score = selected.length === 0
+        ? -euclideanDistance(descriptor, centroid)
+        : Math.min(...selected.map(face => euclideanDistance(descriptor, face.descriptor)))
+      if (score > bestScore) {
+        bestScore = score
+        bestIndex = i
+      }
+    }
+    selected.push(remaining.splice(bestIndex, 1)[0])
+  }
+  return selected
+}
+
+function meanNearestFaceDistance(representatives: FaceRecord[], faces: FaceRecord[]): number {
+  let total = 0
+  for (const representative of representatives) {
+    let nearest = Infinity
+    for (const face of faces) {
+      nearest = Math.min(nearest, euclideanDistance(representative.descriptor, face.descriptor))
+    }
+    total += nearest
+  }
+  return total / representatives.length
+}
+
+function getFaceMergeSuggestions(data: AppData): { suggestions: FaceMergeSuggestion[], total: number } {
+  // Validate historical descriptors before calculating suggestion centroids.
+  const clusters = getActiveFaceClusters(data, getActiveVideoIds(data), false)
+    .sort((a, b) => compareStableIds(a.id, b.id))
+    .flatMap(cluster => {
+      const faces = [...new Set(cluster.faceIds)]
+        .map(id => data.faces[id])
+        .filter(face => face && isValidFaceDescriptor(face.descriptor))
+        .sort((a, b) => compareStableIds(a.id, b.id))
+      if (faces.length === 0) return []
+      const centroid = computeFaceCentroid(faces.map(face => face.descriptor))
+      const representatives = selectRepresentativeFaces(faces, centroid)
+      const person: FaceMergePerson = {
+        id: cluster.id,
+        name: cluster.name,
+        faceCount: faces.length,
+        videoCount: new Set(faces.map(face => face.videoId)).size,
+        faceUrls: representatives.map(face => `/api/face-thumbs/${face.id}`),
+      }
+      return [{ person, faces, representatives }]
+    })
+
+  const suggestions: FaceMergeSuggestion[] = []
+  for (let i = 0; i < clusters.length; i++) {
+    for (let j = i + 1; j < clusters.length; j++) {
+      const left = clusters[i]
+      const right = clusters[j]
+      if (left.person.id === right.person.id) continue
+      // Each representative is compared with all valid active faces opposite it.
+      const distance = Math.max(
+        meanNearestFaceDistance(left.representatives, right.faces),
+        meanNearestFaceDistance(right.representatives, left.faces)
+      )
+      if (Number.isFinite(distance) && distance <= FACE_MERGE_SUGGESTION_THRESHOLD) {
+        suggestions.push({ left: left.person, right: right.person, distance })
+      }
+    }
+  }
+  suggestions.sort((a, b) => a.distance - b.distance
+    || compareStableIds(a.left.id, b.left.id)
+    || compareStableIds(a.right.id, b.right.id))
+  return {
+    suggestions: suggestions.slice(0, 20).map(suggestion => ({
+      ...suggestion,
+      distance: Math.round(suggestion.distance * 1000) / 1000,
+    })),
+    total: suggestions.length,
+  }
+}
+export interface NameEvidence {
+  kind: 'filename' | 'subtitle' | 'providedText' | 'manualLabel'
+  source: string
+  excerpt: string
+}
+
+export interface NameCandidate {
+  name: string
+  evidence: NameEvidence[]
+}
+
+function personNameKey(value: string): string {
+  return value.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase()
+}
+
+function normalizePersonName(value: unknown): string | null {
+  if (typeof value !== 'string' || /[\p{Cc}\p{Cf}]/u.test(value)) return null
+  const name = value.normalize('NFKC').trim().replace(/\s+/gu, ' ')
+  if (name.length < 2 || name.length > 80 || name.split(' ').length > 6
+    || !/^[\p{L}][\p{L}\p{M} '’·・.\-]*$/u.test(name)
+    || /^(?:other|unknown|新人物|person(?:\s+(?:\d+|n))?|cast|starring|actors?|actress(?:es)?|主演|演员|出演|人物|角色|姓名|名字|name|配音|演出)$/iu.test(name)) return null
+  return name
+}
+
+function nameMatchText(value: string): string {
+  return value.normalize('NFKC').toLowerCase().replace(/[_.]/g, ' ').replace(/\s+/gu, ' ').trim()
+}
+
+function findTextName(text: string, name: string): number {
+  let start = 0
+  while (start <= text.length - name.length) {
+    const index = text.indexOf(name, start)
+    if (index < 0) return -1
+    if ((!/[a-z]/.test(name[0]) || !/[a-z]/.test(text[index - 1] || ''))
+      && (!/[a-z]/.test(name[name.length - 1]) || !/[a-z]/.test(text[index + name.length] || ''))) return index
+    start = index + 1
+  }
+  return -1
+}
+
+function readNameSubtitle(filePath: string, directory: string): string {
+  const limit = 512 * 1024
+  const before = fs.lstatSync(filePath)
+  if (before.isSymbolicLink() || !before.isFile()
+    || path.dirname(fs.realpathSync(filePath)) !== directory) throw new Error('unsafe subtitle')
+  if (before.size > limit) throw new Error('oversized subtitle')
+  const file = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0))
+  let bytes: Buffer
+  try {
+    const opened = fs.fstatSync(file)
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino
+      || fs.lstatSync(filePath).isSymbolicLink()
+      || path.dirname(fs.realpathSync(filePath)) !== directory) throw new Error('unsafe subtitle')
+    if (opened.size > limit) throw new Error('oversized subtitle')
+    const buffer = Buffer.alloc(limit + 1)
+    let length = 0
+    while (length < buffer.length) {
+      const count = fs.readSync(file, buffer, length, buffer.length - length, length)
+      if (!count) break
+      length += count
+    }
+    if (length > limit) throw new Error('oversized subtitle')
+    bytes = buffer.subarray(0, length)
+  } finally {
+    fs.closeSync(file)
+  }
+  let text: string
+  if ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff)) {
+    const littleEndian = bytes[0] === 0xff
+    bytes = bytes.subarray(2)
+    if (bytes.length % 2) throw new Error('unsupported subtitle encoding')
+    if (!littleEndian) bytes = Buffer.from(bytes).swap16()
+    text = bytes.toString('utf16le')
+  } else {
+    if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) bytes = bytes.subarray(3)
+    text = bytes.toString('utf8')
+    if (!Buffer.from(text, 'utf8').equals(bytes)) throw new Error('unsupported subtitle encoding')
+  }
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\uD800-\uDFFF]/u.test(text)) throw new Error('unsupported subtitle encoding')
+  return text
+}
+
+function getNameSuggestions(data: AppData, video: VideoInfo, providedText?: string) {
+  const warnings = new Set<string>()
+  const candidates = new Map<string, NameCandidate>()
+  const vocabulary = new Map<string, string>()
+  const basename = path.basename(video.path)
+  const stem = path.basename(basename, path.extname(basename))
+  const manualName = normalizePersonName(video.meta.person)
+  for (const value of [manualName, ...(Array.isArray(data.persons) ? data.persons : [])]) {
+    const name = normalizePersonName(value)
+    if (name && !vocabulary.has(personNameKey(name))) vocabulary.set(personNameKey(name), name)
+  }
+  const knownNames = [...vocabulary.values()].map(name => ({ name, match: nameMatchText(name) }))
+  let scannedSources = 0
+  const add = (name: string, kind: NameEvidence['kind'], source: string, text: string, start = 0) => {
+    const key = personNameKey(name)
+    const candidate = candidates.get(key) || { name, evidence: [] }
+    const excerptText = text.replace(/\s+/gu, ' ').trim()
+    if (excerptText.length > 240) warnings.add('Evidence excerpts truncated to 240 characters.')
+    const evidence = { kind, source: path.basename(source), excerpt: excerptText.slice(start, start + 240) }
+    if (candidate.evidence.some(item => item.kind === evidence.kind
+      && personNameKey(item.source) === personNameKey(evidence.source)
+      && personNameKey(item.excerpt) === personNameKey(evidence.excerpt))) return
+    if (candidate.evidence.length < 5) candidate.evidence.push(evidence)
+    else warnings.add('Evidence truncated to 5 entries per candidate.')
+    candidates.set(key, candidate)
+  }
+  const scan = (kind: NameEvidence['kind'], source: string, text: string) => {
+    scannedSources++
+    for (const rawLine of text.split(/\r\n|[\n\r\u2028\u2029]/u)) {
+      const line = rawLine.normalize('NFKC').replace(/\s+/gu, ' ').trim()
+      if (!line) continue
+      const displayLine = line.replace(/[_.]/g, ' ').replace(/\s+/gu, ' ').trim()
+      const matchedText = displayLine.toLowerCase()
+      for (const known of knownNames) {
+        const index = findTextName(matchedText, known.match)
+        const start = line.length <= 240 ? 0 : Math.max(0, index - 60)
+        if (index >= 0) add(known.name, kind, source, line.length <= 240 ? line : displayLine, start)
+      }
+      const label = kind === 'filename'
+        ? /(?:^|[_.\s-])(?:主演|演员|出演|cast|starring)\s*:\s*(.+)$/iu.exec(line)
+        : /^(?:主演|演员|出演|cast|starring)\s*:\s*(.+)$/iu.exec(line)
+      if (!label) continue
+      const names = kind === 'filename' ? label[1].replace(/[_.]/g, ' ') : label[1]
+      let offset = 0
+      for (const value of names.split(/[,、;；&/|。]+/u)) {
+        const index = names.indexOf(value, offset)
+        offset = index + value.length
+        const name = normalizePersonName(value)
+        const start = line.length <= 240 ? 0 : Math.max(0, label.index + label[0].length - label[1].length + index - 60)
+        if (name) add(vocabulary.get(personNameKey(name)) || name, kind, source, line, start)
+      }
+    }
+  }
+  if (manualName) {
+    scannedSources++
+    add(manualName, 'manualLabel', basename, video.meta.person)
+  }
+  scan('filename', basename, stem)
+  if (providedText !== undefined) scan('providedText', 'providedText', providedText)
+  try {
+    const directory = fs.realpathSync(path.dirname(video.path))
+    const sidecars = fs.readdirSync(directory).filter(name => {
+      const extension = path.extname(name)
+      if (!/^\.(?:srt|vtt)$/i.test(extension)) return false
+      const candidateStem = name.slice(0, -extension.length).toLowerCase()
+      const videoStem = stem.toLowerCase()
+      return candidateStem === videoStem || (candidateStem.startsWith(videoStem)
+        && /^\.[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(candidateStem.slice(videoStem.length)))
+    }).sort(compareStableIds)
+    if (sidecars.length > 6) warnings.add('Subtitle sidecars truncated to 6 files.')
+    for (const sidecar of sidecars.slice(0, 6)) {
+      try {
+        scan('subtitle', sidecar, readNameSubtitle(path.join(directory, sidecar), directory))
+      } catch (error) {
+        const reason = error instanceof Error && ['unsafe subtitle', 'oversized subtitle', 'unsupported subtitle encoding'].includes(error.message)
+          ? error.message : 'unreadable subtitle'
+        warnings.add(`${sidecar}: skipped ${reason}.`)
+      }
+    }
+  } catch {
+    warnings.add(`${basename}: subtitle directory could not be read.`)
+  }
+  const sorted = [...candidates.values()].sort((a, b) => b.evidence.length - a.evidence.length
+    || compareStableIds(personNameKey(a.name), personNameKey(b.name)) || compareStableIds(a.name, b.name))
+  if (sorted.length > 20) warnings.add('Candidates truncated to 20 names.')
+  return { candidates: sorted.slice(0, 20), warnings: [...warnings], scannedSources }
+}
+
+app.post('/api/videos/:videoId/name-suggestions', (req, res) => {
+  const { videoId } = req.params
+  const body = req.body === undefined ? {} : req.body
+  if (!/^v_[a-z0-9]+$/.test(videoId) || !body || typeof body !== 'object' || Array.isArray(body)
+    || (body.text !== undefined && (typeof body.text !== 'string' || body.text.length > 20000))) {
+    res.status(400).json({ success: false, error: 'Invalid video id or text (maximum 20000 characters)' })
+    return
+  }
+  try {
+    const data = loadData(true)
+    const video = findVideo(data, videoId)
+    if (!video) {
+      res.status(404).json({ success: false, error: 'Video not found in loaded folders' })
+      return
+    }
+    res.json({ success: true, data: getNameSuggestions(data, video, body.text) })
+  } catch {
+    res.status(500).json({ success: false, error: 'Name suggestions could not be read' })
+  }
+})
+
+app.put('/api/videos/:videoId/person-name', (req, res) => {
+  const { videoId } = req.params
+  const body = req.body
+  if (!/^v_[a-z0-9]+$/.test(videoId) || !body || typeof body !== 'object' || Array.isArray(body)) {
+    res.status(400).json({ success: false, error: 'Invalid video id or confirmation body' })
+    return
+  }
+  const name = normalizePersonName(body.name)
+  const { expectedPerson, clusterId, expectedClusterName } = body
+  if (!name || typeof expectedPerson !== 'string'
+    || (clusterId !== undefined && (typeof clusterId !== 'string' || !clusterId.trim() || clusterId.length > 100
+      || typeof expectedClusterName !== 'string'))
+    || (expectedClusterName !== undefined && typeof expectedClusterName !== 'string')) {
+    res.status(400).json({ success: false, error: 'A valid name and expected current names are required' })
+    return
+  }
+  try {
+    const data = loadData(true)
+    const video = findVideo(data, videoId)
+    if (!video) {
+      res.status(404).json({ success: false, error: 'Video not found in loaded folders' })
+      return
+    }
+    if ((video.meta.person || '') !== expectedPerson) {
+      res.status(409).json({ success: false, error: 'Video person has changed' })
+      return
+    }
+    let cluster: FaceCluster | null = null
+    if (clusterId !== undefined) {
+      cluster = Object.prototype.hasOwnProperty.call(data.faceClusters, clusterId) ? data.faceClusters[clusterId] : null
+      const activeVideoIds = getActiveVideoIds(data)
+      // Membership records, not cached faceIds or identity similarity, establish activity.
+      if (!cluster || !Object.values(data.faces).some(face => face && face.clusterId === clusterId && activeVideoIds.has(face.videoId))) {
+        res.status(404).json({ success: false, error: 'Cluster not found in loaded folders' })
+        return
+      }
+      if (cluster.name !== expectedClusterName) {
+        res.status(409).json({ success: false, error: 'Cluster name has changed' })
+        return
+      }
+    }
+    data.videoMeta[videoId] = { ...video.meta, person: name }
+    const persons = Array.isArray(data.persons) ? data.persons : []
+    if (!persons.some(person => typeof person === 'string' && personNameKey(person) === personNameKey(name))) {
+      data.persons = [...persons, name]
+    }
+    if (cluster) cluster.name = name
+    persistVideoMeta(videoId)
+    persistSetting('persons')
+    if (cluster) persistFaces([], [cluster.id], [])
+    res.json({ success: true, data: {
+      person: name,
+      persons: data.persons.filter(person => typeof person === 'string'),
+      cluster: cluster ? { id: cluster.id, name: cluster.name } : null,
+    } })
+  } catch {
+    res.status(500).json({ success: false, error: 'Person name could not be saved' })
+  }
+})
+// --- Face recognition ---
+app.post('/api/faces/batch', (req, res) => {
+  const { videoId, faces } = req.body
+  if (!videoId || typeof videoId !== 'string') {
+    res.status(400).json({ success: false, error: 'videoId is required' })
+    return
+  }
+  if (!Array.isArray(faces)) {
+    res.status(400).json({ success: false, error: 'faces array required' })
+    return
+  }
+
+  const data = loadData()
+  const activeVideoIds = getActiveVideoIds(data)
+  if (!activeVideoIds.has(videoId)) {
+    res.status(404).json({ success: false, error: 'Video not found in loaded folders' })
+    return
+  }
+  const existingClusterIds = new Set(
+    Object.values(data.faces).filter(f => f.videoId === videoId).map(f => f.clusterId)
+  )
+  const created: Array<{ id: string; clusterId: string }> = []
+  const touchedFaceIds = new Set<string>()
+  const touchedClusterIds = new Set<string>()
+
+  for (const face of faces) {
+    if (!face || !Array.isArray(face.descriptor) || face.descriptor.length !== 128) continue
+    if (!face.thumbDataUrl || typeof face.thumbDataUrl !== 'string' || !face.thumbDataUrl.startsWith('data:image/')) continue
+    const descriptor: number[] = face.descriptor.map(Number)
+
+    // Find the nearest existing cluster
+    let bestCluster: FaceCluster | null = null
+    let bestDist = Infinity
+    for (const cluster of getActiveFaceClusters(data, activeVideoIds)) {
+      const dist = euclideanDistance(descriptor, cluster.centroid)
+      if (dist < bestDist) { bestDist = dist; bestCluster = data.faceClusters[cluster.id] }
+    }
+
+    if (bestCluster && bestDist < FACE_DISTANCE_THRESHOLD) {
+      // Person already recorded for this video
+      if (existingClusterIds.has(bestCluster.id)) continue
+      const faceId = uuidv4()
+      const n = bestCluster.faceIds.length
+      bestCluster.centroid = bestCluster.centroid.map((c, i) => (c * n + descriptor[i]) / (n + 1))
+      bestCluster.faceIds.push(faceId)
+      data.faces[faceId] = { id: faceId, videoId, clusterId: bestCluster.id, descriptor, createdAt: Date.now() }
+      existingClusterIds.add(bestCluster.id)
+      touchedFaceIds.add(faceId)
+      touchedClusterIds.add(bestCluster.id)
+      if (saveFaceThumb(faceId, face.thumbDataUrl)) created.push({ id: faceId, clusterId: bestCluster.id })
+    } else {
+      // Create a new person group
+      const faceId = uuidv4()
+      const clusterId = uuidv4()
+      const name = `Person ${Object.keys(data.faceClusters).length + 1}`
+      data.faceClusters[clusterId] = { id: clusterId, name, centroid: [...descriptor], faceIds: [faceId], createdAt: Date.now() }
+      data.faces[faceId] = { id: faceId, videoId, clusterId, descriptor, createdAt: Date.now() }
+      existingClusterIds.add(clusterId)
+      touchedFaceIds.add(faceId)
+      touchedClusterIds.add(clusterId)
+      if (saveFaceThumb(faceId, face.thumbDataUrl)) created.push({ id: faceId, clusterId })
+    }
+  }
+
+  // Mark as processed even when no faces were detected
+  data.faceProcessed[videoId] = true
+  persistFaces(touchedFaceIds, touchedClusterIds, [videoId])
+  res.json({ success: true, data: { created } })
+})
+
+// Match detected face descriptors against known clusters (recommendations only,
+// nothing is persisted) so the client can offer "join this person" choices.
+app.post('/api/faces/match', (req, res) => {
+  const { descriptors } = req.body
+  if (!Array.isArray(descriptors) || descriptors.length === 0) {
+    res.status(400).json({ success: false, error: 'descriptors array required' })
+    return
+  }
+  const data = loadData()
+  const recommendations = getActiveFaceClusters(data, getActiveVideoIds(data))
+    .map(cluster => {
+      let minDist = Infinity
+      for (const d of descriptors) {
+        if (!Array.isArray(d) || d.length !== 128) continue
+        const dist = euclideanDistance(d.map(Number), cluster.centroid)
+        if (dist < minDist) minDist = dist
+      }
+      return { cluster, distance: minDist }
+    })
+    // Only matches that would qualify for the cluster itself are worth
+    // suggesting; anything looser is noise and reads as a wrong person.
+    .filter(r => isFinite(r.distance) && r.distance < FACE_DISTANCE_THRESHOLD)
+    .sort((a, b) => a.distance - b.distance)
+    .slice(0, 6)
+    .map(r => ({
+      clusterId: r.cluster.id,
+      name: r.cluster.name,
+      repFaceUrl: r.cluster.faceIds.length > 0 ? `/api/face-thumbs/${r.cluster.faceIds[0]}` : '',
+      distance: Math.round(r.distance * 1000) / 1000,
+      videoCount: new Set(r.cluster.faceIds.map(fid => data.faces[fid]?.videoId).filter((v): v is string => !!v)).size,
+    }))
+  res.json({ success: true, data: { recommendations } })
+})
+
+// Assign detected faces of a video to a chosen cluster; with no clusterId each
+// face seeds its own new cluster (same rule as /api/faces/batch).
+app.post('/api/videos/:videoId/face-assign', (req, res) => {
+  const { videoId } = req.params
+  const { clusterId, faces } = req.body
+  if (!Array.isArray(faces) || faces.length === 0) {
+    res.status(400).json({ success: false, error: 'faces array required' })
+    return
+  }
+  const data = loadData()
+  const activeVideoIds = getActiveVideoIds(data)
+  if (!activeVideoIds.has(videoId)) {
+    res.status(404).json({ success: false, error: 'Video not found in loaded folders' })
+    return
+  }
+  const existingClusterIds = new Set(
+    Object.values(data.faces).filter(f => f.videoId === videoId).map(f => f.clusterId)
+  )
+  const touchedFaceIds = new Set<string>()
+  let target: FaceCluster | null = clusterId ? data.faceClusters[clusterId] ?? null : null
+  if (clusterId && (!target || !getActiveFaceClusters(data, activeVideoIds).some(c => c.id === clusterId))) {
+    res.status(404).json({ success: false, error: 'Cluster not found in loaded folders' })
+    return
+  }
+  let created = 0
+
+  for (const face of faces) {
+    if (!face || !Array.isArray(face.descriptor) || face.descriptor.length !== 128) continue
+    if (!face.thumbDataUrl || typeof face.thumbDataUrl !== 'string' || !face.thumbDataUrl.startsWith('data:image/')) continue
+    const descriptor: number[] = face.descriptor.map(Number)
+
+    if (!target) {
+      const newClusterId = uuidv4()
+      const name = `Person ${Object.keys(data.faceClusters).length + 1}`
+      target = { id: newClusterId, name, centroid: [...descriptor], faceIds: [], createdAt: Date.now() }
+      data.faceClusters[newClusterId] = target
+    }
+    if (existingClusterIds.has(target.id)) continue
+    const faceId = uuidv4()
+    const n = target.faceIds.length
+    target.centroid = target.centroid.map((c, i) => (c * n + descriptor[i]) / (n + 1))
+    target.faceIds.push(faceId)
+    data.faces[faceId] = { id: faceId, videoId, clusterId: target.id, descriptor, createdAt: Date.now() }
+    existingClusterIds.add(target.id)
+    touchedFaceIds.add(faceId)
+    if (saveFaceThumb(faceId, face.thumbDataUrl)) created++
+  }
+
+  data.faceProcessed[videoId] = true
+  persistFaces(touchedFaceIds, target ? [target.id] : [], [videoId])
+  res.json({ success: true, data: { clusterId: target?.id ?? null, name: target?.name ?? null, created } })
+})
+
+app.get('/api/faces', (_req, res) => {
+  const data = loadData()
+  const activeVideoIds = getActiveVideoIds(data)
+  const clusters = getActiveFaceClusters(data, activeVideoIds)
+    .map(c => {
+      const videoIds = [...new Set(c.faceIds.map(fid => data.faces[fid]?.videoId).filter((v): v is string => !!v))]
+      return {
+        id: c.id,
+        name: c.name,
+        faceCount: c.faceIds.length,
+        videoIds,
+        repFaceUrl: c.faceIds.length > 0 ? `/api/face-thumbs/${c.faceIds[0]}` : '',
+      }
+    })
+    .sort((a, b) => b.videoIds.length - a.videoIds.length)
+  const processedVideoIds = Object.keys(data.faceProcessed).filter(id => activeVideoIds.has(id))
+  res.json({ success: true, data: { clusters, processedVideoIds } })
+})
+
+app.get('/api/face-thumbs/:faceId', (req, res) => {
+  const { faceId } = req.params
+  const thumbPath = getFaceThumbPath(faceId)
+  if (fs.existsSync(thumbPath)) {
+    res.setHeader('Content-Type', 'image/jpeg')
+    res.setHeader('Cache-Control', 'public, max-age=86400')
+    streamFile(thumbPath, res)
+  } else {
+    res.status(404).json({ success: false, error: 'Face thumbnail not found' })
+  }
+})
+
+app.get('/api/face-clusters/merge-suggestions', (_req, res) => {
+  // Even a first request with no data file must not create records or directories.
+  const data = loadData(true)
+  res.json({ success: true, data: getFaceMergeSuggestions(data) })
+})
+
+// --- Cluster name suggestions (metadata inference, nothing leaves the machine) ---
+// Performer names travel in filenames: a token that appears in nearly every
+// video of one face cluster while staying rare across the rest of the library
+// is very likely that performer's name. Studio prefixes and genre words fail
+// the concentration test because they repeat across many different clusters.
+// No face images are uploaded anywhere; suggestions need explicit confirmation.
+
+const AUTO_CLUSTER_NAME_RE = /^Person\s+\d+$/i
+
+function tokenizeNameCandidates(stem: string): string[] {
+  const tokens = new Set<string>()
+  for (const raw of stem.split(/[^\p{L}\p{M}]+/u)) {
+    if (raw.length < 2 || raw.length > 12) continue
+    if (!/[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]/.test(raw)) continue
+    if (!normalizePersonName(raw)) continue
+    tokens.add(raw)
+  }
+  return [...tokens]
+}
+
+export interface ClusterNameCandidate {
+  name: string
+  score: number
+  inCluster: number
+  inLibrary: number
+}
+
+export interface ClusterNameSuggestion {
+  clusterId: string
+  clusterName: string
+  repFaceUrl: string
+  faceCount: number
+  videoCount: number
+  confidence: 'high' | 'medium' | 'low'
+  candidates: ClusterNameCandidate[]
+}
+
+function getClusterNameSuggestions(data: AppData): { suggestions: ClusterNameSuggestion[]; total: number } {
+  const activeIds = getActiveVideoIds(data)
+  const clusters = getActiveFaceClusters(data, activeIds, false)
+
+  // Tokenize every active video filename once, and count token frequency
+  // across the whole library for the concentration signal.
+  const tokensByVideo = new Map<string, Set<string>>()
+  const tokenLibraryCount = new Map<string, number>()
+  for (const scanPath of data.scanPaths) {
+    for (const video of scanDirectory(scanPath, data.videoTags, data.videoMeta)) {
+      const stem = path.basename(video.name, path.extname(video.name))
+      const tokens = new Set(tokenizeNameCandidates(stem))
+      tokensByVideo.set(video.id, tokens)
+      for (const token of tokens) tokenLibraryCount.set(token, (tokenLibraryCount.get(token) || 0) + 1)
+    }
+  }
+  const vocabulary = new Set((Array.isArray(data.persons) ? data.persons : []).map(personNameKey))
+
+  const suggestions: ClusterNameSuggestion[] = []
+  for (const cluster of clusters) {
+    if (!AUTO_CLUSTER_NAME_RE.test(cluster.name)) continue
+    const videoIds = [...new Set(cluster.faceIds
+      .map(faceId => data.faces[faceId]?.videoId)
+      .filter((videoId): videoId is string => !!videoId && activeIds.has(videoId)))]
+    if (videoIds.length === 0) continue
+    const inCluster = new Map<string, number>()
+    for (const videoId of videoIds) {
+      for (const token of tokensByVideo.get(videoId) ?? []) {
+        inCluster.set(token, (inCluster.get(token) || 0) + 1)
+      }
+    }
+    const candidates: ClusterNameCandidate[] = []
+    for (const [name, count] of inCluster) {
+      const inLibrary = tokenLibraryCount.get(name) || count
+      const coverage = count / videoIds.length
+      // A prolific performer legitimately appears in more videos than one
+      // cluster covers, so the library-wide share only needs to separate
+      // performer names from studio prefixes and genre words (which repeat
+      // across hundreds of videos) — hence the gentle, capped penalty.
+      const concentration = inLibrary > 0 ? count / inLibrary : 1
+      let score = coverage * (0.5 + 0.5 * Math.min(1, concentration * 2))
+      if (vocabulary.has(personNameKey(name))) score *= 1.3
+      candidates.push({ name, score, inCluster: count, inLibrary })
+    }
+    candidates.sort((a, b) => b.score - a.score || compareStableIds(a.name, b.name))
+    const top = candidates.slice(0, 3)
+    if (top.length === 0) continue
+    const best = top[0]
+    const coverage = best.inCluster / videoIds.length
+    const concentration = best.inLibrary > 0 ? best.inCluster / best.inLibrary : 1
+    let confidence: ClusterNameSuggestion['confidence'] = 'low'
+    if (videoIds.length >= 3 && best.inCluster >= 3 && coverage >= 0.6 && concentration >= 0.3) confidence = 'high'
+    else if (best.inCluster >= 2 && coverage >= 0.5) confidence = 'medium'
+    suggestions.push({
+      clusterId: cluster.id,
+      clusterName: cluster.name,
+      repFaceUrl: cluster.faceIds.length > 0 ? `/api/face-thumbs/${cluster.faceIds[0]}` : '',
+      faceCount: cluster.faceIds.length,
+      videoCount: videoIds.length,
+      confidence,
+      candidates: top,
+    })
+  }
+  const confidenceRank = { high: 0, medium: 1, low: 2 } as const
+  suggestions.sort((a, b) => confidenceRank[a.confidence] - confidenceRank[b.confidence]
+    || (b.candidates[0]?.score ?? 0) - (a.candidates[0]?.score ?? 0)
+    || compareStableIds(a.clusterId, b.clusterId))
+  return { suggestions, total: suggestions.length }
+}
+
+app.get('/api/face-clusters/name-suggestions', (_req, res) => {
+  // Even a first request with no data file must not create records or directories.
+  const data = loadData(true)
+  res.json({ success: true, data: getClusterNameSuggestions(data) })
+})
+
+// Confirm a suggested name: renames the cluster and stamps meta.person on
+// every loaded video whose faces belong to it, mirroring the per-video
+// person-name confirmation flow.
+app.put('/api/face-clusters/:id/apply-name', (req, res) => {
+  const { id } = req.params
+  const body = req.body ?? {}
+  const name = normalizePersonName(body.name)
+  if (!name || typeof body.expectedClusterName !== 'string') {
+    res.status(400).json({ success: false, error: 'A valid name and expectedClusterName are required' })
+    return
+  }
+  const data = loadData()
+  const cluster = data.faceClusters[id]
+  if (!cluster) { res.status(404).json({ success: false, error: 'Cluster not found' }); return }
+  if (cluster.name !== body.expectedClusterName) {
+    res.status(409).json({ success: false, error: 'Cluster name has changed' })
+    return
+  }
+  const activeIds = getActiveVideoIds(data)
+  const memberVideos = [...new Set(cluster.faceIds
+    .map(faceId => data.faces[faceId]?.videoId)
+    .filter((videoId): videoId is string => !!videoId && activeIds.has(videoId)))]
+  if (memberVideos.length === 0) {
+    res.status(404).json({ success: false, error: 'Cluster not found in loaded folders' })
+    return
+  }
+  cluster.name = name
+  if (!data.persons.some(person => typeof person === 'string' && personNameKey(person) === personNameKey(name))) {
+    data.persons = [...(Array.isArray(data.persons) ? data.persons : []), name]
+  }
+  for (const videoId of memberVideos) {
+    data.videoMeta[videoId] = { ...(data.videoMeta[videoId] || { ...defaultMeta }), person: name }
+    persistVideoMeta(videoId)
+  }
+  persistSetting('persons')
+  persistFaces([], [cluster.id], [])
+  res.json({ success: true, data: { cluster: { id: cluster.id, name: cluster.name }, videos: memberVideos.length } })
+})
+
+app.put('/api/face-clusters/:id', (req, res) => {
+  const { id } = req.params
+  const { name } = req.body
+  if (!name || typeof name !== 'string' || !name.trim()) {
+    res.status(400).json({ success: false, error: 'Name is required' })
+    return
+  }
+  const data = loadData()
+  const cluster = data.faceClusters[id]
+  if (!cluster) { res.status(404).json({ success: false, error: 'Cluster not found' }); return }
+  cluster.name = name.trim()
+  persistFaces([], [cluster.id], [])
+  res.json({ success: true, data: cluster })
+})
+
+app.delete('/api/face-clusters/:id', (req, res) => {
+  const { id } = req.params
+  const data = loadData()
+  const cluster = data.faceClusters[id]
+  if (!cluster) { res.status(404).json({ success: false, error: 'Cluster not found' }); return }
+  for (const faceId of cluster.faceIds) {
+    delete data.faces[faceId]
+    const thumb = getFaceThumbPath(faceId)
+    if (fs.existsSync(thumb)) fs.unlinkSync(thumb)
+  }
+  delete data.faceClusters[id]
+  persistFaces(cluster.faceIds, [id], [])
+  res.json({ success: true })
+})
+
+app.post('/api/face-clusters/merge', (req, res) => {
+  const { sourceId, targetId } = req.body ?? {}
+  if (typeof sourceId !== 'string' || !sourceId.trim()
+    || typeof targetId !== 'string' || !targetId.trim() || sourceId === targetId) {
+    res.status(400).json({ success: false, error: 'sourceId and targetId must be distinct non-empty strings' })
+    return
+  }
+  const data = loadData(true)
+  const source = data.faceClusters[sourceId]
+  const target = data.faceClusters[targetId]
+  const activeClusterIds = new Set(
+    getActiveFaceClusters(data, getActiveVideoIds(data), false).map(cluster => cluster.id)
+  )
+  if (!source || !target || !activeClusterIds.has(sourceId) || !activeClusterIds.has(targetId)) {
+    res.status(404).json({ success: false, error: 'Cluster not found in loaded folders' })
+    return
+  }
+  // Confirmation merges the whole identity, including unloaded historical faces.
+  const targetFaceIds = new Set(target.faceIds)
+  const movedFaceIds = new Set<string>()
+  for (const face of Object.values(data.faces)) {
+    if (face.clusterId !== sourceId) continue
+    face.clusterId = targetId
+    targetFaceIds.add(face.id)
+    movedFaceIds.add(face.id)
+  }
+  target.faceIds = [...targetFaceIds]
+  // Recompute from valid global members, not just the loaded-video projection.
+  target.centroid = computeFaceCentroid(target.faceIds
+    .map(fid => data.faces[fid]?.descriptor)
+    .filter(isValidFaceDescriptor))
+  delete data.faceClusters[sourceId]
+  persistFaces(movedFaceIds, [targetId, sourceId], [])
+  res.json({ success: true, data: target })
+})
+export { isValidFaceDescriptor, computeFaceCentroid, compareStableIds, euclideanDistance }

@@ -1,0 +1,595 @@
+import fs from 'fs'
+import path from 'path'
+import type { AppData, VideoInfo } from '../core/types'
+import { spawn } from 'child_process'
+import express from 'express'
+import { app } from '../app'
+import {
+  loadData, stashDeletedVideo, persistSetting, persistVideoMeta, deleteDeletedRow, deleteSnapshotRow, scrubVideoFromBackups,
+  getRecentlyDeleted, setRecentlyDeleted, readLibrarySnapshotRows, saveLibrarySnapshot,
+  persistVideoMigration, defaultMeta,
+} from '../core/data'
+import {
+  getLibraryVersion, noteLibraryChanged, syncLibraryWatchers, invalidateScanCache,
+  scanDirectoryRaw, scanDirectory, purgeVideoData, moveVideoFile, hlsHook,
+  classifyDuration, findVideo, generateVideoId,
+} from '../core/scan'
+import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getHlsDir } from '../core/paths'
+import { captureVideoCodec, probeVideoInfoCached } from '../core/media'
+import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
+import { syncDuplicatePaths, isInsideVideoRoot, videoStatKey, scanPathsKey, validateDuplicateFile } from './duplicates'
+
+app.get('/api/library-version', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store')
+  res.json({ success: true, data: { version: getLibraryVersion() } })
+})
+app.post('/api/videos/:videoId/reveal', async (req, res) => {
+  // CORS alone does not prevent a foreign page from launching a local application.
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Reveal is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { videoId } = req.params
+  const body = req.body === undefined ? {} : req.body
+  if (!/^v_[a-z0-9]{1,16}$/.test(videoId) || !body || typeof body !== 'object'
+    || Array.isArray(body) || Object.keys(body).length > 0) {
+    res.status(400).json({ success: false, error: 'Provide a valid video id and an empty JSON object, not a file path' })
+    return
+  }
+  if (process.platform !== 'win32') {
+    res.status(501).json({ success: false, error: 'Reveal in Explorer is only supported on Windows' })
+    return
+  }
+  try {
+    const data = loadData(true)
+    const video = findVideo(data, videoId)
+    if (!video) {
+      res.status(404).json({ success: false, error: 'Video not found in loaded folders' })
+      return
+    }
+    const absolutePath = path.resolve(video.path)
+    const root = data.scanPaths.map(scanPath => path.resolve(scanPath)).find(scanPath => isInsideVideoRoot(absolutePath, scanPath))
+    try {
+      if (!root) throw new Error('Inactive video')
+      const stat = await fs.promises.lstat(absolutePath, { bigint: true })
+      await validateDuplicateFile({ id: videoId, path: absolutePath, root, size: Number(stat.size), key: videoStatKey(absolutePath, stat) })
+      if (scanPathsKey(loadData(true).scanPaths) !== scanPathsKey(data.scanPaths)) throw new Error('Loaded folders changed')
+    } catch {
+      res.status(404).json({ success: false, error: 'Video is missing, changed, or outside loaded folders' })
+      return
+    }
+    // Explorer needs literal quotes after /select, for filenames containing commas.
+    const child = spawn('C:\\Windows\\explorer.exe', [`/select,"${absolutePath}"`], {
+      shell: false, windowsVerbatimArguments: true, stdio: 'ignore', detached: true,
+    })
+    child.once('error', () => {
+      if (!res.headersSent) res.status(500).json({ success: false, error: 'Windows Explorer could not be started' })
+    })
+    child.once('spawn', () => {
+      child.unref()
+      res.json({ success: true, data: null })
+    })
+  } catch {
+    res.status(500).json({ success: false, error: 'Windows Explorer could not be started' })
+  }
+})
+
+// Get all scanned videos
+app.get('/api/videos', (_req, res) => {
+  const data = loadData()
+  // Restarts and imports change the folder list without touching the endpoints
+  // above; the no-op key check keeps this free in the steady state.
+  syncLibraryWatchers(data.scanPaths)
+  const allVideos: VideoInfo[] = []
+
+  for (const scanPath of data.scanPaths) {
+    if (fs.existsSync(scanPath)) {
+      const videos = scanDirectory(scanPath, data.videoTags, data.videoMeta, data.watchState)
+      allVideos.push(...videos)
+    }
+  }
+
+  const seen = new Set<string>()
+  const unique = allVideos.filter(v => {
+    if (seen.has(v.id)) return false
+    seen.add(v.id)
+    return true
+  })
+
+  const migrations = reconcileLibrary(data, unique)
+  if (migrations.length) {
+    // The scan projected each video before the migration moved tags, meta and
+    // watch state onto the new ids; re-project the affected entries.
+    const migratedIds = new Set(migrations.map(m => m.videoId))
+    for (const video of unique) {
+      if (!migratedIds.has(video.id)) continue
+      video.tagIds = data.videoTags[video.id] || []
+      video.meta = data.videoMeta[video.id] || { ...defaultMeta }
+      video.watch = data.watchState[video.id] ?? null
+    }
+  }
+
+  unique.sort((a, b) => b.lastModified - a.lastModified)
+  res.json({ success: true, data: { videos: unique, total: unique.length, migrations } })
+})
+
+// --- Scan paths ---
+app.get('/api/scan-paths', (_req, res) => {
+  const data = loadData()
+  res.json({ success: true, data: data.scanPaths })
+})
+
+app.post('/api/scan-paths', (req, res) => {
+  const { path: scanPath } = req.body
+  if (!scanPath || typeof scanPath !== 'string') {
+    res.status(400).json({ success: false, error: 'Path is required' })
+    return
+  }
+  const normalizedPath = path.resolve(scanPath)
+  if (!fs.existsSync(normalizedPath)) {
+    res.status(400).json({ success: false, error: 'Path does not exist' })
+    return
+  }
+  const data = loadData()
+  if (!data.scanPaths.includes(normalizedPath)) {
+    data.scanPaths.push(normalizedPath)
+    persistSetting('scanPaths')
+    syncDuplicatePaths(data.scanPaths)
+    syncLibraryWatchers(data.scanPaths)
+  }
+  res.json({ success: true, data: data.scanPaths })
+})
+
+app.delete('/api/scan-paths', (req, res) => {
+  const { path: scanPath } = req.body
+  const data = loadData()
+  data.scanPaths = data.scanPaths.filter(p => p !== scanPath)
+  persistSetting('scanPaths')
+  // Files under a removed path stay on disk unlisted; they must not pose as
+  // "vanished" candidates when identical files show up elsewhere later.
+  pruneLibrarySnapshot(path.resolve(scanPath))
+  // The removed folder must not keep serving cached entries.
+  invalidateScanCache(path.resolve(scanPath))
+  syncDuplicatePaths(data.scanPaths)
+  syncLibraryWatchers(data.scanPaths)
+  res.json({ success: true, data: data.scanPaths })
+})
+// --- Batch file management (delete to recycle bin, move between folders) ---
+
+// Shared validation for the file-mutating batch endpoints: every id must
+// resolve to a real file inside the loaded folders.
+function resolveVideosForFileOps(res: express.Response, videoIds: unknown): VideoInfo[] | null {
+  const validId = (id: unknown) => typeof id === 'string' && /^v_[a-z0-9]{1,16}$/.test(id)
+  if (!Array.isArray(videoIds) || videoIds.length === 0 || videoIds.length > 5000 || !videoIds.every(validId)) {
+    res.status(400).json({ success: false, error: 'A non-empty videoIds array is required' })
+    return null
+  }
+  const data = loadData(true)
+  const videos: VideoInfo[] = []
+  for (const videoId of new Set<string>(videoIds as string[])) {
+    const video = findVideo(data, videoId)
+    const root = video && data.scanPaths
+      .map(scanPath => path.resolve(scanPath))
+      .find(scanPath => isInsideVideoRoot(path.resolve(video.path), scanPath))
+    if (!video || !root || !fs.existsSync(video.path)) {
+      res.status(404).json({ success: false, error: `Video ${videoId} is missing or outside loaded folders` })
+      return null
+    }
+    videos.push(video)
+  }
+  return videos
+}
+
+// PowerShell's VisualBasic FileIO is the only reliable per-file way into the
+// recycle bin; "in use" errors surface as dialogs the local user can dismiss.
+function deleteToRecycleBin(paths: string[]): Promise<void> {
+  const list = paths.map(p => `'${p.replace(/'/g, "''")}'`).join(',')
+  const script = [
+    'Add-Type -AssemblyName Microsoft.VisualBasic',
+    `foreach ($p in @(${list})) {`,
+    '  if (Test-Path -LiteralPath $p) {',
+    '    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin, [Microsoft.VisualBasic.FileIO.UICancelOption]::DoNothing)',
+    '  }',
+    '}',
+  ].join('\r\n')
+  return new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true })
+    const timer = setTimeout(() => {
+      child.kill()
+      reject(new Error('recycle-bin request timed out'))
+    }, 120000)
+    let stderr = ''
+    child.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
+    child.once('error', err => { clearTimeout(timer); reject(err) })
+    child.once('close', code => {
+      clearTimeout(timer)
+      if (code === 0) resolve()
+      else reject(new Error(`recycle-bin command failed (${code}): ${stderr.trim().slice(0, 300)}`))
+    })
+  })
+}
+
+// Remove every trace of deleted videos: metadata, tags, watch history, face
+// records and caches, and the library snapshot entry so a future same-size
+// file never adopts the deleted video's identity.
+// --- Orphaned data: records and caches whose video no longer exists on disk ---
+
+function listOnDiskVideoIds(): Set<string> {
+  const onDisk = new Set<string>()
+  const data = loadData(true)
+  for (const scanPath of data.scanPaths) {
+    if (fs.existsSync(scanPath)) {
+      for (const entry of scanDirectoryRaw(scanPath)) onDisk.add(entry.id)
+    }
+  }
+  return onDisk
+}
+
+function listOrphanEntries(): Array<{ id: string; name: string; path: string | null; size: number | null; kinds: string[] }> {
+  const onDisk = listOnDiskVideoIds()
+  const data = loadData()
+  // Trash records are intentional: their files live in the recycle bin.
+  const recycled = new Set(getRecentlyDeleted().map(entry => entry.videoId))
+  const labels = readLibrarySnapshotRows()
+  const kindsOf = new Map<string, Set<string>>()
+  const add = (id: string, kind: string) => {
+    if (onDisk.has(id) || recycled.has(id)) return
+    const kinds = kindsOf.get(id)
+    if (kinds) kinds.add(kind)
+    else kindsOf.set(id, new Set([kind]))
+  }
+  for (const id of Object.keys(data.videoMeta)) add(id, 'meta')
+  for (const id of Object.keys(data.videoTags)) add(id, 'tags')
+  for (const id of Object.keys(data.watchState)) add(id, 'watch')
+  for (const id of Object.keys(data.faceProcessed)) add(id, 'faces')
+  for (const face of Object.values(data.faces)) if (face) add(face.videoId, 'faces')
+  try {
+    for (const file of fs.readdirSync(THUMB_DIR)) {
+      const id = file.replace(/\.cover\.jpg$/, '').replace(/\.jpg$/, '')
+      if (id !== file) add(id, file.endsWith('.cover.jpg') ? 'cover' : 'thumbnail')
+    }
+  } catch { /* no cache dir yet */ }
+  try {
+    for (const file of fs.readdirSync(REMUX_DIR)) {
+      if (file.endsWith('.mp4')) add(file.replace(/\.mp4$/, ''), 'remux')
+    }
+  } catch { /* no cache dir yet */ }
+  try {
+    for (const dir of fs.readdirSync(SHOTS_DIR, { withFileTypes: true })) {
+      if (dir.isDirectory()) add(dir.name, 'shots')
+    }
+  } catch { /* no cache dir yet */ }
+  try {
+    for (const dir of fs.readdirSync(HLS_DIR, { withFileTypes: true })) {
+      if (dir.isDirectory()) add(dir.name, 'hls')
+    }
+  } catch { /* no cache dir yet */ }
+  return [...kindsOf.entries()]
+    .map(([id, kinds]) => ({
+      id,
+      name: labels[id]?.name ?? id,
+      path: labels[id]?.path ?? null,
+      size: labels[id]?.size ?? null,
+      kinds: [...kinds].sort(),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name))
+}
+
+app.post('/api/videos/batch-delete', async (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Deleting videos is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const videos = resolveVideosForFileOps(res, (req.body ?? {}).videoIds)
+  if (!videos) return
+  if (process.platform !== 'win32') {
+    res.status(501).json({ success: false, error: 'Recycle bin deletion is only supported on Windows' })
+    return
+  }
+  try {
+    await deleteToRecycleBin(videos.map(video => path.resolve(video.path)))
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Recycle bin deletion failed' })
+    return
+  }
+  const data = loadData()
+  const deleted: string[] = []
+  const kept: Array<{ id: string; error: string }> = []
+  const snapshot = loadLibrarySnapshot()
+  let snapshotChanged = false
+  for (const video of videos) {
+    if (fs.existsSync(video.path)) {
+      kept.push({ id: video.id, error: 'file still exists (locked or cancelled)' })
+      continue
+    }
+    deleted.push(video.id)
+    stashDeletedVideo(data, video)
+    purgeVideoData(data, video.id)
+    if (snapshot[video.id]) { delete snapshot[video.id]; snapshotChanged = true }
+  }
+  if (snapshotChanged) {
+    saveLibrarySnapshot(snapshot)
+  }
+  invalidateScanCache()
+  res.json({ success: true, data: { deleted, kept } })
+})
+
+app.post('/api/videos/batch-move', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Moving videos is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const body = req.body ?? {}
+  const videos = resolveVideosForFileOps(res, body.videoIds)
+  if (!videos) return
+  const { targetPath } = body
+  if (typeof targetPath !== 'string' || !targetPath.trim()) {
+    res.status(400).json({ success: false, error: 'A targetPath is required' })
+    return
+  }
+  const target = path.resolve(targetPath.trim())
+  if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+    res.status(400).json({ success: false, error: 'Target folder does not exist' })
+    return
+  }
+  const data = loadData()
+  if (!data.scanPaths.some(scanPath => isInsideVideoRoot(target, path.resolve(scanPath)) || path.resolve(scanPath) === target)) {
+    res.status(400).json({ success: false, error: 'Target folder is not inside the loaded folders' })
+    return
+  }
+  const moved: Array<{ oldId: string; newId: string; name: string; path: string }> = []
+  const failed: Array<{ id: string; error: string }> = []
+  const snapshot = loadLibrarySnapshot()
+  let snapshotChanged = false
+  for (const video of videos) {
+    const source = path.resolve(video.path)
+    const destination = path.join(target, video.name)
+    try {
+      if (source === destination) throw new Error('already in the target folder')
+      if (fs.existsSync(destination)) throw new Error('a file with the same name exists in the target folder')
+      moveVideoFile(source, destination)
+    } catch (err) {
+      failed.push({ id: video.id, error: err instanceof Error ? err.message : 'move failed' })
+      continue
+    }
+    const newId = generateVideoId(destination)
+    migrateVideoData(data, video.id, newId)
+    if (snapshot[video.id]) {
+      delete snapshot[video.id]
+      snapshot[newId] = { path: destination, name: video.name, size: fs.statSync(destination).size }
+      snapshotChanged = true
+    }
+    moved.push({ oldId: video.id, newId, name: video.name, path: destination })
+  }
+  if (snapshotChanged) {
+    saveLibrarySnapshot(snapshot)
+  }
+  invalidateScanCache()
+  res.json({ success: true, data: { moved, failed } })
+})
+// --- Orphaned data report + cleanup ---
+
+app.get('/api/library/orphans', (req, res) => {
+  res.json({ success: true, data: { entries: listOrphanEntries() } })
+})
+
+app.post('/api/library/orphans/cleanup', (req, res) => {
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Cleanup is only available to the host machine or same-origin clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const ids = (req.body ?? {}).ids
+  if (!Array.isArray(ids) || ids.length === 0
+    || ids.some((id: unknown) => typeof id !== 'string' || !/^v_[a-z0-9]{1,16}$/.test(id))) {
+    res.status(400).json({ success: false, error: 'A non-empty ids array of valid video ids is required' })
+    return
+  }
+  const data = loadData(true)
+  const onDisk = listOnDiskVideoIds()
+  const cleaned: string[] = []
+  for (const id of ids as string[]) {
+    if (onDisk.has(id)) continue // a live video is never a cleanup target
+    purgeVideoData(data, id)
+    deleteSnapshotRow(id)
+    cleaned.push(id)
+  }
+  const backupsScrubbed = cleaned.length > 0 ? scrubVideoFromBackups(cleaned) : 0
+  if (cleaned.length > 0) noteLibraryChanged()
+  res.json({ success: true, data: { cleaned: cleaned.length, backupsScrubbed } })
+})
+// --- Library snapshot: tracks the last scan so moves and renames can be detected ---
+
+export interface LibrarySnapshotEntry {
+  path: string
+  name: string
+  size: number
+}
+
+type LibrarySnapshot = Record<string, LibrarySnapshotEntry>
+
+function loadLibrarySnapshot(): LibrarySnapshot {
+  return readLibrarySnapshotRows()
+}
+
+function nameSimilarity(a: string, b: string): number {
+  if (a === b) return 1
+  if (!a.length || !b.length) return 0
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= a.length; i++) {
+    const curr = [i]
+    for (let j = 1; j <= b.length; j++) {
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+    }
+    prev = curr
+  }
+  return 1 - prev[b.length] / Math.max(a.length, b.length)
+}
+
+function migrateVideoData(data: AppData, oldId: string, newId: string) {
+  const meta = data.videoMeta[oldId]
+  if (meta) data.videoMeta[newId] = { ...(data.videoMeta[newId] || { ...defaultMeta }), ...meta }
+  delete data.videoMeta[oldId]
+  const oldTags = data.videoTags[oldId]
+  if (oldTags) data.videoTags[newId] = [...new Set([...(data.videoTags[newId] || []), ...oldTags])]
+  delete data.videoTags[oldId]
+  const watch = data.watchState[oldId]
+  if (watch) data.watchState[newId] = watch
+  delete data.watchState[oldId]
+  if (data.faceProcessed[oldId]) data.faceProcessed[newId] = true
+  delete data.faceProcessed[oldId]
+  // Collection items keep their position; only the video identity moves.
+  for (const collection of data.collections ?? []) {
+    for (const item of collection.items) {
+      if (item.videoId === oldId) item.videoId = newId
+    }
+  }
+  for (const face of Object.values(data.faces)) {
+    if (face.videoId === oldId) face.videoId = newId
+  }
+  // Thumbnail and screenshot caches are keyed by the path-derived id; move them
+  // so covers keep working without regeneration.
+  for (const suffix of ['.jpg', '.cover.jpg']) {
+    const from = path.join(THUMB_DIR, `${oldId}${suffix}`)
+    const to = path.join(THUMB_DIR, `${newId}${suffix}`)
+    if (fs.existsSync(from) && !fs.existsSync(to)) {
+      try { fs.renameSync(from, to) } catch { /* keep the cache under the old id */ }
+    }
+  }
+  const fromDir = path.join(SHOTS_DIR, oldId)
+  const toDir = path.join(SHOTS_DIR, newId)
+  if (fs.existsSync(fromDir) && !fs.existsSync(toDir)) {
+    try { fs.renameSync(fromDir, toDir) } catch { /* keep the cache under the old id */ }
+  }
+  const fromRemux = getRemuxPath(oldId)
+  const toRemux = getRemuxPath(newId)
+  if (fs.existsSync(fromRemux) && !fs.existsSync(toRemux)) {
+    try { fs.renameSync(fromRemux, toRemux) } catch { /* keep the cache under the old id */ }
+  }
+  // A live transcode writes into the directory that is about to move, so it is
+  // abandoned rather than renamed; a finished VOD cache just follows the id.
+  hlsHook.abandon(oldId, 'The video moved — live transcoding restarts on the next play')
+  const fromHls = getHlsDir(oldId)
+  const toHls = getHlsDir(newId)
+  if (fs.existsSync(fromHls) && !fs.existsSync(toHls)) {
+    try { fs.renameSync(fromHls, toHls) } catch { /* keep the cache under the old id */ }
+  }
+  persistVideoMigration(oldId, newId)
+}
+
+// Match re-appeared files against vanished ones (moves and renames) and carry
+// their labels, ratings, covers, watch state and face records over. Only unique,
+// confident matches migrate: equal size is required and the file name must agree,
+// because duplicate files of the same size exist legitimately.
+function reconcileLibrary(data: AppData, current: VideoInfo[]): Array<{ videoId: string; oldId: string; name: string }> {
+  const snapshot = loadLibrarySnapshot()
+  const currentIds = new Set(current.map(v => v.id))
+  const disappeared = Object.keys(snapshot).filter(id => !currentIds.has(id))
+  const added = current.filter(v => !snapshot[v.id])
+  const migrations: Array<{ videoId: string; oldId: string; name: string }> = []
+
+  if (disappeared.length && added.length) {
+    const norm = (s: string) => s.trim().toLowerCase()
+    const candidates = new Map<string, Array<{ oldId: string; score: number; sameName: boolean }>>()
+    for (const addedVideo of added) {
+      for (const oldId of disappeared) {
+        const entry = snapshot[oldId]
+        if (entry.size !== addedVideo.size) continue
+        const nameA = norm(entry.name)
+        const nameB = norm(addedVideo.name)
+        const sameName = nameA === nameB
+        const similarity = nameSimilarity(nameA, nameB)
+        if (!sameName && similarity < 0.5) continue
+        let score = sameName ? 2 : similarity
+        const oldDuration = data.videoMeta[oldId]?.duration
+        const newDuration = addedVideo.meta.duration
+        if (oldDuration && newDuration && Math.abs(oldDuration - newDuration) < 2) score += 1
+        const list = candidates.get(addedVideo.id) ?? []
+        list.push({ oldId, score, sameName })
+        candidates.set(addedVideo.id, list)
+      }
+    }
+    const claimed = new Set<string>()
+    for (const [newId, list] of candidates) {
+      list.sort((a, b) => b.score - a.score)
+      const best = list[0]
+      // A tie means two vanished files could equally be this one; stay hands-off.
+      if (list.length > 1 && list[1].score === best.score) continue
+      if (claimed.has(best.oldId)) continue
+      claimed.add(best.oldId)
+      migrateVideoData(data, best.oldId, newId)
+      migrations.push({ videoId: newId, oldId: best.oldId, name: current.find(v => v.id === newId)?.name ?? '' })
+    }
+  }
+
+  // Rebuild from the fresh scan; ids, paths and sizes may all have changed.
+  // mtimes are intentionally excluded so touching files never rewrites the snapshot.
+  const nextSnapshot: LibrarySnapshot = {}
+  for (const video of current) {
+    nextSnapshot[video.id] = { path: video.path, name: video.name, size: video.size }
+  }
+  if (JSON.stringify(nextSnapshot) !== JSON.stringify(snapshot)) {
+    saveLibrarySnapshot(nextSnapshot)
+  }
+  return migrations
+}
+
+function pruneLibrarySnapshot(scanPath: string) {
+  const snapshot = loadLibrarySnapshot()
+  const prefix = scanPath.endsWith(path.sep) ? scanPath : scanPath + path.sep
+  const pruned = Object.fromEntries(
+    Object.entries(snapshot).filter(([, entry]) => !entry.path.startsWith(prefix)),
+  )
+  if (Object.keys(pruned).length !== Object.keys(snapshot).length) {
+    saveLibrarySnapshot(pruned)
+  }
+}
+
+// On-demand server-side thumbnail generation with ffmpeg.
+// --- Capture device (EXIF make/model) ---
+app.get('/api/videos/:videoId/device', async (req, res) => {
+  const { videoId } = req.params
+  const data = loadData()
+  const video = findVideo(data, videoId)
+  if (!video || !fs.existsSync(video.path)) {
+    res.status(404).json({ success: false, error: 'Video not found' })
+    return
+  }
+
+  const existing = data.videoMeta[videoId]?.device
+  if (typeof existing === 'string') {
+    // Device already probed; the codec may still be missing on older entries.
+    if (typeof data.videoMeta[videoId]?.codec !== 'string') void captureVideoCodec(videoId, video.path)
+    res.json({ success: true, data: { device: existing || null } })
+    return
+  }
+
+  const info = await probeVideoInfoCached(videoId, video.path)
+  // Re-read after the probe: other writes may have landed while it ran
+  const fresh = loadData()
+  const meta = { ...(fresh.videoMeta[videoId] || { ...defaultMeta }) }
+  meta.device = info.device || ''
+  if (info.codec && typeof meta.codec !== 'string') meta.codec = info.codec
+  if (!meta.duration && info.duration) {
+    meta.duration = info.duration
+    meta.durationCategory = classifyDuration(info.duration)
+  }
+  fresh.videoMeta[videoId] = meta
+  persistVideoMeta(videoId)
+  res.json({ success: true, data: { device: info.device || null } })
+})

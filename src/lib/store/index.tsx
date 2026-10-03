@@ -1,0 +1,471 @@
+import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react'
+import { api } from '../api'
+import { buildSeriesIndex } from '../series'
+import type { Collection, VideoMeta, VideoClassification, SortField, SortDirection, PersonNameConfirmation, WatchState } from '../types'
+import type { AppContextType, AppState, Filters } from './types'
+import { defaultFilters } from './types'
+import { filterVideos, computeView } from './derive-view'
+import { useDuplicatesEngine } from './use-duplicates'
+
+export type { WatchFilter, Filters } from './types'
+export { isInProgress } from './utils'
+
+const AppContext = createContext<AppContextType | null>(null)
+
+export function AppProvider({ children }: { children: React.ReactNode }) {
+  const [state, setState] = useState<AppState>({
+    videos: [],
+    tags: [],
+    collections: [],
+    trashItems: [],
+    scanPaths: [],
+    countries: [],
+    scenes: [],
+    persons: [],
+    faceClusters: [],
+    faceProcessedIds: [],
+    loading: true,
+    filters: { ...defaultFilters },
+    sortField: 'default' as SortField,
+    sortDirection: 'desc' as SortDirection,
+    viewMode: 'grid',
+    showSettings: false,
+    selectionMode: false,
+    selectedVideoIds: [],
+    lastScanMigrations: [],
+    shuffleSeed: null,
+  })
+
+  const { filters } = state
+  // Search looks beyond the filename: tags, person, country and scene all come
+  // from the metadata that filenames like GOPR7381.MP4 never carry.
+  const tagNamesById = useMemo(() => {
+    const map: Record<string, string> = {}
+    for (const tag of state.tags) map[tag.id] = tag.name
+    return map
+  }, [state.tags])
+  // Series membership is parsed once per video name, not per filter keystroke.
+  const seriesIndex = useMemo(() => buildSeriesIndex(state.videos), [state.videos])
+  const seriesInfoByVideoId = seriesIndex.infoByVideoId
+  // Collection views need membership and the stored item order.
+  const collectionIndexes = useMemo(() => {
+    const membership = new Map<string, Map<string, number>>()
+    for (const collection of state.collections) {
+      const order = new Map<string, number>()
+      collection.items.forEach((item, index) => {
+        if (!order.has(item.videoId)) order.set(item.videoId, index)
+      })
+      membership.set(collection.id, order)
+    }
+    return membership
+  }, [state.collections])
+
+  // Shared cross-slice guards: an in-flight library refresh blocks duplicate
+  // requests and face reloads, and bumps invalidate stale responses.
+  const libraryRevision = useRef(0)
+  const faceRequestRevision = useRef(0)
+  const refreshingLibrary = useRef(false)
+
+  const filtered = useMemo(() => filterVideos({
+    videos: state.videos,
+    filters,
+    faceClusters: state.faceClusters,
+    tagNamesById,
+    seriesInfoByVideoId,
+    collectionIndexes,
+  }), [state.videos, filters, state.faceClusters, tagNamesById, seriesInfoByVideoId, collectionIndexes])
+
+  const {
+    // Library refreshes reach the engine through these three handles — all
+    // stable, so refreshVideos keeps a stable identity for its effects.
+    queue: duplicateQueue,
+    setDuplicateResult,
+    setControlError: setDuplicateControlError,
+    duplicatesByVideoId, duplicateScan, duplicateError,
+    duplicateControlBusy, duplicateScopeBusy, duplicateControlError, setDuplicateScanPaused,
+    duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
+    registerVisibleDuplicateVideo, checkAllDuplicates,
+  } = useDuplicatesEngine({
+    filtered,
+    videos: state.videos,
+    scanPaths: state.scanPaths,
+    refreshingLibrary,
+    libraryRevision,
+  })
+
+  const refreshVideos = useCallback(async () => {
+    const revision = ++libraryRevision.current
+    ++faceRequestRevision.current
+    refreshingLibrary.current = true
+    duplicateQueue.current?.reset()
+    setDuplicateResult(null)
+    setDuplicateControlError(null)
+    try {
+      const [result, scanPaths, faces] = await Promise.all([api.getVideos(), api.getScanPaths(), api.getFaces()])
+      if (revision !== libraryRevision.current) return
+      setState(s => ({
+        ...s,
+        videos: result.videos,
+        scanPaths,
+        faceClusters: faces.clusters,
+        faceProcessedIds: faces.processedVideoIds,
+        // Exposed so the UI can notify about moved/renamed files; set on every scan.
+        lastScanMigrations: result.migrations ?? [],
+        filters: {
+          ...s.filters,
+          selectedPath: scanPaths.includes(s.filters.selectedPath ?? '') ? s.filters.selectedPath : null,
+          faceClusterId: faces.clusters.some(c => c.id === s.filters.faceClusterId) ? s.filters.faceClusterId : null,
+        },
+      }))
+    } catch (err) { console.error('Failed to load videos:', err) }
+    finally {
+      if (revision === libraryRevision.current) {
+        refreshingLibrary.current = false
+        // Restart even on failure, when scanPaths retains its previous identity.
+        duplicateQueue.current?.refresh()
+      }
+    }
+  }, [])
+
+  const refreshTags = useCallback(async () => {
+    try {
+      const tags = await api.getTags()
+      setState(s => ({ ...s, tags }))
+    } catch (err) { console.error('Failed to load tags:', err) }
+  }, [])
+
+  const refreshCountries = useCallback(async () => {
+    try { const c = await api.getCountries(); setState(s => ({ ...s, countries: c })) }
+    catch (err) { console.error('Failed to load countries:', err) }
+  }, [])
+
+  const refreshScenes = useCallback(async () => {
+    try { const sc = await api.getScenes(); setState(s => ({ ...s, scenes: sc })) }
+    catch (err) { console.error('Failed to load scenes:', err) }
+  }, [])
+
+  const refreshPersons = useCallback(async () => {
+    try { const p = await api.getPersons(); setState(s => ({ ...s, persons: p })) }
+    catch (err) { console.error('Failed to load persons:', err) }
+  }, [])
+
+  const refreshCollections = useCallback(async () => {
+    try { const collections = await api.getCollections(); setState(s => ({ ...s, collections })) }
+    catch (err) { console.error('Failed to load collections:', err) }
+  }, [])
+
+  const refreshTrash = useCallback(async () => {
+    try {
+      const { items } = await api.getTrash()
+      setState(s => ({ ...s, trashItems: items }))
+    } catch (err) { console.error('Failed to load trash:', err) }
+  }, [])
+
+  const restoreFromTrash = useCallback(async (videoId: string) => {
+    await api.restoreFromTrash(videoId)
+    setState(s => ({ ...s, trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
+    // The restored file may carry back its old id; reload the library.
+    await refreshVideos()
+  }, [refreshVideos])
+
+  const discardTrashRecord = useCallback(async (videoId: string) => {
+    await api.discardTrashRecord(videoId)
+    setState(s => ({ ...s, trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
+  }, [])
+
+  const purgeTrashItem = useCallback(async (videoId: string) => {
+    const result = await api.purgeTrashItem(videoId)
+    setState(s => ({ ...s, trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
+    return result
+  }, [])
+
+  const createCollection = useCallback(async (name: string) => {
+    const collection = await api.createCollection(name)
+    setState(s => ({ ...s, collections: [...s.collections, collection] }))
+    return collection
+  }, [])
+
+  const renameCollection = useCallback(async (id: string, name: string) => {
+    const collection = await api.renameCollection(id, name)
+    setState(s => ({ ...s, collections: s.collections.map(c => c.id === id ? collection : c) }))
+  }, [])
+
+  const deleteCollection = useCallback(async (id: string) => {
+    await api.deleteCollection(id)
+    setState(s => ({
+      ...s,
+      collections: s.collections.filter(c => c.id !== id),
+      // A removed collection must not keep filtering the grid to nothing.
+      filters: s.filters.collectionId === id ? { ...s.filters, collectionId: null } : s.filters,
+    }))
+  }, [])
+
+  const replaceCollection = useCallback((collection: Collection) => {
+    setState(s => ({ ...s, collections: s.collections.map(c => c.id === collection.id ? collection : c) }))
+  }, [])
+
+  const addToCollection = useCallback(async (id: string, videoIds: string[]) => {
+    replaceCollection(await api.addToCollection(id, videoIds))
+  }, [replaceCollection])
+
+  const removeFromCollection = useCallback(async (id: string, videoIds: string[]) => {
+    replaceCollection(await api.removeFromCollection(id, videoIds))
+  }, [replaceCollection])
+
+  const setCollectionOrder = useCallback(async (id: string, videoIds: string[]) => {
+    replaceCollection(await api.setCollectionOrder(id, videoIds))
+  }, [replaceCollection])
+
+  const refreshFaces = useCallback(async () => {
+    if (refreshingLibrary.current) return
+    const library = libraryRevision.current
+    const revision = ++faceRequestRevision.current
+    try {
+      const result = await api.getFaces()
+      if (library !== libraryRevision.current || revision !== faceRequestRevision.current) return
+      setState(s => ({
+        ...s,
+        faceClusters: result.clusters,
+        faceProcessedIds: result.processedVideoIds,
+        filters: {
+          ...s.filters,
+          faceClusterId: result.clusters.some(c => c.id === s.filters.faceClusterId) ? s.filters.faceClusterId : null,
+        },
+      }))
+    } catch (err) { console.error('Failed to load faces:', err) }
+  }, [])
+
+  useEffect(() => {
+    async function init() {
+      setState(s => ({ ...s, loading: true }))
+      await Promise.all([refreshVideos(), refreshTags(), refreshCollections(), refreshTrash(), refreshCountries(), refreshScenes(), refreshPersons()])
+      setState(s => ({ ...s, loading: false }))
+    }
+    init()
+  }, [refreshVideos, refreshTags, refreshCollections, refreshTrash, refreshCountries, refreshScenes, refreshPersons])
+
+  // Follow server-side library changes (folder watching, deletes, moves): poll
+  // a cheap version counter and refresh only when it moved. The first poll
+  // establishes the baseline instead of refreshing.
+  useEffect(() => {
+    let disposed = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let baseline: number | null = null
+    const tick = async () => {
+      try {
+        const { version } = await api.getLibraryVersion()
+        if (disposed) return
+        if (baseline !== null && version !== baseline && !refreshingLibrary.current && !document.hidden) {
+          baseline = version
+          await refreshVideos()
+          if (disposed) return
+        } else {
+          baseline = version
+        }
+      } catch { /* server briefly unreachable; retry on the next tick */ }
+      if (!disposed) timer = setTimeout(() => { void tick() }, 5000)
+    }
+    void tick()
+    return () => {
+      disposed = true
+      clearTimeout(timer)
+    }
+  }, [refreshVideos])
+
+  const setFilter = useCallback(<K extends keyof Filters>(key: K, value: Filters[K]) => {
+    setState(s => ({ ...s, filters: { ...s.filters, [key]: value } }))
+  }, [])
+
+  const clearFilters = useCallback(() => {
+    setState(s => ({ ...s, filters: { ...defaultFilters } }))
+  }, [])
+
+  const setViewMode = useCallback((mode: 'grid' | 'list') => { setState(s => ({ ...s, viewMode: mode })) }, [])
+  const setSortField = useCallback((field: SortField) => { setState(s => ({ ...s, sortField: field })) }, [])
+  const setSortDirection = useCallback((dir: SortDirection) => { setState(s => ({ ...s, sortDirection: dir })) }, [])
+  const setShowSettings = useCallback((show: boolean) => { setState(s => ({ ...s, showSettings: show })) }, [])
+
+  const addTag = useCallback(async (name: string, color: string) => {
+    const tag = await api.createTag(name, color)
+    setState(s => ({ ...s, tags: [...s.tags, tag] }))
+    return tag
+  }, [])
+  const updateTag = useCallback(async (id: string, name: string, color: string) => {
+    const tag = await api.updateTag(id, name, color)
+    setState(s => ({ ...s, tags: s.tags.map(t => t.id === id ? tag : t) }))
+  }, [])
+  const deleteTag = useCallback(async (id: string) => { await api.deleteTag(id); await refreshTags(); await refreshVideos() }, [refreshTags, refreshVideos])
+
+  const updateVideoTags = useCallback(async (videoId: string, tagIds: string[]) => {
+    await api.updateVideoTags(videoId, tagIds)
+    setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, tagIds } : v) }))
+  }, [])
+
+  const updateVideoClassification = useCallback(async (videoId: string, tagIds: string[], meta: Partial<VideoClassification>) => {
+    const updated = await api.updateVideoClassification(videoId, tagIds, meta)
+    setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, tagIds: updated.tagIds, meta: updated.meta } : v) }))
+  }, [])
+
+  const updateVideoMeta = useCallback(async (videoId: string, meta: Partial<VideoMeta>) => {
+    const updated = await api.updateVideoMeta(videoId, meta)
+    setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, meta: updated } : v) }))
+  }, [])
+
+  const setVideoCover = useCallback(async (videoId: string, shotIndex: number, shotVersion: number) => {
+    const cover = await api.setVideoCover(videoId, shotIndex, shotVersion)
+    setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, meta: { ...v.meta, cover } } : v) }))
+  }, [])
+
+  const confirmPersonName = useCallback(async (videoId: string, confirmation: PersonNameConfirmation) => {
+    const revision = libraryRevision.current
+    const result = await api.confirmPersonName(videoId, confirmation)
+    if (revision === libraryRevision.current) {
+      ++faceRequestRevision.current
+      setState(s => ({
+        ...s,
+        persons: result.persons,
+        videos: s.videos.map(v => v.id === videoId ? { ...v, meta: { ...v.meta, person: result.person } } : v),
+        faceClusters: s.faceClusters.map(c => c.id === result.cluster?.id ? { ...c, name: result.cluster.name } : c),
+      }))
+    }
+    return result
+  }, [])
+
+  const batchUpdateMeta = useCallback(async (updates: Record<string, Partial<VideoMeta>>) => {
+    await api.batchUpdateMeta(updates)
+    setState(s => ({
+      ...s,
+      videos: s.videos.map(v => { const u = updates[v.id]; return u ? { ...v, meta: { ...v.meta, ...u } } : v }),
+    }))
+  }, [])
+
+  const batchUpdateTags = useCallback(async (videoIds: string[], mode: 'add' | 'replace', tagIds: string[]) => {
+    const result = await api.batchUpdateTags(videoIds, mode, tagIds)
+    setState(s => ({
+      ...s,
+      videos: s.videos.map(v => { const t = result.updated[v.id]; return t ? { ...v, tagIds: t } : v }),
+    }))
+  }, [])
+
+  // The server moves files into the recycle bin; whatever vanished is gone from
+  // the library together with its metadata, faces and thumbnail caches.
+  const deleteVideos = useCallback(async (videoIds: string[]) => {
+    const { deleted } = await api.deleteVideos(videoIds)
+    if (deleted.length > 0) {
+      const removed = new Set(deleted)
+      setState(s => ({ ...s, videos: s.videos.filter(v => !removed.has(v.id)) }))
+      await refreshFaces()
+      await refreshTrash()
+    }
+    return deleted
+  }, [refreshFaces, refreshTrash])
+
+  const moveVideos = useCallback(async (videoIds: string[], targetPath: string) => {
+    const { moved } = await api.moveVideos(videoIds, targetPath)
+    if (moved.length > 0) {
+      const byOldId = new Map(moved.map(m => [m.oldId, m]))
+      setState(s => ({
+        ...s,
+        videos: s.videos.flatMap(v => {
+          const target = byOldId.get(v.id)
+          return target ? [{ ...v, id: target.newId, path: target.path }] : [v]
+        }),
+      }))
+      await refreshFaces()
+    }
+    return moved
+  }, [refreshFaces])
+
+  const setSelectionMode = useCallback((on: boolean) => {
+    setState(s => ({ ...s, selectionMode: on, selectedVideoIds: on ? s.selectedVideoIds : [] }))
+  }, [])
+
+  const setSelectedVideoIds = useCallback((ids: string[]) => {
+    setState(s => ({ ...s, selectedVideoIds: ids }))
+  }, [])
+
+  const applyWatchState = useCallback((videoId: string, watch: WatchState | null) => {
+    setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, watch } : v) }))
+  }, [])
+
+  const saveProgress = useCallback(async (videoId: string, position: number, duration: number) => {
+    const watch = await api.saveProgress(videoId, position, duration)
+    applyWatchState(videoId, watch)
+  }, [applyWatchState])
+
+  const setVideoWatched = useCallback(async (videoId: string, watched: boolean) => {
+    const watch = await api.setVideoWatched(videoId, watched)
+    applyWatchState(videoId, watch)
+  }, [applyWatchState])
+
+  const clearWatchHistory = useCallback(async () => {
+    const { cleared } = await api.clearWatchHistory()
+    setState(s => ({ ...s, videos: s.videos.map(v => ({ ...v, watch: null })) }))
+    return cleared
+  }, [])
+
+  const reloadFolders = useCallback(async (scanPaths: string[]) => {
+    setState(s => ({
+      ...s,
+      scanPaths,
+      videos: [],
+      faceClusters: [],
+      faceProcessedIds: [],
+      filters: { ...s.filters, selectedPath: null, faceClusterId: null },
+      loading: true,
+    }))
+    await refreshVideos()
+    setState(s => ({ ...s, loading: false }))
+  }, [refreshVideos])
+
+  const addScanPath = useCallback(async (p: string) => { await reloadFolders(await api.addScanPath(p)) }, [reloadFolders])
+  const removeScanPath = useCallback(async (p: string) => { await reloadFolders(await api.removeScanPath(p)) }, [reloadFolders])
+  const updateCountries = useCallback(async (list: string[]) => { await api.updateCountries(list); setState(s => ({ ...s, countries: list })) }, [])
+  const updateScenes = useCallback(async (list: string[]) => { await api.updateScenes(list); setState(s => ({ ...s, scenes: list })) }, [])
+  const updatePersons = useCallback(async (list: string[]) => { await api.updatePersons(list); setState(s => ({ ...s, persons: list })) }, [])
+
+  const renameFaceCluster = useCallback(async (id: string, name: string) => { await api.renameFaceCluster(id, name); await refreshFaces() }, [refreshFaces])
+  const deleteFaceCluster = useCallback(async (id: string) => { await api.deleteFaceCluster(id); await refreshFaces() }, [refreshFaces])
+  const mergeFaceClusters = useCallback(async (sourceId: string, targetId: string) => { await api.mergeFaceClusters(sourceId, targetId); await refreshFaces() }, [refreshFaces])
+
+  const view = computeView({
+    state,
+    filtered,
+    duplicatesByVideoId,
+    collectionIndexes,
+    seriesInfoByVideoId,
+  })
+
+  const setShuffleSeed = useCallback((seed: number | null) => setState(s => ({ ...s, shuffleSeed: seed })), [])
+  const reshuffle = useCallback(() => setState(s => ({ ...s, shuffleSeed: Date.now() })), [])
+
+  return (
+    <AppContext.Provider value={{
+      ...state, duplicatesByVideoId, duplicateScan, duplicateError,
+      duplicateControlBusy, duplicateScopeBusy, duplicateControlError, setDuplicateScanPaused,
+      duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
+      registerVisibleDuplicateVideo, checkAllDuplicates, ...view,
+      setFilter, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
+      refreshVideos, refreshTags, addTag, updateTag, deleteTag,
+      refreshCollections, createCollection, renameCollection, deleteCollection,
+      addToCollection, removeFromCollection, setCollectionOrder,
+      updateVideoTags, updateVideoClassification, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,
+      batchUpdateTags, deleteVideos, moveVideos, setSelectionMode, setSelectedVideoIds,
+      saveProgress, setVideoWatched, clearWatchHistory,
+      addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons,
+      refreshCountries, refreshScenes, refreshPersons,
+      refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
+      seriesGroups: seriesIndex.groups, seriesInfoByVideoId,
+      shuffleSeed: state.shuffleSeed, setShuffleSeed, reshuffle,
+      refreshTrash, restoreFromTrash, discardTrashRecord, purgeTrashItem,
+    }}>
+      {children}
+    </AppContext.Provider>
+  )
+}
+
+export function useApp() {
+  const ctx = useContext(AppContext)
+  if (!ctx) throw new Error('useApp must be used within AppProvider')
+  return ctx
+}

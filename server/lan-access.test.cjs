@@ -17,18 +17,10 @@ const vm = require('node:vm')
 
 const projectRoot = path.resolve(__dirname, '..')
 const projectRequire = createRequire(path.join(projectRoot, 'package.json'))
-const ts = projectRequire('typescript')
 const express = projectRequire('express')
 const sourcePath = path.join(__dirname, 'index.ts')
 // Compile the actual routes without importing the production port-3001 listener.
-const compiledServer = ts.transpileModule(fs.readFileSync(sourcePath, 'utf8'), {
-  fileName: sourcePath,
-  compilerOptions: {
-    module: ts.ModuleKind.CommonJS,
-    target: ts.ScriptTarget.ES2022,
-    esModuleInterop: true,
-  },
-}).outputText
+const compiledServer = require('./server-bundle.cjs')
 
 function generateVideoId(filePath) {
   let hash = 0

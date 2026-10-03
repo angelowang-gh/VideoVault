@@ -1,0 +1,107 @@
+import fs from 'fs'
+import path from 'path'
+import express from 'express'
+import type { AppData } from '../core/types'
+import { app } from '../app'
+import { loadData, persistAllData, replaceState, backupDatabaseFile, getState } from '../core/data'
+import { DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS } from '../core/paths'
+import { isLocalControlRequest } from '../core/access'
+
+// --- App data export / import (manual backup for disaster recovery) ---
+
+// Structural gate for imports: a file missing core keys is rejected instead of
+// silently replacing live data with defaults. Optional sections are normalized.
+function validateImportedAppData(raw: unknown): { data: AppData } | { error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { error: 'The import must be a JSON object' }
+  }
+  const value = raw as Record<string, unknown>
+  const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+  if (!Array.isArray(value.tags)) return { error: 'Missing tags array' }
+  if (value.tags.some(t => !isRecord(t) || typeof t.id !== 'string' || typeof t.name !== 'string')) {
+    return { error: 'tags entries need string id and name' }
+  }
+  if (!isRecord(value.videoTags)) return { error: 'Missing videoTags object' }
+  if (!isRecord(value.videoMeta)) return { error: 'Missing videoMeta object' }
+  if (!Array.isArray(value.scanPaths) || value.scanPaths.some(p => typeof p !== 'string')) {
+    return { error: 'scanPaths must be an array of strings' }
+  }
+  const data: AppData = {
+    tags: (value.tags as Array<{ id: string; name: string; color?: string }>).map(t => ({
+      id: t.id,
+      name: t.name,
+      color: typeof t.color === 'string' ? t.color : 'blue',
+    })),
+    videoTags: value.videoTags as AppData['videoTags'],
+    videoMeta: value.videoMeta as AppData['videoMeta'],
+    countries: Array.isArray(value.countries) ? (value.countries as string[]) : DEFAULT_COUNTRIES,
+    scenes: Array.isArray(value.scenes) ? (value.scenes as string[]) : DEFAULT_SCENES,
+    persons: Array.isArray(value.persons) ? (value.persons as string[]) : DEFAULT_PERSONS,
+    scanPaths: value.scanPaths as string[],
+    faceProcessed: isRecord(value.faceProcessed) ? (value.faceProcessed as AppData['faceProcessed']) : {},
+    faces: isRecord(value.faces) ? (value.faces as AppData['faces']) : {},
+    faceClusters: isRecord(value.faceClusters) ? (value.faceClusters as AppData['faceClusters']) : {},
+    watchState: isRecord(value.watchState) ? (value.watchState as AppData['watchState']) : {},
+    // Collections are optional on import; malformed entries are dropped, not fatal.
+    collections: Array.isArray(value.collections)
+      ? (value.collections as unknown[]).flatMap(entry => {
+          if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.name !== 'string'
+            || !Array.isArray(entry.items)) return []
+          const items: AppData['collections'][number]['items'] = []
+          const seen = new Set<string>()
+          for (const item of entry.items) {
+            if (!isRecord(item) || typeof item.videoId !== 'string' || seen.has(item.videoId)) continue
+            seen.add(item.videoId)
+            items.push({ videoId: item.videoId, addedAt: typeof item.addedAt === 'number' ? item.addedAt : Date.now() })
+          }
+          return [{
+            id: entry.id,
+            name: entry.name,
+            createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : Date.now(),
+            items,
+          }]
+        })
+      : [],
+  }
+  return { data }
+}
+
+app.get('/api/app-data/export', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Data export is only available to local clients' })
+    return
+  }
+  const data = loadData(true)
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+  res.setHeader('Content-Type', 'application/json; charset=utf-8')
+  res.setHeader('Content-Disposition', `attachment; filename="app-data-${stamp}.json"`)
+  res.send(JSON.stringify(data, null, 2))
+})
+
+app.post('/api/app-data/import', (req, res) => {
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON file is required' })
+    return
+  }
+  const result = validateImportedAppData(req.body)
+  if ('error' in result) {
+    res.status(400).json({ success: false, error: result.error })
+    return
+  }
+  // The pre-import backup means a bad import is always recoverable.
+  const backupPath = backupDatabaseFile()
+  persistAllData(result.data)
+  replaceState(result.data)
+  const imported = result.data
+  res.json({
+    success: true,
+    data: {
+      counts: {
+        tags: imported.tags.length,
+        videos: Object.keys(imported.videoMeta).length,
+        faces: Object.keys(imported.faces).length,
+        watchRecords: Object.keys(imported.watchState).length,
+      },
+      backup: backupPath ? path.basename(backupPath) : null,
+    },
+  })})

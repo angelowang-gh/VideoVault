@@ -13,19 +13,11 @@ const vm = require('node:vm')
 
 const projectRoot = path.resolve(__dirname, '..')
 const projectRequire = createRequire(path.join(projectRoot, 'package.json'))
-const ts = projectRequire('typescript')
 const express = projectRequire('express')
 const ffmpegPath = projectRequire('ffmpeg-static')
 const sourcePath = path.join(__dirname, 'index.ts')
 // Compile the unchanged real entry point without importing its production listener.
-const compiledServer = ts.transpileModule(fs.readFileSync(sourcePath, 'utf8'), {
-  fileName: sourcePath,
-  compilerOptions: {
-    module: ts.ModuleKind.CommonJS,
-    target: ts.ScriptTarget.ES2022,
-    esModuleInterop: true,
-  },
-}).outputText
+const compiledServer = require('./server-bundle.cjs')
 const execFile = promisify(childProcess.execFile)
 const duration = 3
 // The background scene upgrader would race the cache assertions with a real

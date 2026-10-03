@@ -1,0 +1,90 @@
+
+// --- Data persistence ---
+
+export interface Tag {
+  id: string
+  name: string
+  color: string
+}
+
+export interface VideoMeta {
+  width?: number
+  height?: number
+  resolution?: string
+  orientation?: string
+  duration?: number
+  durationCategory?: string
+  device?: string
+  // Probed from the file (first video stream codec name); drives the legacy
+  // codec badge and the remux/HLS decisions.
+  codec?: string
+  rating: number
+  country: string
+  scene: string
+  person: string
+  cover?: { version: number; shotIndex: number; shotVersion: number }
+}
+
+export interface FaceRecord {
+  id: string
+  videoId: string
+  clusterId: string
+  descriptor: number[]
+  createdAt: number
+}
+
+export interface FaceCluster {
+  id: string
+  name: string
+  centroid: number[]
+  faceIds: string[]
+  createdAt: number
+}
+
+// Ordered manual lists, independent from tags: the item order is the
+// playback order, so it is stored explicitly instead of being derived.
+export interface CollectionItem {
+  videoId: string
+  addedAt: number
+}
+
+export interface Collection {
+  id: string
+  name: string
+  createdAt: number
+  items: CollectionItem[]
+}
+
+export interface AppData {
+  tags: Tag[]
+  videoTags: Record<string, string[]>
+  videoMeta: Record<string, VideoMeta>
+  countries: string[]
+  scenes: string[]
+  persons: string[]
+  scanPaths: string[]
+  faceProcessed: Record<string, boolean>
+  faces: Record<string, FaceRecord>
+  faceClusters: Record<string, FaceCluster>
+  watchState: Record<string, WatchState>
+  collections: Collection[]
+}
+
+export interface WatchState {
+  position: number
+  duration: number
+  watched: boolean
+  lastPlayedAt: number
+}
+
+export interface VideoInfo {
+  id: string
+  name: string
+  path: string
+  size: number
+  extension: string
+  lastModified: number
+  tagIds: string[]
+  meta: VideoMeta
+  watch: WatchState | null
+}

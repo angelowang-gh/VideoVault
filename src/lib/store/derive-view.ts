@@ -1,0 +1,170 @@
+import type { Filters, AppState } from './types'
+import { seededShuffle, yearOf, isInProgress, getPinyinKeys } from './utils'
+import type { VideoFile } from '../types'
+
+interface FilterInput {
+  videos: VideoFile[]
+  filters: Filters
+  faceClusters: AppState['faceClusters']
+  /** Tag id → name, for searching beyond the filename. */
+  tagNamesById: Record<string, string>
+  seriesInfoByVideoId: Map<string, import('../types').SeriesInfo>
+  collectionIndexes: Map<string, Map<string, number>>
+}
+
+// The pure filter half of the view: what matches the current filters, in
+// library order. Sorting, watch views and shuffle happen in computeView.
+export function filterVideos({ videos, filters, faceClusters, tagNamesById, seriesInfoByVideoId, collectionIndexes }: FilterInput): VideoFile[] {
+  const query = filters.searchQuery.trim().toLowerCase()
+  const collectionOrder = filters.collectionId ? collectionIndexes.get(filters.collectionId) : undefined
+  return videos.filter(v => {
+    if (query) {
+      const haystack = [
+        v.name,
+        v.meta.title,
+        v.meta.year ? String(v.meta.year) : '',
+        ...v.tagIds.map(tid => tagNamesById[tid]),
+        v.meta.person, v.meta.country, v.meta.scene, v.meta.device,
+      ].filter(Boolean).join('\n').toLowerCase()
+      if (!haystack.includes(query)) {
+        // Miss on the raw text: try pinyin (full and initials) for the
+        // fields users actually type: filename, description and person.
+        const nameKeys = getPinyinKeys(v.name)
+        const personKeys = v.meta.person ? getPinyinKeys(v.meta.person) : null
+        const titleKeys = v.meta.title ? getPinyinKeys(v.meta.title) : null
+        const pinyinHit = nameKeys.full.includes(query) || nameKeys.initials.includes(query)
+          || (!!personKeys && (personKeys.full.includes(query) || personKeys.initials.includes(query)))
+          || (!!titleKeys && (titleKeys.full.includes(query) || titleKeys.initials.includes(query)))
+        if (!pinyinHit) return false
+      }
+    }
+    if (filters.selectedTagIds.length > 0) {
+      const has = (tid: string) => v.tagIds.includes(tid)
+      const matched = filters.tagMatch === 'all'
+        ? filters.selectedTagIds.every(has)
+        : filters.selectedTagIds.some(has)
+      if (!matched) return false
+    }
+    if (filters.selectedPath && !v.path.startsWith(filters.selectedPath)) return false
+    if (filters.year && yearOf(v.lastModified) !== filters.year) return false
+    if (filters.resolution && v.meta.resolution !== filters.resolution) return false
+    if (filters.orientation && v.meta.orientation !== filters.orientation) return false
+    if (filters.rating !== null && v.meta.rating !== filters.rating) return false
+    if (filters.duration && v.meta.durationCategory !== filters.duration) return false
+    if (filters.country && v.meta.country !== filters.country) return false
+    if (filters.scene && v.meta.scene !== filters.scene) return false
+    if (filters.person && v.meta.person !== filters.person) return false
+    if (filters.faceClusterId) {
+      const cluster = faceClusters.find(c => c.id === filters.faceClusterId)
+      if (!cluster || !cluster.videoIds.includes(v.id)) return false
+    }
+    if (filters.seriesKey && seriesInfoByVideoId.get(v.id)?.key !== filters.seriesKey) return false
+    if (filters.collectionId && !collectionOrder?.has(v.id)) return false
+    return true
+  })
+}
+
+export interface ViewInput {
+  state: AppState
+  filtered: VideoFile[]
+  duplicatesByVideoId: Record<string, VideoFile[]>
+  collectionIndexes: Map<string, Map<string, number>>
+  seriesInfoByVideoId: Map<string, import('../types').SeriesInfo>
+}
+
+// The result half of the view: watch/duplicate sub-filters, sorting, shuffle
+// and every counter the sidebar facets render. Runs per render on purpose —
+// the counters are cheap and the state they read changes often.
+export function computeView({ state, filtered, duplicatesByVideoId, collectionIndexes, seriesInfoByVideoId }: ViewInput) {
+  const { filters } = state
+  const yearDuplicateCounts: Record<string, number> = {}
+  for (const video of filtered) {
+    if (!duplicatesByVideoId[video.id]) continue
+    const year = yearOf(video.lastModified)
+    yearDuplicateCounts[year] = (yearDuplicateCounts[year] || 0) + 1
+  }
+
+  // Result-only filtering must not change the scan scope and invalidate its own results.
+  const duplicateViewed = filters.duplicateYear === null ? filtered : filtered.filter(video =>
+    yearOf(video.lastModified) === filters.duplicateYear && !!duplicatesByVideoId[video.id])
+  // Watch views are recency-based; the user's sort field does not apply inside them.
+  const displayed = filters.watchFilter === null ? duplicateViewed : duplicateViewed
+    .filter(video => filters.watchFilter === 'continue' ? isInProgress(video) : !!video.watch)
+    .sort((a, b) => (b.watch?.lastPlayedAt ?? 0) - (a.watch?.lastPlayedAt ?? 0))
+  const { sortField, sortDirection } = state
+  let ordered = filters.watchFilter !== null ? displayed : sortField === 'default' ? displayed : [...displayed].sort((a, b) => {
+    let cmp = 0
+    switch (sortField) {
+      case 'duration': cmp = (a.meta.duration || 0) - (b.meta.duration || 0); break
+      case 'size': cmp = a.size - b.size; break
+      case 'date': cmp = a.lastModified - b.lastModified; break
+      case 'rating': cmp = a.meta.rating - b.meta.rating; break
+    }
+    return sortDirection === 'asc' ? cmp : -cmp
+  })
+  // Collection and series views follow their own stored / episode order until
+  // the user picks an explicit sort field.
+  if (filters.watchFilter === null && sortField === 'default') {
+    if (filters.collectionId) {
+      const order = collectionIndexes.get(filters.collectionId)
+      if (order) {
+        ordered = [...ordered].sort((a, b) =>
+          (order.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (order.get(b.id) ?? Number.MAX_SAFE_INTEGER))
+      }
+    } else if (filters.seriesKey) {
+      ordered = [...ordered].sort((a, b) => {
+        const sa = seriesInfoByVideoId.get(a.id)
+        const sb = seriesInfoByVideoId.get(b.id)
+        return (sa?.season ?? 0) - (sb?.season ?? 0)
+          || (sa?.episode ?? 0) - (sb?.episode ?? 0)
+          || a.name.localeCompare(b.name)
+      })
+    }
+  }
+  const filteredVideos = state.shuffleSeed === null ? ordered : seededShuffle(ordered, state.shuffleSeed)
+
+  const resolutionCounts: Record<string, number> = {}
+  const orientationCounts: Record<string, number> = {}
+  const ratingCounts: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 }
+  const durationCounts: Record<string, number> = {}
+  const countryCounts: Record<string, number> = {}
+  const sceneCounts: Record<string, number> = {}
+  const personCounts: Record<string, number> = {}
+  const tagCounts: Record<string, number> = {}
+  const pathCounts: Record<string, number> = {}
+  const yearCounts: Record<string, number> = {}
+
+  for (const v of state.videos) {
+    const year = yearOf(v.lastModified)
+    yearCounts[year] = (yearCounts[year] || 0) + 1
+    if (v.meta.resolution) resolutionCounts[v.meta.resolution] = (resolutionCounts[v.meta.resolution] || 0) + 1
+    if (v.meta.orientation) orientationCounts[v.meta.orientation] = (orientationCounts[v.meta.orientation] || 0) + 1
+    ratingCounts[v.meta.rating] = (ratingCounts[v.meta.rating] || 0) + 1
+    if (v.meta.durationCategory) durationCounts[v.meta.durationCategory] = (durationCounts[v.meta.durationCategory] || 0) + 1
+    if (v.meta.country) countryCounts[v.meta.country] = (countryCounts[v.meta.country] || 0) + 1
+    if (v.meta.scene) sceneCounts[v.meta.scene] = (sceneCounts[v.meta.scene] || 0) + 1
+    if (v.meta.person) personCounts[v.meta.person] = (personCounts[v.meta.person] || 0) + 1
+    for (const tid of v.tagIds) tagCounts[tid] = (tagCounts[tid] || 0) + 1
+    for (const sp of state.scanPaths) {
+      if (v.path.startsWith(sp)) { pathCounts[sp] = (pathCounts[sp] || 0) + 1; break }
+    }
+  }
+
+  const continueCount = state.videos.filter(isInProgress).length
+  const recentCount = state.videos.filter(v => v.watch !== null).length
+
+  const collectionCounts: Record<string, number> = {}
+  const libraryIds = new Set(state.videos.map(v => v.id))
+  for (const collection of state.collections) {
+    collectionCounts[collection.id] = collection.items.reduce((sum, item) => sum + (libraryIds.has(item.videoId) ? 1 : 0), 0)
+  }
+
+  return {
+    filteredVideos,
+    resolutionCounts, orientationCounts, ratingCounts, durationCounts,
+    countryCounts, sceneCounts, personCounts, tagCounts, pathCounts, yearCounts,
+    yearDuplicateCounts,
+    duplicateScopeCount: filtered.length,
+    continueCount, recentCount, collectionCounts,
+  }
+}

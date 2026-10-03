@@ -8,22 +8,29 @@ const { test } = require('node:test')
 const vm = require('node:vm')
 const ts = require('typescript')
 
-const sourcePath = path.join(__dirname, 'store.tsx')
-// Read-only negative control: compile Git HEAD in memory, never replace store.tsx.
+const sourcePath = path.join(__dirname, 'store', 'index.tsx')
+// Read-only negative control: compile Git HEAD in memory, never replace the store.
 const sourceOverride = process.env.VIDEO_VAULT_STORE_TEST_SOURCE
 assert.ok(sourceOverride === undefined || sourceOverride === 'HEAD', 'Only HEAD is supported as a source override')
 const source = sourceOverride === 'HEAD'
   ? execFileSync('git', ['-C', path.resolve(__dirname, '../..'), 'show', 'HEAD:src/lib/store.tsx'], { encoding: 'utf8' })
   : fs.readFileSync(sourcePath, 'utf8')
-const compiled = ts.transpileModule(source, {
-  fileName: sourcePath,
-  compilerOptions: {
-    module: ts.ModuleKind.CommonJS,
-    target: ts.ScriptTarget.ES2022,
-    jsx: ts.JsxEmit.React,
-    esModuleInterop: true,
-  },
-}).outputText
+// The provider now spans several modules (types/utils/derive-view/use-duplicates),
+// so the sandbox runs an esbuild bundle instead of one transpiled file. Bare
+// packages and the stub boundaries (./api, ./series — plus their ../ spellings
+// from inside store/) stay external for the sandbox require shim to serve.
+const esbuild = require('esbuild')
+const compiled = esbuild.buildSync({
+  stdin: { contents: source, sourcefile: 'store.tsx', loader: 'tsx', resolveDir: path.join(__dirname, 'store') },
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  target: 'es2022',
+  packages: 'external',
+  external: ['./api', '../api', './series', '../series'],
+  write: false,
+  logLevel: 'silent',
+}).outputFiles[0].text
 
 // The real series parser (no runtime imports of its own) for './series'.
 const seriesSourcePath = path.join(__dirname, 'series.ts')
@@ -283,19 +290,23 @@ async function fixture(t, { videos = [video('a'), video('b'), video('c')], tags 
   const backend = createApi(videos, clock, holdGets, tags)
   const errors = []
   const exports = {}
+  const sandboxModule = { exports }
   const sandbox = {
-    exports, module: { exports }, AbortController,
+    exports, module: sandboxModule, AbortController,
     Date: clock.Date, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
     console: { error: (...args) => errors.push(args) },
     require(name) {
       if (name === 'react') return hooks.react
-      if (name === './api') return { api: backend.api, ApiError }
-      if (name === './series') return seriesSandbox.exports
+      if (name === './api' || name === '../api') return { api: backend.api, ApiError }
+      if (name === './series' || name === '../series') return seriesSandbox.exports
       if (name === 'pinyin-pro') return require('pinyin-pro')
       throw new Error(`Unexpected runtime import: ${name}`)
     },
   }
   vm.runInNewContext(compiled, sandbox, { filename: sourcePath })
+  // esbuild's CJS output replaces module.exports wholesale; the fixture reads
+  // the pre-created exports object, so copy the namespace onto it.
+  Object.assign(exports, sandboxModule.exports)
   t.after(async () => {
     hooks.unmount()
     for (const call of backend.calls) if (!call.settled) call.reject(new Error('Fixture disposed'))

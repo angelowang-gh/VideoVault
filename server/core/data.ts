@@ -1,0 +1,696 @@
+import fs from 'fs'
+import path from 'path'
+import Database from 'better-sqlite3'
+import type { AppData, VideoInfo, VideoMeta, WatchState } from './types'
+import { v4 as uuidv4 } from 'uuid'
+import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, ensureDataDir } from './paths'
+
+
+function applyDataMigrations(data: AppData): AppData {
+  // Migrate old data
+  if (!data.videoMeta) data.videoMeta = {}
+  if (!data.countries) data.countries = DEFAULT_COUNTRIES
+  if (!data.scenes) data.scenes = DEFAULT_SCENES
+  if (!data.persons) data.persons = DEFAULT_PERSONS
+  if (!data.faceProcessed) data.faceProcessed = {}
+  if (!data.faces) data.faces = {}
+  if (!data.faceClusters) data.faceClusters = {}
+  if (!data.watchState) data.watchState = {}
+  if (!data.collections) data.collections = []
+  return data
+}
+
+// A truncated file can still parse as JSON (e.g. `null`), so require a known
+// top-level section before trusting a parsed payload.
+function looksLikeAppData(data: unknown): data is AppData {
+  return !!data && typeof data === 'object' &&
+    (Array.isArray((data as AppData).tags) ||
+      !!(data as AppData).videoMeta ||
+      !!(data as AppData).watchState)
+}
+// --- SQLite persistence ---
+
+// The whole AppData lives in one WAL-mode database. Every section is loaded
+// into an in-memory object at startup and stays authoritative there — reads
+// never touch disk. Mutations go through the persist* helpers below, which
+// write exactly the affected rows inside a transaction, so a 5-second progress
+// report costs one upsert instead of rewriting the whole library.
+const DB_BACKUP_KEEP = 5
+const DB_BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000
+const DB_BACKUP_CHECK_INTERVAL_MS = 10 * 60 * 1000
+
+let db: Database.Database
+let data: AppData
+let lastBackupCheckAt = 0
+
+const DB_SCHEMA = `
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tags (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  color TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS video_tags (
+  video_id TEXT PRIMARY KEY,
+  tags TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS video_meta (
+  video_id TEXT PRIMARY KEY,
+  meta TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS face_processed (
+  video_id TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS faces (
+  id TEXT PRIMARY KEY,
+  video_id TEXT NOT NULL,
+  cluster_id TEXT NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS face_clusters (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS watch_state (
+  video_id TEXT PRIMARY KEY,
+  position REAL NOT NULL,
+  duration REAL NOT NULL,
+  watched INTEGER NOT NULL,
+  last_played_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS collections (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  position INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS collection_items (
+  collection_id TEXT NOT NULL,
+  video_id TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  added_at INTEGER NOT NULL,
+  PRIMARY KEY (collection_id, video_id)
+);
+CREATE TABLE IF NOT EXISTS recently_deleted (
+  video_id TEXT PRIMARY KEY,
+  path TEXT NOT NULL,
+  name TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  deleted_at INTEGER NOT NULL,
+  meta TEXT,
+  tag_ids TEXT NOT NULL,
+  watch TEXT,
+  collection_ids TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS library_snapshot (
+  video_id TEXT PRIMARY KEY,
+  path TEXT NOT NULL,
+  name TEXT NOT NULL,
+  size INTEGER NOT NULL
+);
+`
+
+function openDatabase(): Database.Database {
+  const opened = new Database(DB_FILE)
+  opened.pragma('journal_mode = WAL')
+  // NORMAL under WAL keeps durability across application crashes while
+  // avoiding an fsync per progress report; a power loss may lose only the
+  // last transactions, never corrupt the database.
+  opened.pragma('synchronous = NORMAL')
+  opened.exec(DB_SCHEMA)
+  return opened
+}
+
+function readSettingsList(key: string, fallback: string[]): string[] {
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined
+  if (!row) return fallback
+  try {
+    const parsed = JSON.parse(row.value)
+    return Array.isArray(parsed) ? parsed.map(String) : fallback
+  } catch {
+    return fallback
+  }
+}
+
+function loadAllData(): AppData {
+  const videoMeta: AppData['videoMeta'] = {}
+  for (const row of db.prepare('SELECT video_id, meta FROM video_meta').all() as Array<{ video_id: string; meta: string }>) {
+    try {
+      // Parse keeps the stored key order; defaults are appended only when a
+      // legacy row lacks them, so a reload never reorders keys.
+      const entry = JSON.parse(row.meta) as VideoMeta
+      if (typeof entry.rating !== 'number') entry.rating = 0
+      if (entry.country === undefined) entry.country = ''
+      if (entry.scene === undefined) entry.scene = ''
+      if (entry.person === undefined) entry.person = ''
+      videoMeta[row.video_id] = entry
+    } catch { /* skip a corrupt row */ }
+  }
+  const videoTags: AppData['videoTags'] = {}
+  for (const row of db.prepare('SELECT video_id, tags FROM video_tags').all() as Array<{ video_id: string; tags: string }>) {
+    try { videoTags[row.video_id] = JSON.parse(row.tags) } catch { /* skip a corrupt row */ }
+  }
+  const faceProcessed: AppData['faceProcessed'] = {}
+  for (const row of db.prepare('SELECT video_id FROM face_processed').all() as Array<{ video_id: string }>) {
+    faceProcessed[row.video_id] = true
+  }
+  const faces: AppData['faces'] = {}
+  for (const row of db.prepare('SELECT data FROM faces').all() as Array<{ data: string }>) {
+    try {
+      const face = JSON.parse(row.data)
+      if (face && typeof face.id === 'string') faces[face.id] = face
+    } catch { /* skip a corrupt row */ }
+  }
+  const faceClusters: AppData['faceClusters'] = {}
+  for (const row of db.prepare('SELECT data FROM face_clusters').all() as Array<{ data: string }>) {
+    try {
+      const cluster = JSON.parse(row.data)
+      if (cluster && typeof cluster.id === 'string') faceClusters[cluster.id] = cluster
+    } catch { /* skip a corrupt row */ }
+  }
+  const watchState: AppData['watchState'] = {}
+  for (const row of db.prepare('SELECT video_id, position, duration, watched, last_played_at FROM watch_state').all() as Array<{ video_id: string; position: number; duration: number; watched: number; last_played_at: number }>) {
+    watchState[row.video_id] = { position: row.position, duration: row.duration, watched: row.watched !== 0, lastPlayedAt: row.last_played_at }
+  }
+  const collections: AppData['collections'] = []
+  const itemStmt = db.prepare('SELECT video_id, added_at FROM collection_items WHERE collection_id = ? ORDER BY position')
+  for (const row of db.prepare('SELECT id, name, created_at FROM collections ORDER BY position, rowid').all() as Array<{ id: string; name: string; created_at: number }>) {
+    const items = (itemStmt.all(row.id) as Array<{ video_id: string; added_at: number }>)
+      .map(item => ({ videoId: item.video_id, addedAt: item.added_at }))
+    collections.push({ id: row.id, name: row.name, createdAt: row.created_at, items })
+  }
+  return applyDataMigrations({
+    // Rows are rebuilt explicitly: better-sqlite3 returns objects whose
+    // prototypes belong to the module's own realm, which would leak into the
+    // API responses.
+    tags: (db.prepare('SELECT id, name, color FROM tags ORDER BY rowid').all() as Array<{ id: string; name: string; color: string }>)
+      .map(row => ({ id: row.id, name: row.name, color: row.color })),
+    videoTags,
+    videoMeta,
+    countries: readSettingsList('countries', DEFAULT_COUNTRIES),
+    scenes: readSettingsList('scenes', DEFAULT_SCENES),
+    persons: readSettingsList('persons', DEFAULT_PERSONS),
+    scanPaths: readSettingsList('scanPaths', []),
+    faceProcessed,
+    faces,
+    faceClusters,
+    watchState,
+    collections,
+  })
+}
+
+// Backups copy the database file after a checkpoint so the snapshot is always
+// self-contained; WAL recovery data never matters for a backup.
+function backupDatabaseFile(): string | null {
+  if (!fs.existsSync(DB_FILE)) return null
+  ensureDataDir()
+  db.pragma('wal_checkpoint(TRUNCATE)')
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+  const backupPath = `${DB_FILE}.bak-${stamp}`
+  fs.copyFileSync(DB_FILE, backupPath)
+  const backups = listDbBackups()
+  while (backups.length > DB_BACKUP_KEEP) {
+    try { fs.unlinkSync(path.join(DATA_DIR, backups.shift()!)) } catch { /* already gone */ }
+  }
+  return backupPath
+}
+
+function maybeAutoBackupDatabase(): void {
+  const now = Date.now()
+  if (now - lastBackupCheckAt < DB_BACKUP_CHECK_INTERVAL_MS) return
+  lastBackupCheckAt = now
+  const backups = listDbBackups()
+  if (backups.length) {
+    const stamp = backups[backups.length - 1].slice('videovault.db.bak-'.length)
+    const [y, mo, d, h, mi, s] = stamp.split('-').map(Number)
+    // The stamp is UTC but parses as local time; the few hours of skew do not
+    // matter to a 24h cadence.
+    const age = now - new Date(y, mo - 1, d, h, mi, s).getTime()
+    if (age < DB_BACKUP_INTERVAL_MS) return
+  }
+  try {
+    backupDatabaseFile()
+  } catch (err) {
+    // A failed snapshot must never block the persist itself.
+    console.error('[data] auto-backup failed:', err)
+  }
+}
+
+// Flush pending WAL content and release the file handle. Exported for the
+// VM-based test harness, which must close the database before deleting the
+// temporary fixture directory (Windows keeps open files locked).
+function closeDatabase(): void {
+  try { db.pragma('wal_checkpoint(TRUNCATE)') } catch { /* already closed */ }
+  try { db.close() } catch { /* already closed */ }
+}
+// --- Persist helpers ---
+
+const upsertMetaRow = () => db.prepare('INSERT INTO video_meta (video_id, meta) VALUES (?, ?) ON CONFLICT(video_id) DO UPDATE SET meta = excluded.meta')
+const upsertVideoTagsRow = () => db.prepare('INSERT INTO video_tags (video_id, tags) VALUES (?, ?) ON CONFLICT(video_id) DO UPDATE SET tags = excluded.tags')
+const upsertWatchRow = () => db.prepare('INSERT INTO watch_state (video_id, position, duration, watched, last_played_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(video_id) DO UPDATE SET position = excluded.position, duration = excluded.duration, watched = excluded.watched, last_played_at = excluded.last_played_at')
+const upsertFaceProcessedRow = () => db.prepare('INSERT INTO face_processed (video_id) VALUES (?) ON CONFLICT(video_id) DO NOTHING')
+const upsertFaceRow = () => db.prepare('INSERT INTO faces (id, video_id, cluster_id, data) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET video_id = excluded.video_id, cluster_id = excluded.cluster_id, data = excluded.data')
+const upsertFaceClusterRow = () => db.prepare('INSERT INTO face_clusters (id, name, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, data = excluded.data')
+
+function persistSetting(key: 'scanPaths' | 'countries' | 'scenes' | 'persons'): void {
+  db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+    .run(key, JSON.stringify(data[key]))
+  maybeAutoBackupDatabase()
+}
+
+function persistTags(): void {
+  const write = db.transaction(() => {
+    db.prepare('DELETE FROM tags').run()
+    const insert = db.prepare('INSERT INTO tags (id, name, color) VALUES (?, ?, ?)')
+    for (const tag of data.tags) insert.run(tag.id, tag.name, tag.color)
+  })
+  write()
+  maybeAutoBackupDatabase()
+}
+
+function persistVideoTags(videoId: string): void {
+  // The row exists whenever the key does, even for an empty tag list, so an
+  // explicit "no tags" survives reloads exactly like the legacy JSON shape.
+  const tags = data.videoTags[videoId]
+  if (tags) {
+    upsertVideoTagsRow().run(videoId, JSON.stringify(tags))
+  } else {
+    db.prepare('DELETE FROM video_tags WHERE video_id = ?').run(videoId)
+  }
+}
+
+function persistVideoMeta(videoId: string): void {
+  const meta = data.videoMeta[videoId]
+  if (meta) upsertMetaRow().run(videoId, JSON.stringify(meta))
+  else db.prepare('DELETE FROM video_meta WHERE video_id = ?').run(videoId)
+}
+
+function persistWatch(videoId: string): void {
+  const watch = data.watchState[videoId]
+  if (watch) {
+    upsertWatchRow().run(videoId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
+  } else {
+    db.prepare('DELETE FROM watch_state WHERE video_id = ?').run(videoId)
+  }
+}
+
+function clearWatchRows(): void {
+  db.prepare('DELETE FROM watch_state').run()
+}
+
+// Replace the whole library snapshot table from the given map.
+function saveLibrarySnapshot(snapshot: Record<string, { path: string; name: string; size: number }>): void {
+  const write = db.transaction(() => {
+    db.prepare('DELETE FROM library_snapshot').run()
+    const insert = db.prepare('INSERT INTO library_snapshot (video_id, path, name, size) VALUES (?, ?, ?, ?)')
+    for (const [videoId, entry] of Object.entries(snapshot)) insert.run(videoId, entry.path, entry.name, entry.size)
+  })
+  write()
+}
+
+function readLibrarySnapshotRows(): Record<string, { path: string; name: string; size: number }> {
+  const snapshot: Record<string, { path: string; name: string; size: number }> = {}
+  for (const row of db.prepare('SELECT video_id, path, name, size FROM library_snapshot').all() as Array<{ video_id: string; path: string; name: string; size: number }>) {
+    snapshot[row.video_id] = { path: row.path, name: row.name, size: row.size }
+  }
+  return snapshot
+}
+
+function persistCollections(): void {
+  const write = db.transaction(() => {
+    db.prepare('DELETE FROM collections').run()
+    db.prepare('DELETE FROM collection_items').run()
+    const insertCollection = db.prepare('INSERT INTO collections (id, name, created_at, position) VALUES (?, ?, ?, ?)')
+    const insertItem = db.prepare('INSERT INTO collection_items (collection_id, video_id, position, added_at) VALUES (?, ?, ?, ?)')
+    data.collections.forEach((collection, index) => {
+      insertCollection.run(collection.id, collection.name, collection.createdAt, index)
+      collection.items.forEach((item, itemIndex) => {
+        insertItem.run(collection.id, item.videoId, itemIndex, item.addedAt)
+      })
+    })
+  })
+  write()
+  maybeAutoBackupDatabase()
+}
+
+// Faces change in bursts (batch uploads, merges); one transaction keeps the
+// faces + clusters + processed flags consistent.
+const persistFacesTx = () => db.transaction((faceIds: Iterable<string>, clusterIds: Iterable<string>, processedVideoIds: Iterable<string>) => {
+  for (const faceId of faceIds) {
+    const face = data.faces[faceId]
+    if (face) upsertFaceRow().run(faceId, face.videoId, face.clusterId, JSON.stringify(face))
+    else db.prepare('DELETE FROM faces WHERE id = ?').run(faceId)
+  }
+  for (const clusterId of clusterIds) {
+    const cluster = data.faceClusters[clusterId]
+    if (cluster) upsertFaceClusterRow().run(clusterId, cluster.name, JSON.stringify(cluster))
+    else db.prepare('DELETE FROM face_clusters WHERE id = ?').run(clusterId)
+  }
+  for (const videoId of processedVideoIds) {
+    if (data.faceProcessed[videoId]) upsertFaceProcessedRow().run(videoId)
+    else db.prepare('DELETE FROM face_processed WHERE video_id = ?').run(videoId)
+  }
+})
+
+function persistFaces(faceIds: Iterable<string>, clusterIds: Iterable<string>, processedVideoIds: Iterable<string>): void {
+  persistFacesTx()(faceIds, clusterIds, processedVideoIds)
+  maybeAutoBackupDatabase()
+}
+
+// Move every persisted trace of a video to its new id (move / rename).
+const persistVideoMigrationTx = () => db.transaction((oldId: string, newId: string) => {
+  db.prepare('DELETE FROM video_meta WHERE video_id = ?').run(oldId)
+  const meta = data.videoMeta[newId]
+  if (meta) upsertMetaRow().run(newId, JSON.stringify(meta))
+  db.prepare('DELETE FROM video_tags WHERE video_id = ?').run(oldId)
+  const tags = data.videoTags[newId]
+  if (tags) upsertVideoTagsRow().run(newId, JSON.stringify(tags))
+  db.prepare('DELETE FROM watch_state WHERE video_id = ?').run(oldId)
+  const watch = data.watchState[newId]
+  if (watch) upsertWatchRow().run(newId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
+  db.prepare('DELETE FROM face_processed WHERE video_id = ?').run(oldId)
+  if (data.faceProcessed[newId]) upsertFaceProcessedRow().run(newId)
+  db.prepare('UPDATE faces SET video_id = ? WHERE video_id = ?').run(newId, oldId)
+  db.prepare('UPDATE collection_items SET video_id = ? WHERE video_id = ?').run(newId, oldId)
+})
+
+function persistVideoMigration(oldId: string, newId: string): void {
+  persistVideoMigrationTx()(oldId, newId)
+}
+
+// Remove every persisted trace of a deleted video. Caller has already applied
+// the memory-side purge (purgeVideoData).
+const persistVideoPurgeTx = () => db.transaction((videoId: string, affectedClusterIds: string[]) => {
+  for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed']) {
+    db.prepare(`DELETE FROM ${table} WHERE video_id = ?`).run(videoId)
+  }
+  db.prepare('DELETE FROM faces WHERE video_id = ?').run(videoId)
+  for (const clusterId of affectedClusterIds) {
+    const cluster = data.faceClusters[clusterId]
+    if (cluster) {
+      upsertFaceClusterRow().run(clusterId, cluster.name, JSON.stringify(cluster))
+    } else {
+      db.prepare('DELETE FROM face_clusters WHERE id = ?').run(clusterId)
+    }
+  }
+})
+
+function persistVideoPurge(videoId: string, affectedClusterIds: string[]): void {
+  persistVideoPurgeTx()(videoId, affectedClusterIds)
+  persistCollections()
+}
+
+// Replace every table from an AppData-shaped object (import + legacy JSON
+// migration). Runs in one transaction so an interrupted import leaves the
+// previous state untouched.
+function persistAllData(next: AppData): void {
+  const write = db.transaction(() => {
+    // library_snapshot is deliberately untouched: the snapshot tracks the last
+    // on-disk scan and is independent of the imported metadata, exactly like
+    // the legacy import never rewrote library-snapshot.json.
+    for (const table of ['settings', 'tags', 'video_tags', 'video_meta', 'face_processed', 'faces', 'face_clusters', 'watch_state', 'collections', 'collection_items']) {
+      db.prepare(`DELETE FROM ${table}`).run()
+    }
+    const insertSetting = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)')
+    insertSetting.run('scanPaths', JSON.stringify(next.scanPaths))
+    insertSetting.run('countries', JSON.stringify(next.countries))
+    insertSetting.run('scenes', JSON.stringify(next.scenes))
+    insertSetting.run('persons', JSON.stringify(next.persons))
+    const insertTag = db.prepare('INSERT INTO tags (id, name, color) VALUES (?, ?, ?)')
+    for (const tag of next.tags) insertTag.run(tag.id, tag.name, tag.color)
+    const insertVideoTag = db.prepare('INSERT INTO video_tags (video_id, tags) VALUES (?, ?)')
+    for (const [videoId, tagIds] of Object.entries(next.videoTags)) {
+      insertVideoTag.run(videoId, JSON.stringify(tagIds))
+    }
+    const insertMeta = db.prepare('INSERT INTO video_meta (video_id, meta) VALUES (?, ?)')
+    for (const [videoId, meta] of Object.entries(next.videoMeta)) insertMeta.run(videoId, JSON.stringify(meta))
+    const insertProcessed = db.prepare('INSERT INTO face_processed (video_id) VALUES (?)')
+    for (const videoId of Object.keys(next.faceProcessed)) insertProcessed.run(videoId)
+    const insertFace = db.prepare('INSERT INTO faces (id, video_id, cluster_id, data) VALUES (?, ?, ?, ?)')
+    for (const face of Object.values(next.faces)) {
+      insertFace.run(face.id, face.videoId, face.clusterId, JSON.stringify(face))
+    }
+    const insertCluster = db.prepare('INSERT INTO face_clusters (id, name, data) VALUES (?, ?, ?)')
+    for (const cluster of Object.values(next.faceClusters)) {
+      insertCluster.run(cluster.id, cluster.name, JSON.stringify(cluster))
+    }
+    const insertWatch = db.prepare('INSERT INTO watch_state (video_id, position, duration, watched, last_played_at) VALUES (?, ?, ?, ?, ?)')
+    for (const [videoId, watch] of Object.entries(next.watchState)) {
+      insertWatch.run(videoId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
+    }
+    const insertCollection = db.prepare('INSERT INTO collections (id, name, created_at, position) VALUES (?, ?, ?, ?)')
+    const insertItem = db.prepare('INSERT INTO collection_items (collection_id, video_id, position, added_at) VALUES (?, ?, ?, ?)')
+    next.collections.forEach((collection, index) => {
+      insertCollection.run(collection.id, collection.name, collection.createdAt, index)
+      collection.items.forEach((item, itemIndex) => {
+        insertItem.run(collection.id, item.videoId, itemIndex, item.addedAt)
+      })
+    })
+    db.prepare("INSERT INTO settings (key, value) VALUES ('initialized', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run()
+  })
+  write()
+}
+// --- Legacy JSON migration (one-time, runs only while app-data.json exists) ---
+
+// Backup names carry a dash-separated timestamp because ':' is illegal in
+// Windows filenames; the rotation filter must match exactly that shape.
+const DB_BACKUP_NAME_RE = /^videovault\.db\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/
+const LEGACY_BACKUP_NAME_RE = /^app-data\.json\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/
+
+function listDbBackups(): string[] {
+  if (!fs.existsSync(DATA_DIR)) return []
+  return fs.readdirSync(DATA_DIR).filter(name => DB_BACKUP_NAME_RE.test(name)).sort()
+}
+
+function listLegacyBackups(): string[] {
+  if (!fs.existsSync(DATA_DIR)) return []
+  return fs.readdirSync(DATA_DIR).filter(name => LEGACY_BACKUP_NAME_RE.test(name)).sort()
+}
+
+function readLegacyAppData(): AppData | null {
+  const candidates = [LEGACY_DATA_FILE, ...listLegacyBackups().reverse().map(name => path.join(DATA_DIR, name))]
+  for (const candidate of candidates) {
+    if (!fs.existsSync(candidate)) continue
+    try {
+      const parsed = applyDataMigrations(JSON.parse(fs.readFileSync(candidate, 'utf-8')))
+      if (looksLikeAppData(parsed)) return parsed
+      console.error(`[data] ${path.basename(candidate)} has no known top-level sections`)
+    } catch (err) {
+      console.error(`[data] ${path.basename(candidate)} is unreadable:`, err instanceof Error ? err.message : err)
+    }
+  }
+  return null
+}
+
+function readLegacySnapshot(): Record<string, { path: string; name: string; size: number }> {
+  try {
+    if (fs.existsSync(LEGACY_SNAPSHOT_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(LEGACY_SNAPSHOT_FILE, 'utf8'))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+    }
+  } catch { /* a corrupt snapshot is rebuilt from the next scan */ }
+  return {}
+}
+
+// Rename migrated evidence aside instead of deleting it: the contents stay
+// inspectable and a re-import can never silently clobber newer database data.
+function renameMigratedFile(filePath: string): void {
+  if (!fs.existsSync(filePath)) return
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+  try {
+    fs.renameSync(filePath, `${filePath}.imported-${stamp}`)
+  } catch (err) {
+    console.error('[data] could not rename migrated file:', err instanceof Error ? err.message : err)
+  }
+}
+
+let recentlyDeleted: DeletedVideoRecord[] = []
+
+function initializePersistence(): void {
+  ensureDataDir()
+  db = openDatabase()
+  const hasInitialized = !!db.prepare("SELECT value FROM settings WHERE key = 'initialized'").get()
+  if (!hasInitialized) {
+    const legacy = readLegacyAppData()
+    if (legacy) {
+      persistAllData(legacy)
+      const snapshot = readLegacySnapshot()
+      saveLibrarySnapshot(snapshot)
+      renameMigratedFile(LEGACY_DATA_FILE)
+      renameMigratedFile(LEGACY_SNAPSHOT_FILE)
+      // Stash the legacy backup copies too, so stale data never poses as the
+      // current state for a future tooling pass.
+      for (const name of listLegacyBackups()) renameMigratedFile(path.join(DATA_DIR, name))
+    } else {
+      const seed = applyDataMigrations({
+        tags: [
+          { id: uuidv4(), name: 'Favorite', color: 'red' },
+          { id: uuidv4(), name: 'Watch Later', color: 'blue' },
+          { id: uuidv4(), name: 'Tutorial', color: 'green' },
+          { id: uuidv4(), name: 'Music', color: 'purple' },
+          { id: uuidv4(), name: 'Movie', color: 'orange' },
+        ],
+        videoTags: {},
+        videoMeta: {},
+        countries: DEFAULT_COUNTRIES,
+        scenes: DEFAULT_SCENES,
+        persons: DEFAULT_PERSONS,
+        scanPaths: [],
+        faceProcessed: {},
+        faces: {},
+        faceClusters: {},
+        watchState: {},
+        collections: [],
+      })
+      persistAllData(seed)
+    }
+  }
+  data = loadAllData()
+  loadRecentlyDeleted()
+  lastBackupCheckAt = Date.now()
+}
+
+initializePersistence()
+
+// The shared in-memory state: reads return it directly, mutations apply to it
+// and reach the database through the persist helpers above.
+function loadData(_readOnly = false): AppData {
+  return data
+}
+
+// --- Recently deleted (in-app recycle bin) ---
+// Deleting a video moves the file to the Windows recycle bin and purges its
+// cache files, but the metadata travels into this stash: a one-click restore
+// re-registers the file and reinstates tags, rating, watch progress and
+// collection membership (the path-derived video id stays stable).
+export interface DeletedVideoRecord {
+  videoId: string
+  path: string
+  name: string
+  size: number
+  deletedAt: number
+  meta: VideoMeta | null
+  tagIds: string[]
+  watch: WatchState | null
+  collectionIds: string[]
+}
+
+function loadRecentlyDeleted(): void {
+  recentlyDeleted = (db.prepare(
+    'SELECT video_id, path, name, size, deleted_at, meta, tag_ids, watch, collection_ids FROM recently_deleted'
+  ).all() as Array<{
+    video_id: string; path: string; name: string; size: number; deleted_at: number;
+    meta: string | null; tag_ids: string; watch: string | null; collection_ids: string
+  }>).map(row => ({
+    videoId: row.video_id,
+    path: row.path,
+    name: row.name,
+    size: row.size,
+    deletedAt: row.deleted_at,
+    meta: row.meta ? JSON.parse(row.meta) : null,
+    tagIds: JSON.parse(row.tag_ids) as string[],
+    watch: row.watch ? JSON.parse(row.watch) : null,
+    collectionIds: JSON.parse(row.collection_ids) as string[],
+  })).sort((a, b) => b.deletedAt - a.deletedAt)
+}
+
+const upsertDeletedRow = () => db.prepare(
+  'INSERT INTO recently_deleted (video_id, path, name, size, deleted_at, meta, tag_ids, watch, collection_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) '
+  + 'ON CONFLICT(video_id) DO UPDATE SET path = excluded.path, name = excluded.name, size = excluded.size, deleted_at = excluded.deleted_at, '
+  + 'meta = excluded.meta, tag_ids = excluded.tag_ids, watch = excluded.watch, collection_ids = excluded.collection_ids'
+)
+
+function persistDeletedRecord(record: DeletedVideoRecord): void {
+  upsertDeletedRow().run(
+    record.videoId, record.path, record.name, record.size, record.deletedAt,
+    record.meta ? JSON.stringify(record.meta) : null,
+    JSON.stringify(record.tagIds),
+    record.watch ? JSON.stringify(record.watch) : null,
+    JSON.stringify(record.collectionIds),
+  )
+}
+
+function deleteDeletedRow(videoId: string): void {
+  db.prepare('DELETE FROM recently_deleted WHERE video_id = ?').run(videoId)
+}
+
+// Stash metadata for a video that is about to be recycled.
+function stashDeletedVideo(data: AppData, video: VideoInfo): void {
+  const collectionIds = (data.collections ?? [])
+    .filter(collection => collection.items.some(item => item.videoId === video.id))
+    .map(collection => collection.id)
+  const record: DeletedVideoRecord = {
+    videoId: video.id,
+    path: video.path,
+    name: video.name,
+    size: video.size,
+    deletedAt: Date.now(),
+    meta: data.videoMeta[video.id] ?? null,
+    tagIds: data.videoTags[video.id] ?? [],
+    watch: data.watchState[video.id] ?? null,
+    collectionIds,
+  }
+  recentlyDeleted = [record, ...recentlyDeleted.filter(entry => entry.videoId !== video.id)]
+  persistDeletedRecord(record)
+}
+
+const defaultMeta: VideoMeta = { rating: 0, country: '', scene: '', person: '' }
+function deleteSnapshotRow(videoId: string): void {
+  db.prepare('DELETE FROM library_snapshot WHERE video_id = ?').run(videoId)
+}
+
+// A permanent delete must not survive in the daily backups either: open each
+// backup and drop every row referencing the video. Best-effort — a backup that
+// cannot be opened is skipped and logged. Returns how many backups were
+// scrubbed.
+function scrubVideoFromBackups(videoIds: string[]): number {
+  let scrubbed = 0
+  for (const name of listDbBackups()) {
+    try {
+      const backupDb = new Database(path.join(DATA_DIR, name))
+      backupDb.transaction(() => {
+        for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'library_snapshot']) {
+          backupDb.prepare(`DELETE FROM ${table} WHERE video_id = ?`).run(videoIds)
+        }
+        backupDb.prepare('DELETE FROM faces WHERE video_id = ?').run(videoIds)
+        backupDb.prepare('DELETE FROM collection_items WHERE video_id = ?').run(videoIds)
+      })()
+      backupDb.close()
+      scrubbed++
+    } catch (err) {
+      console.error('[backup scrub]', name, err instanceof Error ? err.message : err)
+    }
+  }
+  return scrubbed
+}
+
+
+export function seedState(next: AppData): void {
+  const normalized = applyDataMigrations(JSON.parse(JSON.stringify(next)))
+  persistAllData(normalized)
+  data = loadAllData()
+}
+
+// Accessors for module-private state that domain modules must read or replace
+// wholesale (import restore, recycle-bin stash) without breaking the
+// single-writer model of the in-memory state.
+export function getRecentlyDeleted(): DeletedVideoRecord[] { return recentlyDeleted }
+export function setRecentlyDeleted(list: DeletedVideoRecord[]): void { recentlyDeleted = list }
+export function replaceState(next: AppData): void { data = next; lastBackupCheckAt = Date.now() }
+export function getState(): AppData { return data }
+export function reloadData(): void { data = loadAllData() }
+export function execSql(sql: string, ...params: unknown[]): unknown { return db.prepare(sql).run(...params) }
+export function resetBackupCheckGate(): void { lastBackupCheckAt = 0 }
+
+export {
+  applyDataMigrations, looksLikeAppData, loadAllData, backupDatabaseFile, listDbBackups,
+  closeDatabase, persistSetting, persistTags, persistVideoTags, persistVideoMeta, persistWatch,
+  clearWatchRows, saveLibrarySnapshot, readLibrarySnapshotRows, persistCollections, persistFaces,
+  persistVideoMigration, persistVideoPurge, persistAllData, listLegacyBackups, readLegacyAppData,
+  readLegacySnapshot, renameMigratedFile, loadData, stashDeletedVideo, persistDeletedRecord,
+  deleteDeletedRow, deleteSnapshotRow, scrubVideoFromBackups, defaultMeta, DB_FILE, DATA_DIR,
+}
