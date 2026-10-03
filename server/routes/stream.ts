@@ -346,8 +346,35 @@ function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: nu
   hlsJobs.set(videoId, job)
   hlsProgress.set(videoId, { percent: 0, speed: null, running: true })
 
+  // The plan resolves asynchronously (encoder probe + container probe), then
+  // the launch runs exactly as before on the prebuilt pieces. A live transcode
+  // uses the same encoder/quality settings as the convert queue — on QSV/NVENC
+  // machines that alone turns a stuttering software pipeline into realtime.
+  let plan: LiveTranscodePlan | null = null
   const launch = () => {
     if (job.settled) return // abandoned while queued
+    if (!plan) {
+      void (async () => {
+        const [availableEncoders, filters, info] = await Promise.all([
+          probeEncoders(),
+          probeFilterSupport(),
+          probeVideoInfoCached(videoId, srcPath),
+        ])
+        if (job.settled) return
+        const data = loadData()
+        plan = planLiveTranscode({
+          encoder: data.convertEncoder ?? 'auto',
+          availableEncoders,
+          quality: data.convertQuality ?? 19,
+          pixFmt: info.pixFmt,
+          colorTransfer: info.colorTransfer,
+          audioCodec: info.audioCodec,
+          filters,
+        })
+        launch()
+      })()
+      return
+    }
     if (!ffmpegPath) { settleHlsJob(job, false, 'ffmpeg is unavailable'); return }
     if (!acquireFfmpegSlot()) { deferFfmpegLaunch(launch); return }
     job.launched = true
@@ -357,16 +384,14 @@ function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: nu
       released = true
       releaseFfmpegSlot()
     }
-    // CRF 19 + veryfast matches the batch convert; the two chained scalers cap
-    // landscape width and portrait height at 1920 without ever upscaling, so
-    // even 4K sources stay near realtime on the host CPU.
     const proc = spawn(ffmpegPath, [
       '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
+      ...plan.inputColorArgs,
       '-i', srcPath,
       '-map', '0:v:0', '-map', '0:a:0?',
-      '-c:v', 'libx264', '-crf', '19', '-preset', 'veryfast',
-      '-vf', "scale=w='trunc(min(iw,1920)/2)*2':h=-2,scale=w=-2:h='trunc(min(ih,1920)/2)*2'",
-      '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
+      ...plan.videoArgs,
+      '-vf', plan.filterChain ?? LIVE_SCALE_CAP,
+      ...plan.audioArgs,
       '-sn', '-dn',
       '-force_key_frames', `expr:gte(t,n_forced*${HLS_SEGMENT_SECONDS})`,
       '-f', 'hls',
@@ -964,7 +989,100 @@ function resolveConvertEncoder(encoder: string, available: string[]): string {
   return available.includes(encoder) ? encoder : 'libx264'
 }
 
+// Filter availability is probed once: the HDR tone-mapping chain needs
+// zscale + tonemap, which not every ffmpeg build ships.
+let filterProbe: { zscale: boolean; tonemap: boolean } | null = null
+function probeFilterSupport(): Promise<{ zscale: boolean; tonemap: boolean }> {
+  if (filterProbe) return Promise.resolve(filterProbe)
+  const ff = ffmpegPath
+  if (!ff) return Promise.resolve({ zscale: false, tonemap: false })
+  return new Promise(resolve => {
+    const child = spawn(ff, ['-hide_banner', '-filters'], { windowsHide: true })
+    let out = ''
+    child.stdout?.on('data', (d: Buffer) => { out += d.toString() })
+    const timer = setTimeout(() => { try { child.kill() } catch { /* already gone */ } }, 15_000)
+    child.on('close', () => {
+      clearTimeout(timer)
+      filterProbe = { zscale: /zscale/.test(out), tonemap: /tonemap/.test(out) }
+      resolve(filterProbe)
+    })
+    child.on('error', () => { clearTimeout(timer); filterProbe = { zscale: false, tonemap: false }; resolve(filterProbe) })
+  })
+}
+
+// ── Live-transcode plan ──
+// Pure decision logic for the HLS path: picks the encoder (settings + probe),
+// caps resolution, tone maps HDR/10-bit sources to 8-bit SDR when the build
+// supports it, and copies already-compatible audio instead of re-encoding.
+// Everything the spawn needs is decided here so the ffmpeg command stays a
+// flat assembly of plan pieces.
+export interface LiveTranscodeInput {
+  encoder: string
+  availableEncoders: string[]
+  quality: number
+  pixFmt?: string
+  colorTransfer?: string
+  audioCodec?: string
+  filters: { zscale: boolean; tonemap: boolean }
+}
+
+export interface LiveTranscodePlan {
+  encoder: string
+  inputColorArgs: string[]
+  videoArgs: string[]
+  filterChain: string | null
+  audioArgs: string[]
+}
+
+// The two-scale chain caps landscape width and portrait height at 1920
+// without ever upscaling (mirrors the convert queue).
+const LIVE_SCALE_CAP = "scale=w='trunc(min(iw,1920)/2)*2':h=-2,scale=w=-2:h='trunc(min(ih,1920)/2)*2'"
+const HDR_TEN_BIT_RE = /10le|12le|p010/
+const HDR_TRANSFER_RE = /smpte2084|arib-std-b67/
+// AAC and MP3 ride inside MPEG-TS and decode in every browser — anything else
+// (eac3, dts, flac, pcm...) is re-encoded to AAC stereo.
+const TS_COPY_AUDIO_CODECS = new Set(['aac', 'mp3'])
+
+export function planLiveTranscode(input: LiveTranscodeInput): LiveTranscodePlan {
+  const encoder = resolveConvertEncoder(input.encoder, input.availableEncoders)
+  const videoArgs = videoEncoderArgs(encoder, input.quality)
+  const hdr = HDR_TRANSFER_RE.test(input.colorTransfer ?? '')
+  const tenBit = HDR_TEN_BIT_RE.test(input.pixFmt ?? '')
+
+  let filterChain: string | null = null
+  let inputColorArgs: string[] = []
+  if (hdr && input.filters.zscale && input.filters.tonemap) {
+    // HDR10 / HLG → SDR: linearize, tone map (Hable), convert to bt709 — then
+    // the resolution cap runs on plain 8-bit frames. The pre-input color args
+    // pin the source metadata so untagged-but-HDR streams behave identically.
+    filterChain = [
+      'zscale=t=linear:npl=100',
+      'format=gbrpf32le',
+      'zscale=p=bt709',
+      'tonemap=tonemap=hable:desat=0',
+      'zscale=t=bt709:m=bt709:r=tv',
+      'format=yuv420p',
+      LIVE_SCALE_CAP,
+    ].join(',')
+    const isHlg = /arib-std-b67/.test(input.colorTransfer ?? '')
+    inputColorArgs = isHlg
+      ? ['-color_primaries', 'bt2020', '-color_trc', 'arib-std-b67', '-colorspace', 'bt2020nc']
+      : ['-color_primaries', 'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc']
+    videoArgs.push('-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709')
+  } else {
+    filterChain = LIVE_SCALE_CAP
+  }
+
+  const audioArgs = TS_COPY_AUDIO_CODECS.has(input.audioCodec ?? '')
+    ? ['-c:a', 'copy']
+    : ['-c:a', 'aac', '-b:a', '128k', '-ac', '2']
+
+  return { encoder, inputColorArgs, videoArgs, filterChain, audioArgs }
+}
+
 // Quality maps to each encoder's native rate control: CRF for x264, CQ/QP
+// equivalents for the hardware blocks.
+// equivalents for the hardware blocks.
 // equivalents for the hardware blocks.
 function videoEncoderArgs(encoder: string, quality: number): string[] {
   switch (encoder) {
@@ -977,7 +1095,9 @@ function videoEncoderArgs(encoder: string, quality: number): string[] {
     case 'h264_mf':
       return ['-c:v', 'h264_mf', '-pix_fmt', 'yuv420p']
     default:
-      return ['-c:v', 'libx264', '-crf', String(quality), '-preset', 'veryfast']
+      // yuv420p must be explicit: libx264 accepts 10-bit input, which would
+      // produce High10 H.264 no browser can decode.
+      return ['-c:v', 'libx264', '-crf', String(quality), '-preset', 'veryfast', '-pix_fmt', 'yuv420p']
   }
 }
 
@@ -1004,7 +1124,10 @@ function pumpConvertQueue(): void {
   convertCurrent = item
   void (async () => {
     remuxProgress.set(item.videoId, { percent: 0, speed: null, running: true })
-    await runTranscode(item.videoId, item.srcPath, item.tmpPath, item.duration)
+    // Already-compatible audio (AAC/MP3) copies through untouched; only exotic
+    // tracks re-encode. The probe shares the ffmpeg pool and its result cache.
+    const audioCodec = (await probeVideoInfoCached(item.videoId, item.srcPath)).audioCodec
+    await runTranscode(item.videoId, item.srcPath, item.tmpPath, item.duration, audioCodec)
     const status = remuxProgress.get(item.videoId)
     try {
       if (status?.done && fs.existsSync(item.tmpPath) && fs.statSync(item.tmpPath).size > 0) {
@@ -1077,7 +1200,7 @@ async function buildConvertItem(data: AppData, videoId: string): Promise<Convert
   }
 }
 
-function runTranscode(videoId: string, srcPath: string, outPath: string, durationSeconds: number | undefined): Promise<void> {
+function runTranscode(videoId: string, srcPath: string, outPath: string, durationSeconds: number | undefined, audioCodec?: string): Promise<void> {
   return new Promise(resolve => {
     const launch = () => {
       if (!acquireFfmpegSlot()) {
@@ -1099,10 +1222,15 @@ function runTranscode(videoId: string, srcPath: string, outPath: string, duratio
       const encoderArgs = videoEncoderArgs(
         resolveConvertEncoder(data.convertEncoder ?? 'auto', encoderProbe?.available ?? []),
         quality)
+      // AAC/MP3 ride inside MP4 and decode everywhere — copy instead of
+      // generational audio loss. Exotic tracks still re-encode to AAC stereo.
+      const audioArgs = audioCodec === 'aac' || audioCodec === 'mp3'
+        ? ['-c:a', 'copy']
+        : ['-c:a', 'aac', '-b:a', '128k', '-ac', '2']
       const proc = spawn(ffmpegPath, [
         '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
-        '-i', srcPath, ...encoderArgs,
-        '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', '-f', 'mp4', outPath,
+        '-i', srcPath, ...encoderArgs, ...audioArgs,
+        '-movflags', '+faststart', '-f', 'mp4', outPath,
       ], { windowsHide: true })
       proc.stdout?.on('data', (d: Buffer) => {
         buffer += d.toString()

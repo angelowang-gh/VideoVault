@@ -350,3 +350,144 @@ test('live transcodes are capped: the third concurrent viewer gets 503 until a s
   const late = await manifest(f.idOf('long3.avi'))
   assert.equal(late.status, 200, late.text)
 }, { timeout: 300_000 })
+
+// ── Live-transcode plan: encoder wiring, HDR/10-bit handling, audio copy ──
+
+const HDR10_INPUT = { pixFmt: 'yuv420p10le', colorTransfer: 'smpte2084' }
+const HLG_INPUT = { pixFmt: 'yuv420p10le', colorTransfer: 'arib-std-b67' }
+const SDR8_INPUT = { pixFmt: 'yuv420p', colorTransfer: 'bt709' }
+const FILTERS_OK = { zscale: true, tonemap: true }
+const FILTERS_MISSING = { zscale: false, tonemap: false }
+
+function planWith(fixtureServer, input) {
+  return fixtureServer.state.planLiveTranscode({
+    encoder: 'auto', availableEncoders: [], quality: 19, audioCodec: undefined, ...input,
+  })
+}
+
+test('the live plan uses the convert settings for the encoder and copies AAC', async t => {
+  const f = await fixture(t, { 'clip.avi': makeMpeg4Avi })
+  // auto with no working hardware falls back to libx264; AAC copies through.
+  const plan = planWith(f.server, { ...SDR8_INPUT, audioCodec: 'aac', filters: FILTERS_OK })
+  assert.equal(plan.encoder, 'libx264')
+  assert.deepEqual([...plan.audioArgs], ['-c:a', 'copy'], 'AAC must copy, not re-encode')
+  assert.match(plan.videoArgs.join(' '), /yuv420p/, 'output must be pinned to 8-bit 4:2:0')
+  assert.ok(plan.filterChain && plan.filterChain.includes('trunc(min(iw,1920)/2)*2'), 'the resolution cap stays in the chain')
+  assert.deepEqual([...plan.inputColorArgs], [], 'SDR sources need no input color overrides')
+})
+
+test('HDR10 sources get the zscale tone-mapping chain with bt709 output tagging', async t => {
+  const f = await fixture(t, { 'clip.avi': makeMpeg4Avi })
+  const plan = planWith(f.server, { ...HDR10_INPUT, audioCodec: 'aac', filters: FILTERS_OK })
+  assert.ok(plan.filterChain.includes('tonemap=tonemap=hable'), 'the chain must tone map')
+  assert.ok(plan.filterChain.includes('zscale'), 'the chain must go through zscale')
+  assert.deepEqual([...plan.inputColorArgs], ['-color_primaries', 'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc'])
+  assert.ok(plan.videoArgs.join(' ').includes('bt709'), 'output is tagged bt709')
+  assert.match(plan.videoArgs.join(' '), /yuv420p/, 'output must drop to 8-bit')
+})
+
+test('HLG sources pin their own transfer; missing filters fall back to a plain cap', async t => {
+  const f = await fixture(t, { 'clip.avi': makeMpeg4Avi })
+  const hlg = planWith(f.server, { ...HLG_INPUT, audioCodec: 'aac', filters: FILTERS_OK })
+  assert.ok(hlg.inputColorArgs.includes('arib-std-b67'))
+
+  const fallback = planWith(f.server, { ...HDR10_INPUT, audioCodec: 'aac', filters: FILTERS_MISSING })
+  assert.ok(fallback.filterChain && !fallback.filterChain.includes('tonemap'), 'no tone mapping without filter support')
+  assert.match(fallback.videoArgs.join(' '), /yuv420p/, 'the bit depth still drops to 8-bit')
+})
+
+test('exotic audio re-encodes and a probed hardware encoder wins over libx264', async t => {
+  const f = await fixture(t, { 'clip.avi': makeMpeg4Avi })
+  const eac3 = planWith(f.server, { ...SDR8_INPUT, audioCodec: 'eac3', filters: FILTERS_OK })
+  assert.deepEqual([...eac3.audioArgs], ['-c:a', 'aac', '-b:a', '128k', '-ac', '2'])
+
+  const qsv = planWith(f.server, { ...SDR8_INPUT, audioCodec: 'aac', filters: FILTERS_OK, encoder: 'auto', availableEncoders: ['h264_qsv'] })
+  assert.equal(qsv.encoder, 'h264_qsv')
+  assert.ok(qsv.videoArgs.join(' ').includes('h264_qsv'))
+
+  // An explicitly unavailable pick still falls back instead of failing playback.
+  const gone = planWith(f.server, { ...SDR8_INPUT, encoder: 'h264_nvenc', availableEncoders: ['h264_qsv'], filters: FILTERS_OK })
+  assert.equal(gone.encoder, 'libx264')
+})
+
+test('a live transcode of an MP3 source keeps the audio bit-exact (copy, not re-encode)', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-hlsa-'))
+  const dirA = path.join(root, 'library-a')
+  fs.mkdirSync(dirA)
+  const seedDir = path.join(os.tmpdir(), 'hlsa-seed')
+  fs.mkdirSync(seedDir, { recursive: true })
+  const seed = path.join(seedDir, 'seed.avi')
+  assert.equal(spawnSync(ffmpegPath, [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', 'testsrc=duration=1.2:size=320x180:rate=10',
+    '-f', 'lavfi', '-i', 'sine=duration=1.2:frequency=440',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast',
+    '-c:a', 'libmp3lame', '-q:a', '4', '-shortest', seed,
+  ], { timeout: 30000 }).status, 0, 'mp3 fixture could not be generated')
+
+  fs.copyFileSync(seed, path.join(dirA, 'clip.avi'))
+  fs.rmSync(seed, { force: true })
+  let server
+  t.after(async () => {
+    try { await server?.stop() } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+  server = await startServer(root)
+  assert.equal((await server.request('POST', '/api/scan-paths', { body: { path: dirA } })).status, 200)
+  const id = generateVideoId(path.join(dirA, 'clip.avi'))
+
+  const first = await server.request('GET', '/video-stream/' + id + '/hls/index.m3u8')
+  assert.equal(first.status, 200, first.text)
+  const segmentName = first.text.split('\n').map(l => l.trim()).find(l => /^seg[a-z0-9]+_\d{5}\.ts$/.test(l))
+  assert.ok(segmentName, 'the first segment must be listed')
+
+  // Fetch the segment and read its audio codec back: still MP3 means copy.
+  const seg = await server.request('GET', '/video-stream/' + id + '/hls/' + segmentName)
+  assert.equal(seg.status, 200)
+  const probePath = path.join(root, 'segment.ts')
+  fs.writeFileSync(probePath, seg.buffer)
+  const probe = spawnSync(ffmpegPath, ['-hide_banner', '-i', probePath], { timeout: 30000, encoding: 'utf8' })
+  assert.match(probe.stderr, /Audio:\s*mp3/, 'the MP3 track must survive as MP3 (stream copy)')
+})
+
+test('a 10-bit HEVC source transcodes into an 8-bit segment browsers can decode', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-hlsb-'))
+  const dirA = path.join(root, 'library-a')
+  fs.mkdirSync(dirA)
+  const seedDir = path.join(os.tmpdir(), 'hlsb-seed')
+  fs.mkdirSync(seedDir, { recursive: true })
+  const seed = path.join(seedDir, 'seed.mp4')
+  assert.equal(spawnSync(ffmpegPath, [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', 'testsrc=duration=1.2:size=320x180:rate=10',
+    '-f', 'lavfi', '-i', 'sine=duration=1.2:frequency=440',
+    '-c:v', 'libx265', '-pix_fmt', 'yuv420p10le', '-preset', 'ultrafast', '-tag:v', 'hvc1',
+    '-c:a', 'aac', '-shortest', seed,
+  ], { timeout: 60000 }).status, 0, '10-bit HEVC fixture could not be generated')
+
+  fs.copyFileSync(seed, path.join(dirA, 'clip.mp4'))
+  fs.rmSync(seed, { force: true })
+  let server
+  t.after(async () => {
+    try { await server?.stop() } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+  server = await startServer(root)
+  assert.equal((await server.request('POST', '/api/scan-paths', { body: { path: dirA } })).status, 200)
+  const id = generateVideoId(path.join(dirA, 'clip.mp4'))
+
+  const first = await server.request('GET', '/video-stream/' + id + '/hls/index.m3u8')
+  assert.equal(first.status, 200, first.text)
+  const segmentName = first.text.split('\n').map(l => l.trim()).find(l => /^seg[a-z0-9]+_\d{5}\.ts$/.test(l))
+  assert.ok(segmentName)
+  const seg = await server.request('GET', '/video-stream/' + id + '/hls/' + segmentName)
+  assert.equal(seg.status, 200)
+  const probePath = path.join(root, 'segment.ts')
+  fs.writeFileSync(probePath, seg.buffer)
+  const probe = spawnSync(ffmpegPath, ['-hide_banner', '-i', probePath], { timeout: 30000, encoding: 'utf8' })
+  assert.match(probe.stderr, /Video:.*h264/, 'the output must be H.264')
+  assert.match(probe.stderr, /yuv420p[(,]/, 'the output must be plain 8-bit yuv420p, not High10')
+  assert.doesNotMatch(probe.stderr, /yuv420p10le/, 'no 10-bit may leak into the segments')
+})

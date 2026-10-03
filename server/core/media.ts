@@ -130,13 +130,19 @@ function runFfmpeg(args: string[]): Promise<boolean> {
 // stderr and exits non-zero because no output file is given. Shares the
 // ffmpeg process pool with thumbnail generation.
 export interface ProbeInfo {
+  /** First video stream's codec name (h264, vp6f, mpeg4...). */
+  codec?: string
   /** First video stream's pixel dimensions, when the stream reports them. */
   width?: number
   height?: number
+  /** Pixel format of the first video stream (yuv420p, yuv420p10le...). */
+  pixFmt?: string
+  /** Color transfer of the first video stream (smpte2084 / arib-std-b67 = HDR). */
+  colorTransfer?: string
+  /** First audio stream's codec name (aac, mp3, eac3...); absent when silent. */
+  audioCodec?: string
   duration?: number
   device?: string
-  /** First video stream's codec name (h264, vp6f, mpeg4...). */
-  codec?: string
 }
 
 const probeJobs = new Map<string, Promise<ProbeInfo>>()
@@ -159,6 +165,16 @@ function parseProbeOutput(stderr: string): ProbeInfo {
     result.width = Number(dimsMatch[1])
     result.height = Number(dimsMatch[2])
   }
+  // The pixel format is the comma-separated token right after the profile
+  // parentheses: "Video: hevc (Main 10), yuv420p10le(tv, bt2020nc/...)".
+  const pixFmtMatch = videoLine.match(/,\s*([a-z0-9_]+(?:le)?)\s*[(,]/)
+  if (pixFmtMatch) result.pixFmt = pixFmtMatch[1]
+  // HDR transfers mark 10-bit/HDR sources that need tone mapping for SDR playback.
+  if (/smpte2084/.test(videoLine)) result.colorTransfer = 'smpte2084'
+  else if (/arib-std-b67/.test(videoLine)) result.colorTransfer = 'arib-std-b67'
+  // "Stream #0:1: Audio: aac (LC), 48000 Hz, ..." — bare audio codec name.
+  const audioMatch = stderr.match(/:\s*Audio:\s*([a-zA-Z0-9_]+)/)
+  if (audioMatch) result.audioCodec = audioMatch[1].toLowerCase()
   const make = stderr.match(/^\s*make\s*:\s*(.+)$/mi)?.[1]?.trim()
   const model = stderr.match(/^\s*model\s*:\s*(.+)$/mi)?.[1]?.trim()
   if (make && model && make.toLowerCase() !== model.toLowerCase()) {

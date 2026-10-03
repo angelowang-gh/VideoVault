@@ -10,6 +10,7 @@ import {
 import { syncLibraryWatchers, markProductionListening } from './core/scan'
 import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle } from './routes/stream'
 import { flushHashWrites } from './routes/duplicates'
+import { planLiveTranscode } from './routes/stream'
 
 // Route modules register their handlers on import; the order mirrors the
 // original single-file registration order.
@@ -95,5 +96,7 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     hlsWaitIdle: waitHlsIdle,
     // The hash cache flushes on an idle timer; tests flush explicitly.
     hashFlushNow: flushHashWrites,
+    // Pure planner for the live transcode: exercised directly by tests.
+    planLiveTranscode,
   }
 }
