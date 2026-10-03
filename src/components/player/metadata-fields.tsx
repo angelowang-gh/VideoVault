@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ChevronDown } from 'lucide-react'
+import { ChevronDown, X } from 'lucide-react'
 import type { VideoFile, FaceClusterInfo } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { TagBadge } from '../tag-badge'
@@ -299,5 +299,85 @@ export function AddTagDropdown({ availableTags, onAdd }: { availableTags: Array<
         </>
       )}
     </div>
+  )
+}
+// Cast list: plain name chips with remove, plus an inline add input. Unlike
+// tags there is no global registry — names are free-form per video.
+export function CastField({ cast, onChange }: { cast: string[]; onChange: (cast: string[]) => void }) {
+  const [adding, setAdding] = useState(false)
+  const [draft, setDraft] = useState('')
+
+  const commit = () => {
+    const name = draft.trim()
+    if (name && !cast.includes(name)) onChange([...cast, name])
+    setDraft('')
+    setAdding(false)
+  }
+
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+      {cast.map(name => (
+        <span key={name} className="flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-xs text-foreground">
+          <span className="max-w-[140px] truncate" title={name}>{name}</span>
+          <button onClick={() => onChange(cast.filter(entry => entry !== name))} title={`Remove ${name}`} className="text-muted-foreground hover:text-destructive">
+            <X className="h-3 w-3" />
+          </button>
+        </span>
+      ))}
+      {adding ? (
+        <input
+          autoFocus
+          value={draft}
+          onChange={e => setDraft(e.target.value)}
+          onBlur={commit}
+          onKeyDown={e => {
+            if (e.key === 'Enter') commit()
+            if (e.key === 'Escape') { setDraft(''); setAdding(false) }
+          }}
+          placeholder="Name"
+          className="h-6 w-28 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+        />
+      ) : (
+        <button onClick={() => setAdding(true)} className="rounded-full border border-dashed border-muted-foreground/30 px-2 py-0.5 text-xs text-muted-foreground transition-smooth hover:border-primary hover:text-primary">
+          + Add cast
+        </button>
+      )}
+      {cast.length === 0 && !adding && <span className="text-xs text-muted-foreground">No cast</span>}
+    </div>
+  )
+}
+
+// Synopsis: a collapsed preview that expands into an editable textarea on
+// click; saves trimmed text on blur, Escape reverts.
+export function SynopsisField({ synopsis, onSave }: { synopsis?: string; onSave: (text: string) => void }) {
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState(synopsis ?? '')
+
+  if (editing) {
+    return (
+      <textarea
+        autoFocus
+        value={draft}
+        onChange={e => setDraft(e.target.value)}
+        onBlur={() => { setEditing(false); const text = draft.trim(); if (text !== (synopsis ?? '')) onSave(text) }}
+        onKeyDown={e => {
+          if (e.key === 'Escape') { setDraft(synopsis ?? ''); setEditing(false) }
+          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.currentTarget.blur() }
+        }}
+        rows={4}
+        placeholder="Synopsis"
+        className="w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+      />
+    )
+  }
+
+  return synopsis ? (
+    <button onClick={() => { setDraft(synopsis); setEditing(true) }} className="w-full text-left" title="Click to edit the synopsis">
+      <p className="line-clamp-2 whitespace-pre-wrap text-xs leading-relaxed text-muted-foreground">{synopsis}</p>
+    </button>
+  ) : (
+    <button onClick={() => { setDraft(''); setEditing(true) }} className="text-xs text-muted-foreground/60 transition-smooth hover:text-primary">
+      + Add synopsis
+    </button>
   )
 }

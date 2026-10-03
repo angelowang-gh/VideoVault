@@ -5,7 +5,7 @@ import { formatFileSize, formatDuration } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import type { Rating, VideoFile, VideoShot } from '@/lib/types'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
-import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, Circle, CircleCheck, ListVideo, Tv, FolderOpen } from 'lucide-react'
+import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, Circle, CircleCheck, ListVideo, Tv, FolderOpen, Heart, Film } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
@@ -18,7 +18,7 @@ import { cn } from '@/lib/utils'
 import { RatioMenu, SpeedMenu, ChapterMenu, RATIO_VALUES, SPEED_OPTIONS, PLAYBACK_RATE_STORAGE_KEY } from './player/controls'
 import type { FitMode, RatioOption } from './player/controls'
 import { pickRecommendations, ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, RecommendationsOverlay } from './player/overlays'
-import { MetaSelect, PersonSelect, AddTagDropdown } from './player/metadata-fields'
+import { MetaSelect, PersonSelect, AddTagDropdown, CastField, SynopsisField } from './player/metadata-fields'
 import { useHlsPlayback } from './player/use-hls'
 
 const AUTO_NEXT_SECONDS = 10
@@ -98,6 +98,11 @@ export function VideoPlayerPage() {
   const playlistStart = Math.max(0, Math.min(navIndex < 0 ? 0 : navIndex - 3, Math.max(0, navList.length - 6)))
   const playlist = navList.slice(playlistStart, playlistStart + 6)
   const nextVideo = navIndex >= 0 && navIndex + 1 < navList.length ? navList[navIndex + 1] : null
+
+  // Studio options come from the library itself; no global registry needed.
+  const studioOptions = useMemo(() =>
+    [...new Set(videos.map(v => v.meta.studio).filter((studio): studio is string => !!studio))].sort(),
+  [videos])
 
   const videoRef = useRef<HTMLVideoElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -600,6 +605,18 @@ export function VideoPlayerPage() {
   const handleSetPerson = async (person: string) => {
     await updateVideoMeta(video.id, { person })
   }
+  const handleToggleFavorite = async () => {
+    await updateVideoMeta(video.id, { favorite: !video.meta.favorite })
+  }
+  const handleSetStudio = async (studio: string) => {
+    await updateVideoMeta(video.id, { studio })
+  }
+  const handleSetCast = async (cast: string[]) => {
+    await updateVideoMeta(video.id, { cast })
+  }
+  const handleSetSynopsis = async (synopsis: string) => {
+    await updateVideoMeta(video.id, { synopsis })
+  }
 
   return (
     <div className="flex h-screen flex-col bg-background">
@@ -820,8 +837,9 @@ export function VideoPlayerPage() {
         </aside>
       </div>
 
-      {/* Bottom panel: metadata + tags */}
-      <div className="flex shrink-0 items-start justify-between gap-4 border-t border-border px-5 py-3">
+      {/* Bottom panel: metadata + tags, with the synopsis spanning underneath */}
+      <div className="shrink-0 border-t border-border px-5 py-3">
+        <div className="flex items-start justify-between gap-4">
         {/* Rating + Country + Scene + Person row */}
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-6 gap-y-2">
           {/* Watched toggle */}
@@ -840,6 +858,18 @@ export function VideoPlayerPage() {
               <span className={cn('text-xs', video.watch?.watched ? 'text-primary' : 'text-muted-foreground')}>
                 {video.watch?.watched ? 'Watched' : 'Unwatched'}
               </span>
+            </button>
+          </div>
+
+          {/* Favorite toggle */}
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-muted-foreground">Favorite:</span>
+            <button
+              onClick={handleToggleFavorite}
+              title={video.meta.favorite ? 'Remove from favorites' : 'Add to favorites'}
+              className="transition-smooth hover:scale-110"
+            >
+              <Heart className={cn('h-4 w-4', video.meta.favorite ? 'fill-destructive text-destructive' : 'text-muted-foreground/60 hover:text-destructive')} />
             </button>
           </div>
 
@@ -901,6 +931,23 @@ export function VideoPlayerPage() {
               onAddPersons={updatePersons}
             />
           </div>
+
+          {/* Studio */}
+          <div className="flex items-center gap-2">
+            <Film className="h-3.5 w-3.5 text-muted-foreground" />
+            <MetaSelect
+              value={video.meta.studio ?? ''}
+              options={studioOptions}
+              placeholder="Studio"
+              onChange={handleSetStudio}
+            />
+          </div>
+
+          {/* Cast */}
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-muted-foreground">Cast:</span>
+            <CastField cast={video.meta.cast ?? []} onChange={handleSetCast} />
+          </div>
         </div>
 
         {/* Tags row */}
@@ -922,6 +969,12 @@ export function VideoPlayerPage() {
           {videoTags.length === 0 && availableTags.length === 0 && (
             <span className="text-xs text-muted-foreground">No tags available</span>
           )}
+        </div>
+        </div>
+
+        {/* Synopsis row */}
+        <div className="mt-2 border-t border-border/60 pt-2">
+          <SynopsisField synopsis={video.meta.synopsis} onSave={handleSetSynopsis} />
         </div>
       </div>
 

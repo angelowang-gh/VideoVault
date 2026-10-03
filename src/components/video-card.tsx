@@ -4,7 +4,7 @@ import { useApp } from '@/lib/store'
 import { formatFileSize, formatDuration } from '@/lib/utils'
 import type { VideoFile, VideoClassification, VideoMeta, VideoShot } from '@/lib/types'
 import { RESOLUTION_OPTIONS, ORIENTATION_OPTIONS, DURATION_OPTIONS, ORIENTATION_LABELS, DURATION_LABELS, isLegacyCodec } from '@/lib/types'
-import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2, CircleCheck, Trash2, AlertTriangle } from 'lucide-react'
+import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2, CircleCheck, Trash2, AlertTriangle , Heart } from 'lucide-react'
 import { TagBadge, ColorPicker, getTagColorStyle } from './tag-badge'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
@@ -500,6 +500,11 @@ export function VideoCard({ video }: VideoCardProps) {
                 </span>
               )}
               <SeriesChip video={video} />
+              {video.meta.favorite && (
+                <span title="Favorite" className="flex items-center rounded-md bg-background/85 px-1.5 py-0.5 backdrop-blur-sm">
+                  <Heart className="h-2.5 w-2.5 fill-destructive text-destructive" />
+                </span>
+              )}
             </div>
             {isLegacyCodec(video.meta.codec) ? (
               <LegacyCodecBadge video={video} variant="card" />

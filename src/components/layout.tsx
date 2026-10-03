@@ -5,7 +5,7 @@ import {
   Search, Grid3X3, List, Settings, Film, FolderOpen, Plus, RefreshCw,
   Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users, ChevronDown, X, Tag, Calendar,
   Pause, Play, ScanSearch, LoaderCircle, Copy, History, Clock, CheckSquare, ScanFace,
-  ListVideo, Shuffle, Tv, Trash2, Menu, PanelLeft, PanelLeftClose,
+  ListVideo, Shuffle, Tv, Trash2, Menu, PanelLeft, PanelLeftClose, Heart,
 } from 'lucide-react'
 import { Button } from './ui/button'
 import { getTagColorStyle } from './tag-badge'
@@ -103,7 +103,7 @@ export function Sidebar({ nav }: { nav?: SidebarNav }) {
     collections, collectionCounts, seriesGroups,
     resolutionCounts, orientationCounts, ratingCounts,
     durationCounts, countryCounts, sceneCounts, personCounts, pathCounts, yearCounts, yearDuplicateCounts,
-    continueCount, recentCount,
+    continueCount, recentCount, codecCounts, favoriteCount,
   } = useApp()
   const { mobileOpen, closeMobile } = nav ?? {}
 
@@ -237,6 +237,24 @@ export function Sidebar({ nav }: { nav?: SidebarNav }) {
               Recently Played
             </span>
             <span className="text-xs text-muted-foreground">{recentCount}</span>
+          </button>
+        )}
+        {favoriteCount > 0 && (
+          <button
+            onClick={() => setFilter('favorite', filters.favorite ? null : true)}
+            title="Videos you marked with the heart"
+            className={cn(
+              "flex items-center justify-between rounded-lg px-3 py-2 text-sm transition-smooth",
+              filters.favorite
+                ? "bg-surface text-foreground"
+                : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+            )}
+          >
+            <span className="flex items-center gap-2">
+              <Heart className={cn('h-4 w-4', filters.favorite && 'fill-destructive text-destructive')} />
+              Favorites
+            </span>
+            <span className="text-xs text-muted-foreground">{favoriteCount}</span>
           </button>
         )}
       </nav>
@@ -502,6 +520,24 @@ export function Sidebar({ nav }: { nav?: SidebarNav }) {
             ))}
           {Object.keys(personCounts).length === 0 && (
             <p className="px-3 py-2 text-xs text-muted-foreground">No persons assigned</p>
+          )}
+        </SidebarSection>
+
+        {/* Codec (as probed from the file) */}
+        <SidebarSection title="Codec" icon={Film} defaultOpen={false}>
+          {Object.entries(codecCounts)
+            .sort((a, b) => b[1] - a[1])
+            .map(([codec, count]) => (
+              <FilterItem
+                key={codec}
+                label={codec.toUpperCase()}
+                count={count}
+                active={filters.codec === codec}
+                onClick={() => setFilter('codec', filters.codec === codec ? null : codec)}
+              />
+            ))}
+          {Object.keys(codecCounts).length === 0 && (
+            <p className="px-3 py-2 text-xs text-muted-foreground">No codecs probed yet</p>
           )}
         </SidebarSection>
 

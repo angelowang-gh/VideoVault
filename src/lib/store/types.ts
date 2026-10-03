@@ -25,6 +25,8 @@ export interface Filters {
   faceClusterId: string | null
   collectionId: string | null
   seriesKey: string | null
+  codec: string | null
+  favorite: boolean | null
 }
 
 export interface AppState {
@@ -123,6 +125,8 @@ export interface AppContextType extends AppState {
   yearDuplicateCounts: Record<string, number>
   duplicateScopeCount: number
   collectionCounts: Record<string, number>
+  codecCounts: Record<string, number>
+  favoriteCount: number
   seriesGroups: SeriesGroup[]
   seriesInfoByVideoId: Map<string, SeriesInfo>
   shuffleSeed: number | null
@@ -152,4 +156,6 @@ export const defaultFilters: Filters = {
   faceClusterId: null,
   collectionId: null,
   seriesKey: null,
+  codec: null,
+  favorite: null,
 }

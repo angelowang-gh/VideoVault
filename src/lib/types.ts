@@ -31,6 +31,12 @@ export interface VideoMeta {
   // the fallback display everywhere.
   title?: string
   year?: number
+  // Extended library metadata, edited on the player page.
+  cast?: string[]
+  studio?: string
+  synopsis?: string
+  // Real favorite flag (independent of any user-created tag).
+  favorite?: boolean
   rating: Rating
   country: string
   scene: string

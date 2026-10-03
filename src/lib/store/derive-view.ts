@@ -60,6 +60,8 @@ export function filterVideos({ videos, filters, faceClusters, tagNamesById, seri
     }
     if (filters.seriesKey && seriesInfoByVideoId.get(v.id)?.key !== filters.seriesKey) return false
     if (filters.collectionId && !collectionOrder?.has(v.id)) return false
+    if (filters.codec && v.meta.codec !== filters.codec) return false
+    if (filters.favorite && !v.meta.favorite) return false
     return true
   })
 }
@@ -133,6 +135,8 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
   const tagCounts: Record<string, number> = {}
   const pathCounts: Record<string, number> = {}
   const yearCounts: Record<string, number> = {}
+  const codecCounts: Record<string, number> = {}
+  let favoriteCount = 0
 
   for (const v of state.videos) {
     const year = yearOf(v.lastModified)
@@ -145,6 +149,8 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
     if (v.meta.scene) sceneCounts[v.meta.scene] = (sceneCounts[v.meta.scene] || 0) + 1
     if (v.meta.person) personCounts[v.meta.person] = (personCounts[v.meta.person] || 0) + 1
     for (const tid of v.tagIds) tagCounts[tid] = (tagCounts[tid] || 0) + 1
+    if (v.meta.codec) codecCounts[v.meta.codec] = (codecCounts[v.meta.codec] || 0) + 1
+    if (v.meta.favorite) favoriteCount++
     for (const sp of state.scanPaths) {
       if (v.path.startsWith(sp)) { pathCounts[sp] = (pathCounts[sp] || 0) + 1; break }
     }
@@ -166,5 +172,6 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
     yearDuplicateCounts,
     duplicateScopeCount: filtered.length,
     continueCount, recentCount, collectionCounts,
+    codecCounts, favoriteCount,
   }
 }

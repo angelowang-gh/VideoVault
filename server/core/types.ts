@@ -18,6 +18,11 @@ export interface VideoMeta {
   // Probed from the file (first video stream codec name); drives the legacy
   // codec badge and the remux/HLS decisions.
   codec?: string
+  // Extended library metadata, edited on the player page.
+  cast?: string[]
+  studio?: string
+  synopsis?: string
+  favorite?: boolean
   rating: number
   country: string
   scene: string
