@@ -66,6 +66,16 @@ export interface ConvertQueueStatus {
   pending: Array<{ videoId: string; name: string }>
 }
 
+// Live state of the on-the-fly HLS transcode ("transcode while playing") that
+// backs playback of codecs the browser cannot decode.
+export interface HlsTranscodeStatus {
+  running: boolean
+  percent: number
+  speed: number | null
+  done?: boolean
+  error?: string
+}
+
 // A video deleted to the Windows recycle bin, kept restorable in-app.
 export interface TrashItem {
   videoId: string

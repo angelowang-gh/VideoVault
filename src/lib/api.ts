@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ConvertQueueStatus } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ConvertQueueStatus, HlsTranscodeStatus } from './types'
 
 const BASE = '/api'
 
@@ -46,6 +46,7 @@ export const api = {
     body: JSON.stringify({}),
   }),
   getRemuxProgress: (videoId: string) => request<{ running: boolean; percent: number; speed: number | null; done?: boolean; error?: string }>(`/videos/${videoId}/remux-progress`),
+  getHlsStatus: (videoId: string) => request<HlsTranscodeStatus>(`/videos/${videoId}/hls-status`),
   convertVideo: (videoId: string) => request<{ started: boolean }>(`/videos/${videoId}/convert`, { method: 'POST', body: JSON.stringify({}) }),
   batchConvert: (videoIds: string[]) =>
     request<{ queued: number; skipped: Array<{ videoId: string; reason: string }> }>('/videos/batch-convert', {
@@ -255,6 +256,13 @@ export const api = {
 
 export function getVideoStreamUrl(videoId: string): string {
   return `/video-stream/${videoId}`
+}
+
+// The on-the-fly transcode stream for codecs the browser cannot decode. The
+// first fetch of the manifest starts the transcode server-side, so opening
+// this URL is what kicks the conversion off.
+export function getHlsManifestUrl(videoId: string): string {
+  return `/video-stream/${videoId}/hls/index.m3u8`
 }
 
 // Whether the app itself runs on the machine that hosts the server. On the

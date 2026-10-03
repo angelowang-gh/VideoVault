@@ -22,7 +22,8 @@ VideoVault 是一个基于 Web 的本地视频库管理应用。它扫描你指�
 - **批量整理**：多选模式下点选或 Shift 范围选择视频，统一设置标签（添加/替换）、评分、国家、场景、人物，全部操作有确认弹框
 - **评分与元数据**：星级评分，支持按国家、场景、人物三个维度归类整理
 - **独立播放页**：点击视频在本页打开播放器（Ctrl/中键点击仍可新开标签页）；支持 `←` / `→` 方向键，每次快退 / 快进 5 秒；单击画面暂停 / 播放，双击进入 / 退出全屏；返回时自动恢复资料库的筛选参数、排序与浏览位置
-- **资源管理器定位**：卡片、列表与播放页均可一键在资源管理器中打开文件所在文件夹（并选中该文件，仅主机可用）；浏览器解不出的编码（如 HEVC、AVI、WMV）在播放页会自动弹出兜底面板，提供同一入口。卡片右上角的格式标签会用琥珀色标注 VP6/H.263（FLV1）等浏览器无法解码的旧编码（如 `FLV·VP6F`），这类视频会直接回退到系统播放器
+- **资源管理器定位**：卡片、列表与播放页均可一键在资源管理器中打开文件所在文件夹（并选中该文件，仅主机可用）；浏览器解不出的编码（如 HEVC、AVI、WMV）在播放页会自动弹出兜底面板，提供同一入口。卡片右上角的格式标签会用琥珀色标注 VP6/H.263（FLV1）等浏览器无法解码的旧编码（如 `FLV·VP6F`），这类视频可通过 HLS 实时转码在浏览器直接观看（见下）
+- **边转边播（HLS 实时转码）**：浏览器完全解不出的视频（HEVC、WMV、Xvid 等）在兜底面板点「Transcode & play」即可直接观看——服务端把源文件实时转码为 H.264/AAC 的 HLS 分段流（4 秒一段），第一段就绪立即开播，后续边看边转；时间轴随转码进度逐步解锁，进度浮标实时显示百分比与速度。转码完成后缓存为完整的 HLS 点播流（`data/hls/`），之后播放无需再转、时间轴完整可拖动；无人观看的进行中转码会自动停止并清理（仅保留已完成的缓存）
 - **FLV/MKV/AVI 网页直接播放**：FLV、MKV、AVI、MPG、TS 等容器首次播放时，服务端自动做一次无损重封装（`-c copy`，不重新编码）并缓存为 MP4，之后浏览器直接播放，转换期间播放页实时显示百分比与速度。若文件的视频编码本身就是浏览器不支持的（VP6、Xvid/DivX 的 mpeg4、WMV3 等），重封装救不了，会在探测后立即回退到系统播放器——卡片右上角的琥珀色格式标签会提前标注这类文件
 - **一键转码副本**：琥珀色格式标签（`AVI·MPEG4` 等）同时是转码按钮——点击确认后，服务端把该视频转码为浏览器可播放的 H.264/AAC MP4（恒定质量 CRF 19），以 `<原名> (web).mp4` 的形式写入源文件同目录；标签上实时显示百分比与速度，完成后资料库自动刷新，新副本可直接在浏览器播放（源文件不改动，仅主机可用，需确认）。副本会继承源文件的修改时间，因此和原件排在同一年份分组里
 - **批量转码队列**：多选模式下点「Convert to web copy」，把选中视频中的旧编码文件全部加入后台转码队列（一次只转一个，浏览器友好或已存在副本的自动跳过并说明原因）；右下角悬浮指示器实时显示当前进度和剩余数量，转码完成的新副本继承源文件时间戳并自动出现在原件旁边（仅主机可用，需确认）
@@ -52,6 +53,7 @@ VideoVault 是一个基于 Web 的本地视频库管理应用。它扫描你指�
                                                 │    shots/      │  视频截图
                                                 │    faces/      │  人脸头像
                                                 │   remuxed/     │  浏览器兼容播放的 MP4 重封装缓存
+                                                │      hls/      │  边转边播的 HLS 实时转码缓存
                                                 └────────────────┘
 ```
 
@@ -196,10 +198,10 @@ npm run dev:server
 npm run build
 
 # 完整回归测试
-node --test src/lib/store.test.cjs server/app-data-backup.test.cjs server/batch-tags.test.cjs server/collections.test.cjs server/duplicates.test.cjs server/folder-isolation.test.cjs server/lan-access.test.cjs server/migrate-meta.test.cjs server/orphans.test.cjs server/person-names.test.cjs server/remux.test.cjs server/shots.test.cjs server/trash.test.cjs server/video-files.test.cjs server/watch-state.test.cjs
+node --test src/lib/store.test.cjs server/app-data-backup.test.cjs server/batch-tags.test.cjs server/collections.test.cjs server/duplicates.test.cjs server/folder-isolation.test.cjs server/lan-access.test.cjs server/migrate-meta.test.cjs server/orphans.test.cjs server/person-names.test.cjs server/hls.test.cjs server/remux.test.cjs server/shots.test.cjs server/trash.test.cjs server/video-files.test.cjs server/watch-state.test.cjs
 ```
 
-测试覆盖查重队列与筛选、内容查重、目录数据边界、截图封面、文字姓名候选、观看进度状态、批量标签、移动重命名迁移、回收站、彻底删除与备份抹除、片单、数据备份导入、系统播放器打开端点、局域网写入策略、容器重封装以及孤儿数据报告。测试使用隔离数据；Windows 环境若无创建符号链接的权限，相关用例会跳过。
+测试覆盖查重队列与筛选、内容查重、目录数据边界、截图封面、文字姓名候选、观看进度状态、批量标签、移动重命名迁移、回收站、彻底删除与备份抹除、片单、数据备份导入、系统播放器打开端点、局域网写入策略、容器重封装、HLS 实时转码以及孤儿数据报告。测试使用隔离数据；Windows 环境若无创建符号链接的权限，相关用例会跳过。
 
 `npm run preview` 仅预览构建后的前端，不会自动启动后端；API 服务仍需单独运行。当前没有 `npm test` 脚本，请使用上面的 `node --test` 命令。
 

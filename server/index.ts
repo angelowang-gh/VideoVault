@@ -37,6 +37,7 @@ const THUMB_DIR = path.join(DATA_DIR, 'thumbnails')
 const FACES_DIR = path.join(DATA_DIR, 'faces')
 const SHOTS_DIR = path.join(DATA_DIR, 'shots')
 const REMUX_DIR = path.join(DATA_DIR, 'remuxed')
+const HLS_DIR = path.join(DATA_DIR, 'hls')
 
 // Video extensions
 const VIDEO_EXTENSIONS = new Set([
@@ -396,6 +397,17 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     },
     DB_FILE,
     DATA_DIR,
+    // Lets the HLS tests shrink the abandoned-transcode idle window.
+    hlsSetIdleMs: (ms: number) => { hlsIdleMs = ms },
+    // Test teardown: kill every running transcode, then wait until their
+    // close handlers released the processes (Windows locks the fixture dir
+    // while an ffmpeg child is alive).
+    hlsStopAll: () => {
+      for (const job of [...hlsJobs.values()]) abandonHlsJob(job, 'Server stopped')
+    },
+    hlsWaitIdle: async () => {
+      while (hlsJobs.size > 0) await new Promise(resolve => setTimeout(resolve, 100))
+    },
   }
 }
 
@@ -2307,6 +2319,8 @@ function purgeVideoData(data: AppData, videoId: string) {
   }
   try { fs.rmSync(path.join(SHOTS_DIR, videoId), { recursive: true, force: true }) } catch { /* best effort */ }
   try { fs.rmSync(getRemuxPath(videoId), { force: true }) } catch { /* best effort */ }
+  try { fs.rmSync(getHlsDir(videoId), { recursive: true, force: true }) } catch { /* best effort */ }
+  hlsProgress.delete(videoId)
   persistVideoPurge(videoId, [...affectedClusters])
 }
 
@@ -2409,6 +2423,11 @@ function listOrphanEntries(): Array<{ id: string; name: string; path: string | n
   try {
     for (const dir of fs.readdirSync(SHOTS_DIR, { withFileTypes: true })) {
       if (dir.isDirectory()) add(dir.name, 'shots')
+    }
+  } catch { /* no cache dir yet */ }
+  try {
+    for (const dir of fs.readdirSync(HLS_DIR, { withFileTypes: true })) {
+      if (dir.isDirectory()) add(dir.name, 'hls')
     }
   } catch { /* no cache dir yet */ }
   return [...kindsOf.entries()]
@@ -3350,6 +3369,67 @@ app.get('/video-stream/:videoId', async (req, res) => {
   }
 })
 
+// --- HLS live-transcode playback ---
+// The manifest request doubles as the transcode trigger: the first fetcher
+// starts ffmpeg and waits for the first segment, later fetchers join the run
+// in progress. Both routes refresh the job's idle clock — their traffic is
+// what proves somebody is still watching.
+
+app.get('/video-stream/:videoId/hls/index.m3u8', (req, res) => {
+  void requestHlsManifest(res, req.params.videoId)
+})
+
+app.get('/video-stream/:videoId/hls/:file', (req, res) => {
+  const { videoId } = req.params
+  const file = String(req.params.file)
+  // Only run-token segment names are served; anything else (and any path
+  // separator) is a miss. .ts.tmp files stay invisible for the same reason.
+  if (!/^seg[a-z0-9]+_\d{5}\.ts$/i.test(file)) {
+    res.status(404).json({ success: false, error: 'Not found' })
+    return
+  }
+  touchHlsActivity(videoId)
+  const segPath = path.join(getHlsDir(videoId), file)
+  let stat: fs.Stats
+  try {
+    stat = fs.statSync(segPath)
+    if (!stat.isFile()) throw new Error('not a file')
+  } catch {
+    // Normal mid-transcode: the manifest listed a segment ffmpeg has not
+    // finished; hls.js retries on its own schedule.
+    res.status(404).json({ success: false, error: 'Segment not ready' })
+    return
+  }
+  res.writeHead(200, {
+    'Content-Type': 'video/mp2t',
+    'Content-Length': stat.size,
+    // Segment content for a given run-token URL never changes (temp_file +
+    // atomic rename), so aggressive caching is safe — even across rewinds.
+    'Cache-Control': 'public, max-age=31536000, immutable',
+  })
+  streamFile(segPath, res)
+})
+
+// Pollable live-transcode status for the player's progress chip. Polling also
+// counts as watching: it refreshes the idle clock like manifest/segment reads.
+app.get('/api/videos/:videoId/hls-status', (req, res) => {
+  const { videoId } = req.params
+  if (!lookupVideoRaw(videoId)) {
+    res.status(404).json({ success: false, error: 'Video not found' })
+    return
+  }
+  touchHlsActivity(videoId)
+  const progress = hlsProgress.get(videoId)
+  if (progress) {
+    res.json({ success: true, data: progress })
+    return
+  }
+  res.json({
+    success: true,
+    data: { running: false, percent: 0, speed: null, done: hlsManifestCompleted(videoId) },
+  })
+})
+
 // --- Thumbnail cache ---
 function getThumbPath(videoId: string): string {
   return path.join(THUMB_DIR, `${videoId}.jpg`)
@@ -3483,6 +3563,18 @@ function migrateVideoData(data: AppData, oldId: string, newId: string) {
   const toRemux = getRemuxPath(newId)
   if (fs.existsSync(fromRemux) && !fs.existsSync(toRemux)) {
     try { fs.renameSync(fromRemux, toRemux) } catch { /* keep the cache under the old id */ }
+  }
+  // A live transcode writes into the directory that is about to move, so it is
+  // abandoned rather than renamed; a finished VOD cache just follows the id.
+  const hlsJob = hlsJobs.get(oldId)
+  if (hlsJob) {
+    abandonHlsJob(hlsJob, 'The video moved — live transcoding restarts on the next play')
+  } else {
+    const fromHls = getHlsDir(oldId)
+    const toHls = getHlsDir(newId)
+    if (fs.existsSync(fromHls) && !fs.existsSync(toHls)) {
+      try { fs.renameSync(fromHls, toHls) } catch { /* keep the cache under the old id */ }
+    }
   }
   persistVideoMigration(oldId, newId)
 }
@@ -3815,6 +3907,259 @@ function captureVideoCodec(videoId: string, videoPath: string): Promise<void> {
     persistVideoMeta(videoId)
     noteLibraryChanged()
   }, () => { /* probe failed; retried on a later thumbnail request */ })
+}
+
+// --- On-the-fly HLS transcoding ("transcode while playing") ---
+// Files whose video codec no browser can decode (HEVC, WMV, MPEG-4 part 2...)
+// are transcoded into an HLS EVENT playlist — H.264/AAC in short MPEG-TS
+// segments — that grows while ffmpeg works: playback starts as soon as the
+// first segments exist and keeps pulling segments behind the transcode
+// frontier. When the source ends, ffmpeg appends #EXT-X-ENDLIST and the
+// directory stays on disk as a VOD cache, so every later play is plain VOD
+// with the whole timeline seekable. A run nobody watches (no manifest,
+// segment or status request for a while) is killed and its partial output
+// discarded — an unfinished EVENT playlist can never complete, so keeping it
+// would only waste disk. Segment names carry a per-run token so stale browser
+// caches from an abandoned run can never be mixed into a later one.
+const HLS_SEGMENT_SECONDS = 4
+let hlsIdleMs = 90_000
+
+interface HlsProgress { percent: number; speed: number | null; running: boolean; done?: boolean; error?: string }
+const hlsProgress = new Map<string, HlsProgress>()
+
+interface HlsJob {
+  videoId: string
+  runId: string
+  dir: string
+  proc: ReturnType<typeof spawn> | null
+  launched: boolean
+  settled: boolean
+  abortReason: string | null
+  lastActivity: number
+  idleTimer: NodeJS.Timeout | null
+}
+const hlsJobs = new Map<string, HlsJob>()
+
+function getHlsDir(videoId: string): string {
+  return path.join(HLS_DIR, videoId)
+}
+
+function hlsManifestPath(videoId: string): string {
+  return path.join(getHlsDir(videoId), 'index.m3u8')
+}
+
+// A completed transcode is a self-contained VOD: ffmpeg only writes
+// #EXT-X-ENDLIST once the whole source has been converted.
+function hlsManifestCompleted(videoId: string): boolean {
+  try {
+    return fs.readFileSync(hlsManifestPath(videoId), 'utf8').includes('#EXT-X-ENDLIST')
+  } catch {
+    return false
+  }
+}
+
+function touchHlsActivity(videoId: string): void {
+  const job = hlsJobs.get(videoId)
+  if (job) job.lastActivity = Date.now()
+}
+
+// Wipes the only state a finished-but-never-completed run can leave: a
+// directory whose EVENT playlist has no ENDLIST. Called before a fresh
+// transcode starts and once at server startup.
+function removeUnfinishedHlsDir(videoId: string): void {
+  try { fs.rmSync(getHlsDir(videoId), { recursive: true, force: true }) } catch { /* best effort */ }
+  hlsProgress.delete(videoId)
+}
+
+function settleHlsJob(job: HlsJob, ok: boolean, error?: string): void {
+  if (job.settled) return
+  job.settled = true
+  if (job.idleTimer) { clearInterval(job.idleTimer); job.idleTimer = null }
+  if (hlsJobs.get(job.videoId) === job) hlsJobs.delete(job.videoId)
+  if (ok && hlsManifestCompleted(job.videoId)) {
+    hlsProgress.set(job.videoId, { percent: 100, speed: null, running: false, done: true })
+  } else {
+    removeUnfinishedHlsDir(job.videoId)
+    hlsProgress.set(job.videoId, { percent: 0, speed: null, running: false, error: error ?? 'Transcoding failed' })
+  }
+}
+
+function abandonHlsJob(job: HlsJob, reason: string): void {
+  if (job.settled) return
+  job.abortReason = reason
+  try { job.proc?.kill() } catch { /* already gone */ }
+  // When no process was ever spawned (still waiting for a pool slot) nobody
+  // else settles the job; with one, the close handler carries the reason.
+  if (!job.launched) settleHlsJob(job, false, reason)
+}
+
+function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: number | undefined): HlsJob {
+  const existing = hlsJobs.get(videoId)
+  if (existing) return existing
+  const dir = getHlsDir(videoId)
+  fs.mkdirSync(dir, { recursive: true })
+  const job: HlsJob = {
+    videoId, runId: Date.now().toString(36), dir,
+    proc: null, launched: false, settled: false, abortReason: null,
+    lastActivity: Date.now(), idleTimer: null,
+  }
+  hlsJobs.set(videoId, job)
+  hlsProgress.set(videoId, { percent: 0, speed: null, running: true })
+
+  const launch = () => {
+    if (job.settled) return // abandoned while queued
+    if (!ffmpegPath) { settleHlsJob(job, false, 'ffmpeg is unavailable'); return }
+    if (activeFfmpeg >= FFMPEG_MAX_CONCURRENT) { ffmpegWaiters.push(launch); return }
+    job.launched = true
+    let released = false
+    const releasePool = () => {
+      if (released) return
+      released = true
+      activeFfmpeg--
+      const next = ffmpegWaiters.shift()
+      if (next) next()
+    }
+    // CRF 19 + veryfast matches the batch convert; the two chained scalers cap
+    // landscape width and portrait height at 1920 without ever upscaling, so
+    // even 4K sources stay near realtime on the host CPU.
+    const proc = spawn(ffmpegPath, [
+      '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
+      '-i', srcPath,
+      '-map', '0:v:0', '-map', '0:a:0?',
+      '-c:v', 'libx264', '-crf', '19', '-preset', 'veryfast',
+      '-vf', "scale=w='trunc(min(iw,1920)/2)*2':h=-2,scale=w=-2:h='trunc(min(ih,1920)/2)*2'",
+      '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
+      '-sn', '-dn',
+      '-force_key_frames', `expr:gte(t,n_forced*${HLS_SEGMENT_SECONDS})`,
+      '-f', 'hls',
+      '-hls_time', String(HLS_SEGMENT_SECONDS),
+      '-hls_list_size', '0',
+      '-hls_playlist_type', 'event',
+      '-hls_segment_type', 'mpegts',
+      '-hls_flags', 'independent_segments+temp_file',
+      '-hls_segment_filename', path.join(dir, `seg${job.runId}_%05d.ts`),
+      '-start_number', '0',
+      path.join(dir, 'index.m3u8'),
+    ], { windowsHide: true })
+    job.proc = proc
+    job.idleTimer = setInterval(() => {
+      if (Date.now() - job.lastActivity > hlsIdleMs) {
+        console.log('[hls] abandoning idle transcode:', videoId)
+        abandonHlsJob(job, 'Live transcoding stopped because nobody was watching')
+      }
+      // The tick scales with the idle window so tests can shrink both.
+    }, Math.max(250, Math.min(15_000, hlsIdleMs / 3)))
+    let buffer = ''
+    proc.stdout?.on('data', (d: Buffer) => {
+      buffer += d.toString()
+      const lines = buffer.split('\n')
+      buffer = lines.pop() ?? ''
+      const get = (key: string) => lines.find(l => l.startsWith(`${key}=`))
+      const outTime = get('out_time_ms') ?? get('out_time_us')
+      const speedMatch = get('speed')?.match(/([\d.]+)x/)
+      if (outTime !== undefined || speedMatch) {
+        // ffmpeg's out_time_ms is misnamed: the value is microseconds.
+        const seconds = outTime !== undefined ? Number(outTime.split('=')[1]) / 1e6 : undefined
+        const percent = seconds !== undefined && durationSeconds
+          ? Math.min(99, Math.max(0, Math.round(seconds / durationSeconds * 100)))
+          : 0
+        hlsProgress.set(videoId, { percent, speed: speedMatch ? Number(speedMatch[1]) : null, running: true })
+      }
+    })
+    proc.on('close', code => {
+      releasePool()
+      if (job.settled) return // abandoned — cleanup already ran
+      if (code === 0) settleHlsJob(job, true)
+      else {
+        // Surface ffmpeg's actual complaint; the partial output is unusable.
+        const tail = stderrTail.split('\n').filter(Boolean).slice(-3).join(' | ')
+        settleHlsJob(job, false, job.abortReason ?? `ffmpeg exited with code ${code}${tail ? `: ${tail}` : ''}`)
+      }
+    })
+    let stderrTail = ''
+    proc.stderr?.on('data', (d: Buffer) => {
+      stderrTail = (stderrTail + d.toString()).slice(-2000)
+    })
+    proc.on('error', err => {
+      console.error('[hls spawn error]', err.message)
+      releasePool()
+      if (!job.settled) settleHlsJob(job, false, job.abortReason ?? err.message)
+    })
+  }
+  launch()
+  return job
+}
+
+// A directory left behind by a crashed server or an abandoned run holds an
+// EVENT playlist that can never finish — wipe it so a fresh play re-transcodes.
+function ensureFreshHlsState(videoId: string): void {
+  if (hlsJobs.has(videoId)) return
+  if (!fs.existsSync(getHlsDir(videoId))) return
+  if (!hlsManifestCompleted(videoId)) removeUnfinishedHlsDir(videoId)
+}
+
+async function answerHlsManifest(res: express.Response, videoId: string): Promise<void> {
+  const manifestPath = hlsManifestPath(videoId)
+  // The playlist is rewritten in place on every segment completion, so one
+  // unlucky read can land mid-write; retry briefly before giving up.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const text = fs.readFileSync(manifestPath, 'utf8')
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.apple.mpegurl',
+        'Content-Length': Buffer.byteLength(text),
+        // Manifests change while the transcode runs; segments carry their own
+        // immutable caching, so a manifest must never be cached.
+        'Cache-Control': 'no-store',
+      })
+      res.end(text)
+      return
+    } catch {
+      if (attempt >= 2) {
+        res.status(404).json({ success: false, error: 'The HLS stream for this video is not ready' })
+        return
+      }
+      await new Promise(resolve => setTimeout(resolve, 60))
+    }
+  }
+}
+
+async function requestHlsManifest(res: express.Response, videoId: string): Promise<void> {
+  const resolved = lookupVideoRaw(videoId)
+  if (!resolved) {
+    res.status(404).json({ success: false, error: 'Video not found' })
+    return
+  }
+  if (hlsManifestCompleted(videoId)) {
+    await answerHlsManifest(res, videoId)
+    return
+  }
+  ensureFreshHlsState(videoId)
+  const duration = loadData().videoMeta[videoId]?.duration
+  const job = startHlsTranscode(videoId, resolved.path, duration)
+  touchHlsActivity(videoId)
+  // Gate the first answer on the first finished segment: a manifest with no
+  // segments yet is valid HLS but sends the player into a stall-retry loop.
+  // The settled check comes second — a short source can legitimately finish
+  // before this poll notices, which is just a completed VOD.
+  const deadline = Date.now() + 30_000
+  const firstSegment = path.join(job.dir, `seg${job.runId}_00000.ts`)
+  while (Date.now() < deadline) {
+    if (fs.existsSync(firstSegment)) {
+      await answerHlsManifest(res, videoId)
+      return
+    }
+    // The player is right here waiting for the stream — that is activity too,
+    // or a slow-to-start run would be abandoned mid-startup.
+    touchHlsActivity(videoId)
+    if (job.settled) {
+      const reason = hlsProgress.get(videoId)?.error ?? 'The live transcode could not start'
+      res.status(503).json({ success: false, error: reason })
+      return
+    }
+    await new Promise(resolve => setTimeout(resolve, 200))
+  }
+  res.status(503).json({ success: false, error: 'The live transcode is still starting' })
 }
 
 async function writeThumbnailFrame(videoPath: string, seekPos: number | null, outPath: string, width = THUMB_WIDTH): Promise<boolean> {
@@ -5039,6 +5384,26 @@ if (servingDist) {
     res.sendFile(path.join(DIST_DIR, 'index.html'))
   })
 }
+
+// Any HLS directory a previous process left behind holds an unfinished EVENT
+// playlist (its ffmpeg is gone), which can never complete — wipe those so the
+// next play re-transcodes instead of stalling at a phantom live edge.
+try {
+  for (const entry of fs.readdirSync(HLS_DIR, { withFileTypes: true })) {
+    if (entry.isDirectory() && !hlsManifestCompleted(entry.name)) {
+      try { fs.rmSync(path.join(HLS_DIR, entry.name), { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+  }
+} catch { /* no hls cache dir yet */ }
+
+// ffmpeg children must not outlive the server — a still-running transcode
+// would keep writing into a directory the next startup wipes as stale.
+process.on('exit', () => {
+  for (const job of hlsJobs.values()) {
+    if (job.idleTimer) clearInterval(job.idleTimer)
+    try { job.proc?.kill() } catch { /* already gone */ }
+  }
+})
 
 app.listen(PORT, () => {
   productionListening = true

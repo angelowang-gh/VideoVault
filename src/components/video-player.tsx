@@ -1,11 +1,11 @@
 import { useApp } from '@/lib/store'
-import { api, getVideoStreamUrl, isLocalClient } from '@/lib/api'
+import { api, getVideoStreamUrl, getHlsManifestUrl, isLocalClient } from '@/lib/api'
 import { setFaceProcessingPaused } from '@/lib/thumbnail'
 import { formatFileSize, formatDuration } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
-import type { Rating, VideoFile, FaceClusterInfo, VideoShot } from '@/lib/types'
+import type { Rating, VideoFile, FaceClusterInfo, VideoShot, HlsTranscodeStatus } from '@/lib/types'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
-import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling, Circle, CircleCheck, ListVideo, SkipForward, Tv, Milestone, RefreshCw, FolderOpen } from 'lucide-react'
+import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling, Circle, CircleCheck, ListVideo, SkipForward, Tv, Milestone, RefreshCw, FolderOpen, MonitorPlay } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
@@ -363,12 +363,20 @@ export function VideoPlayerPage() {
   const [useRemux, setUseRemux] = useState(false)
   const [remuxing, setRemuxing] = useState(false)
   const [remuxStatus, setRemuxStatus] = useState<{ percent: number; speed: number | null } | null>(null)
+  // On-the-fly HLS transcoding: when even the remuxed stream cannot decode
+  // (HEVC, WMV, MPEG-4 part 2...), the fallback panel offers to play the
+  // source through a live H.264/AAC transcode instead of only pointing at the
+  // system player.
+  const [hlsMode, setHlsMode] = useState(false)
+  const [hlsStatus, setHlsStatus] = useState<HlsTranscodeStatus | null>(null)
   useEffect(() => {
     setDecodeFailed(false)
     setDecodeRetry(0)
     setUseRemux(false)
     setRemuxing(false)
     setRemuxStatus(null)
+    setHlsMode(false)
+    setHlsStatus(null)
   }, [videoId])
 
   // Live feedback while the server converts the container.
@@ -384,6 +392,82 @@ export function VideoPlayerPage() {
     const timer = setInterval(poll, 1000)
     return () => { stopped = true; clearInterval(timer) }
   }, [remuxing, videoId])
+
+  // Live-transcode status: drives the progress chip, and the polling itself is
+  // what keeps the server-side transcode alive (it stops when nobody watches).
+  useEffect(() => {
+    if (!hlsMode || !videoId) { setHlsStatus(null); return }
+    let stopped = false
+    let timer: number | null = null
+    const poll = () => {
+      api.getHlsStatus(videoId)
+        .then(s => {
+          if (stopped) return
+          setHlsStatus(s)
+          if (s.done && timer !== null) { clearInterval(timer); timer = null }
+          if (s.error) { setHlsMode(false); setDecodeFailed(true) }
+        })
+        .catch(() => {})
+    }
+    poll()
+    timer = window.setInterval(poll, 1000)
+    return () => { stopped = true; if (timer !== null) clearInterval(timer) }
+  }, [hlsMode, videoId])
+
+  // Attach hls.js once the transcode stream exists. The first manifest fetch
+  // both starts the server-side transcode and waits for the first segment, so
+  // hls.js receives an immediately playable playlist instead of an empty live
+  // manifest it would have to stall and retry on.
+  useEffect(() => {
+    if (!hlsMode || !videoId) return
+    const el = videoRef.current
+    if (!el) return
+    let cancelled = false
+    let instance: { destroy: () => void } | null = null
+    const manifestUrl = getHlsManifestUrl(videoId)
+    void (async () => {
+      let streamReady = false
+      try {
+        const probe = await fetch(manifestUrl)
+        streamReady = probe.ok
+      } catch { /* server unreachable — handled below */ }
+      if (cancelled) return
+      if (!streamReady) {
+        setHlsMode(false)
+        setDecodeFailed(true)
+        return
+      }
+      const { default: Hls } = await import('hls.js')
+      if (cancelled) return
+      if (Hls.isSupported()) {
+        const hls = new Hls({ enableWorker: true, backBufferLength: 30 })
+        instance = hls
+        hls.loadSource(manifestUrl)
+        hls.attachMedia(el)
+        hls.on(Hls.Events.MANIFEST_PARSED, () => { el.play().catch(() => {}) })
+        hls.on(Hls.Events.ERROR, (_event, data) => {
+          if (!data.fatal) return
+          // Any fatal stream error funnels back to the decode-failure panel,
+          // which offers another transcode attempt plus the system player.
+          hls.destroy()
+          instance = null
+          setHlsMode(false)
+          setDecodeFailed(true)
+        })
+      } else if (el.canPlayType('application/vnd.apple.mpegurl')) {
+        // Safari plays HLS natively.
+        el.src = manifestUrl
+        el.play().catch(() => {})
+      } else {
+        setHlsMode(false)
+        setDecodeFailed(true)
+      }
+    })()
+    return () => {
+      cancelled = true
+      instance?.destroy()
+    }
+  }, [hlsMode, videoId])
 
   const revealFolder = async () => {
     if (!video || !isLocalClient) return
@@ -863,7 +947,7 @@ export function VideoPlayerPage() {
         <div ref={containerRef} className="relative flex-1 bg-black flex items-center justify-center min-w-0 min-h-0">
           <video
             ref={videoRef}
-            key={`${video.id}#${decodeRetry}`}
+            key={`${video.id}#${decodeRetry}#${hlsMode ? 'hls' : 'native'}`}
             controls
             autoPlay
             style={videoStyle}
@@ -873,6 +957,10 @@ export function VideoPlayerPage() {
             onMouseLeave={clearHoverPreview}
             onPointerDown={clearHoverPreview}
             onError={() => {
+              // In HLS mode the element is fed by hls.js, whose own error
+              // events handle failures — this only fires for the Safari
+              // native-HLS path.
+              if (hlsMode) { setHlsMode(false); setDecodeFailed(true); return }
               if (!useRemux) { setUseRemux(true); setRemuxing(true) }
               else { setRemuxing(false); setDecodeFailed(true) }
             }}
@@ -882,7 +970,7 @@ export function VideoPlayerPage() {
               const v = e.currentTarget
               if (v.videoWidth && v.videoHeight) setNaturalAspect(v.videoWidth / v.videoHeight)
             }}
-            src={`${getVideoStreamUrl(video.id)}${useRemux ? '?remux=1' : ''}`}
+            src={hlsMode ? undefined : `${getVideoStreamUrl(video.id)}${useRemux ? '?remux=1' : ''}`}
             onEnded={() => {
               const el = videoRef.current
               const duration = el?.duration && !Number.isNaN(el.duration) ? el.duration : 0
@@ -910,6 +998,18 @@ export function VideoPlayerPage() {
               <img src={hoverShot.url} alt="" className="w-44 rounded-md border border-border shadow-card-hover" />
               <span className="mt-1 rounded bg-black/80 px-1.5 py-0.5 text-[11px] tabular-nums text-white">
                 {formatDuration(hoverPreview.time)}
+              </span>
+            </div>
+          )}
+
+          {/* Live-transcode status while the HLS stream converts as it plays */}
+          {hlsMode && !decodeFailed && !showRecommend && (!hlsStatus || !hlsStatus.done) && (
+            <div className="absolute left-3 top-3 z-20 flex items-center gap-2 rounded-lg bg-background/85 px-2.5 py-1.5 shadow-card-hover backdrop-blur-sm">
+              <div className="h-3 w-3 shrink-0 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />
+              <span className="text-xs tabular-nums text-muted-foreground" aria-live="polite">
+                {hlsStatus?.running
+                  ? `Live transcode ${hlsStatus.percent}%${hlsStatus.speed ? ` · ${hlsStatus.speed}x` : ''}`
+                  : 'Starting live transcode…'}
               </span>
             </div>
           )}
@@ -963,26 +1063,37 @@ export function VideoPlayerPage() {
             </div>
           )}
 
-          {/* Decode-failure fallback: point at the folder, playback via the OS player */}
+          {/* Decode-failure fallback: live transcode playback, or the OS player */}
           {decodeFailed && !showRecommend && (
             <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/85 backdrop-blur-sm animate-fade-in">
               <div className="mx-4 w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-card-hover text-center animate-scale-in">
-                <FolderOpen className="mx-auto h-8 w-8 text-muted-foreground" />
+                <MonitorPlay className="mx-auto h-8 w-8 text-muted-foreground" />
                 <h3 className="mt-2 text-sm font-semibold text-foreground">This browser can't decode this file</h3>
                 <p className="mt-2 text-sm text-muted-foreground">
                   {video.meta.codec
-                    ? `The video codec (${video.meta.codec.toUpperCase()}) can't be decoded by browsers, so converting the container can't help. Open its folder in Explorer and play it with your own player.`
-                    : 'The container or codec (e.g. HEVC, AVI, WMV) isn\'t supported here. Open its folder in Explorer and play it with your own player.'}
+                    ? `The video codec (${video.meta.codec.toUpperCase()}) can't be decoded by browsers, so converting the container can't help. Watch it through a live transcode, or open its folder in Explorer.`
+                    : 'The container or codec (e.g. HEVC, AVI, WMV) isn\'t supported here. Watch it through a live transcode, or open its folder in Explorer.'}
                 </p>
-                <div className="mt-4 flex justify-center gap-2">
+                <div className="mt-4 flex flex-wrap justify-center gap-2">
+                  <Button
+                    size="sm"
+                    title="Play while the file converts to H.264 in the background"
+                    onClick={() => { setDecodeFailed(false); setHlsMode(true) }}
+                  >
+                    <MonitorPlay className="mr-1 h-3.5 w-3.5" />
+                    Transcode &amp; play
+                  </Button>
                   <Button variant="outline" size="sm" onClick={() => { setDecodeRetry(n => n + 1); setUseRemux(false); setDecodeFailed(false) }}>Try again</Button>
                   {isLocalClient && (
-                    <Button size="sm" onClick={() => void revealFolder()}>
+                    <Button variant="outline" size="sm" onClick={() => void revealFolder()}>
                       <FolderOpen className="mr-1 h-3.5 w-3.5" />
-                      Open folder in Explorer
+                      Open folder
                     </Button>
                   )}
                 </div>
+                <p className="mt-3 text-[10px] text-muted-foreground">
+                  Transcoding starts playing right away and converts the rest in the background — the whole timeline becomes seekable as the conversion advances.
+                </p>
               </div>
             </div>
           )}
