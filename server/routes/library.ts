@@ -15,7 +15,7 @@ import {
   classifyDuration, findVideo, generateVideoId,
 } from '../core/scan'
 import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getHlsDir } from '../core/paths'
-import { captureVideoCodec, probeVideoInfoCached } from '../core/media'
+import { captureProbeMeta, probeVideoInfoCached } from '../core/media'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { ensureThumbnail, ensureShots } from './stream'
 import { syncDuplicatePaths, isInsideVideoRoot, videoStatKey, scanPathsKey, validateDuplicateFile } from './duplicates'
@@ -575,12 +575,14 @@ app.get('/api/videos/:videoId/device', async (req, res) => {
   const existing = data.videoMeta[videoId]?.device
   if (typeof existing === 'string') {
     // Device already probed; the codec may still be missing on older entries.
-    if (typeof data.videoMeta[videoId]?.codec !== 'string') void captureVideoCodec(videoId, video.path)
+    if (typeof data.videoMeta[videoId]?.codec !== 'string') void captureProbeMeta(videoId, video.path)
     res.json({ success: true, data: { device: existing || null } })
     return
   }
 
   const info = await probeVideoInfoCached(videoId, video.path)
+  // Fill codec/dimensions/duration (with classifications) before the device write
+  await captureProbeMeta(videoId, video.path)
   // Re-read after the probe: other writes may have landed while it ran
   const fresh = loadData()
   const meta = { ...(fresh.videoMeta[videoId] || { ...defaultMeta }) }

@@ -12,7 +12,7 @@ import {
   lookupVideoRaw, findVideo, moveVideoFile, noteLibraryChanged, invalidateScanCache, hlsHook,
 } from '../core/scan'
 import {
-  streamFile, parseRangeHeader, THUMB_WIDTH, runFfmpeg, runFfmpegCollect, captureVideoCodec, probeVideoInfoCached,
+  streamFile, parseRangeHeader, THUMB_WIDTH, runFfmpeg, runFfmpegCollect, captureProbeMeta, probeVideoInfoCached,
   acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch,
 } from '../core/media'
 import { isLocalControlRequest } from '../core/access'
@@ -51,7 +51,7 @@ app.get('/video-stream/:videoId', async (req, res) => {
     }
     // A legacy codec survives any remux — refuse fast instead of converting
     // gigabytes into another unplayable file.
-    if (typeof loadData().videoMeta[videoId]?.codec !== 'string') await captureVideoCodec(videoId, resolved.path)
+    if (typeof loadData().videoMeta[videoId]?.codec !== 'string') await captureProbeMeta(videoId, resolved.path)
     const codec = loadData().videoMeta[videoId]?.codec
     if (typeof codec === 'string' && LEGACY_VIDEO_CODECS.has(codec)) {
       res.status(409).json({ success: false, error: `The video codec (${codec.toUpperCase()}) cannot be decoded by browsers, so remuxing cannot help — use the system player` })
@@ -847,7 +847,7 @@ app.get('/api/thumbnails/:videoId', async (req, res) => {
   const probedMeta = loadData().videoMeta[videoId]
   if (typeof probedMeta?.codec !== 'string') {
     const video = findVideo(loadData(), videoId)
-    if (video && REMUX_EXTENSIONS.has(video.extension)) void captureVideoCodec(videoId, video.path)
+    if (video && REMUX_EXTENSIONS.has(video.extension)) void captureProbeMeta(videoId, video.path)
   }
 
   if (!fs.existsSync(coverPath) && !fs.existsSync(thumbPath)) {
@@ -1061,7 +1061,7 @@ async function buildConvertItem(data: AppData, videoId: string): Promise<Convert
   if (!video) return 'Video not found in loaded folders'
   // The codec may not be probed yet — a batch click must not silently skip
   // files just because nobody opened their cards before.
-  if (typeof data.videoMeta[videoId]?.codec !== 'string') await captureVideoCodec(videoId, video.path)
+  if (typeof data.videoMeta[videoId]?.codec !== 'string') await captureProbeMeta(videoId, video.path)
   const codec = data.videoMeta[videoId]?.codec
   if (!codec || !LEGACY_VIDEO_CODECS.has(codec)) return `Codec ${codec || 'unknown'} is already browser-friendly — no conversion needed`
   const outPath = path.join(path.dirname(path.resolve(video.path)), `${video.name.replace(/\.[^.]+$/, '')}${CONVERT_SUFFIX}`)

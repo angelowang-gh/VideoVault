@@ -3,7 +3,8 @@ import { spawn } from 'child_process'
 import ffmpegPath from 'ffmpeg-static'
 import type express from 'express'
 import { defaultMeta, persistVideoMeta } from './data'
-import { noteLibraryChanged } from './scan'
+import type { VideoMeta } from './types'
+import { noteLibraryChanged, classifyResolution, classifyOrientation, classifyDuration } from './scan'
 import { loadData } from './data'
 
 // --- Safe file streaming ---
@@ -129,6 +130,9 @@ function runFfmpeg(args: string[]): Promise<boolean> {
 // stderr and exits non-zero because no output file is given. Shares the
 // ffmpeg process pool with thumbnail generation.
 export interface ProbeInfo {
+  /** First video stream's pixel dimensions, when the stream reports them. */
+  width?: number
+  height?: number
   duration?: number
   device?: string
   /** First video stream's codec name (h264, vp6f, mpeg4...). */
@@ -147,6 +151,14 @@ function parseProbeOutput(stderr: string): ProbeInfo {
   // sits right after "Video:" before any profile parentheses.
   const codecMatch = stderr.match(/:\s*Video:\s*([a-zA-Z0-9_]+)/)
   if (codecMatch) result.codec = codecMatch[1].toLowerCase()
+  // The same Video: line carries "1920x1080" between the pixel format and the
+  // SAR/DAR notes; the first WxH pair is the frame size.
+  const videoLine = stderr.match(/^\s*Stream.*Video:.*$/m)?.[0] ?? ''
+  const dimsMatch = videoLine.match(/(\d{2,5})x(\d{2,5})/)
+  if (dimsMatch) {
+    result.width = Number(dimsMatch[1])
+    result.height = Number(dimsMatch[2])
+  }
   const make = stderr.match(/^\s*make\s*:\s*(.+)$/mi)?.[1]?.trim()
   const model = stderr.match(/^\s*model\s*:\s*(.+)$/mi)?.[1]?.trim()
   if (make && model && make.toLowerCase() !== model.toLowerCase()) {
@@ -201,14 +213,38 @@ function probeVideoInfoCached(videoId: string, videoPath: string): Promise<Probe
 // codecs browsers cannot decode (VP6/H.263...). Fire-and-forget from the
 // thumbnail path; the write bumps the library version so clients pick the
 // badge up on their next refresh.
-function captureVideoCodec(videoId: string, videoPath: string): Promise<void> {
-  if (typeof loadData().videoMeta[videoId]?.codec === 'string') return Promise.resolve()
+// Records probed container facts — codec, pixel dimensions, duration, plus
+// their resolution/orientation/duration classifications — once per video, so
+// cards can badge legacy codecs and show metadata without any browser-side
+// decoding. Fire-and-forget from the thumbnail and list paths; the write bumps
+// the library version so clients pick the changes up on their next refresh.
+function captureProbeMeta(videoId: string, videoPath: string): Promise<void> {
+  const existing = loadData().videoMeta[videoId]
+  const known = typeof existing?.codec === 'string' && typeof existing?.width === 'number'
+    && typeof existing?.duration === 'number'
+  if (known) return Promise.resolve()
   return probeVideoInfoCached(videoId, videoPath).then(info => {
-    if (!info.codec) return
+    if (!info.codec && !info.width && !info.duration) return
     const fresh = loadData()
     const meta = { ...(fresh.videoMeta[videoId] || { ...defaultMeta }) }
-    if (typeof meta.codec === 'string') return
-    meta.codec = info.codec
+    let changed = false
+    if (typeof info.codec === 'string' && typeof meta.codec !== 'string') {
+      meta.codec = info.codec
+      changed = true
+    }
+    if (typeof info.width === 'number' && typeof meta.width !== 'number' && typeof info.height === 'number') {
+      meta.width = info.width
+      meta.height = info.height
+      meta.resolution = classifyResolution(info.width, info.height) as VideoMeta['resolution']
+      meta.orientation = classifyOrientation(info.width, info.height) as VideoMeta['orientation']
+      changed = true
+    }
+    if (typeof info.duration === 'number' && info.duration > 0 && typeof meta.duration !== 'number') {
+      meta.duration = info.duration
+      meta.durationCategory = classifyDuration(info.duration) as VideoMeta['durationCategory']
+      changed = true
+    }
+    if (!changed) return
     fresh.videoMeta[videoId] = meta
     persistVideoMeta(videoId)
     noteLibraryChanged()
@@ -233,4 +269,4 @@ export function releaseFfmpegSlot(): void {
 }
 export function deferFfmpegLaunch(launch: () => void): void { ffmpegWaiters.push(launch) }
 
-export { streamFile, parseRangeHeader, THUMB_WIDTH, FFMPEG_MAX_CONCURRENT, runFfmpeg, runFfmpegCollect, probeVideoInfoCached, captureVideoCodec }
+export { streamFile, parseRangeHeader, THUMB_WIDTH, FFMPEG_MAX_CONCURRENT, runFfmpeg, runFfmpegCollect, probeVideoInfoCached, captureProbeMeta }

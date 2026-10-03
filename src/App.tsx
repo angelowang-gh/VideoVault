@@ -12,10 +12,10 @@ import { VideoPlayerPage } from '@/components/video-player'
 import { SettingsPanel } from '@/components/settings-modal'
 import { ConvertQueueIndicator } from '@/components/convert-queue-indicator'
 import { ToastContainer, toast } from '@/components/ui/toast'
-import { setDimensionFlushCallback, setFaceContext } from '@/lib/thumbnail'
+import { setFaceContext } from '@/lib/thumbnail'
 
 function MainPage() {
-  const { showSettings, setShowSettings, batchUpdateMeta, faceProcessedIds, refreshFaces, setFilter, lastScanMigrations, trashItems } = useApp()
+  const { showSettings, setShowSettings, faceProcessedIds, refreshFaces, setFilter, lastScanMigrations, trashItems } = useApp()
   const [tab, setTab] = useState<MainTab>('videos')
   const prevTab = useRef<MainTab>('videos')
 
@@ -43,15 +43,6 @@ function MainPage() {
     setShowSettings(false)
     setTab(t => (t === 'settings' ? prevTab.current : t))
   }
-
-  // Set up auto-flush for detected video dimensions
-  useEffect(() => {
-    setDimensionFlushCallback((updates) => {
-      if (Object.keys(updates).length > 0) {
-        batchUpdateMeta(updates).catch(() => {})
-      }
-    })
-  }, [batchUpdateMeta])
 
   // Wire face processing context (processed video IDs + refresh after uploads)
   useEffect(() => {

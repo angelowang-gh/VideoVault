@@ -17,8 +17,24 @@ function generateVideoId(filePath: string): string {
   return 'v_' + Math.abs(hash).toString(36)
 }
 
-// Mirror of the frontend duration classifier, used when the server fills
-// in duration itself (e.g. during device probing).
+// Mirrors of the frontend classifiers, used when the server fills in
+// resolution / orientation / duration itself (device probing, face frames).
+function classifyResolution(width: number, height: number): string {
+  const longer = Math.max(width, height)
+  if (longer >= 3840) return '4K'
+  if (longer >= 2560) return '2K'
+  if (longer >= 1920) return '1080p'
+  if (longer >= 1280) return '720p'
+  if (longer >= 640) return '480p'
+  return 'other'
+}
+
+function classifyOrientation(width: number, height: number): string {
+  if (width > height) return 'landscape'
+  if (height > width) return 'portrait'
+  return 'square'
+}
+
 function classifyDuration(seconds: number): string {
   const minutes = seconds / 60
   if (minutes < 1) return '<1min'
@@ -331,7 +347,7 @@ export function markProductionListening(): void { productionListening = true }
 export function getLibraryVersion(): number { return libraryVersion }
 
 export {
-  generateVideoId, classifyDuration, scanDirectoryRaw, invalidateScanCache, scanDirectory,
+  generateVideoId, classifyDuration, classifyResolution, classifyOrientation, scanDirectoryRaw, invalidateScanCache, scanDirectory,
   getActiveVideoIds, noteLibraryChanged, syncLibraryWatchers, purgeVideoData, moveVideoFile,
   lookupVideoRaw, findVideo,
 }

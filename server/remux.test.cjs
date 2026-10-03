@@ -206,7 +206,7 @@ test('remuxing is refused for containers browsers already understand', async t =
   assert.match(response.text, /browser-friendly/)
 })
 
-test('the probe records the video codec so cards can badge legacy ones', async t => {
+test('the probe records codec, dimensions and duration so cards skip browser decoding', async t => {
   // flv1 is Sorenson Spark H.263 — the codec legacy Flash Videos carry.
   const f = await fixture(t, ['old.flv'], { videoCodec: 'flv1' })
   const id = generateVideoId(path.join(f.dirA, 'old.flv'))
@@ -214,6 +214,15 @@ test('the probe records the video codec so cards can badge legacy ones', async t
   assert.equal(response.status, 200, response.text)
   const meta = f.server.state.getState().videoMeta[id]
   assert.equal(meta.codec, 'flv1', 'the probed codec must be stored for the legacy badge')
+  // The fixture FLV is 128x72; the probe parses the stream's frame size so the
+  // server can fill in resolution/orientation without any browser decoding.
+  // The flv1 fixture is encoded at 176x144.
+  assert.equal(meta.width, 176, 'probed width is stored')
+  assert.equal(meta.height, 144, 'probed height is stored')
+  assert.equal(meta.resolution, 'other', 'the resolution classification follows the frame size')
+  assert.equal(meta.orientation, 'landscape')
+  assert.ok(meta.duration > 0 && meta.duration < 5, 'the probed duration is stored')
+  assert.equal(meta.durationCategory, '<1min')
 })
 
 test('a legacy-codec AVI refuses remux instantly instead of producing an unplayable MP4', async t => {
