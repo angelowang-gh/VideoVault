@@ -4,11 +4,12 @@ import express from 'express'
 import { app, PORT } from './app'
 import {
   loadData, backupDatabaseFile, listDbBackups, closeDatabase, getState,
-  readLibrarySnapshotRows, execSql, reloadData, resetBackupCheckGate, seedState,
+  readLibrarySnapshotRows, execSql, selectSql, reloadData, resetBackupCheckGate, seedState,
   DB_FILE, DATA_DIR,
 } from './core/data'
 import { syncLibraryWatchers, markProductionListening } from './core/scan'
 import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle } from './routes/stream'
+import { flushHashWrites } from './routes/duplicates'
 
 // Route modules register their handlers on import; the order mirrors the
 // original single-file registration order.
@@ -74,6 +75,8 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     // Raw escape hatch for test fixtures that must plant values JSON cannot
     // carry (e.g. Infinity descriptors), followed by a memory reload.
     exec: execSql,
+    // Read escape hatch for tests that must verify persisted rows (hash cache).
+    select: selectSql,
     reload: reloadData,
     // Simulates time passing so a persist re-evaluates the daily backup gate.
     resetBackupCheckGate,
@@ -90,5 +93,7 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     // while an ffmpeg child is alive).
     hlsStopAll: stopAllHlsJobs,
     hlsWaitIdle: waitHlsIdle,
+    // The hash cache flushes on an idle timer; tests flush explicitly.
+    hashFlushNow: flushHashWrites,
   }
 }

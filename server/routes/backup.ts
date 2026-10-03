@@ -38,6 +38,9 @@ function validateImportedAppData(raw: unknown): { data: AppData } | { error: str
     scenes: Array.isArray(value.scenes) ? (value.scenes as string[]) : DEFAULT_SCENES,
     persons: Array.isArray(value.persons) ? (value.persons as string[]) : DEFAULT_PERSONS,
     scanPaths: value.scanPaths as string[],
+    // Convert settings ride along with exports; older payloads get defaults.
+    convertEncoder: typeof value.convertEncoder === 'string' ? value.convertEncoder : 'auto',
+    convertQuality: Number.isInteger(value.convertQuality) ? (value.convertQuality as number) : 19,
     faceProcessed: isRecord(value.faceProcessed) ? (value.faceProcessed as AppData['faceProcessed']) : {},
     faces: isRecord(value.faces) ? (value.faces as AppData['faces']) : {},
     faceClusters: isRecord(value.faceClusters) ? (value.faceClusters as AppData['faceClusters']) : {},

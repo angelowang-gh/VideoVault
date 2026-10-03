@@ -6,7 +6,7 @@ import ffmpegPath from 'ffmpeg-static'
 import type { AppData, VideoInfo } from '../core/types'
 import { v4 as uuidv4 } from 'uuid'
 import { app } from '../app'
-import { defaultMeta, loadData, persistVideoMeta } from '../core/data'
+import { defaultMeta, loadData, persistVideoMeta, persistSettingScalar } from '../core/data'
 import { DATA_DIR, REMUX_DIR, HLS_DIR, SHOTS_DIR, THUMB_DIR, ensureDataDir, getThumbPath, getCoverPath, getRemuxPath, getHlsDir } from '../core/paths'
 import {
   lookupVideoRaw, findVideo, moveVideoFile, noteLibraryChanged, invalidateScanCache, hlsHook,
@@ -499,7 +499,7 @@ async function writeThumbnailFrame(videoPath: string, seekPos: number | null, ou
   return ok && fs.existsSync(outPath) && fs.statSync(outPath).size > 0
 }
 
-function ensureThumbnail(video: VideoInfo): Promise<boolean> {
+export function ensureThumbnail(video: VideoInfo): Promise<boolean> {
   const thumbPath = getThumbPath(video.id)
   if (fs.existsSync(thumbPath)) return Promise.resolve(true)
 
@@ -645,7 +645,7 @@ async function captureShot(videoPath: string, seekPos: number, outPath: string):
 
 
 
-function ensureShots(video: VideoInfo): Promise<ShotGeneration> {
+export function ensureShots(video: VideoInfo): Promise<ShotGeneration> {
   const metaPath = getShotMetaPath(video.id)
   if (fs.existsSync(metaPath)) {
     try {
@@ -893,12 +893,80 @@ export interface ConvertQueueItem {
   duration?: number
 }
 
+// --- Encoder selection ---
+// 'auto' picks the first working hardware encoder and falls back to libx264;
+// an explicit pick falls back the same way when the hardware disappears.
+const HW_ENCODER_CANDIDATES = [
+  { id: 'h264_nvenc', label: 'NVIDIA NVENC' },
+  { id: 'h264_qsv', label: 'Intel QSV' },
+  { id: 'h264_amf', label: 'AMD AMF' },
+  { id: 'h264_mf', label: 'Media Foundation (Windows)' },
+] as const
+let encoderProbe: { probedAt: number; available: string[]; probing: Promise<string[]> | null } | null = null
+
+// Probe by really encoding three frames: an encoder listed by -encoders still
+// fails at runtime without the hardware present.
+function probeEncoders(force = false): Promise<string[]> {
+  if (!force && encoderProbe && Date.now() - encoderProbe.probedAt < 5 * 60_000) return Promise.resolve(encoderProbe.available)
+  if (encoderProbe?.probing) return encoderProbe.probing
+  const probing = (async () => {
+    const available: string[] = []
+    const ff = ffmpegPath
+    if (!ff) return available
+    for (const candidate of HW_ENCODER_CANDIDATES) {
+      const ok = await new Promise<boolean>(resolve => {
+        const child = spawn(ff, [
+          '-hide_banner', '-loglevel', 'error', '-y',
+          '-f', 'lavfi', '-i', 'testsrc=duration=0.3:size=256x256:rate=10', '-frames:v', '3',
+          '-c:v', candidate.id, '-f', 'null', '-',
+        ], { windowsHide: true })
+        const timer = setTimeout(() => { try { child.kill() } catch { /* already gone */ } resolve(false) }, 10_000)
+        child.on('close', code => { clearTimeout(timer); resolve(code === 0) })
+        child.on('error', () => { clearTimeout(timer); resolve(false) })
+      })
+      if (ok) available.push(candidate.id)
+    }
+    encoderProbe = { probedAt: Date.now(), available, probing: null }
+    return available
+  })()
+  encoderProbe = { probedAt: encoderProbe?.probedAt ?? 0, available: encoderProbe?.available ?? [], probing }
+  return probing
+}
+
+function resolveConvertEncoder(encoder: string, available: string[]): string {
+  if (encoder === 'auto') return available[0] ?? 'libx264'
+  if (encoder === 'libx264') return 'libx264'
+  return available.includes(encoder) ? encoder : 'libx264'
+}
+
+// Quality maps to each encoder's native rate control: CRF for x264, CQ/QP
+// equivalents for the hardware blocks.
+function videoEncoderArgs(encoder: string, quality: number): string[] {
+  switch (encoder) {
+    case 'h264_nvenc':
+      return ['-c:v', 'h264_nvenc', '-rc', 'vbr', '-cq', String(quality), '-b:v', '0', '-pix_fmt', 'yuv420p']
+    case 'h264_qsv':
+      return ['-c:v', 'h264_qsv', '-global_quality', String(quality), '-pix_fmt', 'nv12']
+    case 'h264_amf':
+      return ['-c:v', 'h264_amf', '-rc', 'cqp', '-qp_i', String(quality), '-qp_p', String(quality + 2), '-pix_fmt', 'nv12']
+    case 'h264_mf':
+      return ['-c:v', 'h264_mf', '-pix_fmt', 'yuv420p']
+    default:
+      return ['-c:v', 'libx264', '-crf', String(quality), '-preset', 'veryfast']
+  }
+}
+
 const convertPending: ConvertQueueItem[] = []
 let convertCurrent: ConvertQueueItem | null = null
 let convertRunning = false
+// Failed conversions stay listed until a retry succeeds or the video becomes
+// ineligible; the queue indicator surfaces them with a retry action.
+const convertFailures: Array<{ videoId: string; name: string; reason: string; at: number }> = []
 
 function enqueueConvert(item: ConvertQueueItem): void {
   fs.mkdirSync(path.dirname(item.tmpPath), { recursive: true })
+  const failureIndex = convertFailures.findIndex(entry => entry.videoId === item.videoId)
+  if (failureIndex >= 0) convertFailures.splice(failureIndex, 1)
   convertPending.push(item)
   pumpConvertQueue()
 }
@@ -923,10 +991,18 @@ function pumpConvertQueue(): void {
         noteLibraryChanged()
       } else {
         try { if (fs.existsSync(item.tmpPath)) fs.unlinkSync(item.tmpPath) } catch { /* best effort */ }
-        if (!status?.error) remuxProgress.set(item.videoId, { percent: 0, speed: null, running: false, error: 'Conversion failed' })
+        const reason = status?.error ?? 'Conversion failed'
+        if (!status?.error) remuxProgress.set(item.videoId, { percent: 0, speed: null, running: false, error: reason })
+        const existing = convertFailures.find(entry => entry.videoId === item.videoId)
+        if (existing) { existing.reason = reason; existing.at = Date.now() }
+        else convertFailures.push({ videoId: item.videoId, name: item.name, reason, at: Date.now() })
       }
     } catch (err) {
-      remuxProgress.set(item.videoId, { percent: 0, speed: null, running: false, error: (err as Error).message })
+      const reason = (err as Error).message
+      remuxProgress.set(item.videoId, { percent: 0, speed: null, running: false, error: reason })
+      const existing = convertFailures.find(entry => entry.videoId === item.videoId)
+      if (existing) { existing.reason = reason; existing.at = Date.now() }
+      else convertFailures.push({ videoId: item.videoId, name: item.name, reason, at: Date.now() })
     }
     convertRunning = false
     convertCurrent = null
@@ -949,6 +1025,7 @@ function convertQueueSnapshot() {
         }
       : null,
     pending: convertPending.map(item => ({ videoId: item.videoId, name: item.name })),
+    failed: convertFailures,
   }
 }
 
@@ -989,11 +1066,17 @@ function runTranscode(videoId: string, srcPath: string, outPath: string, duratio
         return
       }
       let buffer = ''
-      // CRF 19 + veryfast: constant visual quality at a workable speed; the
-      // H.264/AAC pair is what every browser decodes.
+      // Resolve the encoder at job start so a settings change applies to the
+      // next item without a restart; the H.264/AAC pair is what every browser
+      // decodes, only the video encoder varies.
+      const data = loadData()
+      const quality = data.convertQuality ?? 19
+      const encoderArgs = videoEncoderArgs(
+        resolveConvertEncoder(data.convertEncoder ?? 'auto', encoderProbe?.available ?? []),
+        quality)
       const proc = spawn(ffmpegPath, [
         '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
-        '-i', srcPath, '-c:v', 'libx264', '-crf', '19', '-preset', 'veryfast',
+        '-i', srcPath, ...encoderArgs,
         '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', '-f', 'mp4', outPath,
       ], { windowsHide: true })
       proc.stdout?.on('data', (d: Buffer) => {
@@ -1090,7 +1173,60 @@ app.post('/api/videos/batch-convert', async (req, res) => {
 app.get('/api/videos/convert-queue', (req, res) => {
   res.json({ success: true, data: convertQueueSnapshot() })
 })
-// --- Random preview screenshots ---
+
+// Encoder capabilities + current convert tuning. The probe really encodes
+// three frames per candidate, so the result reflects working hardware, not
+// just a compiled-in encoder name.
+app.get('/api/videos/convert-settings', async (req, res) => {
+  const available = await probeEncoders(req.query.refresh === '1')
+  const data = loadData()
+  const encoder = data.convertEncoder ?? 'auto'
+  res.json({
+    success: true,
+    data: {
+      encoders: [
+        { id: 'auto', label: 'Auto (hardware if available)' },
+        { id: 'libx264', label: 'Software (libx264)' },
+        ...HW_ENCODER_CANDIDATES.map(candidate => ({
+          id: candidate.id,
+          label: candidate.label,
+          available: available.includes(candidate.id),
+        })),
+      ],
+      encoder,
+      quality: data.convertQuality ?? 19,
+    },
+  })
+})
+
+app.put('/api/videos/convert-settings', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Convert settings are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const body = req.body ?? {}
+  const encoder = body.encoder
+  const quality = body.quality
+  const validEncoders = ['auto', 'libx264', ...HW_ENCODER_CANDIDATES.map(candidate => candidate.id)]
+  if (typeof encoder !== 'string' || !validEncoders.includes(encoder)) {
+    res.status(400).json({ success: false, error: 'Unknown encoder' })
+    return
+  }
+  if (!Number.isInteger(quality) || (quality as number) < 14 || (quality as number) > 32) {
+    res.status(400).json({ success: false, error: 'Quality must be an integer between 14 and 32' })
+    return
+  }
+  const data = loadData()
+  data.convertEncoder = encoder
+  data.convertQuality = quality
+  persistSettingScalar('convertEncoder', encoder)
+  persistSettingScalar('convertQuality', quality)
+  res.json({ success: true, data: { encoder, quality } })
+})// --- Random preview screenshots ---
 async function handleShotsRequest(req: express.Request, res: express.Response, regenerate: boolean) {
   const videoId = String(req.params.videoId)
   if (!/^\w+$/.test(videoId)) {

@@ -63,6 +63,10 @@ export interface AppData {
   scenes: string[]
   persons: string[]
   scanPaths: string[]
+  // Convert queue tuning: 'auto' | 'libx264' | a probed hardware encoder id.
+  convertEncoder?: string
+  // libx264 CRF / hardware quality-equivalent; lower is better quality.
+  convertQuality?: number
   faceProcessed: Record<string, boolean>
   faces: Record<string, FaceRecord>
   faceClusters: Record<string, FaceCluster>

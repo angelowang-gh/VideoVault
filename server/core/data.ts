@@ -3,7 +3,7 @@ import path from 'path'
 import Database from 'better-sqlite3'
 import type { AppData, VideoInfo, VideoMeta, WatchState } from './types'
 import { v4 as uuidv4 } from 'uuid'
-import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, ensureDataDir } from './paths'
+import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, ensureDataDir } from './paths'
 
 
 function applyDataMigrations(data: AppData): AppData {
@@ -112,6 +112,12 @@ CREATE TABLE IF NOT EXISTS library_snapshot (
   name TEXT NOT NULL,
   size INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS duplicate_hashes (
+  stat_key TEXT PRIMARY KEY,
+  sample TEXT,
+  full TEXT,
+  updated_at INTEGER NOT NULL
+);
 `
 
 function openDatabase(): Database.Database {
@@ -131,6 +137,19 @@ function readSettingsList(key: string, fallback: string[]): string[] {
   try {
     const parsed = JSON.parse(row.value)
     return Array.isArray(parsed) ? parsed.map(String) : fallback
+  } catch {
+    return fallback
+  }
+}
+
+// Single-value settings (encoder choice, quality) read straight from the
+// settings table; lists keep their own helper above.
+function readSettingScalar<T>(key: string, fallback: T): T {
+  try {
+    const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined
+    if (!row) return fallback
+    const parsed = JSON.parse(row.value)
+    return parsed === undefined || parsed === null ? fallback : parsed as T
   } catch {
     return fallback
   }
@@ -195,6 +214,8 @@ function loadAllData(): AppData {
     scenes: readSettingsList('scenes', DEFAULT_SCENES),
     persons: readSettingsList('persons', DEFAULT_PERSONS),
     scanPaths: readSettingsList('scanPaths', []),
+    convertEncoder: readSettingScalar('convertEncoder', 'auto'),
+    convertQuality: readSettingScalar('convertQuality', 19),
     faceProcessed,
     faces,
     faceClusters,
@@ -205,6 +226,9 @@ function loadAllData(): AppData {
 
 // Backups copy the database file after a checkpoint so the snapshot is always
 // self-contained; WAL recovery data never matters for a backup.
+// The manifest sits beside the database backup and records what derived-cache
+// directories existed when the backup was taken, so a restored backup can be
+// compared against the surviving caches ("rebuild" covers what went missing).
 function backupDatabaseFile(): string | null {
   if (!fs.existsSync(DB_FILE)) return null
   ensureDataDir()
@@ -212,9 +236,18 @@ function backupDatabaseFile(): string | null {
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
   const backupPath = `${DB_FILE}.bak-${stamp}`
   fs.copyFileSync(DB_FILE, backupPath)
+  try {
+    const manifest = { createdAt: Date.now(), caches: collectCacheStats() }
+    fs.writeFileSync(`${backupPath}.manifest.json`, JSON.stringify(manifest, null, 2))
+  } catch (err) {
+    // A missing manifest must not fail the backup itself.
+    console.error('[backup] manifest write failed:', err)
+  }
   const backups = listDbBackups()
   while (backups.length > DB_BACKUP_KEEP) {
-    try { fs.unlinkSync(path.join(DATA_DIR, backups.shift()!)) } catch { /* already gone */ }
+    const dropped = backups.shift()!
+    try { fs.unlinkSync(path.join(DATA_DIR, dropped)) } catch { /* already gone */ }
+    try { fs.unlinkSync(path.join(DATA_DIR, `${dropped}.manifest.json`)) } catch { /* already gone */ }
   }
   return backupPath
 }
@@ -420,6 +453,8 @@ function persistAllData(next: AppData): void {
     insertSetting.run('countries', JSON.stringify(next.countries))
     insertSetting.run('scenes', JSON.stringify(next.scenes))
     insertSetting.run('persons', JSON.stringify(next.persons))
+    insertSetting.run('convertEncoder', JSON.stringify(next.convertEncoder ?? 'auto'))
+    insertSetting.run('convertQuality', JSON.stringify(next.convertQuality ?? 19))
     const insertTag = db.prepare('INSERT INTO tags (id, name, color) VALUES (?, ?, ?)')
     for (const tag of next.tags) insertTag.run(tag.id, tag.name, tag.color)
     const insertVideoTag = db.prepare('INSERT INTO video_tags (video_id, tags) VALUES (?, ?)')
@@ -684,6 +719,52 @@ export function replaceState(next: AppData): void { data = next; lastBackupCheck
 export function getState(): AppData { return data }
 export function reloadData(): void { data = loadAllData() }
 export function execSql(sql: string, ...params: unknown[]): unknown { return db.prepare(sql).run(...params) }
+export function selectSql<T>(sql: string, ...params: unknown[]): T[] { return db.prepare(sql).all(...params) as T[] }
+// Scalar settings live in the same table as the list settings; domain modules
+// persist through here instead of touching the database handle directly.
+export function persistSettingScalar(key: string, value: unknown): void {
+  db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+    .run(key, JSON.stringify(value))
+}
+
+// Cheap directory census for the backup manifest and the settings-page cache
+// panel: file counts and total bytes per derived-asset directory.
+export function collectCacheStats(): Record<string, { files: number; bytes: number }> {
+  const stats: Record<string, { files: number; bytes: number }> = {}
+  for (const [name, dir] of [
+    ['thumbnails', THUMB_DIR], ['faces', FACES_DIR], ['remuxed', REMUX_DIR],
+  ] as Array<[string, string]>) {
+    stats[name] = { files: 0, bytes: 0 }
+    try {
+      for (const entry of fs.readdirSync(dir)) {
+        try {
+          const stat = fs.statSync(path.join(dir, entry))
+          if (stat.isFile()) { stats[name].files++; stats[name].bytes += stat.size }
+        } catch { /* vanished mid-walk */ }
+      }
+    } catch { /* no dir yet */ }
+  }
+  // Shots live one directory per video; HLS one directory per video.
+  for (const [name, dir, deep] of [
+    ['shots', SHOTS_DIR, true], ['hls', HLS_DIR, true],
+  ] as Array<[string, string, boolean]>) {
+    stats[name] = { files: 0, bytes: 0 }
+    try {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        try {
+          for (const file of fs.readdirSync(path.join(dir, entry.name))) {
+            try {
+              const stat = fs.statSync(path.join(dir, entry.name, file))
+              if (stat.isFile()) { stats[name].files++; stats[name].bytes += stat.size }
+            } catch { /* vanished mid-walk */ }
+          }
+        } catch { /* vanished mid-walk */ }
+      }
+    } catch { /* no dir yet */ }
+  }
+  return stats
+}
 export function resetBackupCheckGate(): void { lastBackupCheckAt = 0 }
 
 export {

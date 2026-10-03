@@ -1,13 +1,182 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
-import { X, FolderPlus, Trash2, Plus, FolderOpen, Globe, Clapperboard, Users, ScanFace, GitMerge, BarChart3, DatabaseBackup, Download, Upload, Loader2, FileWarning, ScanSearch } from 'lucide-react'
+import { X, FolderPlus, Trash2, Plus, FolderOpen, Globe, Clapperboard, Users, ScanFace, GitMerge, BarChart3, DatabaseBackup, Download, Upload, Loader2, FileWarning, ScanSearch, Cpu, Image, RefreshCw } from 'lucide-react'
 import { Button } from './ui/button'
 import { RenameMergeConfirmDialog, findSameNameClusters } from './person-rename-merge'
 import { useConfirm } from './ui/confirm'
 import { formatFileSize } from '@/lib/utils'
 import { toast } from './ui/toast'
-import type { FaceClusterInfo, OrphanEntry } from '@/lib/types'
+import type { FaceClusterInfo, OrphanEntry, ConvertSettings, CacheRebuildProgress } from '@/lib/types'
+
+// Encoder choice + quality for the background convert queue. Encoder probing
+// runs server-side on first load; a refresh re-runs it (new hardware, driver
+// update). Saving is host-only — LAN clients get the server's error on save.
+function ConvertSection() {
+  const [settings, setSettings] = useState<ConvertSettings | null>(null)
+  const [encoder, setEncoder] = useState('auto')
+  const [quality, setQuality] = useState(19)
+  const [busy, setBusy] = useState<'loading' | 'probing' | 'saving' | null>('loading')
+
+  const load = async (refresh = false) => {
+    setBusy(refresh ? 'probing' : 'loading')
+    try {
+      const next = await api.getConvertSettings(refresh)
+      setSettings(next)
+      setEncoder(next.encoder)
+      setQuality(next.quality)
+    } catch (err) {
+      toast(`Could not load convert settings: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  useEffect(() => { void load() }, [])
+
+  const save = async () => {
+    setBusy('saving')
+    try {
+      const result = await api.updateConvertSettings({ encoder, quality })
+      toast(`Convert settings saved — new jobs use ${result.encoder === 'libx264' ? 'software encoding' : result.encoder}`, 'success')
+      await load()
+    } catch (err) {
+      toast(`Save failed: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const dirty = !!settings && (settings.encoder !== encoder || settings.quality !== quality)
+
+  return (
+    <section>
+      <div className="mb-4 flex items-center gap-2">
+        <Cpu className="h-5 w-5 text-primary" />
+        <h3 className="text-sm font-semibold text-foreground">Transcoding</h3>
+      </div>
+      <p className="mb-3 text-xs text-muted-foreground">
+        Encoder and quality for the convert-to-web-copy queue. Auto probes the host for NVENC / QSV / AMF / Media Foundation and uses the first that works; explicit picks fall back to software when the hardware is unavailable.
+      </p>
+      {busy === 'loading' ? (
+        <div className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 animate-spin" /> Probing encoders…</div>
+      ) : settings ? (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={encoder}
+              onChange={e => setEncoder(e.target.value)}
+              className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus:border-primary focus:outline-none"
+            >
+              {settings.encoders.map(option => (
+                <option key={option.id} value={option.id} disabled={option.available === false}>
+                  {option.label}{option.available === false ? ' — unavailable' : ''}
+                </option>
+              ))}
+            </select>
+            <button
+              onClick={() => void load(true)}
+              disabled={busy !== null}
+              title="Re-probe available hardware encoders"
+              className="flex items-center gap-1 rounded-md border border-border px-2 py-1.5 text-xs text-muted-foreground transition-smooth hover:border-primary hover:text-primary disabled:opacity-40"
+            >
+              <RefreshCw className={busy === 'probing' ? 'h-3 w-3 animate-spin' : 'h-3 w-3'} />
+              Re-probe
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+              Quality
+              <input
+                type="range" min={14} max={32} step={1} value={quality}
+                onChange={e => setQuality(Number(e.target.value))}
+                className="w-40 accent-[var(--primary)]"
+              />
+              <span className="w-16 tabular-nums text-foreground">{quality} ({quality <= 18 ? 'high' : quality <= 23 ? 'balanced' : 'fast files'})</span>
+            </label>
+          </div>
+          <div>
+            <Button size="sm" disabled={!dirty || busy !== null} onClick={() => void save()}>Save</Button>
+          </div>
+        </div>
+      ) : (
+        <p className="text-xs text-muted-foreground">Convert settings unavailable.</p>
+      )}
+    </section>
+  )
+}
+
+// Derived-cache census + one-click rebuild of missing thumbnails and shots.
+function CacheSection() {
+  const [stats, setStats] = useState<Awaited<ReturnType<typeof api.getCacheStats>> | null>(null)
+  const [progress, setProgress] = useState<CacheRebuildProgress | null>(null)
+  const [starting, setStarting] = useState(false)
+
+  useEffect(() => {
+    let stopped = false
+    const loadStats = () => api.getCacheStats().then(data => { if (!stopped) setStats(data) }).catch(() => {})
+    void loadStats()
+    const timer = setInterval(() => {
+      api.getCacheRebuildProgress().then(data => {
+        if (stopped) return
+        setProgress(data)
+        if (!data.running) loadStats()
+      }).catch(() => {})
+    }, 1500)
+    return () => { stopped = true; clearInterval(timer) }
+  }, [])
+
+  const start = async () => {
+    setStarting(true)
+    try {
+      await api.startCacheRebuild()
+      toast('Cache rebuild started — missing thumbnails and shots regenerate in the background', 'success')
+    } catch (err) {
+      toast(`Rebuild failed to start: ${(err as Error).message}`, 'error')
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  const entries = stats ? Object.entries(stats.caches) : []
+  const pct = progress && progress.total > 0 ? Math.round(progress.done / progress.total * 100) : 0
+
+  return (
+    <section>
+      <div className="mb-4 flex items-center gap-2">
+        <Image className="h-5 w-5 text-primary" />
+        <h3 className="text-sm font-semibold text-foreground">Derived caches</h3>
+      </div>
+      <p className="mb-3 text-xs text-muted-foreground">
+        Thumbnails, screenshots, remux twins, HLS streams and face crops regenerate automatically when missing. The database backup carries a manifest of what existed when it was taken.
+      </p>
+      {stats && (
+        <div className="mb-3 grid grid-cols-2 gap-2 lg:grid-cols-5">
+          {entries.map(([name, entry]) => (
+            <div key={name} className="rounded-lg border border-border px-2.5 py-2">
+              <p className="text-[11px] capitalize text-muted-foreground">{name}</p>
+              <p className="text-xs font-medium tabular-nums text-foreground">{entry.files} · {formatFileSize(entry.bytes)}</p>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-3">
+        <Button variant="outline" size="sm" disabled={!!progress?.running || starting} onClick={() => void start()}>
+          <RefreshCw className="mr-1 h-3.5 w-3.5" />
+          Rebuild missing thumbnails &amp; shots
+        </Button>
+        {progress?.running && (
+          <span className="text-xs tabular-nums text-muted-foreground">
+            {progress.done}/{progress.total} videos ({pct}%){progress.failed > 0 ? ` · ${progress.failed} failed` : ''}
+          </span>
+        )}
+        {progress && !progress.running && progress.finishedAt ? (
+          <span className="text-xs text-muted-foreground">Last rebuild finished</span>
+        ) : null}
+      </div>
+    </section>
+  )
+}
 
 function OrphanDataSection() {
   const { confirm, dialog } = useConfirm()
@@ -119,6 +288,12 @@ export function SettingsPanel() {
 
           {/* Backup & restore */}
           <BackupSection />
+
+          {/* Derived caches */}
+          <CacheSection />
+
+          {/* Transcoding */}
+          <ConvertSection />
 
           {/* Orphaned data */}
           <OrphanDataSection />

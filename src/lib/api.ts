@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ConvertQueueStatus, HlsTranscodeStatus } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, HlsTranscodeStatus } from './types'
 
 const BASE = '/api'
 
@@ -54,6 +54,15 @@ export const api = {
       body: JSON.stringify({ videoIds }),
     }),
   getConvertQueue: () => request<ConvertQueueStatus>('/videos/convert-queue'),
+  getConvertSettings: (refresh = false) => request<ConvertSettings>(`/videos/convert-settings${refresh ? '?refresh=1' : ''}`),
+  updateConvertSettings: (settings: { encoder: string; quality: number }) =>
+    request<{ encoder: string; quality: number }>('/videos/convert-settings', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    }),
+  getCacheStats: () => request<CacheStats>('/library/cache-stats'),
+  startCacheRebuild: () => request<{ started: boolean }>('/library/cache-rebuild', { method: 'POST', body: JSON.stringify({}) }),
+  getCacheRebuildProgress: () => request<CacheRebuildProgress>('/library/cache-rebuild/progress'),
 
   updateVideoTags: (videoId: string, tagIds: string[]) =>
     request<{ id: string; tagIds: string[] }>(`/videos/${videoId}/tags`, {

@@ -1,0 +1,324 @@
+'use strict'
+
+// Regression tests for the transcode queue tuning (P1), the persisted
+// duplicate-hash cache (P2) and the derived-cache tooling (P3):
+//  - convert settings roundtrip (encoder probe shape, validation, persistence)
+//  - failed conversions stay listed with their reason and can be retried
+//  - duplicate hashes survive a server restart and are keyed by file identity
+//  - cache rebuild regenerates missing thumbnails/shots; cache stats report them
+//  - every database backup carries a manifest of the derived caches
+//
+// Uses the real ffmpeg-static binary — no stubbing.
+
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const http = require('node:http')
+const { createRequire } = require('node:module')
+const os = require('node:os')
+const path = require('node:path')
+const { test } = require('node:test')
+const vm = require('node:vm')
+
+const projectRoot = path.resolve(__dirname, '..')
+const projectRequire = createRequire(path.join(projectRoot, 'package.json'))
+const express = projectRequire('express')
+const ffmpegPath = projectRequire('ffmpeg-static')
+const { spawnSync } = projectRequire('child_process')
+const compiledServer = require('./server-bundle.cjs')
+
+function generateVideoId(filePath) {
+  let hash = 0
+  for (let i = 0; i < filePath.length; i++) {
+    const char = filePath.charCodeAt(i)
+    hash = ((hash << 5) - hash) + char
+    hash = hash & hash
+  }
+  return 'v_' + Math.abs(hash).toString(36)
+}
+
+async function startServer(tempRoot) {
+  let capturedApp
+  const wrappedExpress = Object.assign(function (...args) {
+    assert.equal(capturedApp, undefined)
+    capturedApp = express(...args)
+    capturedApp.listen = () => capturedApp
+    return capturedApp
+  }, express)
+  const isolatedProcess = Object.create(process, { cwd: { value: () => tempRoot } })
+  const module = { exports: {} }
+  vm.runInNewContext(compiledServer, {
+    require: id => {
+      if (id === 'express') return wrappedExpress
+      return projectRequire(id)
+    },
+    module,
+    exports: module.exports,
+    __filename: sourceFile,
+    __dirname,
+    process: isolatedProcess,
+    Buffer,
+    TextDecoder,
+    TextEncoder,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    setImmediate,
+    clearImmediate,
+  }, { filename: sourceFile, timeout: 20000 })
+  assert.equal(typeof capturedApp, 'function')
+  const closeDatabase = typeof module.exports.__closeDatabase === 'function'
+    ? module.exports.__closeDatabase
+    : null
+  const server = http.createServer((req, res) => capturedApp(req, res))
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  return {
+    state: module.exports.__test,
+    port: server.address().port,
+    async stop() {
+      if (typeof module.exports.__test.hlsStopAll === 'function') {
+        module.exports.__test.hlsStopAll()
+        await module.exports.__test.hlsWaitIdle()
+      }
+      if (typeof closeDatabase === 'function') closeDatabase()
+      if (!server.listening) return
+      await new Promise((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve())
+        server.closeAllConnections()
+      })
+    },
+    request(method, route, { body } = {}) {
+      return new Promise((resolve, reject) => {
+        const payload = body === undefined ? undefined : JSON.stringify(body)
+        const req = http.request({
+          hostname: '127.0.0.1', port: server.address().port, path: route, method, agent: false,
+          headers: {
+            ...(payload === undefined ? {} : {
+              'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload),
+            }),
+          },
+        }, res => {
+          const chunks = []
+          res.on('data', chunk => chunks.push(chunk))
+          res.on('error', reject)
+          res.on('end', () => resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            buffer: Buffer.concat(chunks),
+            text: Buffer.concat(chunks).toString('utf8'),
+          }))
+        })
+        req.on('error', reject)
+        req.setTimeout(90000, () => req.destroy(new Error(`${method} ${route} timed out`)))
+        req.end(payload)
+      })
+    },
+  }
+}
+
+const sourceFile = path.join(__dirname, 'index.ts')
+
+// A real MPEG-4 part 2 AVI (Xvid-style): a codec browsers cannot decode whose
+// conversion exercises the queue. The near-zero-duration variant keeps the
+// container header intact — the probe still reports mpeg4 — but produces no
+// frames, so the transcode itself fails deterministically.
+function makeMpeg4Avi(dir, name, duration = 0.4) {
+  const out = path.join(dir, name)
+  const result = spawnSync(ffmpegPath, [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', `testsrc=duration=${duration}:size=128x72:rate=10`,
+    '-f', 'lavfi', '-i', `sine=duration=${duration}:frequency=440`,
+    '-c:v', 'mpeg4', '-q:v', '5', '-c:a', 'aac', '-shortest', out,
+  ], { timeout: 30000 })
+  assert.equal(result.status, 0, `ffmpeg could not generate the test AVI: ${result.stderr}`)
+  return out
+}
+
+function makePlayableMp4(dir, name) {
+  const out = path.join(dir, name)
+  const result = spawnSync(ffmpegPath, [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', 'testsrc=duration=0.6:size=128x72:rate=10',
+    '-f', 'lavfi', '-i', 'sine=duration=0.6:frequency=440',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast', '-c:a', 'aac', '-shortest', out,
+  ], { timeout: 30000 })
+  assert.equal(result.status, 0, `ffmpeg could not generate the test MP4: ${result.stderr}`)
+  return out
+}
+
+async function fixture(t, files) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-convert-'))
+  let server
+  t.after(async () => {
+    try { await server?.stop() } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+  const dirA = path.join(root, 'library-a')
+  fs.mkdirSync(dirA)
+  for (const [name, maker] of Object.entries(files)) {
+    const seedDir = path.join(os.tmpdir(), 'seed-convert')
+    fs.mkdirSync(seedDir, { recursive: true })
+    fs.copyFileSync(maker(seedDir, name), path.join(dirA, name))
+    fs.rmSync(path.join(os.tmpdir(), name), { force: true })
+  }
+  server = await startServer(root)
+  const scan = await server.request('POST', '/api/scan-paths', { body: { path: dirA } })
+  assert.equal(scan.status, 200, scan.text)
+  const warm = await server.request('GET', '/api/videos')
+  assert.equal(warm.status, 200)
+  return { root, server, dirA, dataDir: path.join(root, 'data'), idOf: name => generateVideoId(path.join(dirA, name)) }
+}
+
+async function pollUntil(call, predicate, { attempts = 120, delay = 250 } = {}) {
+  let last
+  for (let i = 0; i < attempts; i++) {
+    await new Promise(resolve => setTimeout(resolve, delay))
+    last = await call()
+    if (predicate(last)) return last
+  }
+  assert.fail(`condition not met, last: ${JSON.stringify(last).slice(0, 300)}`)
+}
+
+test('convert settings expose the encoder list, validate input and persist', async t => {
+  const f = await fixture(t, { 'clip.avi': makeMpeg4Avi })
+
+  const got = await f.server.request('GET', '/api/videos/convert-settings')
+  assert.equal(got.status, 200, got.text)
+  const settings = JSON.parse(got.text).data
+  assert.equal(settings.encoder, 'auto')
+  assert.equal(settings.quality, 19)
+  const ids = settings.encoders.map(entry => entry.id)
+  assert.ok(ids.includes('auto') && ids.includes('libx264'), 'auto and software are always offered')
+  assert.ok(ids.includes('h264_nvenc') && ids.includes('h264_qsv'), 'hardware candidates are probed and listed')
+
+  const put = await f.server.request('PUT', '/api/videos/convert-settings', { body: { encoder: 'libx264', quality: 25 } })
+  assert.equal(put.status, 200, put.text)
+  assert.equal(f.server.state.getState().convertEncoder, 'libx264', 'the encoder choice persists')
+  assert.equal(f.server.state.getState().convertQuality, 25)
+
+  const badEncoder = await f.server.request('PUT', '/api/videos/convert-settings', { body: { encoder: 'h264_magic', quality: 20 } })
+  assert.equal(badEncoder.status, 400)
+  const badQuality = await f.server.request('PUT', '/api/videos/convert-settings', { body: { encoder: 'libx264', quality: 5 } })
+  assert.equal(badQuality.status, 400)
+  assert.equal(f.server.state.getState().convertQuality, 25, 'rejected values must not stick')
+})
+
+test('a failed conversion is listed with its reason and survives until a retry', async t => {
+  // Header intact (the probe still reports mpeg4) but the media data is gone,
+  // so the queue item fails no matter which encoder runs.
+  const f = await fixture(t, { 'broken.avi': (dir, name) => makeMpeg4Avi(dir, name, 0.01) })
+  const warm = await f.server.request('GET', '/api/videos')
+  assert.equal(warm.status, 200)
+
+  const started = await f.server.request('POST', `/api/videos/${f.idOf('broken.avi')}/convert`, { body: {} })
+  assert.equal(started.status, 200, started.text)
+
+  let queue = await pollUntil(
+    () => f.server.request('GET', '/api/videos/convert-queue').then(r => JSON.parse(r.text).data),
+    data => !data.running && data.pending.length === 0 && (data.failed ?? []).length > 0,
+  )
+  assert.equal(queue.failed.length, 1)
+  assert.equal(queue.failed[0].videoId, f.idOf('broken.avi'))
+  assert.match(queue.failed[0].reason, /./, 'a reason string is recorded')
+  assert.ok(fs.existsSync(path.join(f.dataDir, 'convert', `${f.idOf('broken.avi')}.mp4`)) === false, 'no half-written copy is kept')
+
+  // The retry path re-enqueues the same video (the copy does not exist).
+  const retry = await f.server.request('POST', `/api/videos/${f.idOf('broken.avi')}/convert`, { body: {} })
+  assert.equal(retry.status, 200, retry.text)
+  queue = await pollUntil(
+    () => f.server.request('GET', '/api/videos/convert-queue').then(r => JSON.parse(r.text).data),
+    data => !data.running && data.pending.length === 0 && (data.failed ?? []).length > 0,
+  )
+  assert.equal(queue.failed.length, 1, 'the retry failing again keeps one failure entry')
+})
+
+test('cache rebuild regenerates missing thumbnails and shots, and stats report them', async t => {
+  const f = await fixture(t, { 'clip.mp4': makePlayableMp4 })
+  const id = f.idOf('clip.mp4')
+
+  const before = JSON.parse((await f.server.request('GET', '/api/library/cache-stats')).text).data
+  assert.equal(before.caches.thumbnails.files, 0, 'no thumbnails exist before the rebuild')
+  assert.equal(before.videos, 1, 'the snapshot knows about the video')
+
+  const started = await f.server.request('POST', '/api/library/cache-rebuild', { body: {} })
+  assert.equal(started.status, 200, started.text)
+  const progress = await pollUntil(
+    () => f.server.request('GET', '/api/library/cache-rebuild/progress').then(r => JSON.parse(r.text).data),
+    data => !data.running && data.done === data.total,
+  )
+  assert.equal(progress.done, 1)
+  assert.equal(progress.failed, 0)
+
+  assert.ok(fs.existsSync(path.join(f.dataDir, 'thumbnails', `${id}.jpg`)), 'the thumbnail was rebuilt')
+  const shotDir = path.join(f.dataDir, 'shots', id)
+  assert.ok(fs.existsSync(shotDir) && fs.readdirSync(shotDir).length > 0, 'the shots were rebuilt')
+
+  const after = JSON.parse((await f.server.request('GET', '/api/library/cache-stats')).text).data
+  assert.ok(after.caches.thumbnails.files >= 1, 'stats reflect the rebuilt thumbnail')
+  assert.ok(after.caches.shots.files >= 1, 'stats reflect the rebuilt shots')
+})
+
+test('duplicate hashes persist across a restart and invalidate on file change', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-hashp-'))
+  const dirA = path.join(root, 'library-a')
+  fs.mkdirSync(dirA)
+  // Two identical copies: one duplicate group, two hash rows.
+  const seedDir = path.join(os.tmpdir(), 'hashp-seed')
+  fs.mkdirSync(seedDir, { recursive: true })
+  const seed = makeMpeg4Avi(seedDir, 'seed.avi')
+  fs.copyFileSync(seed, path.join(dirA, 'one.avi'))
+  fs.copyFileSync(seed, path.join(dirA, 'two.avi'))
+  fs.rmSync(seed, { force: true })
+
+  let server = await startServer(root)
+  t.after(async () => { try { await server?.stop() } finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }) } })
+  assert.equal((await server.request('POST', '/api/scan-paths', { body: { path: dirA } })).status, 200)
+  const idOf = name => generateVideoId(path.join(dirA, name))
+
+  const runCheck = async () => {
+    const snap = JSON.parse((await server.request('GET', '/api/video-duplicates')).text).data
+    const check = await server.request('POST', '/api/video-duplicates/check', { body: { generation: snap.generation, videoIds: [idOf('one.avi'), idOf('two.avi')] } })
+    assert.equal(check.status, 200, check.text)
+    return pollUntil(
+      () => server.request('GET', '/api/video-duplicates').then(r => JSON.parse(r.text).data),
+      data => !data.running,
+    )
+  }
+
+  const first = await runCheck()
+  assert.equal(first.groups.length, 1, 'the two identical files are duplicates')
+  server.state.hashFlushNow()
+  const rowsBefore = server.state.select('SELECT stat_key, sample, full FROM duplicate_hashes ORDER BY stat_key')
+  assert.ok(rowsBefore.length >= 2, `hash rows are persisted (got ${rowsBefore.length})`)
+  server.state.hashFlushNow()
+  await server.stop()
+
+  // Plant sentinel digests: if the restarted server READ the cache, the group
+  // still forms on the sentinel values and the rows are left untouched.
+  server = await startServer(root)
+  assert.equal((await server.request('POST', '/api/scan-paths', { body: { path: dirA } })).status, 200)
+  server.state.exec("UPDATE duplicate_hashes SET sample = 'sentinel-s', full = 'sentinel-f'")
+  const second = await runCheck()
+  assert.equal(second.groups.length, 1, 'the duplicate group comes from the persisted cache')
+  const rowsAfter = server.state.select("SELECT stat_key, sample, full FROM duplicate_hashes WHERE full = 'sentinel-f'")
+  assert.ok(rowsAfter.length >= 2, 'the sentinel digests were read, not recomputed')
+
+  // Changing one file's content invalidates its stat identity: a fresh row is
+  // written and the pair is no longer a duplicate. The byte flip keeps the size
+  // identical (same-size files are exactly the case the detector re-hashes)
+  // while corrupting a frame deep in the movi data, past the AVI header.
+  const original = fs.readFileSync(path.join(dirA, 'one.avi'))
+  original[original.length - 16] ^= 0xff
+  original[original.length - 15] ^= 0xff
+  fs.writeFileSync(path.join(dirA, 'one.avi'), original)
+  const third = await runCheck()
+  assert.equal(third.groups.length, 0, 'a changed file is no longer a duplicate')
+  server.state.hashFlushNow()
+  const rowCount = server.state.select('SELECT COUNT(*) AS n FROM duplicate_hashes')[0].n
+  assert.ok(rowCount > rowsBefore.length, 'the changed file hashed under a new stat key')
+})

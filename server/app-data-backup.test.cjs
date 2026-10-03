@@ -382,6 +382,31 @@ test('importing into a fresh install succeeds without a pre-existing backup and 
   }
 })
 
+test('every backup carries a manifest of the derived caches, pruned alongside it', async t => {
+  const f = await fixture(t)
+  for (let i = 1; i <= 6; i++) {
+    fs.writeFileSync(path.join(f.dataDir, `videovault.db.bak-2020-01-0${i}-00-00-00`), 'planted')
+  }
+  // A thumbnail exists when the backup is taken; the manifest must record it.
+  fs.writeFileSync(path.join(f.dataDir, 'thumbnails', 'v_probe.jpg'), Buffer.alloc(32, 7))
+
+  await f.api('POST', '/api/app-data/import', minimalPayload())
+
+  const backups = backupFiles(f.dataDir)
+  const newest = backups[backups.length - 1]
+  const manifestPath = path.join(f.dataDir, `${newest}.manifest.json`)
+  assert.ok(fs.existsSync(manifestPath), 'the fresh backup has a manifest beside it')
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+  assert.ok(typeof manifest.createdAt === 'number')
+  assert.ok(manifest.caches.thumbnails.files >= 1, 'the manifest counts cache files')
+  assert.ok(typeof manifest.caches.thumbnails.bytes === 'number')
+
+  // Rotation removes the manifests of the pruned backups too.
+  for (const pruned of ['videovault.db.bak-2020-01-01-00-00-00', 'videovault.db.bak-2020-01-02-00-00-00']) {
+    assert.ok(!fs.existsSync(path.join(f.dataDir, `${pruned}.manifest.json`)), 'pruned backup manifests are gone')
+  }
+})
+
 test('backup rotation keeps only the newest five backups', async t => {
   const f = await fixture(t)
   for (let i = 1; i <= 7; i++) {

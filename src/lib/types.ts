@@ -64,6 +64,37 @@ export interface ConvertQueueStatus {
   running: boolean
   current: { videoId: string; name: string; percent: number; speed: number | null; error: string | null } | null
   pending: Array<{ videoId: string; name: string }>
+  // Conversions that failed and stay listed until a retry succeeds.
+  failed: Array<{ videoId: string; name: string; reason: string; at: number }>
+}
+
+// Convert queue tuning surfaced in settings: 'auto' picks the first working
+// hardware encoder, an explicit pick falls back to libx264 when unavailable.
+export interface ConvertEncoderInfo {
+  id: string
+  label: string
+  available?: boolean
+}
+
+export interface ConvertSettings {
+  encoders: ConvertEncoderInfo[]
+  encoder: string
+  quality: number
+}
+
+// Derived-cache census for the settings page and the rebuild action.
+export interface CacheStats {
+  caches: Record<string, { files: number; bytes: number }>
+  videos: number
+}
+
+export interface CacheRebuildProgress {
+  running: boolean
+  total: number
+  done: number
+  failed: number
+  startedAt: number
+  finishedAt: number | null
 }
 
 // Live state of the on-the-fly HLS transcode ("transcode while playing") that

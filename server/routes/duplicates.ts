@@ -4,7 +4,7 @@ import { createHash } from 'crypto'
 import express from 'express'
 import { app } from '../app'
 import { v4 as uuidv4 } from 'uuid'
-import { loadData } from '../core/data'
+import { loadData, execSql, selectSql } from '../core/data'
 import { VIDEO_EXTENSIONS } from '../core/paths'
 import { generateVideoId } from '../core/scan'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
@@ -47,6 +47,62 @@ let duplicateAllowedIds: Set<string> | null = null
 const duplicateRequestedIds = new Set<string>()
 const DUPLICATE_SAMPLE_BYTES = 64 * 1024
 const duplicateHashes = new Map<string, { sample?: string; full?: string }>()
+// Memory map is the hot cache; the database survives restarts so large
+// libraries do not re-hash unchanged files after every relaunch. The key
+// already encodes path + size + mtime/ctime + inode, which is exactly the
+// invalidation rule: a changed file hashes to a new key.
+function lookupCachedHashes(key: string): { sample?: string; full?: string } | undefined {
+  return duplicateHashes.get(key)
+}
+
+// Writes never happen during a request — duplicate detection is read-only.
+// Queue them and flush on a slow idle timer plus process exit; a crash loses
+// at most the queue, and re-hashing is the harmless fallback. A null entry is
+// a tombstone deleting an untrustworthy row.
+const hashWriteQueue = new Map<string, { sample?: string; full?: string } | null>()
+export function flushHashWrites(): void {
+  if (hashWriteQueue.size === 0) return
+  const entries = [...hashWriteQueue.entries()]
+  hashWriteQueue.clear()
+  try {
+    for (const [key, entry] of entries) {
+      if (entry === null) {
+        execSql('DELETE FROM duplicate_hashes WHERE stat_key = ?', key)
+        continue
+      }
+      execSql(
+        `INSERT INTO duplicate_hashes (stat_key, sample, full, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(stat_key) DO UPDATE SET
+           sample = COALESCE(excluded.sample, sample),
+           full = COALESCE(excluded.full, full),
+           updated_at = excluded.updated_at`,
+        key, entry.sample ?? null, entry.full ?? null, Date.now())
+    }
+  } catch { /* persistence is best-effort; the memory cache still works */ }
+}
+const hashFlushTimer = setInterval(flushHashWrites, 30_000)
+if (typeof hashFlushTimer.unref === 'function') hashFlushTimer.unref()
+process.on('exit', flushHashWrites)
+
+// Rows for files that changed or vanished are keyed by their old stat identity
+// and never looked up again — drop them after 90 days of disuse. Both this and
+// the startup load run once before any request, so check flows never touch the
+// database: duplicate detection stays read-only end to end.
+function primePersistedHashes(): void {
+  try {
+    const rows = selectSql<{ stat_key: string; sample: string | null; full: string | null }>(
+      'SELECT stat_key, sample, full FROM duplicate_hashes')
+    for (const row of rows) {
+      if (!row.sample && !row.full) continue
+      const entry: { sample?: string; full?: string } = {}
+      if (row.sample) entry.sample = row.sample
+      if (row.full) entry.full = row.full
+      duplicateHashes.set(row.stat_key, entry)
+    }
+    execSql('DELETE FROM duplicate_hashes WHERE updated_at < ?', Date.now() - 90 * 24 * 60 * 60 * 1000)
+  } catch { /* table missing on very old databases */ }
+}
+primePersistedHashes()
 let duplicatePathsKey = ''
 let duplicatePathVersion = 0
 let duplicateRun: DuplicateRun | null = null
@@ -184,7 +240,7 @@ async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, sample:
   await waitForDuplicateResume(run)
   await validateDuplicateFile(file)
   requireCurrentDuplicateRun(run)
-  const cached = duplicateHashes.get(file.key)
+  const cached = lookupCachedHashes(file.key)
   const digest = sample ? cached?.sample : cached?.full
   if (digest !== undefined) return digest
   const handle = await fs.promises.open(file.path,
@@ -234,7 +290,9 @@ async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, sample:
     await handle.close()
   }
   requireCurrentDuplicateRun(run)
-  duplicateHashes.set(file.key, { ...cached, [sample ? 'sample' : 'full']: result })
+  const entry = { ...cached, [sample ? 'sample' : 'full']: result }
+  duplicateHashes.set(file.key, entry)
+  hashWriteQueue.set(file.key, entry)
   return result
 }
 
@@ -242,6 +300,7 @@ function rejectDuplicateFile(run: DuplicateRun, file: DuplicateFile) {
   run.failed.add(file.path)
   run.processed.add(file.path)
   duplicateHashes.delete(file.key)
+  hashWriteQueue.set(file.key, null)
   run.groups = run.groups.map(group => group.filter(member => member.id !== file.id)).filter(group => group.length > 1)
 }
 

@@ -7,7 +7,7 @@ import { app } from '../app'
 import {
   loadData, stashDeletedVideo, persistSetting, persistVideoMeta, deleteDeletedRow, deleteSnapshotRow, scrubVideoFromBackups,
   getRecentlyDeleted, setRecentlyDeleted, readLibrarySnapshotRows, saveLibrarySnapshot,
-  persistVideoMigration, defaultMeta,
+  persistVideoMigration, defaultMeta, collectCacheStats,
 } from '../core/data'
 import {
   getLibraryVersion, noteLibraryChanged, syncLibraryWatchers, invalidateScanCache,
@@ -17,6 +17,7 @@ import {
 import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getHlsDir } from '../core/paths'
 import { captureVideoCodec, probeVideoInfoCached } from '../core/media'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
+import { ensureThumbnail, ensureShots } from './stream'
 import { syncDuplicatePaths, isInsideVideoRoot, videoStatKey, scanPathsKey, validateDuplicateFile } from './duplicates'
 
 app.get('/api/library-version', (_req, res) => {
@@ -593,3 +594,73 @@ app.get('/api/videos/:videoId/device', async (req, res) => {
   persistVideoMeta(videoId)
   res.json({ success: true, data: { device: info.device || null } })
 })
+
+
+// --- Derived-cache statistics + one-click rebuild ---
+// Thumbnails, shots and remux twins regenerate on demand, but after a cache
+// loss the first browsing pass turns into a slow serial trickle. The rebuild
+// walks the library once and regenerates whatever is missing up front; a
+// manifest in every database backup records what existed at backup time.
+interface CacheRebuildState {
+  running: boolean
+  total: number
+  done: number
+  failed: number
+  startedAt: number
+  finishedAt: number | null
+}
+let cacheRebuild: CacheRebuildState | null = null
+
+app.get('/api/library/cache-stats', (_req, res) => {
+  const caches = collectCacheStats()
+  res.json({ success: true, data: { caches, videos: Object.keys(readLibrarySnapshotRows()).length } })
+})
+
+app.post('/api/library/cache-rebuild', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Cache rebuild is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  if (cacheRebuild?.running) {
+    res.status(409).json({ success: false, error: 'A cache rebuild is already running' })
+    return
+  }
+  void runCacheRebuild()
+  res.json({ success: true, data: { started: true } })
+})
+
+app.get('/api/library/cache-rebuild/progress', (_req, res) => {
+  res.json({ success: true, data: cacheRebuild ?? { running: false, total: 0, done: 0, failed: 0, startedAt: 0, finishedAt: null } })
+})
+
+async function runCacheRebuild(): Promise<void> {
+  cacheRebuild = { running: true, total: 0, done: 0, failed: 0, startedAt: Date.now(), finishedAt: null }
+  try {
+    const data = loadData(true)
+    const all: VideoInfo[] = []
+    for (const scanPath of data.scanPaths) {
+      if (fs.existsSync(scanPath)) {
+        all.push(...scanDirectory(scanPath, data.videoTags, data.videoMeta, data.watchState))
+      }
+    }
+    cacheRebuild.total = all.length
+    for (const video of all) {
+      if (!cacheRebuild.running) break
+      try {
+        // Both helpers are no-ops when their cache already exists and intact.
+        if (!fs.existsSync(getThumbPath(video.id))) await ensureThumbnail(video)
+        await ensureShots(video)
+      } catch {
+        cacheRebuild.failed++
+      }
+      cacheRebuild.done++
+    }
+  } finally {
+    if (cacheRebuild) cacheRebuild.running = false
+    if (cacheRebuild) cacheRebuild.finishedAt = Date.now()
+  }
+}
