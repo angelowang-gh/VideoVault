@@ -322,3 +322,31 @@ test('duplicate hashes persist across a restart and invalidate on file change', 
   const rowCount = server.state.select('SELECT COUNT(*) AS n FROM duplicate_hashes')[0].n
   assert.ok(rowCount > rowsBefore.length, 'the changed file hashed under a new stat key')
 })
+
+
+test('live transcodes are capped: the third concurrent viewer gets 503 until a slot frees', async t => {
+  const f = await fixture(t, {
+    'long1.avi': (dir, name) => makeMpeg4Avi(dir, name, 120),
+    'long2.avi': (dir, name) => makeMpeg4Avi(dir, name, 120),
+    'long3.avi': (dir, name) => makeMpeg4Avi(dir, name, 120),
+  })
+  const manifest = id => f.server.request('GET', `/video-stream/${id}/hls/index.m3u8`)
+
+  // Three viewers hit long videos at once: the first two start transcoding,
+  // the third is refused while both slots are busy.
+  const results = await Promise.all([manifest(f.idOf('long1.avi')), manifest(f.idOf('long2.avi')), manifest(f.idOf('long3.avi'))])
+  const statuses = results.map(r => r.status).sort()
+  assert.deepEqual(statuses, [200, 200, 503], 'exactly one request must be refused at the cap')
+  const refused = JSON.parse(results.find(r => r.status === 503).text)
+  assert.match(refused.error, /Too many concurrent live transcodes/)
+
+  // Once the running jobs finish, the refused video can start.
+  const done = id => pollUntil(
+    () => f.server.request('GET', `/api/videos/${id}/hls-status`).then(r => JSON.parse(r.text).data),
+    data => data.done === true || data.error !== undefined,
+    { attempts: 240 },
+  )
+  await Promise.all([done(f.idOf('long1.avi')), done(f.idOf('long2.avi'))])
+  const late = await manifest(f.idOf('long3.avi'))
+  assert.equal(late.status, 200, late.text)
+}, { timeout: 300_000 })

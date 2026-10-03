@@ -1,0 +1,167 @@
+import { useState } from 'react'
+import { Scaling, Milestone } from 'lucide-react'
+import { cn } from '@/lib/utils'
+
+export type FitMode = 'contain' | 'cover' | 'fill'
+export type RatioOption = 'auto' | '16:9' | '4:3' | '3:2' | '1:1' | '2.35:1'
+
+const RATIO_OPTIONS: Array<{ value: RatioOption; label: string }> = [
+  { value: 'auto', label: 'Source ratio' },
+  { value: '16:9', label: '16:9' },
+  { value: '4:3', label: '4:3' },
+  { value: '3:2', label: '3:2' },
+  { value: '1:1', label: '1:1' },
+  { value: '2.35:1', label: '2.35:1' },
+]
+
+const FIT_OPTIONS: Array<{ value: FitMode; label: string }> = [
+  { value: 'contain', label: 'Fit window' },
+  { value: 'cover', label: 'Fill window' },
+  { value: 'fill', label: 'Stretch' },
+]
+
+export const RATIO_VALUES: Record<Exclude<RatioOption, 'auto'>, number> = {
+  '16:9': 16 / 9,
+  '4:3': 4 / 3,
+  '3:2': 3 / 2,
+  '1:1': 1,
+  '2.35:1': 2.35,
+}
+
+export const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2]
+export const PLAYBACK_RATE_STORAGE_KEY = 'videovault-playback-rate'
+
+export function RatioMenu({
+  fitMode,
+  aspectRatio,
+  onFitMode,
+  onAspectRatio,
+}: {
+  fitMode: FitMode
+  aspectRatio: RatioOption
+  onFitMode: (m: FitMode) => void
+  onAspectRatio: (r: RatioOption) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const itemCls = (active: boolean) =>
+    cn(
+      "flex w-full items-center rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth",
+      active ? "text-primary font-medium" : "text-foreground"
+    )
+  return (
+    <div className="relative">
+      <button
+        onClick={() => setOpen(!open)}
+        title="Aspect ratio / fit mode"
+        className="rounded-md bg-background/70 p-1.5 text-muted-foreground hover:text-foreground transition-smooth"
+      >
+        <Scaling className="h-4 w-4" />
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="absolute right-0 top-full z-50 mt-1 w-40 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
+            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Aspect ratio</p>
+            {RATIO_OPTIONS.map(opt => (
+              <button key={opt.value} onClick={() => onAspectRatio(opt.value)} className={itemCls(aspectRatio === opt.value)}>
+                {opt.label}
+              </button>
+            ))}
+            <div className="mx-2 my-1 border-t border-border" />
+            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Fit mode</p>
+            {FIT_OPTIONS.map(opt => (
+              <button key={opt.value} onClick={() => onFitMode(opt.value)} className={itemCls(fitMode === opt.value)}>
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+export function SpeedMenu({ rate, onRate }: {
+  rate: number
+  onRate: (rate: number) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const itemCls = (active: boolean) =>
+    cn(
+      "flex w-full items-center rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth",
+      active ? "text-primary font-medium" : "text-foreground"
+    )
+  return (
+    <div className="relative">
+      <button
+        onClick={() => setOpen(!open)}
+        title="Playback speed"
+        className="rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
+      >
+        {rate}x
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="absolute right-0 top-full z-50 mt-1 w-28 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
+            {SPEED_OPTIONS.map(speed => (
+              <button
+                key={speed}
+                onClick={() => { onRate(speed); setOpen(false) }}
+                className={itemCls(rate === speed)}
+              >
+                {speed === 1 ? '1x (normal)' : `${speed}x`}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+export function ChapterMenu({ times, onSeek }: {
+  times: number[]
+  onSeek: (time: number) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const format = (time: number) => {
+    const total = Math.floor(time)
+    const h = Math.floor(total / 3600)
+    const m = Math.floor((total % 3600) / 60)
+    const sec = total % 60
+    const mm = h > 0 ? String(m).padStart(2, '0') : String(m)
+    return `${h > 0 ? `${h}:` : ''}${mm}:${String(sec).padStart(2, '0')}`
+  }
+  if (times.length === 0) return null
+  return (
+    <div className="relative">
+      <button
+        onClick={() => setOpen(!open)}
+        title="Chapters: jump by scene cuts (Shift+←/→ prev/next)"
+        className="flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
+      >
+        <Milestone className="h-4 w-4" />
+        {times.length}
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="absolute right-0 top-full z-50 mt-1 max-h-72 w-44 overflow-y-auto scrollbar-thin rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
+            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Scene chapters ({times.length})</p>
+            {times.map((time, i) => (
+              <button
+                key={time}
+                onClick={() => { onSeek(time); setOpen(false) }}
+                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth"
+              >
+                <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">#{i + 1}</span>
+                <span className="ml-auto tabular-nums text-foreground">{format(time)}</span>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}

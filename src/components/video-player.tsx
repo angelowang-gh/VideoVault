@@ -1,51 +1,26 @@
 import { useApp } from '@/lib/store'
-import { api, getVideoStreamUrl, getHlsManifestUrl, isLocalClient } from '@/lib/api'
+import { api, getVideoStreamUrl, isLocalClient } from '@/lib/api'
 import { setFaceProcessingPaused } from '@/lib/thumbnail'
 import { formatFileSize, formatDuration } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
-import type { Rating, VideoFile, FaceClusterInfo, VideoShot, HlsTranscodeStatus } from '@/lib/types'
+import type { Rating, VideoFile, VideoShot } from '@/lib/types'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
-import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, ChevronDown, X, Play, Scaling, Circle, CircleCheck, ListVideo, SkipForward, Tv, Milestone, RefreshCw, FolderOpen, MonitorPlay } from 'lucide-react'
+import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, Circle, CircleCheck, ListVideo, Tv, FolderOpen } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { TagBadge } from './tag-badge'
 import { Thumbnail } from './video-card'
-import { PersonNameSuggestionsDialog } from './person-name-suggestions'
 import { AddToCollectionButton } from './add-to-collection'
 import { useState, useRef, useEffect, useMemo } from 'react'
 import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react'
 import { cn } from '@/lib/utils'
+import { RatioMenu, SpeedMenu, ChapterMenu, RATIO_VALUES, SPEED_OPTIONS, PLAYBACK_RATE_STORAGE_KEY } from './player/controls'
+import type { FitMode, RatioOption } from './player/controls'
+import { pickRecommendations, ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, RecommendationsOverlay } from './player/overlays'
+import { MetaSelect, PersonSelect, AddTagDropdown } from './player/metadata-fields'
+import { useHlsPlayback } from './player/use-hls'
 
-/* ── Aspect ratio / display fit ── */
-type FitMode = 'contain' | 'cover' | 'fill'
-type RatioOption = 'auto' | '16:9' | '4:3' | '3:2' | '1:1' | '2.35:1'
-
-const RATIO_OPTIONS: Array<{ value: RatioOption; label: string }> = [
-  { value: 'auto', label: 'Source ratio' },
-  { value: '16:9', label: '16:9' },
-  { value: '4:3', label: '4:3' },
-  { value: '3:2', label: '3:2' },
-  { value: '1:1', label: '1:1' },
-  { value: '2.35:1', label: '2.35:1' },
-]
-
-const FIT_OPTIONS: Array<{ value: FitMode; label: string }> = [
-  { value: 'contain', label: 'Fit window' },
-  { value: 'cover', label: 'Fill window' },
-  { value: 'fill', label: 'Stretch' },
-]
-
-const RATIO_VALUES: Record<Exclude<RatioOption, 'auto'>, number> = {
-  '16:9': 16 / 9,
-  '4:3': 4 / 3,
-  '3:2': 3 / 2,
-  '1:1': 1,
-  '2.35:1': 2.35,
-}
-
-const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2]
-const PLAYBACK_RATE_STORAGE_KEY = 'videovault-playback-rate'
 const AUTO_NEXT_SECONDS = 10
 
 /* ── Timeline hover preview ── */
@@ -78,180 +53,6 @@ function nearestShot(shots: VideoShot[], time: number): VideoShot | null {
   const upper = shots[lo]
   const lower = shots[lo > 0 ? lo - 1 : 0]
   return Math.abs(lower.time - time) <= Math.abs(upper.time - time) ? lower : upper
-}
-
-function folderOf(video: VideoFile): string {
-  return video.path.replace(/[\\/][^\\/]*$/, '').toLowerCase()
-}
-
-/* ── Post-play recommendations ── */
-
-// Similarity first: shared tags weigh most, then person, face clusters and the
-// same folder; country and scene are weak signals. Unwatched videos get a
-// boost, and equal scores stay random. The ×100 keeps the random tiebreak from
-// bridging a full similarity point.
-function pickRecommendations(current: VideoFile, videos: VideoFile[], clusters: FaceClusterInfo[]): VideoFile[] {
-  const currentTags = new Set(current.tagIds)
-  const currentFolder = folderOf(current)
-  const clusterIdsByVideo = new Map<string, string[]>()
-  for (const cluster of clusters) {
-    for (const id of cluster.videoIds) {
-      const list = clusterIdsByVideo.get(id)
-      if (list) list.push(cluster.id)
-      else clusterIdsByVideo.set(id, [cluster.id])
-    }
-  }
-  const currentClusters = new Set(clusterIdsByVideo.get(current.id) ?? [])
-  const scored = videos
-    .filter(v => v.id !== current.id)
-    .map(v => {
-      let score = 0
-      for (const tid of v.tagIds) if (currentTags.has(tid)) score += 4
-      if (current.meta.person && v.meta.person === current.meta.person) score += 4
-      for (const cid of clusterIdsByVideo.get(v.id) ?? []) if (currentClusters.has(cid)) score += 2
-      if (currentFolder && folderOf(v) === currentFolder) score += 2
-      if (current.meta.country && v.meta.country === current.meta.country) score += 1
-      if (current.meta.scene && v.meta.scene === current.meta.scene) score += 1
-      if (!v.watch?.watched) score += 3
-      return { video: v, score: score * 100 + Math.random() * 90 }
-    })
-  scored.sort((a, b) => b.score - a.score)
-  return scored.slice(0, 15).map(entry => entry.video)
-}
-
-function RatioMenu({
-  fitMode,
-  aspectRatio,
-  onFitMode,
-  onAspectRatio,
-}: {
-  fitMode: FitMode
-  aspectRatio: RatioOption
-  onFitMode: (m: FitMode) => void
-  onAspectRatio: (r: RatioOption) => void
-}) {
-  const [open, setOpen] = useState(false)
-  const itemCls = (active: boolean) =>
-    cn(
-      "flex w-full items-center rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth",
-      active ? "text-primary font-medium" : "text-foreground"
-    )
-  return (
-    <div className="relative">
-      <button
-        onClick={() => setOpen(!open)}
-        title="Aspect ratio / fit mode"
-        className="rounded-md bg-background/70 p-1.5 text-muted-foreground hover:text-foreground transition-smooth"
-      >
-        <Scaling className="h-4 w-4" />
-      </button>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="absolute right-0 top-full z-50 mt-1 w-40 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
-            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Aspect ratio</p>
-            {RATIO_OPTIONS.map(opt => (
-              <button key={opt.value} onClick={() => onAspectRatio(opt.value)} className={itemCls(aspectRatio === opt.value)}>
-                {opt.label}
-              </button>
-            ))}
-            <div className="mx-2 my-1 border-t border-border" />
-            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Fit mode</p>
-            {FIT_OPTIONS.map(opt => (
-              <button key={opt.value} onClick={() => onFitMode(opt.value)} className={itemCls(fitMode === opt.value)}>
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        </>
-      )}
-    </div>
-  )
-}
-
-function SpeedMenu({ rate, onRate }: {
-  rate: number
-  onRate: (rate: number) => void
-}) {
-  const [open, setOpen] = useState(false)
-  const itemCls = (active: boolean) =>
-    cn(
-      "flex w-full items-center rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth",
-      active ? "text-primary font-medium" : "text-foreground"
-    )
-  return (
-    <div className="relative">
-      <button
-        onClick={() => setOpen(!open)}
-        title="Playback speed"
-        className="rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
-      >
-        {rate}x
-      </button>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="absolute right-0 top-full z-50 mt-1 w-28 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
-            {SPEED_OPTIONS.map(speed => (
-              <button
-                key={speed}
-                onClick={() => { onRate(speed); setOpen(false) }}
-                className={itemCls(rate === speed)}
-              >
-                {speed === 1 ? '1x (normal)' : `${speed}x`}
-              </button>
-            ))}
-          </div>
-        </>
-      )}
-    </div>
-  )
-}
-
-function ChapterMenu({ times, onSeek }: {
-  times: number[]
-  onSeek: (time: number) => void
-}) {
-  const [open, setOpen] = useState(false)
-  const format = (time: number) => {
-    const total = Math.floor(time)
-    const h = Math.floor(total / 3600)
-    const m = Math.floor((total % 3600) / 60)
-    const sec = total % 60
-    const mm = h > 0 ? String(m).padStart(2, '0') : String(m)
-    return `${h > 0 ? `${h}:` : ''}${mm}:${String(sec).padStart(2, '0')}`
-  }
-  if (times.length === 0) return null
-  return (
-    <div className="relative">
-      <button
-        onClick={() => setOpen(!open)}
-        title="Chapters: jump by scene cuts (Shift+←/→ prev/next)"
-        className="flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
-      >
-        <Milestone className="h-4 w-4" />
-        {times.length}
-      </button>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="absolute right-0 top-full z-50 mt-1 max-h-72 w-44 overflow-y-auto scrollbar-thin rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
-            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Scene chapters ({times.length})</p>
-            {times.map((time, i) => (
-              <button
-                key={time}
-                onClick={() => { onSeek(time); setOpen(false) }}
-                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth"
-              >
-                <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">#{i + 1}</span>
-                <span className="ml-auto tabular-nums text-foreground">{format(time)}</span>
-              </button>
-            ))}
-          </div>
-        </>
-      )}
-    </div>
-  )
 }
 
 /* ── Video Player Page ── */
@@ -363,20 +164,16 @@ export function VideoPlayerPage() {
   const [useRemux, setUseRemux] = useState(false)
   const [remuxing, setRemuxing] = useState(false)
   const [remuxStatus, setRemuxStatus] = useState<{ percent: number; speed: number | null } | null>(null)
-  // On-the-fly HLS transcoding: when even the remuxed stream cannot decode
-  // (HEVC, WMV, MPEG-4 part 2...), the fallback panel offers to play the
-  // source through a live H.264/AAC transcode instead of only pointing at the
-  // system player.
-  const [hlsMode, setHlsMode] = useState(false)
-  const [hlsStatus, setHlsStatus] = useState<HlsTranscodeStatus | null>(null)
+  // On-the-fly HLS transcoding lives in its own hook: mode flag, live status
+  // (whose polling keeps the server transcode alive) and hls.js attachment.
+  // Every fatal path drops back to the decode-failure panel via onUnplayable.
+  const { hlsMode, hlsStatus, start: startHls, stop: stopHls } = useHlsPlayback(videoId, videoRef, () => setDecodeFailed(true))
   useEffect(() => {
     setDecodeFailed(false)
     setDecodeRetry(0)
     setUseRemux(false)
     setRemuxing(false)
     setRemuxStatus(null)
-    setHlsMode(false)
-    setHlsStatus(null)
   }, [videoId])
 
   // Live feedback while the server converts the container.
@@ -392,82 +189,6 @@ export function VideoPlayerPage() {
     const timer = setInterval(poll, 1000)
     return () => { stopped = true; clearInterval(timer) }
   }, [remuxing, videoId])
-
-  // Live-transcode status: drives the progress chip, and the polling itself is
-  // what keeps the server-side transcode alive (it stops when nobody watches).
-  useEffect(() => {
-    if (!hlsMode || !videoId) { setHlsStatus(null); return }
-    let stopped = false
-    let timer: number | null = null
-    const poll = () => {
-      api.getHlsStatus(videoId)
-        .then(s => {
-          if (stopped) return
-          setHlsStatus(s)
-          if (s.done && timer !== null) { clearInterval(timer); timer = null }
-          if (s.error) { setHlsMode(false); setDecodeFailed(true) }
-        })
-        .catch(() => {})
-    }
-    poll()
-    timer = window.setInterval(poll, 1000)
-    return () => { stopped = true; if (timer !== null) clearInterval(timer) }
-  }, [hlsMode, videoId])
-
-  // Attach hls.js once the transcode stream exists. The first manifest fetch
-  // both starts the server-side transcode and waits for the first segment, so
-  // hls.js receives an immediately playable playlist instead of an empty live
-  // manifest it would have to stall and retry on.
-  useEffect(() => {
-    if (!hlsMode || !videoId) return
-    const el = videoRef.current
-    if (!el) return
-    let cancelled = false
-    let instance: { destroy: () => void } | null = null
-    const manifestUrl = getHlsManifestUrl(videoId)
-    void (async () => {
-      let streamReady = false
-      try {
-        const probe = await fetch(manifestUrl)
-        streamReady = probe.ok
-      } catch { /* server unreachable — handled below */ }
-      if (cancelled) return
-      if (!streamReady) {
-        setHlsMode(false)
-        setDecodeFailed(true)
-        return
-      }
-      const { default: Hls } = await import('hls.js')
-      if (cancelled) return
-      if (Hls.isSupported()) {
-        const hls = new Hls({ enableWorker: true, backBufferLength: 30 })
-        instance = hls
-        hls.loadSource(manifestUrl)
-        hls.attachMedia(el)
-        hls.on(Hls.Events.MANIFEST_PARSED, () => { el.play().catch(() => {}) })
-        hls.on(Hls.Events.ERROR, (_event, data) => {
-          if (!data.fatal) return
-          // Any fatal stream error funnels back to the decode-failure panel,
-          // which offers another transcode attempt plus the system player.
-          hls.destroy()
-          instance = null
-          setHlsMode(false)
-          setDecodeFailed(true)
-        })
-      } else if (el.canPlayType('application/vnd.apple.mpegurl')) {
-        // Safari plays HLS natively.
-        el.src = manifestUrl
-        el.play().catch(() => {})
-      } else {
-        setHlsMode(false)
-        setDecodeFailed(true)
-      }
-    })()
-    return () => {
-      cancelled = true
-      instance?.destroy()
-    }
-  }, [hlsMode, videoId])
 
   const revealFolder = async () => {
     if (!video || !isLocalClient) return
@@ -960,7 +681,7 @@ export function VideoPlayerPage() {
               // In HLS mode the element is fed by hls.js, whose own error
               // events handle failures — this only fires for the Safari
               // native-HLS path.
-              if (hlsMode) { setHlsMode(false); setDecodeFailed(true); return }
+              if (hlsMode) { stopHls(); setDecodeFailed(true); return }
               if (!useRemux) { setUseRemux(true); setRemuxing(true) }
               else { setRemuxing(false); setDecodeFailed(true) }
             }}
@@ -1032,144 +753,49 @@ export function VideoPlayerPage() {
 
           {/* Resume prompt */}
           {resumeInfo && !showRecommend && !upNext && (
-            <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/70 backdrop-blur-sm animate-fade-in">
-              <div className="mx-4 w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-card-hover animate-scale-in">
-                <h3 className="text-sm font-semibold text-foreground">Resume where you left off?</h3>
-                <p className="mt-2 text-sm text-muted-foreground">
-                  You stopped at {formatDuration(resumeInfo.position)}
-                  {resumeInfo.duration > 0 ? ` (total ${formatDuration(resumeInfo.duration)})` : ''}.
-                </p>
-                <div className="mt-4 flex justify-end gap-2">
-                  <Button variant="outline" size="sm" onClick={startFromBeginning}>Start over</Button>
-                  <Button size="sm" onClick={resumePlayback}>Resume</Button>
-                </div>
-              </div>
-            </div>
+            <ResumeOverlay
+              resumeInfo={resumeInfo}
+              onResume={resumePlayback}
+              onStartOver={startFromBeginning}
+            />
           )}
 
           {/* Lossless remux in flight after the native container failed */}
-          {remuxing && !decodeFailed && !showRecommend && (
-            <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/70 backdrop-blur-sm animate-fade-in">
-              <div className="mx-4 w-full max-w-sm rounded-xl border border-border bg-card p-5 text-center shadow-card-hover animate-scale-in">
-                <div className="mx-auto h-6 w-6 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />
-                <h3 className="mt-3 text-sm font-semibold text-foreground">Preparing a compatible stream…</h3>
-                <p className="mt-2 text-xs tabular-nums text-muted-foreground" aria-live="polite">
-                  {remuxStatus && (remuxStatus.percent > 0 || remuxStatus.speed)
-                    ? `Remuxing to MP4 (no re-encoding) — ${remuxStatus.percent}%${remuxStatus.speed ? ` · ${remuxStatus.speed}x speed` : ''}`
-                    : 'Remuxing the container to MP4 without re-encoding…'}
-                </p>
-                <p className="mt-1 text-[10px] text-muted-foreground">Large files take a while; this happens only once per video.</p>
-              </div>
-            </div>
-          )}
+          {remuxing && !decodeFailed && !showRecommend && <RemuxOverlay remuxStatus={remuxStatus} />}
 
           {/* Decode-failure fallback: live transcode playback, or the OS player */}
           {decodeFailed && !showRecommend && (
-            <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/85 backdrop-blur-sm animate-fade-in">
-              <div className="mx-4 w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-card-hover text-center animate-scale-in">
-                <MonitorPlay className="mx-auto h-8 w-8 text-muted-foreground" />
-                <h3 className="mt-2 text-sm font-semibold text-foreground">This browser can't decode this file</h3>
-                <p className="mt-2 text-sm text-muted-foreground">
-                  {video.meta.codec
-                    ? `The video codec (${video.meta.codec.toUpperCase()}) can't be decoded by browsers, so converting the container can't help. Watch it through a live transcode, or open its folder in Explorer.`
-                    : 'The container or codec (e.g. HEVC, AVI, WMV) isn\'t supported here. Watch it through a live transcode, or open its folder in Explorer.'}
-                </p>
-                <div className="mt-4 flex flex-wrap justify-center gap-2">
-                  <Button
-                    size="sm"
-                    title="Play while the file converts to H.264 in the background"
-                    onClick={() => { setDecodeFailed(false); setHlsMode(true) }}
-                  >
-                    <MonitorPlay className="mr-1 h-3.5 w-3.5" />
-                    Transcode &amp; play
-                  </Button>
-                  <Button variant="outline" size="sm" onClick={() => { setDecodeRetry(n => n + 1); setUseRemux(false); setDecodeFailed(false) }}>Try again</Button>
-                  {isLocalClient && (
-                    <Button variant="outline" size="sm" onClick={() => void revealFolder()}>
-                      <FolderOpen className="mr-1 h-3.5 w-3.5" />
-                      Open folder
-                    </Button>
-                  )}
-                </div>
-                <p className="mt-3 text-[10px] text-muted-foreground">
-                  Transcoding starts playing right away and converts the rest in the background — the whole timeline becomes seekable as the conversion advances.
-                </p>
-              </div>
-            </div>
+            <DecodeFailedPanel
+              codec={video.meta.codec}
+              isLocal={isLocalClient}
+              onTranscode={() => { setDecodeFailed(false); startHls() }}
+              onRetry={() => { setDecodeRetry(n => n + 1); setUseRemux(false); setDecodeFailed(false) }}
+              onReveal={() => void revealFolder()}
+            />
           )}
 
           {/* Auto-advance countdown in a collection/series context */}
           {upNext && (
-            <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/85 backdrop-blur-sm animate-fade-in">
-              <div className="mx-4 w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-card-hover animate-scale-in text-center">
-                <p className="text-xs text-muted-foreground">
-                  Auto-advancing in {countdown}s{collectionId ? '' : ' to the next episode'}
-                </p>
-                <div className="relative mx-auto mt-3 aspect-video w-56 overflow-hidden rounded-lg border border-border bg-surface">
-                  <Thumbnail key={`${upNext.id}:${upNext.meta.cover?.version ?? 0}`} videoId={upNext.id} coverVersion={upNext.meta.cover?.version} />
-                </div>
-                <p className="mt-2 truncate text-sm font-medium text-foreground" title={upNext.name}>{upNext.name}</p>
-                <div className="mt-4 flex justify-center gap-2">
-                  <Button variant="outline" size="sm" onClick={cancelUpNext}>Cancel, show picks</Button>
-                  <Button size="sm" onClick={playUpNextNow}>
-                    <SkipForward className="h-3.5 w-3.5 mr-1" />
-                    Play now
-                  </Button>
-                </div>
-              </div>
-            </div>
+            <UpNextOverlay
+              upNext={upNext}
+              countdown={countdown}
+              isCollection={!!collectionId}
+              onCancel={cancelUpNext}
+              onPlayNow={playUpNextNow}
+            />
           )}
 
           {/* Recommendations after playback ends */}
           {showRecommend && (
-            <div className="absolute inset-0 z-20 overflow-y-auto scrollbar-thin bg-background/95 backdrop-blur-sm p-5 animate-fade-in">
-              <div className="mb-4 flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-foreground">Finished · recommended by tags / people / folder similarity, unwatched first</h3>
-                <button
-                  onClick={() => setShowRecommend(false)}
-                  className="rounded-md p-1.5 text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              <div className="grid gap-3 grid-cols-[repeat(auto-fill,minmax(min(100%,190px),1fr))]">
-                {recommendList.map(v => (
-                  <a
-                    key={v.id}
-                    href={`/video/${v.id}`}
-                    onClick={e => { e.preventDefault(); navigate(`/video/${v.id}`) }}
-                    className="group block"
-                  >
-                    <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-border bg-surface">
-                      <Thumbnail key={`${v.id}:${v.meta.cover?.version ?? 0}`} videoId={v.id} coverVersion={v.meta.cover?.version} className="group-hover:scale-105" />
-                      <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-smooth bg-background/30">
-                        <div className="h-8 w-8 rounded-full gradient-primary flex items-center justify-center shadow-glow">
-                          <Play className="h-3.5 w-3.5 text-primary-foreground ml-0.5" />
-                        </div>
-                      </div>
-                    </div>
-                    <div className="mt-1 truncate text-[11px] text-foreground group-hover:text-primary transition-smooth">
-                      {v.name}
-                    </div>
-                  </a>
-                ))}
-              </div>
-              <div className="mt-5 flex justify-center">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="gap-1.5"
-                  title="Re-roll the recommendations"
-                  onClick={() => {
-                    const current = videos.find(v => v.id === videoId)
-                    if (current) setRecommendList(pickRecommendations(current, videos, faceClusters))
-                  }}
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  Shuffle
-                </Button>
-              </div>
-            </div>
+            <RecommendationsOverlay
+              videos={recommendList}
+              onClose={() => setShowRecommend(false)}
+              onShuffle={() => {
+                const current = videos.find(v => v.id === videoId)
+                if (current) setRecommendList(pickRecommendations(current, videos, faceClusters))
+              }}
+              onPlay={v => navigate(`/video/${v.id}`)}
+            />
           )}
         </div>
 
@@ -1331,302 +957,5 @@ function NavThumb({ video, active, onClick }: { video: VideoFile; active: boolea
         </p>
       </div>
     </button>
-  )
-}
-
-function MetaSelect({
-  value,
-  options,
-  placeholder,
-  onChange,
-  onAddOption,
-}: {
-  value: string
-  options: string[]
-  placeholder: string
-  onChange: (v: string) => void
-  onAddOption?: (nextOptions: string[]) => Promise<void>
-}) {
-  const [open, setOpen] = useState(false)
-  const [newOption, setNewOption] = useState('')
-  const [adding, setAdding] = useState(false)
-
-  const handleAddOption = async () => {
-    const option = newOption.trim()
-    if (!option || !onAddOption || adding) return
-    if (options.includes(option)) {
-      onChange(option)
-      setNewOption('')
-      setOpen(false)
-      return
-    }
-    setAdding(true)
-    try {
-      await onAddOption([...options, option])
-      onChange(option)
-      setNewOption('')
-      setOpen(false)
-    } finally {
-      setAdding(false)
-    }
-  }
-
-  return (
-    <div className="relative">
-      <button
-        onClick={() => setOpen(!open)}
-        className={cn(
-          "flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs transition-smooth hover:border-primary",
-          value ? "text-foreground" : "text-muted-foreground"
-        )}
-      >
-        {value || placeholder}
-        <ChevronDown className="h-3 w-3" />
-      </button>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="absolute bottom-full left-0 z-50 mb-1 max-h-48 w-44 overflow-y-auto scrollbar-thin rounded-lg border border-border bg-popover p-1 shadow-card-hover animate-scale-in">
-            <button
-              onClick={() => { onChange(''); setOpen(false) }}
-              className="flex w-full items-center rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-surface-hover transition-smooth"
-            >
-              -- Clear --
-            </button>
-            {options.map(opt => (
-              <button
-                key={opt}
-                onClick={() => { onChange(opt); setOpen(false) }}
-                className={cn(
-                  "flex w-full items-center rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth",
-                  opt === value ? "text-primary font-medium" : "text-foreground"
-                )}
-              >
-                {opt}
-              </button>
-            ))}
-            {options.length === 0 && (
-              <p className="px-2 py-3 text-xs text-muted-foreground text-center">
-                No options yet
-              </p>
-            )}
-            {onAddOption && (
-              <div className="sticky bottom-0 -mx-1 -mb-1 border-t border-border bg-popover p-1">
-                <div className="flex items-center gap-1">
-                  <input
-                    type="text"
-                    value={newOption}
-                    onChange={e => setNewOption(e.target.value)}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter') void handleAddOption()
-                      if (e.key === 'Escape') setOpen(false)
-                    }}
-                    placeholder={`New ${placeholder.toLowerCase()}`}
-                    className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void handleAddOption()}
-                    disabled={adding || !newOption.trim()}
-                    className="h-8 shrink-0 rounded-md bg-primary px-2 text-xs font-medium text-primary-foreground transition-smooth hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    Add
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        </>
-      )}
-    </div>
-  )
-}
-
-function PersonSelect({
-  video,
-  clusters,
-  customPersons,
-  onChange,
-  onAddPersons,
-}: {
-  video: VideoFile
-  clusters: FaceClusterInfo[]
-  customPersons: string[]
-  onChange: (v: string) => void
-  onAddPersons?: (nextPersons: string[]) => Promise<void>
-}) {
-  const [open, setOpen] = useState(false)
-  const [showNameSuggestions, setShowNameSuggestions] = useState(false)
-  const [newPerson, setNewPerson] = useState('')
-  const [adding, setAdding] = useState(false)
-  const detected = clusters.filter(c => c.videoIds.includes(video.id))
-  const manual = video.meta.person
-  const displayValue = manual || detected.map(c => c.name).join(', ')
-  const displayCluster = manual
-    ? clusters.find(c => c.name === manual)
-    : detected[0]
-  const unmatchedCustom = customPersons.filter(p => !clusters.some(c => c.name === p))
-
-  const handleAddPerson = async () => {
-    const person = newPerson.trim()
-    if (!person || !onAddPersons || adding) return
-    const matchingCluster = clusters.find(c => c.name === person)
-    if (matchingCluster || customPersons.includes(person)) {
-      onChange(person)
-      setNewPerson('')
-      setOpen(false)
-      return
-    }
-    setAdding(true)
-    try {
-      await onAddPersons([...customPersons, person])
-      onChange(person)
-      setNewPerson('')
-      setOpen(false)
-    } finally {
-      setAdding(false)
-    }
-  }
-
-  return (
-    <div className="relative flex items-center gap-1">
-      <button
-        onClick={() => setOpen(!open)}
-        className={cn(
-          "flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs transition-smooth hover:border-primary max-w-44",
-          displayValue ? "text-foreground" : "text-muted-foreground"
-        )}
-      >
-        {displayCluster && (
-          <img
-            src={displayCluster.repFaceUrl}
-            alt=""
-            className="h-4 w-4 shrink-0 rounded-full border border-border object-cover"
-          />
-        )}
-        <span className="truncate">{displayValue || 'Person'}</span>
-        <ChevronDown className="h-3 w-3 shrink-0" />
-      </button>
-      <button type="button" onClick={() => { setOpen(false); setShowNameSuggestions(true) }} className="shrink-0 rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-surface-hover hover:text-primary">
-        Name suggestions
-      </button>
-      {showNameSuggestions && <PersonNameSuggestionsDialog key={video.id} video={video} onClose={() => setShowNameSuggestions(false)} />}
-      {open && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="absolute bottom-full left-0 z-50 mb-1 max-h-56 w-60 overflow-y-auto scrollbar-thin rounded-lg border border-border bg-popover p-1 shadow-card-hover animate-scale-in">
-            <button
-              onClick={() => { onChange(''); setOpen(false) }}
-              className="flex w-full items-center rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-surface-hover transition-smooth"
-            >
-              -- Clear --
-            </button>
-            {clusters.map(c => {
-              const isDetected = c.videoIds.includes(video.id)
-              return (
-                <button
-                  key={c.id}
-                  onClick={() => { onChange(c.name); setOpen(false) }}
-                  className={cn(
-                    "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth",
-                    c.name === manual ? "text-primary font-medium" : "text-foreground"
-                  )}
-                >
-                  <img
-                    src={c.repFaceUrl}
-                    alt=""
-                    className="h-6 w-6 shrink-0 rounded-full border border-border object-cover"
-                  />
-                  <span className="flex-1 truncate text-left">{c.name}</span>
-                  {isDetected && (
-                    <span
-                      title="This person was detected in this video"
-                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary"
-                    />
-                  )}
-                  <span className="shrink-0 text-[10px] text-muted-foreground">{c.videoIds.length}</span>
-                </button>
-              )
-            })}
-            {unmatchedCustom.length > 0 && clusters.length > 0 && (
-              <div className="mx-2 my-1 border-t border-border" />
-            )}
-            {unmatchedCustom.map(p => (
-              <button
-                key={p}
-                onClick={() => { onChange(p); setOpen(false) }}
-                className={cn(
-                  "flex w-full items-center rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth",
-                  p === manual ? "text-primary font-medium" : "text-foreground"
-                )}
-              >
-                {p}
-              </button>
-            ))}
-            {clusters.length === 0 && unmatchedCustom.length === 0 && (
-              <p className="px-2 py-3 text-xs text-muted-foreground text-center">
-                No people yet
-              </p>
-            )}
-            {onAddPersons && (
-              <div className="sticky bottom-0 -mx-1 -mb-1 border-t border-border bg-popover p-1">
-                <div className="flex items-center gap-1">
-                  <input
-                    type="text"
-                    value={newPerson}
-                    onChange={e => setNewPerson(e.target.value)}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter') void handleAddPerson()
-                      if (e.key === 'Escape') setOpen(false)
-                    }}
-                    placeholder="New person"
-                    className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void handleAddPerson()}
-                    disabled={adding || !newPerson.trim()}
-                    className="h-8 shrink-0 rounded-md bg-primary px-2 text-xs font-medium text-primary-foreground transition-smooth hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    Add
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        </>
-      )}
-    </div>
-  )
-}
-
-function AddTagDropdown({ availableTags, onAdd }: { availableTags: Array<{ id: string; name: string; color: string }>; onAdd: (id: string) => void }) {
-  const [open, setOpen] = useState(false)
-
-  return (
-    <div className="relative">
-      <button
-        onClick={() => setOpen(!open)}
-        className="inline-flex items-center gap-1 rounded-full border border-dashed border-muted-foreground/30 px-2.5 py-1 text-xs text-muted-foreground hover:border-primary hover:text-primary transition-smooth"
-      >
-        + Add Tag
-      </button>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="absolute bottom-full right-0 z-50 mb-2 w-44 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
-            {availableTags.map(tag => (
-              <button
-                key={tag.id}
-                onClick={() => { onAdd(tag.id); setOpen(false) }}
-                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 hover:bg-surface-hover transition-smooth"
-              >
-                <TagBadge name={tag.name} color={tag.color} size="sm" />
-              </button>
-            ))}
-          </div>
-        </>
-      )}
-    </div>
   )
 }

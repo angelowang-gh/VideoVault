@@ -260,6 +260,13 @@ function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number 
 // caches from an abandoned run can never be mixed into a later one.
 const HLS_SEGMENT_SECONDS = 4
 let hlsIdleMs = 90_000
+// Concurrent live transcodes are capped separately from the global ffmpeg
+// pool: HLS jobs run for the whole video, so two dedicated slots keep several
+// viewers served while thumbnails, probes and the convert queue keep their
+// share of the pool. Requests beyond the cap first evict jobs nobody has
+// been watching for a while, then answer 503.
+const HLS_MAX_CONCURRENT = 2
+const HLS_EVICT_IDLE_MS = 30_000
 
 export interface HlsProgress { percent: number; speed: number | null; running: boolean; done?: boolean; error?: string }
 const hlsProgress = new Map<string, HlsProgress>()
@@ -466,6 +473,24 @@ async function requestHlsManifest(res: express.Response, videoId: string): Promi
     return
   }
   ensureFreshHlsState(videoId)
+  // Concurrency cap: abandon stale jobs to make room, otherwise refuse. The
+  // client surfaces the refusal through the decode-failure panel with a
+  // working retry once a slot frees up.
+  if (hlsJobs.size >= HLS_MAX_CONCURRENT) {
+    const idle = [...hlsJobs.values()]
+      .filter(job => Date.now() - job.lastActivity > HLS_EVICT_IDLE_MS)
+      .sort((a, b) => a.lastActivity - b.lastActivity)
+    for (const job of idle.slice(0, hlsJobs.size - HLS_MAX_CONCURRENT + 1)) {
+      abandonHlsJob(job, 'Evicted: concurrent live-transcode limit')
+    }
+    if (hlsJobs.size >= HLS_MAX_CONCURRENT) {
+      res.status(503).json({
+        success: false,
+        error: `Too many concurrent live transcodes (limit ${HLS_MAX_CONCURRENT}) — try again in a moment`,
+      })
+      return
+    }
+  }
   const duration = loadData().videoMeta[videoId]?.duration
   const job = startHlsTranscode(videoId, resolved.path, duration)
   touchHlsActivity(videoId)
