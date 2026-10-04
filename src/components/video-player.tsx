@@ -1,68 +1,34 @@
 import { useApp } from '@/lib/store'
 import { api, getVideoStreamUrl, isLocalClient } from '@/lib/api'
 import { setFaceProcessingPaused } from '@/lib/thumbnail'
-import { formatFileSize, formatDuration } from '@/lib/utils'
-import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
-import type { Rating, VideoFile, VideoShot } from '@/lib/types'
+import { formatDuration } from '@/lib/utils'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
-import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, Circle, CircleCheck, ListVideo, Tv, FolderOpen, Heart, Film, Cast } from 'lucide-react'
+import { Cast, FolderOpen } from 'lucide-react'
 import { Button } from './ui/button'
-import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
-import { TagBadge } from './tag-badge'
-import { Thumbnail } from './video-card'
-import { AddToCollectionButton } from './add-to-collection'
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react'
 import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react'
 import { cn } from '@/lib/utils'
 import { RatioMenu, SpeedMenu, ChapterMenu, QualityMenu, RATIO_VALUES, SPEED_OPTIONS, PLAYBACK_RATE_STORAGE_KEY } from './player/controls'
 import type { FitMode, RatioOption, QualityChoice } from './player/controls'
 import { pickRecommendations, ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, RecommendationsOverlay } from './player/overlays'
-import { MetaSelect, PersonSelect, AddTagDropdown, CastField, SynopsisField } from './player/metadata-fields'
 import { useHlsPlayback } from './player/use-hls'
 import { useChromecast } from './player/use-chromecast'
+import { useTimelinePreview } from './player/use-timeline-preview'
+import { usePlaybackShortcuts } from './player/use-playback-shortcuts'
+import { PlayerHeader } from './player/player-header'
+import { PlaylistSidebar } from './player/playlist-sidebar'
+import { MetaEditor } from './player/meta-editor'
+import type { VideoFile } from '@/lib/types'
 
 const AUTO_NEXT_SECONDS = 10
-
-/* ── Timeline hover preview ── */
-
-// Shots are shared with the grid hover preview through the browser HTTP cache;
-// the promise cache additionally collapses concurrent fetches per video.
-const playerShotsCache = new Map<string, Promise<VideoShot[] | null>>()
-
-function getShots(videoId: string): Promise<VideoShot[] | null> {
-  let job = playerShotsCache.get(videoId)
-  if (!job) {
-    job = api.getVideoShots(videoId)
-      .then(result => (result.shots.length > 0 ? result.shots : null))
-      .catch(() => null)
-    playerShotsCache.set(videoId, job)
-  }
-  return job
-}
-
-// Nearest captured shot for a hover position; times are sorted ascending.
-function nearestShot(shots: VideoShot[], time: number): VideoShot | null {
-  if (!shots.length) return null
-  let lo = 0
-  let hi = shots.length - 1
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1
-    if (shots[mid].time < time) lo = mid + 1
-    else hi = mid
-  }
-  const upper = shots[lo]
-  const lower = shots[lo > 0 ? lo - 1 : 0]
-  return Math.abs(lower.time - time) <= Math.abs(upper.time - time) ? lower : upper
-}
 
 /* ── Video Player Page ── */
 export function VideoPlayerPage() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
-  const { videos, filteredVideos, tags, updateVideoTags, updateVideoMeta, countries, scenes, persons, updateCountries, updateScenes, updatePersons, faceClusters, loading, saveProgress, setVideoWatched, collections, seriesGroups } = useApp()
+  const { videos, filteredVideos, loading, saveProgress, collections, seriesGroups, faceClusters } = useApp()
   const video = videos.find(v => v.id === id)
-  const { confirm, dialog } = useConfirm()
   // Playback context arrives through the URL so it survives opening the player
   // in a new tab: a collection (?collection=) or a series (?series=).
   const [searchParams] = useSearchParams()
@@ -100,11 +66,6 @@ export function VideoPlayerPage() {
   const playlist = navList.slice(playlistStart, playlistStart + 6)
   const nextVideo = navIndex >= 0 && navIndex + 1 < navList.length ? navList[navIndex + 1] : null
 
-  // Studio options come from the library itself; no global registry needed.
-  const studioOptions = useMemo(() =>
-    [...new Set(videos.map(v => v.meta.studio).filter((studio): studio is string => !!studio))].sort(),
-  [videos])
-
   const videoRef = useRef<HTMLVideoElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
   const surfaceClickTimer = useRef<number | null>(null)
@@ -117,22 +78,6 @@ export function VideoPlayerPage() {
   // the end screen until played or cancelled.
   const [upNext, setUpNext] = useState<VideoFile | null>(null)
   const [countdown, setCountdown] = useState(AUTO_NEXT_SECONDS)
-
-  // Timeline hover preview: shots resolve lazily per video and stay hidden
-  // while they load or when the video has none.
-  const [shots, setShots] = useState<VideoShot[] | null>(null)
-  const [hoverPreview, setHoverPreview] = useState<{ time: number; x: number; width: number } | null>(null)
-  // The preview bubble sits right above the native control strip; showing it
-  // instantly on every brush-over blocked the pause button. It now appears
-  // only after a short dwell and hides the moment a press starts anywhere.
-  const hoverDelayTimer = useRef<number | null>(null)
-  const clearHoverPreview = () => {
-    if (hoverDelayTimer.current !== null) {
-      window.clearTimeout(hoverDelayTimer.current)
-      hoverDelayTimer.current = null
-    }
-    setHoverPreview(null)
-  }
 
   // Display fit / aspect ratio state
   const [fitMode, setFitMode] = useState<FitMode>('contain')
@@ -156,8 +101,6 @@ export function VideoPlayerPage() {
   // Resume prompt: pause on load when the video was previously left mid-way.
   const [resumeInfo, setResumeInfo] = useState<{ position: number; duration: number } | null>(null)
   const resumePendingRef = useRef(false)
-  const videosRef = useRef(videos)
-  videosRef.current = videos
   const videoId = video?.id
 
   // The browser cannot decode every container/codec the library indexes (HEVC,
@@ -307,17 +250,8 @@ export function VideoPlayerPage() {
     navigate(`/video/${upNext.id}${contextQuery}`)
   }, [upNext, countdown, contextQuery, navigate])
 
-  useEffect(() => {
-    setShots(null)
-    setHoverPreview(null)
-    if (!videoId) return
-    let alive = true
-    void getShots(videoId).then(result => { if (alive) setShots(result) })
-    return () => { alive = false }
-  }, [videoId])
+  const { chapterTimes, hoverPreview, hoverShot, handleTimelineHover, clearHoverPreview } = useTimelinePreview(videoId, videoRef)
 
-  // Chapter navigation rides on the (scene-cut) screenshot times.
-  const chapterTimes = useMemo(() => (shots ?? []).map(shot => shot.time).sort((a, b) => a - b), [shots])
   const seekToTime = (time: number) => {
     const el = videoRef.current
     if (!el) return
@@ -340,7 +274,7 @@ export function VideoPlayerPage() {
 
   useEffect(() => {
     if (!videoId) return
-    const watch = videosRef.current.find(v => v.id === videoId)?.watch
+    const watch = videos.find(v => v.id === videoId)?.watch
     if (watch && !watch.watched && watch.position >= 15) {
       resumePendingRef.current = true
       setResumeInfo({ position: watch.position, duration: watch.duration })
@@ -350,6 +284,7 @@ export function VideoPlayerPage() {
       setResumeInfo(null)
     }
     // Runs once per video; the saved position must not reopen after dismissal.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [videoId])
 
   // Periodically persist playback progress; keepalive covers tab close and route changes.
@@ -463,60 +398,19 @@ export function VideoPlayerPage() {
     }, 250)
   }
 
-  // Hovering the native control strip shows the nearest captured shot. The
-  // native timeline's exact bounds are not exposed, so the x→time mapping is
-  // a heuristic for the Chromium control layout; the tooltip is informational
-  // only and never swallows clicks (pointer-events: none).
-  const handleTimelineHover = (e: ReactMouseEvent<HTMLVideoElement>) => {
-    const el = videoRef.current
-    if (!el || !el.duration || Number.isNaN(el.duration)) { clearHoverPreview(); return }
-    const rect = el.getBoundingClientRect()
-    if (e.clientY - rect.top < rect.height - 64) { clearHoverPreview(); return }
-    const x = e.clientX - rect.left
-    // The left edge of the control strip (play/pause, prev, volume) must stay
-    // bubble-free: a preview there sits right on top of the pause button.
-    if (x < 80) { clearHoverPreview(); return }
-    const insetLeft = Math.min(64, rect.width * 0.05)
-    const insetRight = Math.min(190, rect.width * 0.14)
-    const fraction = Math.min(1, Math.max(0, (x - insetLeft) / Math.max(1, rect.width - insetLeft - insetRight)))
-    const next = { time: fraction * el.duration, x, width: rect.width }
-    // Already visible: follow the pointer. Otherwise dwell briefly first, so
-    // moving straight to the pause button never summons the bubble.
-    if (hoverPreview) setHoverPreview(next)
-    else if (hoverDelayTimer.current === null) {
-      hoverDelayTimer.current = window.setTimeout(() => {
-        hoverDelayTimer.current = null
-        setHoverPreview(next)
-      }, 350)
-    } else {
-      // Keep the pending position fresh while the delay runs.
-      window.clearTimeout(hoverDelayTimer.current)
-      hoverDelayTimer.current = window.setTimeout(() => {
-        hoverDelayTimer.current = null
-        setHoverPreview(next)
-      }, 350)
-    }
-  }
-
   useEffect(() => () => {
     if (surfaceClickTimer.current !== null) window.clearTimeout(surfaceClickTimer.current)
-    if (hoverDelayTimer.current !== null) window.clearTimeout(hoverDelayTimer.current)
   }, [videoId])
 
   // Marking unwatched stops and rewinds the player, so later pagehide saves
   // (guarded by currentTime > 0) cannot resurrect the cleared progress.
-  const handleToggleWatched = async () => {
-    if (!video) return
-    const nextWatched = !video.watch?.watched
-    if (!nextWatched) {
-      const el = videoRef.current
-      if (el) {
-        el.pause()
-        try { el.currentTime = 0 } catch { /* metadata not ready yet */ }
-      }
-      setShowRecommend(false)
+  const handleUnwatch = () => {
+    const el = videoRef.current
+    if (el) {
+      el.pause()
+      try { el.currentTime = 0 } catch { /* metadata not ready yet */ }
     }
-    await setVideoWatched(video.id, nextWatched)
+    setShowRecommend(false)
   }
 
   useEffect(() => {
@@ -548,58 +442,10 @@ export function VideoPlayerPage() {
     return { width, height, objectFit: 'fill' }
   }, [fitMode, aspectRatio, naturalAspect, containerSize])
 
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      const el = videoRef.current
-      if (!el) return
-      const target = e.target as HTMLElement
-      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable) return
-      // The up-next overlay, the resume prompt and the recommendation screen own the surface.
-      if (upNextRef.current) {
-        if (e.key === 'Escape') { e.preventDefault(); cancelUpNextRef.current(); return }
-        if (e.key === 'Enter') { e.preventDefault(); playUpNextNowRef.current(); return }
-        if (e.key !== 'f' && e.key !== 'F' && e.key !== 'm' && e.key !== 'M') return
-      }
-      if ((resumePendingRef.current || showRecommendRef.current) && e.key !== 'f' && e.key !== 'F' && e.key !== 'm' && e.key !== 'M') return
-      if (e.key === ' ') {
-        e.preventDefault()
-        togglePlayback()
-      } else if (e.key === 'f' || e.key === 'F') {
-        e.preventDefault()
-        toggleFullscreen()
-      } else if (e.key === 'm' || e.key === 'M') {
-        e.preventDefault()
-        el.muted = !el.muted
-      } else if (/^[0-9]$/.test(e.key)) {
-        e.preventDefault()
-        if (el.duration && !Number.isNaN(el.duration)) {
-          el.currentTime = el.duration * (Number(e.key) / 10)
-        }
-      } else if (e.shiftKey && e.key === 'ArrowLeft') {
-        e.preventDefault()
-        jumpChapterRef.current(-1)
-      } else if (e.shiftKey && e.key === 'ArrowRight') {
-        e.preventDefault()
-        jumpChapterRef.current(1)
-      } else if (e.key === 'ArrowLeft') {
-        e.preventDefault()
-        el.currentTime = Math.max(0, el.currentTime - 5)
-      } else if (e.key === 'ArrowRight') {
-        e.preventDefault()
-        el.currentTime = Math.min(el.duration || 0, el.currentTime + 5)
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault()
-        el.muted = false
-        el.volume = Math.min(1, Math.round((el.volume + 0.05) * 100) / 100)
-      } else if (e.key === 'ArrowDown') {
-        e.preventDefault()
-        el.muted = false
-        el.volume = Math.max(0, Math.round((el.volume - 0.05) * 100) / 100)
-      }
-    }
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [])
+  usePlaybackShortcuts({
+    videoRef, resumePendingRef, showRecommendRef, upNextRef,
+    cancelUpNextRef, playUpNextNowRef, jumpChapterRef, togglePlayback, toggleFullscreen,
+  })
 
   if (loading) {
     return (
@@ -618,120 +464,16 @@ export function VideoPlayerPage() {
         <div className="text-center animate-fade-in">
           <p className="text-sm text-muted-foreground mb-4">Video not found</p>
           <Button variant="outline" size="sm" onClick={() => navigate('/')}>
-            <ArrowLeft className="h-4 w-4 mr-1" /> Back
+            Back
           </Button>
         </div>
       </div>
     )
   }
 
-  const videoTags = tags.filter(t => video.tagIds.includes(t.id))
-  const availableTags = tags.filter(t => !video.tagIds.includes(t.id))
-  const hoverShot = hoverPreview && shots ? nearestShot(shots, hoverPreview.time) : null
-
-  const handleAddTag = async (tagId: string) => {
-    const tag = tags.find(t => t.id === tagId)
-    const ok = await confirm(`Add tag "${tag?.name}" to this video?`)
-    if (!ok) return
-    await updateVideoTags(video.id, [...video.tagIds, tagId])
-  }
-
-  const handleRemoveTag = async (tagId: string) => {
-    const tag = tags.find(t => t.id === tagId)
-    const ok = await confirm(`Remove tag "${tag?.name}" from this video?`)
-    if (!ok) return
-    await updateVideoTags(video.id, video.tagIds.filter(id => id !== tagId))
-  }
-
-  const handleSetRating = async (rating: Rating) => {
-    await updateVideoMeta(video.id, { rating })
-  }
-
-  const handleSetCountry = async (country: string) => {
-    await updateVideoMeta(video.id, { country })
-  }
-
-  const handleSetScene = async (scene: string) => {
-    await updateVideoMeta(video.id, { scene })
-  }
-
-  const handleSetPerson = async (person: string) => {
-    await updateVideoMeta(video.id, { person })
-  }
-  const handleToggleFavorite = async () => {
-    await updateVideoMeta(video.id, { favorite: !video.meta.favorite })
-  }
-  const handleSetStudio = async (studio: string) => {
-    await updateVideoMeta(video.id, { studio })
-  }
-  const handleSetCast = async (cast: string[]) => {
-    await updateVideoMeta(video.id, { cast })
-  }
-  const handleSetSynopsis = async (synopsis: string) => {
-    await updateVideoMeta(video.id, { synopsis })
-  }
-
   return (
     <div className="flex h-screen flex-col bg-background">
-      {/* Header */}
-      <div className="flex items-center gap-3 border-b border-border px-5 py-2 shrink-0">
-        <Button
-          variant="ghost"
-          size="icon"
-          className="shrink-0"
-          title="Back"
-          onClick={() => {
-            // window.close() only works on script-opened windows; a normal tab
-            // goes back, and a direct entry lands on the library.
-            if (window.history.length > 1) navigate(-1)
-            else navigate('/')
-          }}
-        >
-          <ArrowLeft className="h-5 w-5" />
-        </Button>
-        <div className="flex min-w-0 flex-1 items-center gap-4">
-          <h2 title={video.name} className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">{video.name}</h2>
-          {contextName && (
-            <span
-              title={collectionId ? 'Collection playback: auto-advances to the next video' : 'Series playback: auto-advances to the next episode'}
-              className="flex shrink-0 items-center gap-1 rounded-md bg-primary/15 px-2 py-0.5 text-[10px] font-medium text-primary"
-            >
-              {collectionId ? <ListVideo className="h-3 w-3" /> : <Tv className="h-3 w-3" />}
-              <span className="max-w-32 truncate">{contextName}</span>
-            </span>
-          )}
-          <AddToCollectionButton videoIds={[video.id]} />
-          <div className="flex min-w-0 max-w-[65%] items-center gap-3 overflow-x-auto whitespace-nowrap text-xs text-muted-foreground [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [&>span]:shrink-0">
-            <span>{formatFileSize(video.size)}</span>
-            <span>{video.extension.toUpperCase()}</span>
-            <span>{new Date(video.lastModified).toLocaleDateString()}</span>
-            {video.meta.resolution && (
-              <span className="rounded bg-primary/20 px-1.5 py-0.5 text-[10px] font-bold text-primary">
-                {video.meta.resolution}
-              </span>
-            )}
-            {video.meta.orientation && (
-              <span className="flex items-center gap-0.5">
-                {video.meta.orientation === 'portrait' ? (
-                  <Smartphone className="h-3 w-3" />
-                ) : (
-                  <Monitor className="h-3 w-3" />
-                )}
-                {ORIENTATION_LABELS[video.meta.orientation]}
-              </span>
-            )}
-            {video.meta.width && video.meta.height && (
-              <span>{video.meta.width}x{video.meta.height}</span>
-            )}
-            {video.meta.durationCategory && (
-              <span className="flex items-center gap-0.5">
-                <Timer className="h-3 w-3" />
-                {DURATION_LABELS[video.meta.durationCategory]}
-              </span>
-            )}
-          </div>
-        </div>
-      </div>
+      <PlayerHeader video={video} contextName={contextName} collectionId={collectionId} />
 
       {/* Video + prev/next sidebar */}
       <div className="flex flex-1 min-h-0">
@@ -919,199 +661,17 @@ export function VideoPlayerPage() {
           )}
         </div>
 
-        {/* Playlist sidebar */}
-        <aside className="w-48 shrink-0 overflow-hidden border-l border-border p-3">
-          <div className="flex h-full flex-col gap-2">
-            {contextName && (
-              <p className="flex shrink-0 items-center gap-1 text-[10px] font-medium text-muted-foreground" title={contextName}>
-                {collectionId ? <ListVideo className="h-3 w-3 shrink-0" /> : <Tv className="h-3 w-3 shrink-0" />}
-                <span className="truncate">{collectionId ? 'Collection' : 'Series'}: {contextName}</span>
-              </p>
-            )}
-            {playlist.map(v => (
-              <NavThumb
-                key={v.id}
-                video={v}
-                active={v.id === id}
-                onClick={() => navigate(`/video/${v.id}${contextQuery}`)}
-              />
-            ))}
-          </div>
-        </aside>
+        <PlaylistSidebar
+          playlist={playlist}
+          activeId={id}
+          contextName={contextName}
+          collectionId={collectionId}
+          onSelect={videoId => navigate(`/video/${videoId}${contextQuery}`)}
+        />
       </div>
 
-      {/* Bottom panel: metadata + tags, with the synopsis spanning underneath */}
-      <div className="shrink-0 border-t border-border px-5 py-3">
-        <div className="flex items-start justify-between gap-4">
-        {/* Rating + Country + Scene + Person row */}
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-6 gap-y-2">
-          {/* Watched toggle */}
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-muted-foreground">Watched:</span>
-            <button
-              onClick={handleToggleWatched}
-              title={video.watch?.watched ? 'Mark as unwatched (clears progress)' : 'Mark as watched'}
-              className="flex items-center gap-1 transition-smooth hover:scale-110"
-            >
-              {video.watch?.watched ? (
-                <CircleCheck className="h-4 w-4 text-primary" />
-              ) : (
-                <Circle className="h-4 w-4 text-muted-foreground/60 hover:text-primary" />
-              )}
-              <span className={cn('text-xs', video.watch?.watched ? 'text-primary' : 'text-muted-foreground')}>
-                {video.watch?.watched ? 'Watched' : 'Unwatched'}
-              </span>
-            </button>
-          </div>
-
-          {/* Favorite toggle */}
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-muted-foreground">Favorite:</span>
-            <button
-              onClick={handleToggleFavorite}
-              title={video.meta.favorite ? 'Remove from favorites' : 'Add to favorites'}
-              className="transition-smooth hover:scale-110"
-            >
-              <Heart className={cn('h-4 w-4', video.meta.favorite ? 'fill-destructive text-destructive' : 'text-muted-foreground/60 hover:text-destructive')} />
-            </button>
-          </div>
-
-          {/* Star Rating */}
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-muted-foreground">Rating:</span>
-            <div className="flex items-center gap-0.5">
-              {[1, 2, 3, 4, 5].map(i => (
-                <button
-                  key={i}
-                  onClick={() => handleSetRating((video.meta.rating === i ? 0 : i) as Rating)}
-                  className="p-0.5 transition-smooth hover:scale-110"
-                >
-                  <Star
-                    className={cn(
-                      "h-4 w-4 transition-smooth",
-                      i <= video.meta.rating
-                        ? "fill-yellow-400 text-yellow-400"
-                        : "text-muted-foreground/40 hover:text-yellow-400/60"
-                    )}
-                  />
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Country */}
-          <div className="flex items-center gap-2">
-            <Globe className="h-3.5 w-3.5 text-muted-foreground" />
-            <MetaSelect
-              value={video.meta.country}
-              options={countries}
-              placeholder="Country"
-              onChange={handleSetCountry}
-              onAddOption={updateCountries}
-            />
-          </div>
-
-          {/* Scene */}
-          <div className="flex items-center gap-2">
-            <Clapperboard className="h-3.5 w-3.5 text-muted-foreground" />
-            <MetaSelect
-              value={video.meta.scene}
-              options={scenes}
-              placeholder="Scene"
-              onChange={handleSetScene}
-              onAddOption={updateScenes}
-            />
-          </div>
-
-          {/* Person */}
-          <div className="flex items-center gap-2">
-            <Users className="h-3.5 w-3.5 text-muted-foreground" />
-            <PersonSelect
-              video={video}
-              clusters={faceClusters}
-              customPersons={persons}
-              onChange={handleSetPerson}
-              onAddPersons={updatePersons}
-            />
-          </div>
-
-          {/* Studio */}
-          <div className="flex items-center gap-2">
-            <Film className="h-3.5 w-3.5 text-muted-foreground" />
-            <MetaSelect
-              value={video.meta.studio ?? ''}
-              options={studioOptions}
-              placeholder="Studio"
-              onChange={handleSetStudio}
-            />
-          </div>
-
-          {/* Cast */}
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-muted-foreground">Cast:</span>
-            <CastField cast={video.meta.cast ?? []} onChange={handleSetCast} />
-          </div>
-        </div>
-
-        {/* Tags row */}
-        <div className="ml-auto flex min-w-0 max-w-[45%] flex-wrap items-center justify-end gap-2 [&>span]:max-w-full [&>span]:break-all">
-          <Tag className="h-4 w-4 text-muted-foreground shrink-0" />
-          {videoTags.map(tag => (
-            <TagBadge
-              key={tag.id}
-              name={tag.name}
-              color={tag.color}
-              size="md"
-              removable
-              onRemove={() => handleRemoveTag(tag.id)}
-            />
-          ))}
-          {availableTags.length > 0 && (
-            <AddTagDropdown availableTags={availableTags} onAdd={handleAddTag} />
-          )}
-          {videoTags.length === 0 && availableTags.length === 0 && (
-            <span className="text-xs text-muted-foreground">No tags available</span>
-          )}
-        </div>
-        </div>
-
-        {/* Synopsis row */}
-        <div className="mt-2 border-t border-border/60 pt-2">
-          <SynopsisField synopsis={video.meta.synopsis} onSave={handleSetSynopsis} />
-        </div>
-      </div>
-
-      {dialog}
+      {/* Bottom panel: metadata + tags + synopsis */}
+      <MetaEditor video={video} onUnwatch={handleUnwatch} />
     </div>
-  )
-}
-
-function NavThumb({ video, active, onClick }: { video: VideoFile; active: boolean; onClick: () => void }) {
-  return (
-    <button
-      onClick={onClick}
-      title={video.name}
-      className={cn(
-        "group relative min-h-0 flex-1 overflow-hidden rounded-lg border text-left transition-smooth",
-        active
-          ? "border-primary"
-          : "border-border hover:border-primary/50"
-      )}
-    >
-      <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} className="object-contain group-hover:scale-105" />
-      {active && (
-        <span className="pointer-events-none absolute left-1 top-1 z-10 rounded bg-primary px-1.5 py-0.5 text-[10px] font-bold text-primary-foreground">
-          Now playing
-        </span>
-      )}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-background/95 via-background/60 to-transparent px-1.5 pb-1 pt-4">
-        <p className={cn(
-          "truncate text-[10px] leading-tight",
-          active ? "font-medium text-primary" : "text-foreground"
-        )}>
-          {video.name}
-        </p>
-      </div>
-    </button>
   )
 }

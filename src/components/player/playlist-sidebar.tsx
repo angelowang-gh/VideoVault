@@ -1,0 +1,65 @@
+import { ListVideo, Tv } from 'lucide-react'
+import type { VideoFile } from '@/lib/types'
+import { Thumbnail } from '../video-card'
+import { cn } from '@/lib/utils'
+
+// Playlist sidebar: six thumbnails around the current video, ordered by the
+// playback context (collection/series) or the main grid.
+export function PlaylistSidebar({ playlist, activeId, contextName, collectionId, onSelect }: {
+  playlist: VideoFile[]
+  activeId: string | undefined
+  contextName: string | undefined
+  collectionId: string | null
+  onSelect: (videoId: string) => void
+}) {
+  return (
+    <aside className="w-48 shrink-0 overflow-hidden border-l border-border p-3">
+      <div className="flex h-full flex-col gap-2">
+        {contextName && (
+          <p className="flex shrink-0 items-center gap-1 text-[10px] font-medium text-muted-foreground" title={contextName}>
+            {collectionId ? <ListVideo className="h-3 w-3 shrink-0" /> : <Tv className="h-3 w-3 shrink-0" />}
+            <span className="truncate">{collectionId ? 'Collection' : 'Series'}: {contextName}</span>
+          </p>
+        )}
+        {playlist.map(video => (
+          <NavThumb
+            key={video.id}
+            video={video}
+            active={video.id === activeId}
+            onClick={() => onSelect(video.id)}
+          />
+        ))}
+      </div>
+    </aside>
+  )
+}
+
+function NavThumb({ video, active, onClick }: { video: VideoFile; active: boolean; onClick: () => void }) {
+  return (
+    <button
+      onClick={onClick}
+      title={video.name}
+      className={cn(
+        'group relative min-h-0 flex-1 overflow-hidden rounded-lg border text-left transition-smooth',
+        active
+          ? 'border-primary'
+          : 'border-border hover:border-primary/50',
+      )}
+    >
+      <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} className="object-contain group-hover:scale-105" />
+      {active && (
+        <span className="pointer-events-none absolute left-1 top-1 z-10 rounded bg-primary px-1.5 py-0.5 text-[10px] font-bold text-primary-foreground">
+          Now playing
+        </span>
+      )}
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-background/95 via-background/60 to-transparent px-1.5 pb-1 pt-4">
+        <p className={cn(
+          'truncate text-[10px] leading-tight',
+          active ? 'font-medium text-primary' : 'text-foreground',
+        )}>
+          {video.name}
+        </p>
+      </div>
+    </button>
+  )
+}

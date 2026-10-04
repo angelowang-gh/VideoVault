@@ -403,6 +403,62 @@ function OrphanDataSection() {
   )
 }
 
+// Grouped navigation for the settings panel: the left rail (hidden on small
+// screens) tracks the scrolled section and click-scrolls to one. Groups are
+// purely presentational — ids stay flat for the observer.
+const SETTINGS_NAV: Array<{ group: string; items: Array<{ id: string; label: string }> }> = [
+  {
+    group: 'Overview',
+    items: [{ id: 'stats', label: 'Library Stats' }],
+  },
+  {
+    group: 'Data & Storage',
+    items: [
+      { id: 'backup', label: 'Backup & Restore' },
+      { id: 'caches', label: 'Derived Caches' },
+      { id: 'dlna', label: 'LAN Sharing (DLNA)' },
+      { id: 'transcoding', label: 'Transcoding' },
+      { id: 'orphans', label: 'Orphaned Data' },
+    ],
+  },
+  {
+    group: 'Library',
+    items: [
+      { id: 'folders', label: 'Video Folders' },
+      { id: 'faces', label: 'Face People' },
+      { id: 'countries', label: 'Countries' },
+      { id: 'scenes', label: 'Scenes' },
+      { id: 'persons', label: 'Persons' },
+    ],
+  },
+]
+
+const SETTINGS_SECTION_IDS = SETTINGS_NAV.flatMap(group => group.items.map(item => `settings-${item.id}`))
+
+function SettingsNav({ active, onJump }: { active: string; onJump: (id: string) => void }) {
+  return (
+    <nav className="hidden w-48 shrink-0 overflow-y-auto scrollbar-thin border-r border-border p-3 md:block">
+      {SETTINGS_NAV.map(group => (
+        <div key={group.group} className="mb-3">
+          <p className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground/70">{group.group}</p>
+          {group.items.map(item => (
+            <button
+              key={item.id}
+              onClick={() => onJump(item.id)}
+              className={cn(
+                'block w-full truncate rounded-md px-2 py-1.5 text-left text-xs transition-smooth',
+                active === item.id ? 'bg-primary/10 font-medium text-primary' : 'text-muted-foreground hover:bg-surface-hover hover:text-foreground',
+              )}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      ))}
+    </nav>
+  )
+}
+
 export function SettingsPanel() {
   const {
     scanPaths, addScanPath, removeScanPath,
@@ -411,68 +467,93 @@ export function SettingsPanel() {
     persons, updatePersons,
     faceClusters, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
   } = useApp()
+  const contentRef = useRef<HTMLDivElement>(null)
+  const [activeSection, setActiveSection] = useState('stats')
+
+  // Track which section is near the top of the scroll container so the rail
+  // follows manual scrolling too, not just clicks.
+  useEffect(() => {
+    const rootEl = contentRef.current
+    if (!rootEl) return
+    const observer = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) setActiveSection(entry.target.id.replace('settings-', ''))
+      }
+    }, { root: rootEl, rootMargin: '-8% 0px -85% 0px' })
+    for (const id of SETTINGS_SECTION_IDS) {
+      const el = document.getElementById(id)
+      if (el) observer.observe(el)
+    }
+    return () => observer.disconnect()
+  }, [])
+
+  const jumpToSection = (id: string) => {
+    setActiveSection(id)
+    document.getElementById(`settings-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex-1 overflow-y-auto scrollbar-thin p-6 space-y-8">
-          {/* Library overview */}
-          <StatsSection />
+    <div className="flex min-h-0 flex-1">
+      <SettingsNav active={activeSection} onJump={jumpToSection} />
+      <div ref={contentRef} className="min-w-0 flex-1 overflow-y-auto scrollbar-thin p-6 space-y-8">
+          <NavSection id="stats"><StatsSection /></NavSection>
+          <NavSection id="backup"><BackupSection /></NavSection>
+          <NavSection id="caches"><CacheSection /></NavSection>
+          <NavSection id="dlna"><DlnaSection /></NavSection>
+          <NavSection id="transcoding"><ConvertSection /></NavSection>
+          <NavSection id="orphans"><OrphanDataSection /></NavSection>
+          <NavSection id="folders">
+            <ScanPathsSection
+              scanPaths={scanPaths}
+              onAdd={addScanPath}
+              onRemove={removeScanPath}
+            />
+          </NavSection>
+          <NavSection id="faces">
+            <FaceManagementSection
+              clusters={faceClusters}
+              onRename={renameFaceCluster}
+              onDelete={deleteFaceCluster}
+              onMerge={mergeFaceClusters}
+            />
+          </NavSection>
+          <NavSection id="countries">
+            <ListManagementSection
+              icon={<Globe className="h-5 w-5 text-primary" />}
+              title="Countries"
+              description="Manage country classification options for videos."
+              items={countries}
+              onUpdate={updateCountries}
+            />
+          </NavSection>
+          <NavSection id="scenes">
+            <ListManagementSection
+              icon={<Clapperboard className="h-5 w-5 text-primary" />}
+              title="Scenes"
+              description="Manage scene/category classification options for videos."
+              items={scenes}
+              onUpdate={updateScenes}
+            />
+          </NavSection>
+          <NavSection id="persons">
+            <ListManagementSection
+              icon={<Users className="h-5 w-5 text-primary" />}
+              title="Persons"
+              description="Manage person/character classification options for videos."
+              items={persons}
+              onUpdate={updatePersons}
+            />
+          </NavSection>
+      </div>
+    </div>
+  )
+}
 
-          {/* Backup & restore */}
-          <BackupSection />
-
-          {/* Derived caches */}
-          <CacheSection />
-          <DlnaSection />
-
-          {/* Transcoding */}
-          <ConvertSection />
-
-          {/* Orphaned data */}
-          <OrphanDataSection />
-
-          {/* Scan Paths */}
-          <ScanPathsSection
-            scanPaths={scanPaths}
-            onAdd={addScanPath}
-            onRemove={removeScanPath}
-          />
-
-          {/* Face Recognition People */}
-          <FaceManagementSection
-            clusters={faceClusters}
-            onRename={renameFaceCluster}
-            onDelete={deleteFaceCluster}
-            onMerge={mergeFaceClusters}
-          />
-
-          {/* Country List */}
-          <ListManagementSection
-            icon={<Globe className="h-5 w-5 text-primary" />}
-            title="Countries"
-            description="Manage country classification options for videos."
-            items={countries}
-            onUpdate={updateCountries}
-          />
-
-          {/* Scene List */}
-          <ListManagementSection
-            icon={<Clapperboard className="h-5 w-5 text-primary" />}
-            title="Scenes"
-            description="Manage scene/category classification options for videos."
-            items={scenes}
-            onUpdate={updateScenes}
-          />
-
-          {/* Person List */}
-          <ListManagementSection
-            icon={<Users className="h-5 w-5 text-primary" />}
-            title="Persons"
-            description="Manage person/character classification options for videos."
-            items={persons}
-            onUpdate={updatePersons}
-          />
-        </div>
+// Anchor wrapper for one settings section: carries the id the nav scrolls to.
+function NavSection({ id, children }: { id: string; children: React.ReactNode }) {
+  return (
+    <div id={`settings-${id}`} className="scroll-mt-4">
+      {children}
     </div>
   )
 }
