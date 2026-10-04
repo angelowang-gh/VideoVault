@@ -194,7 +194,12 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
         onLoad={() => { loadedThumbUrls.add(thumbnailUrl); setLoaded(true) }}
         onError={() => { failedThumbUrls.add(thumbnailUrl); setFailed(true) }}
         className={cn(
-          "absolute inset-0 h-full w-full object-cover transition-smooth",
+          // Only transform/opacity may transition here: a blanket `transition:
+          // all` turns any incidental property change into a 0.25s animation,
+          // and transform transitions on a non-composited img re-rasterize
+          // every frame — together that reads as the thumbnails flickering
+          // while the pointer sweeps the grid.
+          "absolute inset-0 h-full w-full object-cover transform-gpu transition-[transform,opacity] duration-200 ease-out",
           loaded ? "opacity-100" : "opacity-0",
           className,
         )}
