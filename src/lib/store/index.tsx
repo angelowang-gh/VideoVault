@@ -4,6 +4,18 @@ import { buildSeriesIndex } from '../series'
 import type { Collection, VideoMeta, VideoClassification, SortField, SortDirection, PersonNameConfirmation, WatchState } from '../types'
 import type { AppContextType, AppState, Filters } from './types'
 import { defaultFilters } from './types'
+import { searchParamsToFilters } from '../filters-query'
+
+// Browser-only store seed: test harnesses render the provider inside VM
+// sandboxes without a window/location.
+function initialFiltersFromLocation(): Partial<Filters> {
+  try {
+    if (typeof window === 'undefined') return {}
+    return searchParamsToFilters(new URLSearchParams(window.location.search))
+  } catch {
+    return {}
+  }
+}
 import { filterVideos, computeView } from './derive-view'
 import { useDuplicatesEngine } from './use-duplicates'
 
@@ -25,7 +37,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     faceClusters: [],
     faceProcessedIds: [],
     loading: true,
-    filters: { ...defaultFilters },
+    // Seed from the URL before anything renders: shared or refreshed links
+    // restore their filters on the very first frame. The refresh below then
+    // re-validates ids (e.g. selectedPath) against the loaded folders.
+    // Non-browser environments (the VM test harness) have no location.
+    filters: { ...defaultFilters, ...initialFiltersFromLocation() },
     sortField: 'default' as SortField,
     sortDirection: 'desc' as SortDirection,
     viewMode: 'grid',
@@ -276,6 +292,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setState(s => ({ ...s, filters: { ...s.filters, [key]: value } }))
   }, [])
 
+  // Bulk patch used by the URL sync (a full-field patch restores or clears in
+  // one render, e.g. arriving from a shared link or a back navigation).
+  const applyFilters = useCallback((patch: Partial<Filters>) => {
+    setState(s => ({ ...s, filters: { ...s.filters, ...patch } }))
+  }, [])
+
   const clearFilters = useCallback(() => {
     setState(s => ({ ...s, filters: { ...defaultFilters } }))
   }, [])
@@ -445,7 +467,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       duplicateControlBusy, duplicateScopeBusy, duplicateControlError, setDuplicateScanPaused,
       duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
       registerVisibleDuplicateVideo, checkAllDuplicates, ...view,
-      setFilter, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
+      setFilter, applyFilters, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
       refreshVideos, refreshTags, addTag, updateTag, deleteTag,
       refreshCollections, createCollection, renameCollection, deleteCollection,
       addToCollection, removeFromCollection, setCollectionOrder,

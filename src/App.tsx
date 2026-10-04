@@ -12,6 +12,7 @@ import { VideoPlayerPage } from '@/components/video-player'
 import { SettingsPanel } from '@/components/settings-modal'
 import { ConvertQueueIndicator } from '@/components/convert-queue-indicator'
 import { ToastContainer, toast } from '@/components/ui/toast'
+import { FilterUrlSync } from '@/components/filter-url-sync'
 import { setFaceContext } from '@/lib/thumbnail'
 
 function MainPage() {
@@ -53,6 +54,8 @@ function MainPage() {
 
   return (
     <div className="flex h-screen overflow-hidden bg-background">
+      {/* Filter state lives in the URL: shareable, refreshable, restorable. */}
+      <FilterUrlSync />
       <Sidebar nav={nav} />
       <main className="flex flex-1 min-h-0 min-w-0 flex-col">
         <MainTabs tab={tab} onChange={setTab} showSettings={showSettings} onCloseSettings={closeSettings} trashCount={trashItems.length} />

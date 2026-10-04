@@ -66,6 +66,7 @@ export interface AppContextType extends AppState {
   checkAllDuplicates: () => void
   setDuplicateScanPaused: (paused: boolean) => Promise<void>
   setFilter: <K extends keyof Filters>(key: K, value: Filters[K]) => void
+  applyFilters: (patch: Partial<Filters>) => void
   clearFilters: () => void
   setViewMode: (mode: 'grid' | 'list') => void
   setSortField: (field: SortField) => void
