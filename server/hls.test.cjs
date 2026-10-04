@@ -279,3 +279,90 @@ test('stale partial output from a crashed server is wiped before a fresh transco
   assert.ok(!fs.existsSync(oldProgress), 'the stale run-token segment must have been wiped')
   assert.match(fresh.text, /^#EXTM3U/m)
 })
+
+test('a ?q=720 request caches into its own tier directory', async t => {
+  const f = await fixture(t, ['clip.mp4'])
+  const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
+
+  const manifest = await f.server.request('GET', `/video-stream/${id}/hls/index.m3u8?q=720`)
+  assert.equal(manifest.status, 200, manifest.text)
+  assert.ok(fs.existsSync(path.join(f.dataDir, 'hls', `${id}-p720`, 'index.m3u8')), 'the 720p tier caches under its own directory')
+  assert.ok(!fs.existsSync(path.join(f.dataDir, 'hls', id)), 'a 720p request must not create the default tier')
+
+  const seg = segmentNames(manifest.text)[0]
+  assert.ok(seg, 'the 720p manifest lists real segments')
+  const fetched = await f.server.request('GET', `/video-stream/${id}/hls/${seg}?q=720`)
+  assert.equal(fetched.status, 200, fetched.text)
+  assert.equal(fetched.headers['content-type'], 'video/mp2t')
+
+  const status = JSON.parse((await f.server.request('GET', `/api/videos/${id}/hls-status?q=720`)).text).data
+  assert.ok(status.running || status.done, 'the status endpoint tracks the 720p job')
+  // An unknown tier falls back to the default without inventing directories.
+  const fallback = await f.server.request('GET', `/video-stream/${id}/hls/index.m3u8?q=bogus`)
+  assert.equal(fallback.status, 200, fallback.text)
+  assert.ok(fs.existsSync(path.join(f.dataDir, 'hls', id, 'index.m3u8')), 'unknown tiers land in the default cache')
+})
+
+test('two quality tiers of one video transcode side by side', async t => {
+  const f = await fixture(t, ['clip.mp4'])
+  const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
+
+  const [m1080, m720] = await Promise.all([
+    f.server.request('GET', `/video-stream/${id}/hls/index.m3u8`),
+    f.server.request('GET', `/video-stream/${id}/hls/index.m3u8?q=720`),
+  ])
+  assert.equal(m1080.status, 200, m1080.text)
+  assert.equal(m720.status, 200, m720.text)
+  const dir1080 = path.join(f.dataDir, 'hls', id)
+  const dir720 = path.join(f.dataDir, 'hls', `${id}-p720`)
+  assert.ok(fs.existsSync(path.join(dir1080, 'index.m3u8')))
+  assert.ok(fs.existsSync(path.join(dir720, 'index.m3u8')))
+
+  const seg1080 = segmentNames(m1080.text)[0]
+  const seg720 = segmentNames(m720.text)[0]
+  assert.ok(seg1080 && seg720, 'both tiers answered with real segments')
+  const s1080 = await f.server.request('GET', `/video-stream/${id}/hls/${seg1080}`)
+  const s720 = await f.server.request('GET', `/video-stream/${id}/hls/${seg720}?q=720`)
+  assert.equal(s1080.status, 200)
+  assert.equal(s720.status, 200)
+  // The playlists must not cross: each tier's manifest lists only segments its
+  // own directory actually holds.
+  const crossFetch = await f.server.request('GET', `/video-stream/${id}/hls/${seg720}`)
+  assert.equal(crossFetch.status, 404, 'a 720p segment is invisible to the default tier')
+})
+
+test('transcode plans cap the long side per quality tier', async t => {
+  const f = await fixture(t, ['clip.mp4'])
+  const plan = input => f.server.state.planLiveTranscode({
+    encoder: 'auto', availableEncoders: ['libx264'], quality: 19,
+    filters: { zscale: false, tonemap: false }, ...input,
+  })
+  assert.ok(plan({}).filterChain.includes('min(iw,1920)'), 'the default tier keeps the 1080p cap')
+  const p720 = plan({ maxSize: 1280 }).filterChain
+  assert.ok(p720.includes('min(iw,1280)'), 'the 720p tier caps at 1280')
+  assert.ok(!p720.includes('1920'), 'the 720p plan carries no 1080p residue')
+  assert.ok(plan({ maxSize: 854 }).filterChain.includes('min(iw,854)'), 'the 480p tier caps at 854')
+})
+
+test('the startup sweep wipes stale tier dirs and keeps completed VODs', async t => {
+  const f = await fixture(t, ['clip.mp4'])
+  const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
+
+  const stale720 = path.join(f.dataDir, 'hls', `${id}-p720`)
+  fs.mkdirSync(stale720, { recursive: true })
+  fs.writeFileSync(path.join(stale720, 'index.m3u8'), '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n')
+  const done1080 = path.join(f.dataDir, 'hls', id)
+  fs.mkdirSync(done1080, { recursive: true })
+  fs.writeFileSync(path.join(done1080, 'index.m3u8'), '#EXTM3U\n#EXT-X-ENDLIST\n')
+
+  // The sweep runs when the module loads, so a restart re-evaluates both dirs.
+  // The second instance must be stopped here: the fixture's after-hook only
+  // knows the first one, and an open database wedges the Windows cleanup.
+  const second = await startServer(f.root)
+  try {
+    assert.ok(!fs.existsSync(stale720), 'a stale tier dir is wiped at startup')
+    assert.ok(fs.existsSync(path.join(done1080, 'index.m3u8')), 'a completed VOD cache survives the sweep')
+  } finally {
+    await second.stop()
+  }
+})

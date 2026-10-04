@@ -14,7 +14,7 @@ import {
   scanDirectoryRaw, scanDirectory, purgeVideoData, moveVideoFile, hlsHook,
   classifyDuration, findVideo, generateVideoId,
 } from '../core/scan'
-import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getHlsDir } from '../core/paths'
+import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs } from '../core/paths'
 import { captureProbeMeta, probeVideoInfoCached } from '../core/media'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { ensureThumbnail, ensureShots } from './stream'
@@ -483,12 +483,14 @@ function migrateVideoData(data: AppData, oldId: string, newId: string) {
     try { fs.renameSync(fromRemux, toRemux) } catch { /* keep the cache under the old id */ }
   }
   // A live transcode writes into the directory that is about to move, so it is
-  // abandoned rather than renamed; a finished VOD cache just follows the id.
+  // abandoned rather than renamed; finished VOD caches just follow the id.
   hlsHook.abandon(oldId, 'The video moved — live transcoding restarts on the next play')
-  const fromHls = getHlsDir(oldId)
-  const toHls = getHlsDir(newId)
-  if (fs.existsSync(fromHls) && !fs.existsSync(toHls)) {
-    try { fs.renameSync(fromHls, toHls) } catch { /* keep the cache under the old id */ }
+  const fromHlsDirs = getAllHlsDirs(oldId)
+  const toHlsDirs = getAllHlsDirs(newId)
+  for (let i = 0; i < fromHlsDirs.length; i++) {
+    if (fs.existsSync(fromHlsDirs[i]) && !fs.existsSync(toHlsDirs[i])) {
+      try { fs.renameSync(fromHlsDirs[i], toHlsDirs[i]) } catch { /* keep the cache under the old id */ }
+    }
   }
   persistVideoMigration(oldId, newId)
 }

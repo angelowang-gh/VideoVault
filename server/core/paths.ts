@@ -63,11 +63,23 @@ function getRemuxPath(videoId: string): string {
 function getHlsDir(videoId: string): string {
   return path.join(HLS_DIR, videoId)
 }
+// Manual transcode tiers cache in sibling directories: the default 1080p tier
+// keeps the historical `<id>` directory, lower tiers get an `-p<height>`
+// suffix, so old completed caches stay valid and purge/migrate code can walk
+// every tier from this one list.
+const HLS_QUALITY_SUFFIXES = ['', '-p720', '-p480']
+function getHlsTierDir(videoId: string, quality: '1080' | '720' | '480'): string {
+  const suffix = quality === '1080' ? '' : `-p${quality}`
+  return path.join(HLS_DIR, `${videoId}${suffix}`)
+}
+function getAllHlsDirs(videoId: string): string[] {
+  return HLS_QUALITY_SUFFIXES.map(suffix => path.join(HLS_DIR, `${videoId}${suffix}`))
+}
 
 export {
   DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE,
   THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR,
   VIDEO_EXTENSIONS, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS,
   ensureDataDir, getFaceThumbPath, saveFaceThumb, getThumbPath, getCoverPath,
-  getRemuxPath, getHlsDir,
+  getRemuxPath, getHlsDir, getHlsTierDir, getAllHlsDirs,
 }

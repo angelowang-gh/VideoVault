@@ -2,7 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import chokidar, { type FSWatcher } from 'chokidar'
 import type { AppData, VideoInfo, VideoMeta, WatchState } from './types'
-import { VIDEO_EXTENSIONS, SHOTS_DIR, THUMB_DIR, getThumbPath, getCoverPath, getFaceThumbPath, getRemuxPath, getHlsDir } from './paths'
+import { VIDEO_EXTENSIONS, SHOTS_DIR, THUMB_DIR, getThumbPath, getCoverPath, getFaceThumbPath, getRemuxPath, getAllHlsDirs } from './paths'
 import { defaultMeta, loadData, persistVideoPurge } from './data'
 
 // --- Helpers ---
@@ -260,7 +260,9 @@ function purgeVideoData(data: AppData, videoId: string) {
   }
   try { fs.rmSync(path.join(SHOTS_DIR, videoId), { recursive: true, force: true }) } catch { /* best effort */ }
   try { fs.rmSync(getRemuxPath(videoId), { force: true }) } catch { /* best effort */ }
-  try { fs.rmSync(getHlsDir(videoId), { recursive: true, force: true }) } catch { /* best effort */ }
+  for (const dir of getAllHlsDirs(videoId)) {
+    try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
   hlsHook.forgetProgress(videoId)
   persistVideoPurge(videoId, [...affectedClusters])
 }

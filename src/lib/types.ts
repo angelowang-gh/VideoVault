@@ -112,6 +112,9 @@ export interface CacheRebuildProgress {
 
 // Live state of the on-the-fly HLS transcode ("transcode while playing") that
 // backs playback of codecs the browser cannot decode.
+// Manual live-transcode tiers (each caches server-side in its own directory).
+export type HlsQuality = '1080' | '720' | '480'
+
 export interface HlsTranscodeStatus {
   running: boolean
   percent: number

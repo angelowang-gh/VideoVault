@@ -1,9 +1,13 @@
 import { useState } from 'react'
-import { Scaling, Milestone } from 'lucide-react'
+import { Scaling, Milestone, Layers } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import type { HlsQuality } from '@/lib/types'
 
 export type FitMode = 'contain' | 'cover' | 'fill'
 export type RatioOption = 'auto' | '16:9' | '4:3' | '3:2' | '1:1' | '2.35:1'
+// 'source' plays the original file (or its remux); anything else pins playback
+// to a live-transcode tier, whatever the source codec is.
+export type QualityChoice = 'source' | HlsQuality
 
 const RATIO_OPTIONS: Array<{ value: RatioOption; label: string }> = [
   { value: 'auto', label: 'Source ratio' },
@@ -111,6 +115,60 @@ export function SpeedMenu({ rate, onRate }: {
                 className={itemCls(rate === speed)}
               >
                 {speed === 1 ? '1x (normal)' : `${speed}x`}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+const QUALITY_OPTIONS: Array<{ value: HlsQuality; label: string }> = [
+  { value: '1080', label: '1080p' },
+  { value: '720', label: '720p' },
+  { value: '480', label: '480p' },
+]
+
+// Picks between the original file and the manual live-transcode tiers. Choosing
+// a tier starts (or retargets) the server-side transcode at that resolution;
+// the server caches every tier separately.
+export function QualityMenu({ value, onPick }: {
+  value: QualityChoice
+  onPick: (choice: QualityChoice) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const itemCls = (active: boolean) =>
+    cn(
+      "flex w-full items-center rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth",
+      active ? "text-primary font-medium" : "text-foreground"
+    )
+  return (
+    <div className="relative">
+      <button
+        onClick={() => setOpen(!open)}
+        title="Playback quality: original file or live-transcode tier"
+        className="flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
+      >
+        <Layers className="h-4 w-4" />
+        {value === 'source' ? '' : value}
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="absolute right-0 top-full z-50 mt-1 w-40 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
+            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Quality</p>
+            <button onClick={() => { onPick('source'); setOpen(false) }} className={itemCls(value === 'source')}>
+              Source (original)
+            </button>
+            {QUALITY_OPTIONS.map(opt => (
+              <button
+                key={opt.value}
+                onClick={() => { onPick(opt.value); setOpen(false) }}
+                className={itemCls(value === opt.value)}
+              >
+                {opt.label}
+                <span className="ml-auto text-[10px] text-muted-foreground">transcode</span>
               </button>
             ))}
           </div>

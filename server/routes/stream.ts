@@ -7,7 +7,7 @@ import type { AppData, VideoInfo } from '../core/types'
 import { v4 as uuidv4 } from 'uuid'
 import { app } from '../app'
 import { defaultMeta, loadData, persistVideoMeta, persistSettingScalar } from '../core/data'
-import { DATA_DIR, REMUX_DIR, HLS_DIR, SHOTS_DIR, THUMB_DIR, ensureDataDir, getThumbPath, getCoverPath, getRemuxPath, getHlsDir } from '../core/paths'
+import { DATA_DIR, REMUX_DIR, HLS_DIR, SHOTS_DIR, THUMB_DIR, ensureDataDir, getThumbPath, getCoverPath, getRemuxPath, getHlsTierDir } from '../core/paths'
 import {
   lookupVideoRaw, findVideo, moveVideoFile, noteLibraryChanged, invalidateScanCache, hlsHook,
 } from '../core/scan'
@@ -97,20 +97,21 @@ app.get('/video-stream/:videoId', async (req, res) => {
 // what proves somebody is still watching.
 
 app.get('/video-stream/:videoId/hls/index.m3u8', (req, res) => {
-  void requestHlsManifest(res, req.params.videoId)
+  void requestHlsManifest(res, req.params.videoId, parseHlsQuality(req.query.q))
 })
 
 app.get('/video-stream/:videoId/hls/:file', (req, res) => {
   const { videoId } = req.params
   const file = String(req.params.file)
+  const quality = parseHlsQuality(req.query.q)
   // Only run-token segment names are served; anything else (and any path
   // separator) is a miss. .ts.tmp files stay invisible for the same reason.
   if (!/^seg[a-z0-9]+_\d{5}\.ts$/i.test(file)) {
     res.status(404).json({ success: false, error: 'Not found' })
     return
   }
-  touchHlsActivity(videoId)
-  const segPath = path.join(getHlsDir(videoId), file)
+  touchHlsActivity(videoId, quality)
+  const segPath = path.join(getHlsTierDir(videoId, quality), file)
   let stat: fs.Stats
   try {
     stat = fs.statSync(segPath)
@@ -139,15 +140,17 @@ app.get('/api/videos/:videoId/hls-status', (req, res) => {
     res.status(404).json({ success: false, error: 'Video not found' })
     return
   }
-  touchHlsActivity(videoId)
-  const progress = hlsProgress.get(videoId)
+  const quality = parseHlsQuality(req.query.q)
+  const key = hlsJobKey(videoId, quality)
+  touchHlsActivity(videoId, quality)
+  const progress = hlsProgress.get(key)
   if (progress) {
     res.json({ success: true, data: progress })
     return
   }
   res.json({
     success: true,
-    data: { running: false, percent: 0, speed: null, done: hlsManifestCompleted(videoId) },
+    data: { running: false, percent: 0, speed: null, done: hlsManifestCompleted(videoId, quality) },
   })
 })
 const thumbJobs = new Map<string, Promise<boolean>>()
@@ -268,11 +271,24 @@ let hlsIdleMs = 90_000
 const HLS_MAX_CONCURRENT = 2
 const HLS_EVICT_IDLE_MS = 30_000
 
+// Manual quality tiers: each caps the video's long side without upscaling and
+// caches in its own directory, so switching quality never tramples another
+// tier's transcode. 1080p is the historical default.
+export type HlsQuality = '1080' | '720' | '480'
+const HLS_QUALITY_LONG_SIDE: Record<HlsQuality, number> = { '1080': 1920, '720': 1280, '480': 854 }
+function parseHlsQuality(raw: unknown): HlsQuality {
+  return raw === '720' || raw === '480' ? raw : '1080'
+}
+// Jobs and progress are keyed per video AND per tier: two tiers of one video
+// can transcode side by side (e.g. a phone on 720p and the desktop on 1080p).
+const hlsJobKey = (videoId: string, quality: HlsQuality) => `${videoId}:${quality}`
+
 export interface HlsProgress { percent: number; speed: number | null; running: boolean; done?: boolean; error?: string }
 const hlsProgress = new Map<string, HlsProgress>()
 
 export interface HlsJob {
   videoId: string
+  quality: HlsQuality
   runId: string
   dir: string
   proc: ReturnType<typeof spawn> | null
@@ -284,43 +300,43 @@ export interface HlsJob {
 }
 const hlsJobs = new Map<string, HlsJob>()
 
-function hlsManifestPath(videoId: string): string {
-  return path.join(getHlsDir(videoId), 'index.m3u8')
+function hlsManifestPath(videoId: string, quality: HlsQuality): string {
+  return path.join(getHlsTierDir(videoId, quality), 'index.m3u8')
 }
 
 // A completed transcode is a self-contained VOD: ffmpeg only writes
 // #EXT-X-ENDLIST once the whole source has been converted.
-function hlsManifestCompleted(videoId: string): boolean {
+function hlsManifestCompleted(videoId: string, quality: HlsQuality): boolean {
   try {
-    return fs.readFileSync(hlsManifestPath(videoId), 'utf8').includes('#EXT-X-ENDLIST')
+    return fs.readFileSync(hlsManifestPath(videoId, quality), 'utf8').includes('#EXT-X-ENDLIST')
   } catch {
     return false
   }
 }
 
-function touchHlsActivity(videoId: string): void {
-  const job = hlsJobs.get(videoId)
+function touchHlsActivity(videoId: string, quality: HlsQuality): void {
+  const job = hlsJobs.get(hlsJobKey(videoId, quality))
   if (job) job.lastActivity = Date.now()
 }
 
 // Wipes the only state a finished-but-never-completed run can leave: a
 // directory whose EVENT playlist has no ENDLIST. Called before a fresh
 // transcode starts and once at server startup.
-function removeUnfinishedHlsDir(videoId: string): void {
-  try { fs.rmSync(getHlsDir(videoId), { recursive: true, force: true }) } catch { /* best effort */ }
-  hlsProgress.delete(videoId)
+function removeUnfinishedHlsDir(videoId: string, quality: HlsQuality): void {
+  try { fs.rmSync(getHlsTierDir(videoId, quality), { recursive: true, force: true }) } catch { /* best effort */ }
+  hlsProgress.delete(hlsJobKey(videoId, quality))
 }
 
 function settleHlsJob(job: HlsJob, ok: boolean, error?: string): void {
   if (job.settled) return
   job.settled = true
   if (job.idleTimer) { clearInterval(job.idleTimer); job.idleTimer = null }
-  if (hlsJobs.get(job.videoId) === job) hlsJobs.delete(job.videoId)
-  if (ok && hlsManifestCompleted(job.videoId)) {
-    hlsProgress.set(job.videoId, { percent: 100, speed: null, running: false, done: true })
+  if (hlsJobs.get(hlsJobKey(job.videoId, job.quality)) === job) hlsJobs.delete(hlsJobKey(job.videoId, job.quality))
+  if (ok && hlsManifestCompleted(job.videoId, job.quality)) {
+    hlsProgress.set(hlsJobKey(job.videoId, job.quality), { percent: 100, speed: null, running: false, done: true })
   } else {
-    removeUnfinishedHlsDir(job.videoId)
-    hlsProgress.set(job.videoId, { percent: 0, speed: null, running: false, error: error ?? 'Transcoding failed' })
+    removeUnfinishedHlsDir(job.videoId, job.quality)
+    hlsProgress.set(hlsJobKey(job.videoId, job.quality), { percent: 0, speed: null, running: false, error: error ?? 'Transcoding failed' })
   }
 }
 
@@ -333,18 +349,19 @@ function abandonHlsJob(job: HlsJob, reason: string): void {
   if (!job.launched) settleHlsJob(job, false, reason)
 }
 
-function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: number | undefined): HlsJob {
-  const existing = hlsJobs.get(videoId)
+function startHlsTranscode(videoId: string, quality: HlsQuality, srcPath: string, durationSeconds: number | undefined): HlsJob {
+  const key = hlsJobKey(videoId, quality)
+  const existing = hlsJobs.get(key)
   if (existing) return existing
-  const dir = getHlsDir(videoId)
+  const dir = getHlsTierDir(videoId, quality)
   fs.mkdirSync(dir, { recursive: true })
   const job: HlsJob = {
-    videoId, runId: Date.now().toString(36), dir,
+    videoId, quality, runId: Date.now().toString(36), dir,
     proc: null, launched: false, settled: false, abortReason: null,
     lastActivity: Date.now(), idleTimer: null,
   }
-  hlsJobs.set(videoId, job)
-  hlsProgress.set(videoId, { percent: 0, speed: null, running: true })
+  hlsJobs.set(key, job)
+  hlsProgress.set(key, { percent: 0, speed: null, running: true })
 
   // The plan resolves asynchronously (encoder probe + container probe), then
   // the launch runs exactly as before on the prebuilt pieces. A live transcode
@@ -366,6 +383,7 @@ function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: nu
           encoder: data.convertEncoder ?? 'auto',
           availableEncoders,
           quality: data.convertQuality ?? 19,
+          maxSize: HLS_QUALITY_LONG_SIDE[quality],
           pixFmt: info.pixFmt,
           colorTransfer: info.colorTransfer,
           audioCodec: info.audioCodec,
@@ -426,7 +444,7 @@ function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: nu
         const percent = seconds !== undefined && durationSeconds
           ? Math.min(99, Math.max(0, Math.round(seconds / durationSeconds * 100)))
           : 0
-        hlsProgress.set(videoId, { percent, speed: speedMatch ? Number(speedMatch[1]) : null, running: true })
+        hlsProgress.set(key, { percent, speed: speedMatch ? Number(speedMatch[1]) : null, running: true })
       }
     })
     proc.on('close', code => {
@@ -455,14 +473,14 @@ function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: nu
 
 // A directory left behind by a crashed server or an abandoned run holds an
 // EVENT playlist that can never finish — wipe it so a fresh play re-transcodes.
-function ensureFreshHlsState(videoId: string): void {
-  if (hlsJobs.has(videoId)) return
-  if (!fs.existsSync(getHlsDir(videoId))) return
-  if (!hlsManifestCompleted(videoId)) removeUnfinishedHlsDir(videoId)
+function ensureFreshHlsState(videoId: string, quality: HlsQuality): void {
+  if (hlsJobs.has(hlsJobKey(videoId, quality))) return
+  if (!fs.existsSync(getHlsTierDir(videoId, quality))) return
+  if (!hlsManifestCompleted(videoId, quality)) removeUnfinishedHlsDir(videoId, quality)
 }
 
-async function answerHlsManifest(res: express.Response, videoId: string): Promise<void> {
-  const manifestPath = hlsManifestPath(videoId)
+async function answerHlsManifest(res: express.Response, videoId: string, quality: HlsQuality): Promise<void> {
+  const manifestPath = hlsManifestPath(videoId, quality)
   // The playlist is rewritten in place on every segment completion, so one
   // unlucky read can land mid-write; retry briefly before giving up.
   for (let attempt = 0; ; attempt++) {
@@ -487,17 +505,17 @@ async function answerHlsManifest(res: express.Response, videoId: string): Promis
   }
 }
 
-async function requestHlsManifest(res: express.Response, videoId: string): Promise<void> {
+async function requestHlsManifest(res: express.Response, videoId: string, quality: HlsQuality): Promise<void> {
   const resolved = lookupVideoRaw(videoId)
   if (!resolved) {
     res.status(404).json({ success: false, error: 'Video not found' })
     return
   }
-  if (hlsManifestCompleted(videoId)) {
-    await answerHlsManifest(res, videoId)
+  if (hlsManifestCompleted(videoId, quality)) {
+    await answerHlsManifest(res, videoId, quality)
     return
   }
-  ensureFreshHlsState(videoId)
+  ensureFreshHlsState(videoId, quality)
   // Concurrency cap: abandon stale jobs to make room, otherwise refuse. The
   // client surfaces the refusal through the decode-failure panel with a
   // working retry once a slot frees up.
@@ -517,8 +535,8 @@ async function requestHlsManifest(res: express.Response, videoId: string): Promi
     }
   }
   const duration = loadData().videoMeta[videoId]?.duration
-  const job = startHlsTranscode(videoId, resolved.path, duration)
-  touchHlsActivity(videoId)
+  const job = startHlsTranscode(videoId, quality, resolved.path, duration)
+  touchHlsActivity(videoId, quality)
   // Gate the first answer on the first finished segment: a manifest with no
   // segments yet is valid HLS but sends the player into a stall-retry loop.
   // The settled check comes second — a short source can legitimately finish
@@ -527,14 +545,14 @@ async function requestHlsManifest(res: express.Response, videoId: string): Promi
   const firstSegment = path.join(job.dir, `seg${job.runId}_00000.ts`)
   while (Date.now() < deadline) {
     if (fs.existsSync(firstSegment)) {
-      await answerHlsManifest(res, videoId)
+      await answerHlsManifest(res, videoId, quality)
       return
     }
     // The player is right here waiting for the stream — that is activity too,
     // or a slow-to-start run would be abandoned mid-startup.
-    touchHlsActivity(videoId)
+    touchHlsActivity(videoId, quality)
     if (job.settled) {
-      const reason = hlsProgress.get(videoId)?.error ?? 'The live transcode could not start'
+      const reason = hlsProgress.get(hlsJobKey(videoId, quality))?.error ?? 'The live transcode could not start'
       res.status(503).json({ success: false, error: reason })
       return
     }
@@ -1020,6 +1038,8 @@ export interface LiveTranscodeInput {
   encoder: string
   availableEncoders: string[]
   quality: number
+  // Long-side resolution cap in pixels; defaults to the 1080p tier (1920).
+  maxSize?: number
   pixFmt?: string
   colorTransfer?: string
   audioCodec?: string
@@ -1034,9 +1054,13 @@ export interface LiveTranscodePlan {
   audioArgs: string[]
 }
 
-// The two-scale chain caps landscape width and portrait height at 1920
-// without ever upscaling (mirrors the convert queue).
-const LIVE_SCALE_CAP = "scale=w='trunc(min(iw,1920)/2)*2':h=-2,scale=w=-2:h='trunc(min(ih,1920)/2)*2'"
+// The two-scale chain caps the video's long side (landscape width, portrait
+// height) at `maxSize` without ever upscaling (mirrors the convert queue).
+// 1920 is the historical 1080p default; manual tiers pass their own cap.
+function liveScaleCap(maxSize: number): string {
+  return `scale=w='trunc(min(iw,${maxSize})/2)*2':h=-2,scale=w=-2:h='trunc(min(ih,${maxSize})/2)*2'`
+}
+const LIVE_SCALE_CAP = liveScaleCap(1920)
 const HDR_TEN_BIT_RE = /10le|12le|p010/
 const HDR_TRANSFER_RE = /smpte2084|arib-std-b67/
 // AAC and MP3 ride inside MPEG-TS and decode in every browser — anything else
@@ -1046,6 +1070,7 @@ const TS_COPY_AUDIO_CODECS = new Set(['aac', 'mp3'])
 export function planLiveTranscode(input: LiveTranscodeInput): LiveTranscodePlan {
   const encoder = resolveConvertEncoder(input.encoder, input.availableEncoders)
   const videoArgs = videoEncoderArgs(encoder, input.quality)
+  const scaleCap = liveScaleCap(input.maxSize ?? 1920)
   const hdr = HDR_TRANSFER_RE.test(input.colorTransfer ?? '')
   const tenBit = HDR_TEN_BIT_RE.test(input.pixFmt ?? '')
 
@@ -1062,7 +1087,7 @@ export function planLiveTranscode(input: LiveTranscodeInput): LiveTranscodePlan 
       'tonemap=tonemap=hable:desat=0',
       'zscale=t=bt709:m=bt709:r=tv',
       'format=yuv420p',
-      LIVE_SCALE_CAP,
+      scaleCap,
     ].join(',')
     const isHlg = /arib-std-b67/.test(input.colorTransfer ?? '')
     inputColorArgs = isHlg
@@ -1070,7 +1095,7 @@ export function planLiveTranscode(input: LiveTranscodeInput): LiveTranscodePlan 
       : ['-color_primaries', 'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc']
     videoArgs.push('-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709')
   } else {
-    filterChain = LIVE_SCALE_CAP
+    filterChain = scaleCap
   }
 
   const audioArgs = TS_COPY_AUDIO_CODECS.has(input.audioCodec ?? '')
@@ -1431,10 +1456,22 @@ app.get('/api/shots/:videoId/:index', (req, res) => {
 // The startup sweep and shutdown kill live here because the HLS state they
 // touch is module-private; the entry point calls them at the same spots the
 // single-file version did.
+// A cache directory is either `<id>` (the 1080p tier) or `<id>-p<height>`;
+// the startup sweep judges each tier's playlist on its own and leaves
+// unrecognized names alone.
+function hlsDirTier(name: string): { videoId: string; quality: HlsQuality } | null {
+  const tier = /^(v_[a-z0-9]{1,16})-p(720|480)$/.exec(name)
+  if (tier) return { videoId: tier[1], quality: tier[2] as HlsQuality }
+  if (/^v_[a-z0-9]{1,16}$/.test(name)) return { videoId: name, quality: '1080' }
+  return null
+}
+
 export function cleanupStaleHlsDirs(): void {
   try {
     for (const entry of fs.readdirSync(HLS_DIR, { withFileTypes: true })) {
-      if (entry.isDirectory() && !hlsManifestCompleted(entry.name)) {
+      if (!entry.isDirectory()) continue
+      const tier = hlsDirTier(entry.name)
+      if (tier && !hlsManifestCompleted(tier.videoId, tier.quality)) {
         try { fs.rmSync(path.join(HLS_DIR, entry.name), { recursive: true, force: true }) } catch { /* best effort */ }
       }
     }
@@ -1449,10 +1486,16 @@ export function killAllHlsTranscodes(): void {
 }
 
 hlsHook.abandon = (videoId, reason) => {
-  const job = hlsJobs.get(videoId)
-  if (job) abandonHlsJob(job, reason)
+  // Library moves address a video across all its quality tiers at once.
+  for (const job of hlsJobs.values()) {
+    if (job.videoId === videoId) abandonHlsJob(job, reason)
+  }
 }
-hlsHook.forgetProgress = videoId => { hlsProgress.delete(videoId) }
+hlsHook.forgetProgress = videoId => {
+  for (const key of [...hlsProgress.keys()]) {
+    if (key.startsWith(`${videoId}:`)) hlsProgress.delete(key)
+  }
+}
 
 export function setHlsIdleMs(ms: number): void { hlsIdleMs = ms }
 export function stopAllHlsJobs(): void {

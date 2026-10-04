@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, HlsTranscodeStatus } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, HlsTranscodeStatus } from './types'
 
 const BASE = '/api'
 
@@ -46,7 +46,8 @@ export const api = {
     body: JSON.stringify({}),
   }),
   getRemuxProgress: (videoId: string) => request<{ running: boolean; percent: number; speed: number | null; done?: boolean; error?: string }>(`/videos/${videoId}/remux-progress`),
-  getHlsStatus: (videoId: string) => request<HlsTranscodeStatus>(`/videos/${videoId}/hls-status`),
+  getHlsStatus: (videoId: string, quality?: HlsQuality) =>
+    request<HlsTranscodeStatus>(`/videos/${videoId}/hls-status${quality && quality !== '1080' ? `?q=${quality}` : ''}`),
   convertVideo: (videoId: string) => request<{ started: boolean }>(`/videos/${videoId}/convert`, { method: 'POST', body: JSON.stringify({}) }),
   batchConvert: (videoIds: string[]) =>
     request<{ queued: number; skipped: Array<{ videoId: string; reason: string }> }>('/videos/batch-convert', {
@@ -271,9 +272,10 @@ export function getVideoStreamUrl(videoId: string): string {
 
 // The on-the-fly transcode stream for codecs the browser cannot decode. The
 // first fetch of the manifest starts the transcode server-side, so opening
-// this URL is what kicks the conversion off.
-export function getHlsManifestUrl(videoId: string): string {
-  return `/video-stream/${videoId}/hls/index.m3u8`
+// this URL is what kicks the conversion off. Each quality tier caches in its
+// own server-side directory.
+export function getHlsManifestUrl(videoId: string, quality?: HlsQuality): string {
+  return `/video-stream/${videoId}/hls/index.m3u8${quality && quality !== '1080' ? `?q=${quality}` : ''}`
 }
 
 // Whether the app itself runs on the machine that hosts the server. On the

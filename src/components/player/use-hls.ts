@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, getHlsManifestUrl } from '@/lib/api'
-import type { HlsTranscodeStatus } from '@/lib/types'
+import type { HlsQuality, HlsTranscodeStatus } from '@/lib/types'
 
-// On-the-fly HLS playback for codecs the browser cannot decode. The hook owns
-// the mode flag, the live status (whose polling also keeps the server-side
+// On-the-fly HLS playback for codecs the browser cannot decode — and for any
+// video the viewer pins to a lower manual quality tier. The hook owns the mode
+// flag, the selected tier (each tier is a separate server-side transcode with
+// its own cache), the live status (whose polling also keeps the server-side
 // transcode alive — it stops when nobody watches) and the hls.js attachment.
 // `onUnplayable` funnels every fatal path back to the decode-failure panel,
 // which offers another transcode attempt plus the system player.
@@ -13,18 +15,23 @@ export function useHlsPlayback(
   onUnplayable: () => void,
 ) {
   const [hlsMode, setHlsMode] = useState(false)
+  const [quality, setQualityState] = useState<HlsQuality>('1080')
   const [hlsStatus, setHlsStatus] = useState<HlsTranscodeStatus | null>(null)
   const onUnplayableRef = useRef(onUnplayable)
   onUnplayableRef.current = onUnplayable
+  // Switching tiers reloads the stream; this resumes at the moment of the
+  // switch instead of restarting from zero.
+  const pendingSeekRef = useRef<number | null>(null)
 
   const markUnplayable = useCallback(() => {
     setHlsMode(false)
     onUnplayableRef.current()
   }, [])
 
-  // A new video starts in native mode again.
+  // A new video starts in native mode at the default tier again.
   useEffect(() => {
     setHlsMode(false)
+    setQualityState('1080')
     setHlsStatus(null)
   }, [videoId])
 
@@ -35,7 +42,7 @@ export function useHlsPlayback(
     let stopped = false
     let timer: number | null = null
     const poll = () => {
-      api.getHlsStatus(videoId)
+      api.getHlsStatus(videoId, quality)
         .then(s => {
           if (stopped) return
           setHlsStatus(s)
@@ -47,19 +54,20 @@ export function useHlsPlayback(
     poll()
     timer = window.setInterval(poll, 1000)
     return () => { stopped = true; if (timer !== null) clearInterval(timer) }
-  }, [hlsMode, videoId, markUnplayable])
+  }, [hlsMode, videoId, quality, markUnplayable])
 
   // Attach hls.js once the transcode stream exists. The first manifest fetch
   // both starts the server-side transcode and waits for the first segment, so
   // hls.js receives an immediately playable playlist instead of an empty live
-  // manifest it would have to stall and retry on.
+  // manifest it would have to stall and retry on. Re-runs on tier switches:
+  // the old instance is destroyed and the new tier's manifest takes over.
   useEffect(() => {
     if (!hlsMode || !videoId) return
     const el = videoRef.current
     if (!el) return
     let cancelled = false
     let instance: { destroy: () => void } | null = null
-    const manifestUrl = getHlsManifestUrl(videoId)
+    const manifestUrl = getHlsManifestUrl(videoId, quality)
     void (async () => {
       let streamReady = false
       try {
@@ -73,12 +81,18 @@ export function useHlsPlayback(
       }
       const { default: Hls } = await import('hls.js')
       if (cancelled) return
+      const resumeFromPendingSeek = () => {
+        if (pendingSeekRef.current != null) {
+          try { el.currentTime = pendingSeekRef.current } catch { /* element not seekable yet */ }
+          pendingSeekRef.current = null
+        }
+      }
       if (Hls.isSupported()) {
         const hls = new Hls({ enableWorker: true, backBufferLength: 30 })
         instance = hls
         hls.loadSource(manifestUrl)
         hls.attachMedia(el)
-        hls.on(Hls.Events.MANIFEST_PARSED, () => { el.play().catch(() => {}) })
+        hls.on(Hls.Events.MANIFEST_PARSED, () => { resumeFromPendingSeek(); el.play().catch(() => {}) })
         hls.on(Hls.Events.ERROR, (_event, data) => {
           if (!data.fatal) return
           // Any fatal stream error funnels back to the decode-failure panel,
@@ -89,8 +103,10 @@ export function useHlsPlayback(
         })
       } else if (el.canPlayType('application/vnd.apple.mpegurl')) {
         // Safari plays HLS natively.
+        const start = () => { resumeFromPendingSeek(); el.play().catch(() => {}) }
+        if (el.readyState >= 1) start()
+        else el.addEventListener('loadedmetadata', start, { once: true })
         el.src = manifestUrl
-        el.play().catch(() => {})
       } else {
         markUnplayable()
       }
@@ -99,12 +115,25 @@ export function useHlsPlayback(
       cancelled = true
       instance?.destroy()
     }
-  }, [hlsMode, videoId, videoRef, markUnplayable])
+  }, [hlsMode, videoId, quality, videoRef, markUnplayable])
+
+  const start = useCallback(() => setHlsMode(true), [])
+  const stop = useCallback(() => {
+    setHlsMode(false)
+    pendingSeekRef.current = null
+  }, [])
+  // `seekFrom` keeps the viewer's position across the tier switch.
+  const setQuality = useCallback((next: HlsQuality, seekFrom?: number) => {
+    pendingSeekRef.current = seekFrom ?? null
+    setQualityState(next)
+  }, [])
 
   return {
     hlsMode,
     hlsStatus,
-    start: useCallback(() => setHlsMode(true), []),
-    stop: useCallback(() => setHlsMode(false), []),
+    quality,
+    start,
+    stop,
+    setQuality,
   }
 }

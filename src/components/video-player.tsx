@@ -15,8 +15,8 @@ import { AddToCollectionButton } from './add-to-collection'
 import { useState, useRef, useEffect, useMemo } from 'react'
 import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react'
 import { cn } from '@/lib/utils'
-import { RatioMenu, SpeedMenu, ChapterMenu, RATIO_VALUES, SPEED_OPTIONS, PLAYBACK_RATE_STORAGE_KEY } from './player/controls'
-import type { FitMode, RatioOption } from './player/controls'
+import { RatioMenu, SpeedMenu, ChapterMenu, QualityMenu, RATIO_VALUES, SPEED_OPTIONS, PLAYBACK_RATE_STORAGE_KEY } from './player/controls'
+import type { FitMode, RatioOption, QualityChoice } from './player/controls'
 import { pickRecommendations, ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, RecommendationsOverlay } from './player/overlays'
 import { MetaSelect, PersonSelect, AddTagDropdown, CastField, SynopsisField } from './player/metadata-fields'
 import { useHlsPlayback } from './player/use-hls'
@@ -169,10 +169,27 @@ export function VideoPlayerPage() {
   const [useRemux, setUseRemux] = useState(false)
   const [remuxing, setRemuxing] = useState(false)
   const [remuxStatus, setRemuxStatus] = useState<{ percent: number; speed: number | null } | null>(null)
-  // On-the-fly HLS transcoding lives in its own hook: mode flag, live status
-  // (whose polling keeps the server transcode alive) and hls.js attachment.
-  // Every fatal path drops back to the decode-failure panel via onUnplayable.
-  const { hlsMode, hlsStatus, start: startHls, stop: stopHls } = useHlsPlayback(videoId, videoRef, () => setDecodeFailed(true))
+  // On-the-fly HLS transcoding lives in its own hook: mode flag, selected
+  // quality tier, live status (whose polling keeps the server transcode alive)
+  // and hls.js attachment. Every fatal path drops back to the decode-failure
+  // panel via onUnplayable.
+  const { hlsMode, hlsStatus, quality: hlsQuality, start: startHls, stop: stopHls, setQuality: setHlsQuality } = useHlsPlayback(videoId, videoRef, () => setDecodeFailed(true))
+  // Position at the moment of a quality/source switch; restored once the new
+  // stream's element is ready so tier changes resume instead of restarting.
+  const switchSeekRef = useRef<number | null>(null)
+
+  const handleQualityPick = (choice: QualityChoice) => {
+    const el = videoRef.current
+    const time = el && Number.isFinite(el.currentTime) ? el.currentTime : 0
+    const resumeFrom = time > 3 ? time : null
+    if (choice === 'source') {
+      if (resumeFrom) switchSeekRef.current = resumeFrom
+      stopHls()
+      return
+    }
+    setHlsQuality(choice, resumeFrom ?? undefined)
+    if (!hlsMode) startHls()
+  }
   useEffect(() => {
     setDecodeFailed(false)
     setDecodeRetry(0)
@@ -706,6 +723,11 @@ export function VideoPlayerPage() {
               setDecodeFailed(false)
               setRemuxing(false)
               const v = e.currentTarget
+              // Coming back from a transcode tier to the original file.
+              if (!hlsMode && switchSeekRef.current != null) {
+                try { v.currentTime = switchSeekRef.current } catch { /* not seekable yet */ }
+                switchSeekRef.current = null
+              }
               if (v.videoWidth && v.videoHeight) setNaturalAspect(v.videoWidth / v.videoHeight)
             }}
             src={hlsMode ? undefined : `${getVideoStreamUrl(video.id)}${useRemux ? '?remux=1' : ''}`}
@@ -746,16 +768,17 @@ export function VideoPlayerPage() {
               <div className="h-3 w-3 shrink-0 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />
               <span className="text-xs tabular-nums text-muted-foreground" aria-live="polite">
                 {hlsStatus?.running
-                  ? `Live transcode ${hlsStatus.percent}%${hlsStatus.speed ? ` · ${hlsStatus.speed}x` : ''}`
+                  ? `Live transcode ${hlsQuality}p ${hlsStatus.percent}%${hlsStatus.speed ? ` · ${hlsStatus.speed}x` : ''}`
                   : 'Starting live transcode…'}
               </span>
             </div>
           )}
 
-          {/* Playback speed + aspect ratio / fit menu */}
+          {/* Playback speed + quality + aspect ratio / fit menu */}
           <div className="absolute right-3 top-3 z-20 flex items-start gap-2">
             <ChapterMenu times={chapterTimes} onSeek={seekToTime} />
             <SpeedMenu rate={playbackRate} onRate={changePlaybackRate} />
+            <QualityMenu value={hlsMode ? hlsQuality : 'source'} onPick={handleQualityPick} />
             <RatioMenu fitMode={fitMode} aspectRatio={aspectRatio} onFitMode={setFitMode} onAspectRatio={setAspectRatio} />
             {isLocalClient && (
               <button
