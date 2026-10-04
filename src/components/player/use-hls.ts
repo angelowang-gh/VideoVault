@@ -17,6 +17,10 @@ export function useHlsPlayback(
   const [hlsMode, setHlsMode] = useState(false)
   const [quality, setQualityState] = useState<HlsQuality>('1080')
   const [hlsStatus, setHlsStatus] = useState<HlsTranscodeStatus | null>(null)
+  // The server's reason for the last transcode failure (cooldown text rides
+  // along in the status), shown in the decode-failure panel so a corrupt
+  // source is explained instead of silently bouncing back.
+  const [lastError, setLastError] = useState<string | null>(null)
   const onUnplayableRef = useRef(onUnplayable)
   onUnplayableRef.current = onUnplayable
   // Switching tiers reloads the stream; this resumes at the moment of the
@@ -33,6 +37,7 @@ export function useHlsPlayback(
     setHlsMode(false)
     setQualityState('1080')
     setHlsStatus(null)
+    setLastError(null)
   }, [videoId])
 
   // Live-transcode status: drives the progress chip, and the polling itself is
@@ -47,7 +52,10 @@ export function useHlsPlayback(
           if (stopped) return
           setHlsStatus(s)
           if (s.done && timer !== null) { clearInterval(timer); timer = null }
-          if (s.error) markUnplayable()
+          if (s.error) {
+            setLastError(s.error)
+            markUnplayable()
+          }
         })
         .catch(() => {})
     }
@@ -70,12 +78,17 @@ export function useHlsPlayback(
     const manifestUrl = getHlsManifestUrl(videoId, quality)
     void (async () => {
       let streamReady = false
+      let failureDetail: string | null = null
       try {
         const probe = await fetch(manifestUrl)
         streamReady = probe.ok
+        if (!probe.ok) {
+          try { failureDetail = (await probe.json())?.error ?? null } catch { /* not JSON */ }
+        }
       } catch { /* server unreachable — handled below */ }
       if (cancelled) return
       if (!streamReady) {
+        if (failureDetail) setLastError(failureDetail)
         markUnplayable()
         return
       }
@@ -117,7 +130,10 @@ export function useHlsPlayback(
     }
   }, [hlsMode, videoId, quality, videoRef, markUnplayable])
 
-  const start = useCallback(() => setHlsMode(true), [])
+  const start = useCallback(() => {
+    setLastError(null)
+    setHlsMode(true)
+  }, [])
   const stop = useCallback(() => {
     setHlsMode(false)
     pendingSeekRef.current = null
@@ -131,6 +147,7 @@ export function useHlsPlayback(
   return {
     hlsMode,
     hlsStatus,
+    lastError,
     quality,
     start,
     stop,

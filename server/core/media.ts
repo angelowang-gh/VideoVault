@@ -216,12 +216,49 @@ function probeVideoInfo(videoPath: string): Promise<ProbeInfo> {
   })
 }
 
+// --- Decode-failure cache ---
+// A source ffmpeg cannot read at all (corrupt container, dead stream) fails
+// every probe and every capture identically. Without remembering that, each
+// card mount or hover respawns the probe/thumbnail/shot attempts forever —
+// one bad file could pin the whole ffmpeg pool. Failures are remembered for
+// a day; manual shot regeneration is the escape hatch.
+const DECODE_FAILURE_TTL_MS = 24 * 60 * 60 * 1000
+const decodeFailures = new Map<string, number>()
+
+function isDecodeFailureCached(videoId: string): boolean {
+  const failedAt = decodeFailures.get(videoId)
+  if (failedAt === undefined) return false
+  if (Date.now() - failedAt > DECODE_FAILURE_TTL_MS) {
+    decodeFailures.delete(videoId)
+    return false
+  }
+  return true
+}
+
+function recordDecodeFailure(videoId: string): void {
+  decodeFailures.set(videoId, Date.now())
+}
+
+function clearDecodeFailure(videoId: string): void {
+  decodeFailures.delete(videoId)
+}
+
 function probeVideoInfoCached(videoId: string, videoPath: string): Promise<ProbeInfo> {
+  // A remembered failure answers instantly instead of respawning the probe;
+  // regeneration clears the mark before retrying for real.
+  if (isDecodeFailureCached(videoId)) return Promise.resolve({})
   const pending = probeJobs.get(videoId)
   if (pending) return pending
   const job = probeVideoInfo(videoPath)
   probeJobs.set(videoId, job)
   job.finally(() => probeJobs.delete(videoId))
+  // A probe that found nothing means ffmpeg could not read the source: cache
+  // that so the next thumbnail/probe request costs nothing. A real reading
+  // clears any stale mark.
+  void job.then(info => {
+    if (info.codec || info.width || info.duration) clearDecodeFailure(videoId)
+    else recordDecodeFailure(videoId)
+  }, () => recordDecodeFailure(videoId))
   return job
 }
 
@@ -285,4 +322,8 @@ export function releaseFfmpegSlot(): void {
 }
 export function deferFfmpegLaunch(launch: () => void): void { ffmpegWaiters.push(launch) }
 
-export { streamFile, parseRangeHeader, THUMB_WIDTH, FFMPEG_MAX_CONCURRENT, runFfmpeg, runFfmpegCollect, probeVideoInfoCached, captureProbeMeta }
+export {
+  streamFile, parseRangeHeader, THUMB_WIDTH, FFMPEG_MAX_CONCURRENT,
+  runFfmpeg, runFfmpegCollect, probeVideoInfoCached, captureProbeMeta,
+  isDecodeFailureCached, recordDecodeFailure, clearDecodeFailure,
+}

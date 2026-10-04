@@ -13,6 +13,7 @@ import {
 } from '../core/scan'
 import {
   streamFile, parseRangeHeader, THUMB_WIDTH, runFfmpeg, runFfmpegCollect, captureProbeMeta, probeVideoInfoCached,
+  isDecodeFailureCached, recordDecodeFailure, clearDecodeFailure,
   acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch,
 } from '../core/media'
 import { isLocalControlRequest } from '../core/access'
@@ -150,9 +151,18 @@ app.get('/api/videos/:videoId/hls-status', (req, res) => {
     res.json({ success: true, data: progress })
     return
   }
+  const cooled = activeHlsFailureCooldown(key)
   res.json({
     success: true,
-    data: { running: false, percent: 0, speed: null, done: hlsManifestCompleted(videoId, quality) },
+    data: {
+      running: false,
+      percent: 0,
+      speed: null,
+      done: hlsManifestCompleted(videoId, quality),
+      // A cooled-down failure rides along so the player can explain why the
+      // transcode button won't help right now.
+      ...(cooled ? { error: cooled.error } : {}),
+    },
   })
 })
 const thumbJobs = new Map<string, Promise<boolean>>()
@@ -385,6 +395,25 @@ export interface HlsJob {
 }
 const hlsJobs = new Map<string, HlsJob>()
 
+// A source whose live transcode died inside ffmpeg (corrupt container, dead
+// stream) fails identically on every immediate retry — and every retry is a
+// full transcode attempt that the fallback panel button and hls.js manifest
+// retries will happily trigger again. Cool the video+tier down instead.
+// Abandonments (idle, eviction, shutdown) carry an abortReason and never land
+// in the cooldown; a later success clears it.
+const HLS_FAILURE_COOLDOWN_MS = 10 * 60 * 1000
+const hlsFailureCooldowns = new Map<string, { at: number; error: string }>()
+
+function activeHlsFailureCooldown(key: string): { at: number; error: string } | null {
+  const entry = hlsFailureCooldowns.get(key)
+  if (!entry) return null
+  if (Date.now() - entry.at > HLS_FAILURE_COOLDOWN_MS) {
+    hlsFailureCooldowns.delete(key)
+    return null
+  }
+  return entry
+}
+
 function hlsManifestPath(videoId: string, quality: HlsQuality): string {
   return path.join(getHlsTierDir(videoId, quality), 'index.m3u8')
 }
@@ -419,10 +448,14 @@ function settleHlsJob(job: HlsJob, ok: boolean, error?: string): void {
   if (hlsJobs.get(hlsJobKey(job.videoId, job.quality)) === job) hlsJobs.delete(hlsJobKey(job.videoId, job.quality))
   if (ok && hlsManifestCompleted(job.videoId, job.quality)) {
     hlsProgress.set(hlsJobKey(job.videoId, job.quality), { percent: 100, speed: null, running: false, done: true })
+    hlsFailureCooldowns.delete(hlsJobKey(job.videoId, job.quality))
     enforceCacheLimitQuietly()
   } else {
     removeUnfinishedHlsDir(job.videoId, job.quality)
     hlsProgress.set(hlsJobKey(job.videoId, job.quality), { percent: 0, speed: null, running: false, error: error ?? 'Transcoding failed' })
+    if (!job.abortReason) {
+      hlsFailureCooldowns.set(hlsJobKey(job.videoId, job.quality), { at: Date.now(), error: error ?? 'Transcoding failed' })
+    }
   }
 }
 
@@ -603,6 +636,16 @@ async function requestHlsManifest(res: express.Response, videoId: string, qualit
     return
   }
   ensureFreshHlsState(videoId, quality)
+  // A recent genuine failure (ffmpeg died on the source) blocks immediate
+  // restarts — the retry would burn a transcode slot to fail the same way.
+  const cooled = activeHlsFailureCooldown(hlsJobKey(videoId, quality))
+  if (cooled && !hlsJobs.has(hlsJobKey(videoId, quality))) {
+    res.status(503).json({
+      success: false,
+      error: `Live transcoding of this video failed recently (${cooled.error}). Retry is paused for a few minutes — the source file may be corrupt or unreadable.`,
+    })
+    return
+  }
   // Concurrency cap: abandon stale jobs to make room, otherwise refuse. The
   // client surfaces the refusal through the decode-failure panel with a
   // working retry once a slot frees up.
@@ -654,9 +697,13 @@ async function writeThumbnailFrame(videoPath: string, seekPos: number | null, ou
   return ok && fs.existsSync(outPath) && fs.statSync(outPath).size > 0
 }
 
+// The decode-failure cache lives in core/media.ts (shared with the probe
+// path) — see isDecodeFailureCached there.
+
 export function ensureThumbnail(video: VideoInfo): Promise<boolean> {
   const thumbPath = getThumbPath(video.id)
   if (fs.existsSync(thumbPath)) return Promise.resolve(true)
+  if (isDecodeFailureCached(video.id)) return Promise.resolve(false)
 
   const pending = thumbJobs.get(video.id)
   if (pending) return pending
@@ -674,12 +721,14 @@ export function ensureThumbnail(video: VideoInfo): Promise<boolean> {
       try {
         if (await writeThumbnailFrame(video.path, pos, tmpPath)) {
           fs.renameSync(tmpPath, thumbPath)
+          clearDecodeFailure(video.id)
           return true
         }
       } finally {
         fs.rmSync(tmpPath, { force: true })
       }
     }
+    recordDecodeFailure(video.id)
     return false
   })()
 
@@ -758,7 +807,10 @@ async function generateShots(video: VideoInfo, options: { scene: boolean }): Pro
     const info = await probeVideoInfoCached(video.id, video.path)
     duration = info.duration
   }
-  if (!duration || !isFinite(duration) || duration <= 0) return null
+  if (!duration || !isFinite(duration) || duration <= 0) {
+    recordDecodeFailure(video.id)
+    return null
+  }
 
   const dir = getShotsDir(video.id)
   fs.rmSync(dir, { recursive: true, force: true })
@@ -768,9 +820,26 @@ async function generateShots(video: VideoInfo, options: { scene: boolean }): Pro
   const detected = options.scene ? await detectSceneCutTimes(video.path) : null
   const scene = !!detected
   const times = scene ? capShotTimes(detected!) : randomShotTimes(duration)
-  await Promise.all(times.map((t, i) => captureShot(video.path, t, path.join(dir, `${i + 1}.jpg`))))
-  if (!times.some((_, i) => fs.existsSync(path.join(dir, `${i + 1}.jpg`)))) return null
+  // Fail fast on sources ffmpeg cannot decode: probe a few spread positions
+  // first — if every probe capture comes back empty, the remaining ~33 would
+  // too, and each is a pooled ffmpeg process.
+  const shotPath = (i: number) => path.join(dir, `${i + 1}.jpg`)
+  const probeIndexes = [0, Math.floor((times.length - 1) / 2), times.length - 1]
+  const probeOk = await Promise.all(probeIndexes.map(i => captureShot(video.path, times[i], shotPath(i))))
+  if (probeOk.every(ok => !ok)) {
+    fs.rmSync(dir, { recursive: true, force: true })
+    recordDecodeFailure(video.id)
+    return null
+  }
+  await Promise.all(times.map((t, i) => (
+    probeIndexes.includes(i) || fs.existsSync(shotPath(i)) ? null : captureShot(video.path, t, shotPath(i))
+  )))
+  if (!times.some((_, i) => fs.existsSync(path.join(dir, `${i + 1}.jpg`)))) {
+    recordDecodeFailure(video.id)
+    return null
+  }
   fs.writeFileSync(getShotMetaPath(video.id), JSON.stringify({ times, width: SHOT_WIDTH, mode: scene ? 'scene' : 'random', generatedAt: Date.now() }))
+  clearDecodeFailure(video.id)
   return { times, mode: scene ? 'scene' : 'random' }
 }
 
@@ -818,6 +887,10 @@ export function ensureShots(video: VideoInfo): Promise<ShotGeneration> {
   }
   const pending = shotJobs.get(video.id)
   if (pending) return pending
+  // A remembered failure means ffmpeg already proved this source unreadable;
+  // answering instantly keeps the browse path cheap instead of respawning the
+  // capture attempts behind every card mount.
+  if (isDecodeFailureCached(video.id)) return Promise.resolve(null)
   // The browse path must stay fast: generate the quick random set now and let
   // the background upgrader replace it with scene chapters later.
   const job = generateShots(video, { scene: false })
@@ -831,6 +904,8 @@ async function regenerateShots(video: VideoInfo): Promise<ShotGeneration> {
   // Wait out any in-flight generation before starting a fresh one
   const pending = shotJobs.get(video.id)
   if (pending) await pending.catch(() => {})
+  // Manual regeneration is the explicit escape hatch from the failure cache.
+  clearDecodeFailure(video.id)
   const job = generateShots(video, { scene: true })
   shotJobs.set(video.id, job)
   job.finally(() => shotJobs.delete(video.id))
@@ -849,6 +924,8 @@ function enqueueSceneUpgrade(videoId: string): void {
   // Test runners (and anyone who prefers it) can disable the upgrader.
   if (process.env.VIDEOVAULT_SCENE_UPGRADE === '0') return
   if (sceneUpgradeQueued.has(videoId)) return
+  // Proven-undecodable sources cannot gain a scene cache; skip the queue.
+  if (isDecodeFailureCached(videoId)) return
   // Already scene-based: nothing to upgrade.
   try {
     const meta = JSON.parse(fs.readFileSync(getShotMetaPath(videoId), 'utf-8'))
@@ -873,8 +950,9 @@ function runSceneUpgrades(): void {
       await new Promise(resolve => setTimeout(resolve, 3000))
       const data = loadData(true)
       const video = findVideo(data, videoId)
-      // Still loaded, still missing a scene cache, and not mid-shot-job.
-      if (video && !shotJobs.has(videoId)) {
+      // Still loaded, still missing a scene cache, not mid-shot-job, and not a
+      // source already proven undecodable.
+      if (video && !shotJobs.has(videoId) && !isDecodeFailureCached(videoId)) {
         const metaPath = getShotMetaPath(videoId)
         const current = fs.existsSync(metaPath)
           ? JSON.parse(fs.readFileSync(metaPath, 'utf-8'))

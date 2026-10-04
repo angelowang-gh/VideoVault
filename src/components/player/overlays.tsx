@@ -82,8 +82,10 @@ export function RemuxOverlay({ remuxStatus }: {
   )
 }
 
-export function DecodeFailedPanel({ codec, isLocal, onTranscode, onRetry, onReveal }: {
+export function DecodeFailedPanel({ codec, transcodeError, isLocal, onTranscode, onRetry, onReveal }: {
   codec?: string
+  /** Server-side reason the live transcode failed, when one was attempted. */
+  transcodeError?: string | null
   isLocal: boolean
   onTranscode: () => void
   onRetry: () => void
@@ -94,11 +96,17 @@ export function DecodeFailedPanel({ codec, isLocal, onTranscode, onRetry, onReve
       <div className="mx-4 w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-card-hover text-center animate-scale-in">
         <MonitorPlay className="mx-auto h-8 w-8 text-muted-foreground" />
         <h3 className="mt-2 text-sm font-semibold text-foreground">This browser can't decode this file</h3>
-        <p className="mt-2 text-sm text-muted-foreground">
-          {codec
-            ? `The video codec (${codec.toUpperCase()}) can't be decoded by browsers, so converting the container can't help. Watch it through a live transcode, or open its folder in Explorer.`
-            : 'The container or codec (e.g. HEVC, AVI, WMV) isn\'t supported here. Watch it through a live transcode, or open its folder in Explorer.'}
-        </p>
+        {transcodeError ? (
+          <p className="mt-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs text-foreground">
+            Live transcoding failed: {transcodeError} Retrying is paused for a few minutes — the source file may be corrupt or unreadable.
+          </p>
+        ) : (
+          <p className="mt-2 text-sm text-muted-foreground">
+            {codec
+              ? `The video codec (${codec.toUpperCase()}) can't be decoded by browsers, so converting the container can't help. Watch it through a live transcode, or open its folder in Explorer.`
+              : 'The container or codec (e.g. HEVC, AVI, WMV) isn\'t supported here. Watch it through a live transcode, or open its folder in Explorer.'}
+          </p>
+        )}
         <div className="mt-4 flex flex-wrap justify-center gap-2">
           <Button
             size="sm"

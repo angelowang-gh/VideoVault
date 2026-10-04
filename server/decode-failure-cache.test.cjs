@@ -1,0 +1,241 @@
+'use strict'
+
+// Regression tests for the decode-failure cache and the HLS failure cooldown:
+// a source ffmpeg cannot read used to respawn its whole thumbnail/shot capture
+// pass on every card mount or hover (and a failed live transcode on every
+// fallback-panel click or hls.js retry), which could pin the ffmpeg pool
+// indefinitely. One failed attempt must be remembered: repeats answer from the
+// cache without spawning, until manual regeneration or the cooldown expires.
+
+const assert = require('node:assert/strict')
+const childProcess = require('node:child_process')
+const fs = require('node:fs')
+const http = require('node:http')
+const { createRequire } = require('node:module')
+const os = require('node:os')
+const path = require('node:path')
+const { test } = require('node:test')
+const vm = require('node:vm')
+
+const projectRoot = path.resolve(__dirname, '..')
+const projectRequire = createRequire(path.join(projectRoot, 'package.json'))
+const express = projectRequire('express')
+const ffmpegPath = projectRequire('ffmpeg-static')
+const { spawnSync } = projectRequire('child_process')
+const sourcePath = path.join(__dirname, 'index.ts')
+const compiledServer = require('./server-bundle.cjs')
+// The background scene upgrader would race the spawn-count assertions.
+process.env.VIDEOVAULT_SCENE_UPGRADE = '0'
+
+async function startServer(tempRoot) {
+  let capturedApp
+  const spawnCalls = []
+  const wrappedExpress = Object.assign(function (...args) {
+    assert.equal(capturedApp, undefined)
+    capturedApp = express(...args)
+    capturedApp.listen = () => capturedApp
+    return capturedApp
+  }, express)
+  const trackedChildProcess = {
+    ...childProcess,
+    spawn(command, args, options) {
+      assert.equal(command, ffmpegPath, 'only the installed ffmpeg may be spawned')
+      spawnCalls.push([...args])
+      return childProcess.spawn(command, args, { ...options, timeout: 30000 })
+    },
+  }
+  const isolatedProcess = Object.create(process, { cwd: { value: () => tempRoot } })
+  const module = { exports: {} }
+  vm.runInNewContext(compiledServer, {
+    require: id => {
+      if (id === 'express') return wrappedExpress
+      if (id === 'child_process' || id === 'node:child_process') return trackedChildProcess
+      return projectRequire(id)
+    },
+    module,
+    exports: module.exports,
+    __filename: sourcePath,
+    __dirname: path.dirname(sourcePath),
+    process: isolatedProcess,
+    Buffer,
+    TextDecoder,
+    TextEncoder,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    setImmediate,
+    clearImmediate,
+  }, { filename: sourcePath, timeout: 10000 })
+  assert.equal(typeof capturedApp, 'function')
+  const closeDatabase = typeof module.exports.__closeDatabase === 'function'
+    ? module.exports.__closeDatabase
+    : null
+  const server = http.createServer(capturedApp)
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  return {
+    spawnCalls,
+    async stop() {
+      if (typeof module.exports.__test.hlsStopAll === 'function') {
+        module.exports.__test.hlsStopAll()
+        await module.exports.__test.hlsWaitIdle()
+      }
+      if (typeof closeDatabase === 'function') closeDatabase()
+      if (!server.listening) return
+      await new Promise((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve())
+        server.closeAllConnections()
+      })
+    },
+    request(method, route, body) {
+      return new Promise((resolve, reject) => {
+        const payload = body === undefined ? undefined : JSON.stringify(body)
+        const req = http.request({
+          hostname: '127.0.0.1', port: server.address().port, path: route, method, agent: false,
+          headers: payload === undefined ? {} : {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload),
+          },
+        }, res => {
+          const chunks = []
+          res.on('data', chunk => chunks.push(chunk))
+          res.on('error', reject)
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8')
+            let parsed = null
+            try { parsed = JSON.parse(text) } catch { /* not JSON */ }
+            resolve({ status: res.statusCode, headers: res.headers, text, body: parsed })
+          })
+        })
+        req.on('error', reject)
+        req.setTimeout(120000, () => req.destroy(new Error(`${method} ${route} timed out`)))
+        req.end(payload)
+      })
+    },
+  }
+}
+
+async function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-decode-cache-'))
+  let server
+  t.after(async () => {
+    try { await server?.stop() } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+  const library = path.join(root, 'library')
+  fs.mkdirSync(library)
+
+  const healthy = path.join(library, 'healthy.mp4')
+  const result = spawnSync(ffmpegPath, [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=10:duration=3',
+    '-an', '-c:v', 'mpeg4', '-q:v', '5', healthy,
+  ], { timeout: 30000 })
+  assert.equal(result.status, 0, `ffmpeg fixture failed: ${result.stderr}`)
+
+  // Garbage payloads with video extensions: ffmpeg can neither demux nor
+  // decode them, exactly like the corrupt sources that triggered the storm.
+  const brokenA = path.join(library, 'broken-a.avi')
+  const brokenB = path.join(library, 'broken-b.avi')
+  for (const file of [brokenA, brokenB]) fs.writeFileSync(file, Buffer.alloc(65536, 7))
+
+  server = await startServer(root)
+  const scan = await server.request('POST', '/api/scan-paths', { path: library })
+  assert.equal(scan.status, 200, scan.text)
+  const catalog = await server.request('GET', '/api/videos')
+  assert.equal(catalog.status, 200, catalog.text)
+  const videos = catalog.body.data.videos
+  const idFor = file => {
+    const found = videos.find(item => item.path === file)
+    assert.ok(found, `${file} must be scanned`)
+    return found.id
+  }
+  const spawnsFor = file => server.spawnCalls.filter(args => args.includes(file)).length
+  return {
+    server, spawnsFor,
+    healthy: { path: healthy, id: idFor(healthy) },
+    brokenA: { path: brokenA, id: idFor(brokenA) },
+    brokenB: { path: brokenB, id: idFor(brokenB) },
+  }
+}
+
+test('a failed shots pass is remembered — repeats and thumbnails spawn nothing new', async t => {
+  const f = await fixture(t)
+  const first = await f.server.request('GET', `/api/videos/${f.brokenA.id}/shots`)
+  assert.equal(first.status, 500, 'an undecodable source cannot produce shots')
+  const spent = f.spawnsFor(f.brokenA.path)
+  assert.ok(spent >= 1, 'the first pass must actually try ffmpeg')
+
+  // The very failure that just happened is cached: a repeat shots request and
+  // a thumbnail request must answer from memory without another process.
+  const second = await f.server.request('GET', `/api/videos/${f.brokenA.id}/shots`)
+  assert.equal(second.status, 500)
+  const thumb = await f.server.request('GET', `/api/thumbnails/${f.brokenA.id}`)
+  assert.equal(thumb.status, 404)
+  assert.equal(f.spawnsFor(f.brokenA.path), spent, 'cached failures must not respawn ffmpeg')
+})
+
+test('a failed thumbnail pass is remembered on its own', async t => {
+  const f = await fixture(t)
+  const first = await f.server.request('GET', `/api/thumbnails/${f.brokenB.id}`)
+  assert.equal(first.status, 404)
+  const spent = f.spawnsFor(f.brokenB.path)
+  assert.ok(spent >= 1)
+
+  const second = await f.server.request('GET', `/api/thumbnails/${f.brokenB.id}`)
+  assert.equal(second.status, 404)
+  assert.equal(f.spawnsFor(f.brokenB.path), spent, 'repeat thumbnails must not respawn ffmpeg')
+})
+
+test('manual regeneration bypasses the cache exactly once', async t => {
+  const f = await fixture(t)
+  const first = await f.server.request('GET', `/api/videos/${f.brokenA.id}/shots`)
+  assert.equal(first.status, 500)
+  const cached = f.spawnsFor(f.brokenA.path)
+
+  const manual = await f.server.request('POST', `/api/videos/${f.brokenA.id}/shots`)
+  assert.equal(manual.status, 500, 'the source is still undecodable')
+  assert.ok(f.spawnsFor(f.brokenA.path) > cached, 'regeneration must retry for real')
+
+  const after = await f.server.request('GET', `/api/videos/${f.brokenA.id}/shots`)
+  assert.equal(after.status, 500)
+  const settled = f.spawnsFor(f.brokenA.path)
+  const again = await f.server.request('GET', `/api/videos/${f.brokenA.id}/shots`)
+  assert.equal(again.status, 500)
+  assert.equal(f.spawnsFor(f.brokenA.path), settled, 'the fresh failure is cached again')
+})
+
+test('a healthy source keeps generating shots and thumbnails normally', async t => {
+  const f = await fixture(t)
+  const shots = await f.server.request('GET', `/api/videos/${f.healthy.id}/shots`)
+  assert.equal(shots.status, 200, shots.text)
+  assert.ok(shots.body.data.shots.length >= 1, 'shots must exist')
+
+  const thumb = await f.server.request('GET', `/api/thumbnails/${f.healthy.id}`)
+  assert.equal(thumb.status, 200)
+  assert.equal(thumb.headers['content-type'], 'image/jpeg')
+})
+
+test('a failed live transcode is reported and cooled down', async t => {
+  const f = await fixture(t)
+  const manifest = `/video-stream/${f.brokenB.id}/hls/index.m3u8`
+
+  // First attempt really runs ffmpeg, which dies on the garbage source.
+  const first = await f.server.request('GET', manifest)
+  assert.equal(first.status, 503, `unexpected first manifest answer: ${first.text}`)
+
+  // The cooldown must now refuse an immediate restart instead of burning
+  // another transcode attempt that fails the same way.
+  const second = await f.server.request('GET', manifest)
+  assert.equal(second.status, 503)
+  assert.match(second.body.error, /failed recently/, 'the refusal must explain the cooldown')
+
+  const status = await f.server.request('GET', `/api/videos/${f.brokenB.id}/hls-status`)
+  assert.equal(status.status, 200)
+  assert.ok(status.body.data.error, 'hls-status must carry the failure reason for the player panel')
+})

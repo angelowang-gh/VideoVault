@@ -174,7 +174,7 @@ export function VideoPlayerPage() {
   // quality tier, live status (whose polling keeps the server transcode alive)
   // and hls.js attachment. Every fatal path drops back to the decode-failure
   // panel via onUnplayable.
-  const { hlsMode, hlsStatus, quality: hlsQuality, start: startHls, stop: stopHls, setQuality: setHlsQuality } = useHlsPlayback(videoId, videoRef, () => setDecodeFailed(true))
+  const { hlsMode, hlsStatus, lastError: hlsLastError, quality: hlsQuality, start: startHls, stop: stopHls, setQuality: setHlsQuality } = useHlsPlayback(videoId, videoRef, () => setDecodeFailed(true))
   // Chromecast sender: the Cast button only appears in Chrome (the only
   // browser with the Cast SDK), and pushes the direct /video-stream URL to
   // the Default Media Receiver with a LAN-reachable absolute address.
@@ -884,6 +884,7 @@ export function VideoPlayerPage() {
           {decodeFailed && !showRecommend && (
             <DecodeFailedPanel
               codec={video.meta.codec}
+              transcodeError={hlsLastError}
               isLocal={isLocalClient}
               onTranscode={() => { setDecodeFailed(false); startHls() }}
               onRetry={() => { setDecodeRetry(n => n + 1); setUseRemux(false); setDecodeFailed(false) }}

@@ -199,10 +199,10 @@ npm run dev:server
 npm run build
 
 # 完整回归测试
-node --test src/lib/store.test.cjs server/app-data-backup.test.cjs server/batch-tags.test.cjs server/collections.test.cjs server/duplicates.test.cjs server/folder-isolation.test.cjs server/lan-access.test.cjs server/migrate-meta.test.cjs server/orphans.test.cjs server/person-names.test.cjs server/hls.test.cjs server/remux.test.cjs server/shots.test.cjs server/trash.test.cjs server/video-files.test.cjs server/watch-state.test.cjs
+node --test src/lib/store.test.cjs server/app-data-backup.test.cjs server/batch-tags.test.cjs server/browse-dir.test.cjs server/cache-evict.test.cjs server/collections.test.cjs server/convert-cache.test.cjs server/decode-failure-cache.test.cjs server/dlna.test.cjs server/duplicates.test.cjs server/folder-isolation.test.cjs server/hls.test.cjs server/lan-access.test.cjs server/migrate-meta.test.cjs server/orphans.test.cjs server/person-names.test.cjs server/play-events.test.cjs server/remux.test.cjs server/shots.test.cjs server/trash.test.cjs server/video-files.test.cjs server/watch-state.test.cjs
 ```
 
-测试覆盖查重队列与筛选、内容查重、目录数据边界、截图封面、文字姓名候选、观看进度状态、批量标签、移动重命名迁移、回收站、彻底删除与备份抹除、片单、数据备份导入、系统播放器打开端点、局域网写入策略、容器重封装、HLS 实时转码以及孤儿数据报告。测试使用隔离数据；Windows 环境若无创建符号链接的权限，相关用例会跳过。
+测试覆盖查重队列与筛选、内容查重、目录数据边界、截图封面、文字姓名候选、观看进度状态、批量标签、移动重命名迁移、回收站、彻底删除与备份抹除、片单、数据备份导入、系统播放器打开端点、局域网写入策略、容器重封装、HLS 实时转码以及孤儿数据报告；无法解码的损坏源会在一次尝试后进入失败缓存（缩略图、截图与探测不再重试，转码进入冷却，手动「重新生成」可绕过），防止坏文件反复占用转码进程池。测试使用隔离数据；Windows 环境若无创建符号链接的权限，相关用例会跳过。
 
 `npm run preview` 仅预览构建后的前端，不会自动启动后端；API 服务仍需单独运行。当前没有 `npm test` 脚本，请使用上面的 `node --test` 命令。
 
