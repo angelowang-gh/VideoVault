@@ -1,19 +1,13 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useApp } from '@/lib/store'
+import { api } from '@/lib/api'
 import { formatFileSize, formatDuration } from '@/lib/utils'
-import type { VideoFile, WatchState } from '@/lib/types'
+import type { VideoFile, PlayStats } from '@/lib/types'
 import { History, Trash2, X, Loader2, BarChart3 } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { Thumbnail } from './video-card'
 import { cn } from '@/lib/utils'
-
-// Watch time credited to a record: finished videos count their full duration,
-// unfinished ones only the position reached.
-function watchSeconds(watch: WatchState): number {
-  if (watch.watched && watch.duration > 0) return watch.duration
-  return watch.position
-}
 
 function formatTotalDuration(seconds: number): string {
   if (seconds < 60) return `${Math.round(seconds)} sec`
@@ -23,12 +17,18 @@ function formatTotalDuration(seconds: number): string {
   return `${m} min`
 }
 
-const WEEK_MS = 7 * 24 * 60 * 60 * 1000
-
 export function HistoryPage() {
   const { videos, clearWatchHistory, setVideoWatched } = useApp()
   const { confirm, dialog } = useConfirm()
   const [busy, setBusy] = useState(false)
+  const [stats, setStats] = useState<PlayStats | null>(null)
+
+  const refreshStats = useCallback(() => {
+    // Stats live in the server's play-event log; they change whenever a
+    // history entry is removed, so refetch after every mutation too.
+    api.getWatchStats(30).then(setStats).catch(() => {})
+  }, [])
+  useEffect(() => { refreshStats() }, [refreshStats])
 
   const entries = useMemo(
     () => videos
@@ -44,6 +44,7 @@ export function HistoryPage() {
     setBusy(true)
     try {
       await clearWatchHistory()
+      refreshStats()
     } finally {
       setBusy(false)
     }
@@ -54,6 +55,7 @@ export function HistoryPage() {
     setBusy(true)
     try {
       await setVideoWatched(video.id, false)
+      refreshStats()
     } finally {
       setBusy(false)
     }
@@ -87,7 +89,7 @@ export function HistoryPage() {
           </div>
         ) : (
           <div className="mx-auto max-w-3xl space-y-6">
-            <WatchStats entries={entries} />
+            {stats && <WatchStats stats={stats} videos={videos} />}
             <div className="space-y-2">
               {entries.map(video => (
                 <HistoryRow key={video.id} video={video} busy={busy} onRemove={() => removeEntry(video)} />
@@ -101,39 +103,14 @@ export function HistoryPage() {
   )
 }
 
-// Overview derived from the same watch records shown below: totals, a weekly
-// trend of when videos were played, and the longest watches.
-function WatchStats({ entries }: { entries: VideoFile[] }) {
-  const stats = useMemo(() => {
-    let totalSeconds = 0
-    let watchedCount = 0
-    // 8 buckets ending with the current week (weeks start on Monday).
-    const now = new Date()
-    const mondayOffset = (now.getDay() + 6) % 7
-    const currentWeekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - mondayOffset).getTime()
-    const weeks = Array.from({ length: 8 }, (_, i) => ({
-      start: currentWeekStart - (7 - i) * WEEK_MS,
-      count: 0,
-    }))
-    const firstWeekStart = weeks[0].start
-    for (const video of entries) {
-      const watch = video.watch!
-      totalSeconds += watchSeconds(watch)
-      if (watch.watched) watchedCount++
-      if (watch.lastPlayedAt >= firstWeekStart) {
-        const index = Math.min(7, Math.floor((watch.lastPlayedAt - firstWeekStart) / WEEK_MS))
-        weeks[index].count++
-      }
-    }
-    const top = [...entries]
-      .sort((a, b) => watchSeconds(b.watch!) - watchSeconds(a.watch!))
-      .filter((video, i, all) => watchSeconds(video.watch!) > 0
-        && (i === 0 || watchSeconds(video.watch!) !== watchSeconds(all[i - 1].watch!)))
-      .slice(0, 5)
-    return { totalSeconds, watchedCount, weeks, top }
-  }, [entries])
-
-  const maxCount = Math.max(1, ...stats.weeks.map(week => week.count))
+// Overview aggregated from the server's play-event log: real watched time per
+// day/week/month, plus the longest sessions. Falls back silently to nothing
+// while the request is in flight.
+function WatchStats({ stats, videos }: { stats: PlayStats; videos: VideoFile[] }) {
+  const nameById = useMemo(() => new Map(videos.map(v => [v.id, v.name] as const)), [videos])
+  const top = stats.top.filter(entry => nameById.has(entry.videoId) && entry.seconds >= 1)
+  const daily = stats.daily
+  const maxSeconds = Math.max(1, ...daily.map(d => d.seconds))
 
   return (
     <section aria-label="Watch statistics" className="rounded-xl border border-border bg-card p-4">
@@ -141,50 +118,59 @@ function WatchStats({ entries }: { entries: VideoFile[] }) {
         <BarChart3 className="h-4 w-4 text-muted-foreground" />
         <h3 className="text-sm font-semibold text-foreground">Watch Statistics</h3>
       </div>
-      <div className="grid grid-cols-3 gap-3">
-        <StatCard label="Total watch time" value={formatTotalDuration(stats.totalSeconds)} />
-        <StatCard label="Watched" value={String(stats.watchedCount)} hint={`of ${entries.length} played`} />
-        <StatCard label="This week" value={String(stats.weeks[7].count)} />
+      <div className="grid grid-cols-4 gap-3">
+        <StatCard label="This week" value={formatTotalDuration(stats.totals.week)} />
+        <StatCard label="This month" value={formatTotalDuration(stats.totals.month)} />
+        <StatCard label="All time" value={formatTotalDuration(stats.totals.all)} />
+        <StatCard label="Sessions" value={String(stats.totals.plays)} hint="recorded plays" />
       </div>
       <div className="mt-4">
-        <p className="mb-2 text-xs text-muted-foreground">Last 8 weeks</p>
-        <div className="flex h-24 items-stretch gap-2">
-          {stats.weeks.map((week, i) => {
-            const date = new Date(week.start)
-            const label = `${date.getMonth() + 1}/${date.getDate()}`
-            const active = i === 7
+        <p className="mb-2 text-xs text-muted-foreground">Last {daily.length} days · actual watch time</p>
+        <div className="flex h-24 items-stretch gap-1">
+          {daily.map((day, i) => {
+            const label = day.day.slice(5).replace('-', '/')
+            const active = i === daily.length - 1
+            // Label every 7th bar plus today, so 30 bars stay readable.
+            const showLabel = i % 7 === 0 || active
             return (
-              <div key={week.start} className="flex min-w-0 flex-1 flex-col items-center gap-1">
+              <div key={day.day} className="flex min-w-0 flex-1 flex-col items-center gap-1">
                 <div className="flex h-20 w-full items-end">
                   <div
-                    title={`${label}: ${week.count} played`}
-                    className={cn('w-full rounded-t transition-smooth', week.count > 0 ? (active ? 'bg-primary' : 'bg-primary/50') : 'bg-surface')}
-                    style={{ height: week.count > 0 ? `${Math.max(8, (week.count / maxCount) * 100)}%` : '4%' }}
+                    title={`${label}: ${formatTotalDuration(day.seconds)} · ${day.plays} ${day.plays === 1 ? 'play' : 'plays'}`}
+                    className={cn('w-full rounded-t transition-smooth', day.seconds > 0 ? (active ? 'bg-primary' : 'bg-primary/50') : 'bg-surface')}
+                    style={{ height: day.seconds > 0 ? `${Math.max(8, (day.seconds / maxSeconds) * 100)}%` : '4%' }}
                   />
                 </div>
-                <span className={cn('text-[10px] tabular-nums', active ? 'text-foreground' : 'text-muted-foreground')}>{label}</span>
+                <span className={cn('text-[10px] tabular-nums', active ? 'text-foreground' : 'text-muted-foreground')}>
+                  {showLabel ? label : ''}
+                </span>
               </div>
             )
           })}
         </div>
       </div>
-      {stats.top.length > 0 && (
+      {top.length > 0 && (
         <div className="mt-4">
-          <p className="mb-2 text-xs text-muted-foreground">Top 5 by watch time</p>
+          <p className="mb-2 text-xs text-muted-foreground">Top {top.length} by watch time</p>
           <div className="space-y-1.5">
-            {stats.top.map(video => (
-              <a
-                key={video.id}
-                href={`/video/${video.id}`}
-                className="flex items-center gap-3 rounded-lg border border-border bg-surface/50 p-1.5 transition-smooth hover:bg-surface-hover"
-              >
-                <span className="relative block h-10 w-16 shrink-0 overflow-hidden rounded-md bg-surface">
-                  <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} />
-                </span>
-                <span className="min-w-0 flex-1 truncate text-xs text-foreground" title={video.name}>{video.name}</span>
-                <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{formatDuration(watchSeconds(video.watch!))}</span>
-              </a>
-            ))}
+            {top.map(entry => {
+              const video = videos.find(v => v.id === entry.videoId)!
+              return (
+                <a
+                  key={entry.videoId}
+                  href={`/video/${entry.videoId}`}
+                  className="flex items-center gap-3 rounded-lg border border-border bg-surface/50 p-1.5 transition-smooth hover:bg-surface-hover"
+                >
+                  <span className="relative block h-10 w-16 shrink-0 overflow-hidden rounded-md bg-surface">
+                    <Thumbnail key={`${entry.videoId}:${video.meta.cover?.version ?? 0}`} videoId={entry.videoId} coverVersion={video.meta.cover?.version} />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-xs text-foreground" title={video.name}>{video.name}</span>
+                  <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                    {formatTotalDuration(entry.seconds)} · {entry.plays}×
+                  </span>
+                </a>
+              )
+            })}
           </div>
         </div>
       )}

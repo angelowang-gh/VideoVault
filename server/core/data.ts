@@ -1,7 +1,7 @@
 import fs from 'fs'
 import path from 'path'
 import Database from 'better-sqlite3'
-import type { AppData, VideoInfo, VideoMeta, WatchState } from './types'
+import type { AppData, PlayStats, VideoInfo, VideoMeta, WatchState } from './types'
 import { v4 as uuidv4 } from 'uuid'
 import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, ensureDataDir } from './paths'
 
@@ -82,6 +82,15 @@ CREATE TABLE IF NOT EXISTS watch_state (
   watched INTEGER NOT NULL,
   last_played_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS play_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  video_id TEXT NOT NULL,
+  started_at INTEGER NOT NULL,
+  last_active_at INTEGER NOT NULL,
+  last_position REAL NOT NULL,
+  seconds_watched REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS play_events_session_idx ON play_events (video_id, started_at);
 CREATE TABLE IF NOT EXISTS collections (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -327,12 +336,84 @@ function persistWatch(videoId: string): void {
   if (watch) {
     upsertWatchRow().run(videoId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
   } else {
+    // Removing the history record also removes the video's contribution to
+    // watch statistics, so both views always tell the same story.
     db.prepare('DELETE FROM watch_state WHERE video_id = ?').run(videoId)
+    db.prepare('DELETE FROM play_events WHERE video_id = ?').run(videoId)
   }
 }
 
 function clearWatchRows(): void {
   db.prepare('DELETE FROM watch_state').run()
+  db.prepare('DELETE FROM play_events').run()
+}
+
+// --- Play events (per-session watch statistics) ---
+
+// Reports keep extending the open session until a silence of this size, so a
+// paused tab or a closed laptop starts a fresh row instead of inflating one.
+const PLAY_SESSION_GAP_MS = 10 * 60 * 1000
+// Position jumps beyond this are seeks, not watch time; backwards jumps
+// (rewinds) simply credit nothing.
+const PLAY_EVENT_MAX_CREDIT_S = 60
+
+// Records one progress report into the session log: extends the open session
+// while reports keep arriving, otherwise opens a new one.
+function recordPlayEvent(videoId: string, position: number): void {
+  const now = Date.now()
+  const open = db.prepare(
+    'SELECT id, last_active_at, last_position FROM play_events WHERE video_id = ? ORDER BY started_at DESC, id DESC LIMIT 1'
+  ).get(videoId) as { id: number; last_active_at: number; last_position: number } | undefined
+  if (open && now - open.last_active_at <= PLAY_SESSION_GAP_MS) {
+    const credit = position - open.last_position
+    db.prepare('UPDATE play_events SET last_active_at = ?, last_position = ?, seconds_watched = seconds_watched + ? WHERE id = ?')
+      .run(now, position, credit > 0 && credit <= PLAY_EVENT_MAX_CREDIT_S ? credit : 0, open.id)
+  } else {
+    db.prepare('INSERT INTO play_events (video_id, started_at, last_active_at, last_position, seconds_watched) VALUES (?, ?, ?, ?, 0)')
+      .run(videoId, now, now, position)
+  }
+}
+
+// Watch statistics over the session log. `days` scopes the daily curve; the
+// all-time total and the top list always cover the whole table.
+function getPlayStats(days: number): PlayStats {
+  const now = new Date()
+  const dayKey = (ts: number) => {
+    const d = new Date(ts)
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  }
+  const daily: PlayStats['daily'] = []
+  const dayIndex = new Map<string, number>()
+  for (let i = days - 1; i >= 0; i--) {
+    const key = dayKey(now.getTime() - i * 86400000)
+    dayIndex.set(key, daily.length)
+    daily.push({ day: key, seconds: 0, plays: 0 })
+  }
+  for (const row of db.prepare(
+    'SELECT video_id, started_at, seconds_watched FROM play_events WHERE started_at >= ?'
+  ).all(now.getTime() - days * 86400000) as Array<{ video_id: string; started_at: number; seconds_watched: number }>) {
+    const index = dayIndex.get(dayKey(row.started_at))
+    if (index !== undefined) {
+      daily[index].seconds += row.seconds_watched
+      daily[index].plays += 1
+    }
+  }
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const weekStart = todayStart - ((now.getDay() + 6) % 7) * 86400000
+  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime()
+  let today = 0, week = 0, month = 0, all = 0, plays = 0
+  for (const row of db.prepare('SELECT started_at, seconds_watched FROM play_events').all() as Array<{ started_at: number; seconds_watched: number }>) {
+    all += row.seconds_watched
+    plays += 1
+    if (row.started_at >= todayStart) today += row.seconds_watched
+    if (row.started_at >= weekStart) week += row.seconds_watched
+    if (row.started_at >= monthStart) month += row.seconds_watched
+  }
+  const top = (db.prepare(
+    'SELECT video_id, SUM(seconds_watched) AS seconds, COUNT(*) AS plays FROM play_events GROUP BY video_id ORDER BY seconds DESC LIMIT 5'
+  ).all() as Array<{ video_id: string; seconds: number; plays: number }>)
+    .map(row => ({ videoId: row.video_id, seconds: row.seconds, plays: row.plays }))
+  return { daily, totals: { today, week, month, all, plays }, top }
 }
 
 // Replace the whole library snapshot table from the given map.
@@ -407,6 +488,9 @@ const persistVideoMigrationTx = () => db.transaction((oldId: string, newId: stri
   if (watch) upsertWatchRow().run(newId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
   db.prepare('DELETE FROM face_processed WHERE video_id = ?').run(oldId)
   if (data.faceProcessed[newId]) upsertFaceProcessedRow().run(newId)
+  // Session history follows the video to its new id so statistics survive
+  // moves and renames.
+  db.prepare('UPDATE play_events SET video_id = ? WHERE video_id = ?').run(newId, oldId)
   db.prepare('UPDATE faces SET video_id = ? WHERE video_id = ?').run(newId, oldId)
   db.prepare('UPDATE collection_items SET video_id = ? WHERE video_id = ?').run(newId, oldId)
 })
@@ -418,7 +502,7 @@ function persistVideoMigration(oldId: string, newId: string): void {
 // Remove every persisted trace of a deleted video. Caller has already applied
 // the memory-side purge (purgeVideoData).
 const persistVideoPurgeTx = () => db.transaction((videoId: string, affectedClusterIds: string[]) => {
-  for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed']) {
+  for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'play_events']) {
     db.prepare(`DELETE FROM ${table} WHERE video_id = ?`).run(videoId)
   }
   db.prepare('DELETE FROM faces WHERE video_id = ?').run(videoId)
@@ -688,7 +772,7 @@ function scrubVideoFromBackups(videoIds: string[]): number {
     try {
       const backupDb = new Database(path.join(DATA_DIR, name))
       backupDb.transaction(() => {
-        for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'library_snapshot']) {
+        for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'library_snapshot', 'play_events']) {
           backupDb.prepare(`DELETE FROM ${table} WHERE video_id = ?`).run(videoIds)
         }
         backupDb.prepare('DELETE FROM faces WHERE video_id = ?').run(videoIds)
@@ -774,4 +858,5 @@ export {
   persistVideoMigration, persistVideoPurge, persistAllData, listLegacyBackups, readLegacyAppData,
   readLegacySnapshot, renameMigratedFile, loadData, stashDeletedVideo, persistDeletedRecord,
   deleteDeletedRow, deleteSnapshotRow, scrubVideoFromBackups, defaultMeta, DB_FILE, DATA_DIR,
+  recordPlayEvent, getPlayStats,
 }

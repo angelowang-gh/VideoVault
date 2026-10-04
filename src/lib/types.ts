@@ -16,6 +16,13 @@ export interface WatchState {
   lastPlayedAt: number
 }
 
+// Aggregated per-session watch statistics from the server's play_events log.
+export interface PlayStats {
+  daily: Array<{ day: string; seconds: number; plays: number }>
+  totals: { today: number; week: number; month: number; all: number; plays: number }
+  top: Array<{ videoId: string; seconds: number; plays: number }>
+}
+
 export interface VideoMeta {
   cover?: VideoCover
   width?: number

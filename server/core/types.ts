@@ -86,6 +86,19 @@ export interface WatchState {
   lastPlayedAt: number
 }
 
+// One stored viewing session in the play_events table.
+export interface PlayEventRow {
+  videoId: string
+  startedAt: number
+  secondsWatched: number
+}
+
+export interface PlayStats {
+  daily: Array<{ day: string; seconds: number; plays: number }>
+  totals: { today: number; week: number; month: number; all: number; plays: number }
+  top: Array<{ videoId: string; seconds: number; plays: number }>
+}
+
 export interface VideoInfo {
   id: string
   name: string

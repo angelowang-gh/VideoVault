@@ -1,7 +1,7 @@
 import express from 'express'
 import type { WatchState } from '../core/types'
 import { app } from '../app'
-import { loadData, persistWatch, clearWatchRows } from '../core/data'
+import { loadData, persistWatch, clearWatchRows, recordPlayEvent, getPlayStats } from '../core/data'
 import { isTrustedWriteRequest } from '../core/access'
 
 // --- Watch state (progress + watched) ---
@@ -45,6 +45,8 @@ app.put('/api/videos/:id/progress', (req, res) => {
   }
   data.watchState[id] = state
   persistWatch(id)
+  // The same report feeds the per-session statistics log.
+  recordPlayEvent(id, position)
   res.json({ success: true, data: state })
 })
 
@@ -85,6 +87,15 @@ app.put('/api/videos/:id/watched', (req, res) => {
   data.watchState[id] = state
   persistWatch(id)
   res.json({ success: true, data: state })
+})
+
+// Aggregated watch statistics from the per-session play_events log. The daily
+// curve covers the requested window; totals and the top list always cover all
+// recorded sessions.
+app.get('/api/watch-stats', (req, res) => {
+  const parsed = Number.parseInt(String(req.query.days ?? ''), 10)
+  const days = Number.isFinite(parsed) ? Math.min(365, Math.max(1, parsed)) : 30
+  res.json({ success: true, data: getPlayStats(days) })
 })
 
 // Clear the entire play history: every position, watched flag and timestamp.
