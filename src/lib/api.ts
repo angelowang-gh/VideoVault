@@ -238,6 +238,9 @@ export const api = {
   getBrowseDir: (path?: string) =>
     request<FolderListing>(`/browse-dir${path ? `?path=${encodeURIComponent(path)}` : ''}`),
   getLanAddresses: () => request<{ addresses: string[] }>('/lan-addresses'),
+  getDlnaSettings: () => request<{ enabled: boolean }>('/library/dlna'),
+  setDlnaEnabled: (enabled: boolean) =>
+    request<{ enabled: boolean }>('/library/dlna', { method: 'PUT', body: JSON.stringify({ enabled }) }),
   addScanPath: (path: string) =>
     request<string[]>('/scan-paths', { method: 'POST', body: JSON.stringify({ path }) }),
   removeScanPath: (path: string) =>

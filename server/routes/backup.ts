@@ -42,6 +42,7 @@ function validateImportedAppData(raw: unknown): { data: AppData } | { error: str
     convertEncoder: typeof value.convertEncoder === 'string' ? value.convertEncoder : 'auto',
     convertQuality: Number.isInteger(value.convertQuality) ? (value.convertQuality as number) : 19,
     cacheLimitBytes: Number.isInteger(value.cacheLimitBytes) ? (value.cacheLimitBytes as number) : DEFAULT_CACHE_LIMIT_BYTES,
+    dlnaEnabled: typeof value.dlnaEnabled === 'boolean' ? value.dlnaEnabled : true,
     faceProcessed: isRecord(value.faceProcessed) ? (value.faceProcessed as AppData['faceProcessed']) : {},
     faces: isRecord(value.faces) ? (value.faces as AppData['faces']) : {},
     faceClusters: isRecord(value.faceClusters) ? (value.faceClusters as AppData['faceClusters']) : {},

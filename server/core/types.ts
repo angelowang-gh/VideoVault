@@ -75,6 +75,9 @@ export interface AppData {
   // Capacity cap for the hls + remuxed derived caches in bytes; 0 disables
   // eviction. Least-recently-used entries go first.
   cacheLimitBytes?: number
+  // LAN DLNA announcements + MediaServer browsing (default on). Off stops the
+  // SSDP heartbeat and answers the DLNA HTTP surface with 404.
+  dlnaEnabled?: boolean
   faceProcessed: Record<string, boolean>
   faces: Record<string, FaceRecord>
   faceClusters: Record<string, FaceCluster>

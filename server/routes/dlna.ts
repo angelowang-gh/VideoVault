@@ -31,6 +31,14 @@ const DLNA_MIME: Record<string, string> = {
   mpg: 'video/mpeg', mpeg: 'video/mpeg', ts: 'video/mp2t', '3gp': 'video/3gpp',
 }
 
+// When DLNA sharing is off, the whole HTTP surface (descriptions, Browse,
+// events) answers 404 — a disabled MediaServer must not half-exist for anyone
+// who learned the URL while it was on.
+app.use('/dlna', (_req, res, next) => {
+  if (loadData().dlnaEnabled !== false) { next(); return }
+  res.status(404).json({ success: false, error: 'DLNA sharing is disabled' })
+})
+
 function escapeXml(value: string): string {
   return value.replace(/[<>&'"]/g, ch => ({
     '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;',
@@ -86,7 +94,13 @@ app.get('/api/lan-addresses', (_req, res) => {
 // collide and traversal attempts fail decoding into a guard).
 
 interface ResolvedContainer { index: number; relDir: string }
-type Browsable = { kind: 'root' } | { kind: 'container' } & ResolvedContainer | { kind: 'item'; videoId: string }
+type VirtualKey = 'unwatched' | 'favorites' | 'collections'
+type Browsable =
+  | { kind: 'root' }
+  | { kind: 'container' } & ResolvedContainer
+  | { kind: 'virtual'; key: VirtualKey }
+  | { kind: 'collection'; id: string }
+  | { kind: 'item'; videoId: string }
 
 function resolveBrowsable(rawId: string): Browsable | null {
   const id = rawId === '0' ? '0' : decodeURIComponent(rawId)
@@ -101,6 +115,10 @@ function resolveBrowsable(rawId: string): Browsable | null {
     if (segments.some(seg => seg === '' || seg === '.' || seg === '..')) return null
     return { kind: 'container', index: Number(dir[1]), relDir }
   }
+  const virtual = /^virtual:(unwatched|favorites|collections)$/.exec(id)
+  if (virtual) return { kind: 'virtual', key: virtual[1] as VirtualKey }
+  const collection = /^collection:(.+)$/.exec(id)
+  if (collection) return { kind: 'collection', id: collection[1] }
   return null
 }
 
@@ -180,15 +198,73 @@ function itemXml(videoId: string, name: string, size: number, extension: string,
 
 const DIDL_HEADER = '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">'
 
+// Snapshot lookup for virtual containers: items only need name/size/extension
+// here, and play-time lookups re-validate against the live library anyway.
+function snapshotEntry(videoId: string): { name: string; size: number; extension: string } | null {
+  const row = readLibrarySnapshotRows()[videoId]
+  if (!row) return null
+  return { name: row.name, size: row.size, extension: path.extname(row.name).slice(1) }
+}
+
+function virtualVideoIds(key: Exclude<VirtualKey, 'collections'>): string[] {
+  const data = loadData()
+  const rows = readLibrarySnapshotRows()
+  const ids: string[] = []
+  for (const videoId of Object.keys(rows)) {
+    if (key === 'unwatched' ? !data.watchState[videoId]?.watched : data.videoMeta[videoId]?.favorite === true) {
+      ids.push(videoId)
+    }
+  }
+  return ids.sort((a, b) => rows[a].name.localeCompare(rows[b].name))
+}
+
+function containerChildrenCount(index: number, relDir: string): number {
+  const scanPath = existingScanPaths()[index]
+  if (!scanPath) return 0
+  const { subFolders, videos } = browseContainerChildren(scanPath, relDir)
+  return subFolders.length + videos.length
+}
+
 function browse(rawId: string, flag: string, startIndex: number, requestedCount: number, base: string): { result: string; returned: number; total: number } {
   const target = resolveBrowsable(rawId)
   if (!target) throw new DlnaBrowseError(710, 'No such container')
   const children: string[] = []
   if (target.kind === 'root') {
+    // Curated views first — TVs bury deep folder trees, so the filters a
+    // viewer actually wants sit at the top. Empty ones are omitted.
+    const unwatched = virtualVideoIds('unwatched')
+    if (unwatched.length > 0) {
+      children.push(containerXml('virtual:unwatched', '0', 'Unwatched', unwatched.length))
+    }
+    const favorites = virtualVideoIds('favorites')
+    if (favorites.length > 0) {
+      children.push(containerXml('virtual:favorites', '0', 'Favorites', favorites.length))
+    }
+    const collections = loadData().collections
+    if (collections.length > 0) {
+      children.push(containerXml('virtual:collections', '0', 'Collections', collections.length))
+    }
     existingScanPaths().forEach((scanPath, index) => {
-      const { subFolders, videos } = browseContainerChildren(scanPath, '')
-      children.push(containerXml(containerId(index, ''), '0', path.basename(scanPath), subFolders.length + videos.length))
+      children.push(containerXml(containerId(index, ''), '0', path.basename(scanPath), containerChildrenCount(index, '')))
     })
+  } else if (target.kind === 'virtual') {
+    if (target.key === 'collections') {
+      for (const collection of loadData().collections) {
+        children.push(containerXml(`collection:${collection.id}`, 'virtual:collections', collection.name, collection.items.length))
+      }
+    } else {
+      for (const videoId of virtualVideoIds(target.key)) {
+        const entry = snapshotEntry(videoId)
+        if (entry) children.push(itemXml(videoId, entry.name, entry.size, entry.extension, `virtual:${target.key}`, base))
+      }
+    }
+  } else if (target.kind === 'collection') {
+    const collection = loadData().collections.find(entry => entry.id === target.id)
+    if (!collection) throw new DlnaBrowseError(710, 'No such container')
+    for (const item of collection.items) {
+      const entry = snapshotEntry(item.videoId)
+      if (entry) children.push(itemXml(item.videoId, entry.name, entry.size, entry.extension, `collection:${collection.id}`, base))
+    }
   } else if (target.kind === 'container') {
     const scanPath = existingScanPaths()[target.index]
     if (!scanPath) throw new DlnaBrowseError(710, 'No such container')
@@ -196,8 +272,7 @@ function browse(rawId: string, flag: string, startIndex: number, requestedCount:
     const { subFolders, videos } = browseContainerChildren(scanPath, target.relDir)
     for (const folder of subFolders) {
       const folderRel = target.relDir ? `${target.relDir}/${folder}` : folder
-      const nested = browseContainerChildren(scanPath, folderRel)
-      children.push(containerXml(containerId(target.index, folderRel), id, folder, nested.videos.length + nested.subFolders.length))
+      children.push(containerXml(containerId(target.index, folderRel), id, folder, containerChildrenCount(target.index, folderRel)))
     }
     for (const video of videos) {
       children.push(itemXml(video.videoId, video.name, video.size, path.extname(video.name).slice(1), id, base))
@@ -464,6 +539,13 @@ function handleMsearch(socket: dgram.Socket, address: string, message: Buffer, r
 // multicast socket must never keep the server from serving HTTP.
 export function startDlna(): void {
   if (dlnaRunning) return
+  // The node:test runner spawns its children with NODE_TEST_CONTEXT set; the
+  // toggle route is reachable from fixtures, and discovery must never bind
+  // real UDP sockets (or announce!) from a test VM.
+  if (process.env.NODE_TEST_CONTEXT) {
+    dlnaRunning = true
+    return
+  }
   dlnaRunning = true
   dlnaUuid = uuidv4()
   const addresses = lanAddresses()
@@ -473,6 +555,9 @@ export function startDlna(): void {
   }
   for (const address of addresses) {
     const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true })
+    // The HTTP listener keeps the process alive; an SSDP socket must never be
+    // the last standing handle.
+    socket.unref()
     socket.on('error', err => console.error(`[dlna] ssdp socket ${address}:`, err.message))
     socket.on('message', (message, rinfo) => handleMsearch(socket, address, message, rinfo))
     try {

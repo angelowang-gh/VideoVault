@@ -65,8 +65,9 @@ app.listen(PORT, () => {
   // a first client request; resyncs afterwards are no-op key comparisons.
   syncLibraryWatchers(loadData(true).scanPaths)
   // Advertise the DLNA MediaServer once the HTTP side is actually serving —
-  // renderers that discover it will immediately fetch device.xml.
-  startDlna()
+  // renderers that discover it will immediately fetch device.xml. Off by
+  // setting; the switch route starts/stops it live.
+  if (loadData().dlnaEnabled !== false) startDlna()
   console.log(servingDist
     ? `VideoVault running at http://localhost:${PORT} (production, serving dist/)`
     : `VideoVault API server running at http://localhost:${PORT}`)

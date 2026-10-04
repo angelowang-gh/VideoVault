@@ -18,6 +18,7 @@ function applyDataMigrations(data: AppData): AppData {
   if (!data.watchState) data.watchState = {}
   if (!data.collections) data.collections = []
   if (typeof data.cacheLimitBytes !== 'number') data.cacheLimitBytes = DEFAULT_CACHE_LIMIT_BYTES
+  if (typeof data.dlnaEnabled !== 'boolean') data.dlnaEnabled = true
   return data
 }
 
@@ -231,6 +232,7 @@ function loadAllData(): AppData {
     convertEncoder: readSettingScalar('convertEncoder', 'auto'),
     convertQuality: readSettingScalar('convertQuality', 19),
     cacheLimitBytes: readSettingScalar('cacheLimitBytes', DEFAULT_CACHE_LIMIT_BYTES),
+    dlnaEnabled: readSettingScalar('dlnaEnabled', true),
     faceProcessed,
     faces,
     faceClusters,
@@ -546,6 +548,7 @@ function persistAllData(next: AppData): void {
     insertSetting.run('convertEncoder', JSON.stringify(next.convertEncoder ?? 'auto'))
     insertSetting.run('convertQuality', JSON.stringify(next.convertQuality ?? 19))
     insertSetting.run('cacheLimitBytes', JSON.stringify(next.cacheLimitBytes ?? DEFAULT_CACHE_LIMIT_BYTES))
+    insertSetting.run('dlnaEnabled', JSON.stringify(next.dlnaEnabled ?? true))
     const insertTag = db.prepare('INSERT INTO tags (id, name, color) VALUES (?, ?, ?)')
     for (const tag of next.tags) insertTag.run(tag.id, tag.name, tag.color)
     const insertVideoTag = db.prepare('INSERT INTO video_tags (video_id, tags) VALUES (?, ?)')

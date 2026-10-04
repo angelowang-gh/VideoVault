@@ -18,6 +18,7 @@ import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, g
 import { captureProbeMeta, probeVideoInfoCached } from '../core/media'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { ensureThumbnail, ensureShots, enforceDerivedCacheLimit } from './stream'
+import { startDlna, stopDlna } from './dlna'
 import { syncDuplicatePaths, isInsideVideoRoot, videoStatKey, scanPathsKey, validateDuplicateFile } from './duplicates'
 
 app.get('/api/library-version', (_req, res) => {
@@ -690,6 +691,34 @@ app.post('/api/library/cache-evict', (req, res) => {
     return
   }
   res.json({ success: true, data: enforceDerivedCacheLimit() })
+})
+
+// LAN DLNA sharing switch. Takes effect immediately: on starts the SSDP
+// heartbeat, off kills it and the DLNA HTTP surface answers 404.
+app.get('/api/library/dlna', (_req, res) => {
+  res.json({ success: true, data: { enabled: loadData().dlnaEnabled !== false } })
+})
+
+app.put('/api/library/dlna', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'DLNA settings are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { enabled } = req.body ?? {}
+  if (typeof enabled !== 'boolean') {
+    res.status(400).json({ success: false, error: 'enabled boolean is required' })
+    return
+  }
+  const data = loadData()
+  data.dlnaEnabled = enabled
+  persistSettingScalar('dlnaEnabled', enabled)
+  if (enabled) startDlna()
+  else stopDlna()
+  res.json({ success: true, data: { enabled } })
 })
 
 app.post('/api/library/cache-rebuild', (req, res) => {

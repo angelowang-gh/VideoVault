@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
-import { X, FolderPlus, Trash2, Plus, FolderOpen, Globe, Clapperboard, Users, ScanFace, GitMerge, BarChart3, DatabaseBackup, Download, Upload, Loader2, FileWarning, ScanSearch, Cpu, Image, RefreshCw } from 'lucide-react'
+import { X, FolderPlus, Trash2, Plus, FolderOpen, Globe, Clapperboard, Users, ScanFace, GitMerge, BarChart3, DatabaseBackup, Download, Upload, Loader2, FileWarning, ScanSearch, Cpu, Image, RefreshCw, Tv } from 'lucide-react'
+import { cn } from '@/lib/utils'
 import { Button } from './ui/button'
 import { FolderPicker } from './folder-picker'
 import { RenameMergeConfirmDialog, findSameNameClusters } from './person-rename-merge'
@@ -246,6 +247,69 @@ function CacheSection() {
   )
 }
 
+// LAN DLNA sharing: one switch that gates the SSDP heartbeat and the whole
+// DLNA HTTP surface, taking effect immediately. The watch-state caveat is
+// stated here because the DLNA protocol gives no playback feedback.
+function DlnaSection() {
+  const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    api.getDlnaSettings().then(data => setEnabled(data.enabled)).catch(() => {})
+  }, [])
+
+  const toggle = async () => {
+    if (enabled === null || busy) return
+    setBusy(true)
+    const next = !enabled
+    try {
+      await api.setDlnaEnabled(next)
+      setEnabled(next)
+      toast(next
+        ? 'DLNA sharing on — TVs on this network can discover VideoVault'
+        : 'DLNA sharing off — discovery stopped, DLNA endpoints answer 404', 'success')
+    } catch (err) {
+      toast(`Failed to update DLNA sharing: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section>
+      <div className="mb-4 flex items-center gap-2">
+        <Tv className="h-5 w-5 text-primary" />
+        <h3 className="text-sm font-semibold text-foreground">LAN Sharing (DLNA)</h3>
+      </div>
+      <div className="flex items-center justify-between gap-4 rounded-lg border border-border p-3">
+        <div className="min-w-0">
+          <p className="text-sm text-foreground">Announce the library on the local network</p>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            Smart TVs and media boxes can browse and play without installing anything. Playback from a TV does not write watch progress or history — the DLNA protocol carries no feedback. Takes effect immediately.
+          </p>
+        </div>
+        <button
+          role="switch"
+          aria-checked={!!enabled}
+          disabled={busy || enabled === null}
+          onClick={() => void toggle()}
+          className={cn(
+            'relative h-6 w-11 shrink-0 rounded-full transition-smooth disabled:opacity-50',
+            enabled ? 'bg-primary' : 'bg-surface-hover border border-border',
+          )}
+        >
+          <span
+            className={cn(
+              'absolute top-1 h-4 w-4 rounded-full bg-white shadow transition-smooth',
+              enabled ? 'left-6' : 'left-1',
+            )}
+          />
+        </button>
+      </div>
+    </section>
+  )
+}
+
 function OrphanDataSection() {
   const { confirm, dialog } = useConfirm()
   const [scanning, setScanning] = useState(false)
@@ -359,6 +423,7 @@ export function SettingsPanel() {
 
           {/* Derived caches */}
           <CacheSection />
+          <DlnaSection />
 
           {/* Transcoding */}
           <ConvertSection />

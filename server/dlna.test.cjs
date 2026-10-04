@@ -172,16 +172,81 @@ test('description documents expose a MediaServer with ContentDirectory', async t
   assert.match(scpd.text, /<name>Browse<\/name>/)
 })
 
-test('browsing the root lists one container per scan path with child counts', async t => {
+test('browsing the root lists curated virtual containers then scan paths', async t => {
   const f = await fixture(t)
   const response = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('0') })
   assert.equal(response.status, 200, response.text)
   assert.match(response.headers['content-type'], /xml/)
-  assert.equal(soapField(response.text, 'NumberReturned'), '1')
-  assert.equal(soapField(response.text, 'TotalMatches'), '1')
+  // Both clips are unwatched and nothing is favorited and no collections
+  // exist: exactly the Unwatched virtual container plus the folder tree.
+  assert.equal(soapField(response.text, 'NumberReturned'), '2')
+  assert.equal(soapField(response.text, 'TotalMatches'), '2')
   const result = soapField(response.text, 'Result')
+  assert.match(result, /<container id="virtual:unwatched" parentID="0" childCount="2"/)
+  assert.match(result, /<dc:title>Unwatched<\/dc:title>/)
   assert.match(result, /<container id="p0" parentID="0" childCount="2"/, 'the scan path holds one video plus one subfolder')
   assert.match(result, /My Videos/)
+})
+
+test('virtual containers filter by watch state, favorite and collections', async t => {
+  const f = await fixture(t)
+
+  // Watching one clip shrinks Unwatched; favoriting the other raises Favorites.
+  await f.server.request('PUT', `/api/videos/${f.clipId}/watched`, { body: { watched: true } })
+  await f.server.request('PUT', `/api/videos/${f.nestedId}/meta`, { body: { favorite: true } })
+
+  const root = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('0') })
+  const rootResult = soapField(root.text, 'Result')
+  assert.match(rootResult, /<container id="virtual:unwatched" parentID="0" childCount="1"/)
+  assert.match(rootResult, /<container id="virtual:favorites" parentID="0" childCount="1"/)
+
+  const unwatched = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('virtual:unwatched') })
+  assert.match(soapField(unwatched.text, 'Result'), new RegExp(`\\/video-stream\\/${f.nestedId}`))
+  assert.ok(!soapField(unwatched.text, 'Result').includes(f.clipId), 'the watched clip is excluded')
+
+  const favorites = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('virtual:favorites') })
+  assert.match(soapField(favorites.text, 'Result'), new RegExp(`\\/video-stream\\/${f.nestedId}`))
+})
+
+test('collections appear as browsable virtual containers', async t => {
+  const f = await fixture(t)
+  const created = await f.server.request('POST', '/api/collections', { body: { name: 'Trip' } })
+  assert.equal(created.status, 200, created.text)
+  const collectionId = JSON.parse(created.text).data.id
+  const add = await f.server.request('POST', `/api/collections/${collectionId}/videos`, { body: { videoIds: [f.clipId] } })
+  assert.equal(add.status, 200, add.text)
+
+  const root = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('0') })
+  assert.match(soapField(root.text, 'Result'), /<container id="virtual:collections" parentID="0" childCount="1"/)
+
+  const collections = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('virtual:collections') })
+  assert.match(soapField(collections.text, 'Result'), new RegExp(`id="collection:${collectionId}"`))
+  assert.match(soapField(collections.text, 'Result'), /<dc:title>Trip<\/dc:title>/)
+
+  const inside = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope(`collection:${collectionId}`) })
+  assert.match(soapField(inside.text, 'Result'), new RegExp(`\\/video-stream\\/${f.clipId}`))
+
+  const unknown = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('collection:not-a-real-id') })
+  assert.match(unknown.text, /<errorCode>710<\/errorCode>/)
+})
+
+test('the dlnaEnabled switch stops the HTTP surface and restarts it', async t => {
+  const f = await fixture(t)
+  const off = await f.server.request('PUT', '/api/library/dlna', { body: { enabled: false } })
+  assert.equal(off.status, 200, off.text)
+  assert.equal(JSON.parse(off.text).data.enabled, false)
+  const disabled = await f.server.request('GET', '/dlna/device.xml')
+  assert.equal(disabled.status, 404, 'a disabled MediaServer must not half-exist')
+  const stats = await f.server.request('GET', '/api/library/dlna')
+  assert.equal(JSON.parse(stats.text).data.enabled, false)
+
+  const on = await f.server.request('PUT', '/api/library/dlna', { body: { enabled: true } })
+  assert.equal(on.status, 200, on.text)
+  const enabled = await f.server.request('GET', '/dlna/device.xml')
+  assert.equal(enabled.status, 200, 're-enabling restores the description document')
+
+  const invalid = await f.server.request('PUT', '/api/library/dlna', { body: { enabled: 'yes' } })
+  assert.equal(invalid.status, 400)
 })
 
 test('browsing a scan path lists direct videos and virtual subfolders', async t => {
