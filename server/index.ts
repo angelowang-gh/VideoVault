@@ -9,6 +9,7 @@ import {
 } from './core/data'
 import { syncLibraryWatchers, markProductionListening } from './core/scan'
 import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, enforceDerivedCacheLimit } from './routes/stream'
+import { startDlna, stopDlna } from './routes/dlna'
 import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode } from './routes/stream'
 
@@ -23,6 +24,7 @@ import './routes/trash'
 import './routes/people'
 import './routes/stream'
 import './routes/backup'
+import './routes/dlna'
 
 // --- Production static hosting ---
 // `npm start` builds the client (tsc -b && vite build) and serves dist/ from
@@ -54,6 +56,7 @@ try { enforceDerivedCacheLimit() } catch (err) { console.error('[cache-evict]', 
 // would keep writing into a directory the next startup wipes as stale.
 process.on('exit', () => {
   killAllHlsTranscodes()
+  stopDlna()
 })
 
 app.listen(PORT, () => {
@@ -61,6 +64,9 @@ app.listen(PORT, () => {
   // Restarts must resume watching the configured folders without waiting for
   // a first client request; resyncs afterwards are no-op key comparisons.
   syncLibraryWatchers(loadData(true).scanPaths)
+  // Advertise the DLNA MediaServer once the HTTP side is actually serving —
+  // renderers that discover it will immediately fetch device.xml.
+  startDlna()
   console.log(servingDist
     ? `VideoVault running at http://localhost:${PORT} (production, serving dist/)`
     : `VideoVault API server running at http://localhost:${PORT}`)
