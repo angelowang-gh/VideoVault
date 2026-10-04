@@ -5,14 +5,14 @@ import { formatFileSize, formatDuration } from '@/lib/utils'
 import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import type { Rating, VideoFile, VideoShot } from '@/lib/types'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
-import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, Circle, CircleCheck, ListVideo, Tv, FolderOpen, Heart, Film } from 'lucide-react'
+import { ArrowLeft, Tag, Star, Monitor, Smartphone, Globe, Clapperboard, Users, Timer, Circle, CircleCheck, ListVideo, Tv, FolderOpen, Heart, Film, Cast } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { TagBadge } from './tag-badge'
 import { Thumbnail } from './video-card'
 import { AddToCollectionButton } from './add-to-collection'
-import { useState, useRef, useEffect, useMemo } from 'react'
+import { useState, useRef, useEffect, useMemo, useCallback } from 'react'
 import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react'
 import { cn } from '@/lib/utils'
 import { RatioMenu, SpeedMenu, ChapterMenu, QualityMenu, RATIO_VALUES, SPEED_OPTIONS, PLAYBACK_RATE_STORAGE_KEY } from './player/controls'
@@ -20,6 +20,7 @@ import type { FitMode, RatioOption, QualityChoice } from './player/controls'
 import { pickRecommendations, ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, RecommendationsOverlay } from './player/overlays'
 import { MetaSelect, PersonSelect, AddTagDropdown, CastField, SynopsisField } from './player/metadata-fields'
 import { useHlsPlayback } from './player/use-hls'
+import { useChromecast } from './player/use-chromecast'
 
 const AUTO_NEXT_SECONDS = 10
 
@@ -174,6 +175,28 @@ export function VideoPlayerPage() {
   // and hls.js attachment. Every fatal path drops back to the decode-failure
   // panel via onUnplayable.
   const { hlsMode, hlsStatus, quality: hlsQuality, start: startHls, stop: stopHls, setQuality: setHlsQuality } = useHlsPlayback(videoId, videoRef, () => setDecodeFailed(true))
+  // Chromecast sender: the Cast button only appears in Chrome (the only
+  // browser with the Cast SDK), and pushes the direct /video-stream URL to
+  // the Default Media Receiver with a LAN-reachable absolute address.
+  const castMediaInput = useCallback((origin: string) => {
+    if (!video) return null
+    const mime: Record<string, string> = {
+      mp4: 'video/mp4', m4v: 'video/mp4', mkv: 'video/x-matroska', webm: 'video/webm',
+      mov: 'video/quicktime', avi: 'video/x-msvideo', wmv: 'video/x-ms-wmv', mpg: 'video/mpeg',
+    }
+    return {
+      url: `${origin}/video-stream/${video.id}`,
+      contentType: mime[video.extension?.toLowerCase() ?? ''] ?? 'video/mp4',
+      title: video.name,
+      artwork: `${origin}/api/thumbnails/${video.id}`,
+      duration: video.meta.duration,
+    }
+  }, [video])
+  const { available: castAvailable, connected: casting, deviceName: castDevice, requestConnect: castRequestConnect, stop: castStop } = useChromecast(video ?? null, castMediaInput)
+  useEffect(() => {
+    // The receiver owns playback while a cast session is live.
+    if (casting) videoRef.current?.pause()
+  }, [casting])
   // Position at the moment of a quality/source switch; restored once the new
   // stream's element is ready so tier changes resume instead of restarting.
   const switchSeekRef = useRef<number | null>(null)
@@ -705,6 +728,7 @@ export function VideoPlayerPage() {
             key={`${video.id}#${decodeRetry}#${hlsMode ? 'hls' : 'native'}`}
             controls
             autoPlay
+            x-webkit-airplay="allow"
             style={videoStyle}
             onClick={handleSurfaceClick}
             onDoubleClick={handleSurfaceDoubleClick}
@@ -774,11 +798,40 @@ export function VideoPlayerPage() {
             </div>
           )}
 
+          {/* Active cast session: the receiver owns playback until stopped */}
+          {casting && !showRecommend && (
+            <div
+              className={cn(
+                'absolute left-3 z-20 flex items-center gap-2 rounded-lg bg-background/85 px-2.5 py-1.5 shadow-card-hover backdrop-blur-sm',
+                hlsMode && !decodeFailed && (!hlsStatus || !hlsStatus.done) ? 'top-12' : 'top-3',
+              )}
+            >
+              <Cast className="h-3.5 w-3.5 shrink-0 text-primary" />
+              <span className="text-xs text-muted-foreground">Casting to {castDevice ?? 'Chromecast'}</span>
+              <button onClick={castStop} className="text-xs font-medium text-primary transition-smooth hover:text-foreground">
+                Stop
+              </button>
+            </div>
+          )}
+
           {/* Playback speed + quality + aspect ratio / fit menu */}
           <div className="absolute right-3 top-3 z-20 flex items-start gap-2">
             <ChapterMenu times={chapterTimes} onSeek={seekToTime} />
             <SpeedMenu rate={playbackRate} onRate={changePlaybackRate} />
             <QualityMenu value={hlsMode ? hlsQuality : 'source'} onPick={handleQualityPick} />
+            {castAvailable && (
+              <button
+                onClick={() => (casting ? castStop() : castRequestConnect())}
+                title={casting ? `Casting to ${castDevice ?? 'Chromecast'} — click to stop` : 'Cast to a Chromecast device'}
+                className={cn(
+                  'flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold transition-smooth hover:text-foreground',
+                  casting ? 'text-primary' : 'text-muted-foreground',
+                )}
+              >
+                <Cast className="h-4 w-4" />
+                {casting && 'Casting'}
+              </button>
+            )}
             <RatioMenu fitMode={fitMode} aspectRatio={aspectRatio} onFitMode={setFitMode} onAspectRatio={setAspectRatio} />
             {isLocalClient && (
               <button

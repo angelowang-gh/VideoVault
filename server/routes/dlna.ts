@@ -65,6 +65,21 @@ function dlnaFriendlyName(): string {
   return `VideoVault (${os.hostname().split('.')[0]})`
 }
 
+// LAN IPv4 addresses of this host, shared by the DLNA announcements and the
+// Chromecast sender (a cast URL pointing at "localhost" would leave the
+// Chromecast device unable to reach the media).
+function lanAddresses(): string[] {
+  return Object.values(os.networkInterfaces())
+    .flat()
+    .filter(entry => entry && entry.family === 'IPv4' && !entry.internal)
+    .map(entry => entry!.address)
+}
+
+// Cast senders need a device-reachable absolute URL for the media.
+app.get('/api/lan-addresses', (_req, res) => {
+  res.json({ success: true, data: { addresses: lanAddresses() } })
+})
+
 // --- Content tree ---
 // 0 = root; p<index> = one scan path; d<index>:<encoded relative dir> =
 // virtual subfolder (paths are URL-encoded inside the id, so no separator can
@@ -451,10 +466,7 @@ export function startDlna(): void {
   if (dlnaRunning) return
   dlnaRunning = true
   dlnaUuid = uuidv4()
-  const addresses = Object.values(os.networkInterfaces())
-    .flat()
-    .filter(entry => entry && entry.family === 'IPv4' && !entry.internal)
-    .map(entry => entry!.address)
+  const addresses = lanAddresses()
   if (addresses.length === 0) {
     console.log('[dlna] no LAN interface found — discovery disabled (renderers can still use http://<host>:3001/dlna/device.xml)')
     return

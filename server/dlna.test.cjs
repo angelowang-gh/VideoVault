@@ -246,3 +246,17 @@ test('the connection manager answers GetProtocolInfo with the served mimes', asy
   assert.equal(response.status, 200, response.text)
   assert.match(response.text, /http-get:\*:video\/mp4:\*/)
 })
+
+test('lan-addresses returns IPv4 entries cast senders can target', async t => {
+  const f = await fixture(t)
+  const response = await f.server.request('GET', '/api/lan-addresses')
+  assert.equal(response.status, 200, response.text)
+  const data = JSON.parse(response.text).data
+  assert.ok(Array.isArray(data.addresses), 'addresses is a list')
+  // Loopback and IPv6 must never appear — cast targets need device-reachable
+  // LAN IPv4s. On a machine without LAN interfaces the list is simply empty.
+  for (const address of data.addresses) {
+    assert.match(address, /^\d+\.\d+\.\d+\.\d+$/)
+    assert.notEqual(address, '127.0.0.1')
+  }
+})
