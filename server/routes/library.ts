@@ -15,7 +15,7 @@ import {
   classifyDuration, findVideo, generateVideoId,
 } from '../core/scan'
 import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs } from '../core/paths'
-import { captureProbeMeta, probeVideoInfoCached } from '../core/media'
+import { captureProbeMeta, probeVideoInfoCached, isDecodeFailureCached } from '../core/media'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { ensureThumbnail, ensureShots, enforceDerivedCacheLimit } from './stream'
 import { startDlna, stopDlna } from './dlna'
@@ -116,6 +116,15 @@ app.get('/api/videos', (_req, res) => {
   }
 
   unique.sort((a, b) => b.lastModified - a.lastModified)
+  // The undecodable mark is derived from the in-memory decode-failure cache,
+  // never stored: stamp it onto a copy of each marked video's meta so cards
+  // can badge sources ffmpeg cannot read. Copying keeps the shared meta
+  // object clean, so a later persist can never write the transient flag.
+  for (const video of unique) {
+    if (isDecodeFailureCached(video.id)) {
+      video.meta = { ...video.meta, undecodable: true }
+    }
+  }
   res.json({ success: true, data: { videos: unique, total: unique.length, migrations } })
 })
 

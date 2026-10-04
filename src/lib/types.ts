@@ -34,6 +34,9 @@ export interface VideoMeta {
   device?: string
   // Probed from the file by the server (first video stream's codec name).
   codec?: string
+  // Transient server flag: ffmpeg could not decode this source at all — it is
+  // damaged beyond playback in any player. Drives the red CORRUPT badge.
+  undecodable?: boolean
   // Parsed from the filename (smart recognition) or typed by hand; the filename stays
   // the fallback display everywhere.
   title?: string

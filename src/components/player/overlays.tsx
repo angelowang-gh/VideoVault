@@ -98,7 +98,7 @@ export function DecodeFailedPanel({ codec, transcodeError, isLocal, onTranscode,
         <h3 className="mt-2 text-sm font-semibold text-foreground">This browser can't decode this file</h3>
         {transcodeError ? (
           <p className="mt-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs text-foreground">
-            Live transcoding failed: {transcodeError} Retrying is paused for a few minutes — the source file may be corrupt or unreadable.
+            {transcodeError}
           </p>
         ) : (
           <p className="mt-2 text-sm text-muted-foreground">

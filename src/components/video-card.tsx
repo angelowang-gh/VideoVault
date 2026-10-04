@@ -441,6 +441,24 @@ function LegacyCodecBadge({ video, variant }: { video: VideoFile; variant: 'card
   )
 }
 
+// Red badge for sources ffmpeg cannot decode at all — the file is damaged
+// beyond any player, remux or transcode. Static by design: converting cannot
+// help, so unlike the legacy-codec badge it is not a button.
+function CorruptSourceBadge({ video, variant }: { video: VideoFile; variant: 'card' | 'list' }) {
+  return (
+    <span
+      title={`ffmpeg cannot decode this file — the source is damaged. No player can play it and live transcoding fails too. Replace or remove the file.${video.meta.codec ? ` (Detected codec: ${video.meta.codec.toUpperCase()})` : ''}`}
+      className={cn(
+        'inline-flex max-w-[160px] items-center gap-0.5 truncate rounded-md bg-destructive/90 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white backdrop-blur-sm',
+        variant === 'list' && 'absolute top-1 right-1 max-w-[110px] px-1 py-0.5 text-[9px]',
+      )}
+    >
+      <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+      {video.extension}·CORRUPT
+    </span>
+  )
+}
+
 export function VideoCard({ video }: VideoCardProps) {
   const { tags, seriesInfoByVideoId } = useApp()
   const [showTagDialog, setShowTagDialog] = useState(false)
@@ -506,7 +524,9 @@ export function VideoCard({ video }: VideoCardProps) {
                 </span>
               )}
             </div>
-            {isLegacyCodec(video.meta.codec) ? (
+            {video.meta.undecodable ? (
+              <CorruptSourceBadge video={video} variant="card" />
+            ) : isLegacyCodec(video.meta.codec) ? (
               <LegacyCodecBadge video={video} variant="card" />
             ) : device ? (
               <span
@@ -655,7 +675,9 @@ export function VideoListItem({ video }: VideoCardProps) {
             {video.meta.resolution}
           </div>
         )}
-        {isLegacyCodec(video.meta.codec) ? (
+        {video.meta.undecodable ? (
+          <CorruptSourceBadge video={video} variant="list" />
+        ) : isLegacyCodec(video.meta.codec) ? (
           <LegacyCodecBadge video={video} variant="list" />
         ) : (
           <div

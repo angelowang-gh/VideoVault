@@ -221,6 +221,36 @@ test('a healthy source keeps generating shots and thumbnails normally', async t 
   assert.equal(thumb.headers['content-type'], 'image/jpeg')
 })
 
+test('undecodable sources are badged in the library listing', async t => {
+  const f = await fixture(t)
+  const catalogMeta = async () => {
+    const listing = await f.server.request('GET', '/api/videos')
+    assert.equal(listing.status, 200, listing.text)
+    const videos = listing.body.data.videos
+    const metaFor = id => videos.find(item => item.id === id).meta
+    return {
+      brokenA: metaFor(f.brokenA.id),
+      brokenB: metaFor(f.brokenB.id),
+      healthy: metaFor(f.healthy.id),
+    }
+  }
+
+  // Before any failed attempt nothing is marked.
+  const before = await catalogMeta()
+  assert.notEqual(before.brokenA.undecodable, true)
+  assert.notEqual(before.healthy.undecodable, true)
+
+  const failed = await f.server.request('GET', `/api/videos/${f.brokenA.id}/shots`)
+  assert.equal(failed.status, 500)
+
+  // The card badge data rides along on the next listing: only the file whose
+  // attempt failed is flagged; its siblings and healthy files stay clean.
+  const after = await catalogMeta()
+  assert.equal(after.brokenA.undecodable, true)
+  assert.notEqual(after.brokenB.undecodable, true)
+  assert.notEqual(after.healthy.undecodable, true)
+})
+
 test('a failed live transcode is reported and cooled down', async t => {
   const f = await fixture(t)
   const manifest = `/video-stream/${f.brokenB.id}/hls/index.m3u8`

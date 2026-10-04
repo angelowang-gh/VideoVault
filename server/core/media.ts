@@ -236,11 +236,18 @@ function isDecodeFailureCached(videoId: string): boolean {
 }
 
 function recordDecodeFailure(videoId: string): void {
+  if (decodeFailures.has(videoId)) {
+    decodeFailures.set(videoId, Date.now())
+    return
+  }
   decodeFailures.set(videoId, Date.now())
+  // The card badge (meta.undecodable) is derived from this cache, so clients
+  // must refresh to pick the new state up.
+  noteLibraryChanged()
 }
 
 function clearDecodeFailure(videoId: string): void {
-  decodeFailures.delete(videoId)
+  if (decodeFailures.delete(videoId)) noteLibraryChanged()
 }
 
 function probeVideoInfoCached(videoId: string, videoPath: string): Promise<ProbeInfo> {

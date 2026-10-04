@@ -884,7 +884,9 @@ export function VideoPlayerPage() {
           {decodeFailed && !showRecommend && (
             <DecodeFailedPanel
               codec={video.meta.codec}
-              transcodeError={hlsLastError}
+              transcodeError={hlsLastError ?? (video.meta.undecodable
+                ? 'This file is marked corrupt in the library — ffmpeg cannot decode it, so no player or transcode can show it. Replace or remove the source file.'
+                : null)}
               isLocal={isLocalClient}
               onTranscode={() => { setDecodeFailed(false); startHls() }}
               onRetry={() => { setDecodeRetry(n => n + 1); setUseRemux(false); setDecodeFailed(false) }}

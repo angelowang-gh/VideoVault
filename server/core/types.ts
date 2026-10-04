@@ -18,6 +18,10 @@ export interface VideoMeta {
   // Probed from the file (first video stream codec name); drives the legacy
   // codec badge and the remux/HLS decisions.
   codec?: string
+  // Transient, never persisted: set at response time when the decode-failure
+  // cache holds this video (ffmpeg could not read the source at all). Drives
+  // the red CORRUPT badge on cards.
+  undecodable?: boolean
   // Extended library metadata, edited on the player page.
   cast?: string[]
   studio?: string
