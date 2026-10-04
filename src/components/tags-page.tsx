@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useApp } from '@/lib/store'
-import { ChevronDown, ChevronRight, Film, Pencil, Plus, Tags, Trash2 } from 'lucide-react'
-import { TagBadge, ColorPicker } from './tag-badge'
+import { ChevronDown, ChevronRight, Pencil, Plus, Tags, Trash2 } from 'lucide-react'
+import { ColorPicker, getTagColorStyle } from './tag-badge'
 import { Button } from './ui/button'
 import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
@@ -106,21 +106,22 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
   const renderTagCard = ({ tag, count }: TagWithCount) => {
     if (editId === tag.id) {
       return (
-        <div key={tag.id} className="space-y-2.5 rounded-lg border border-primary/50 bg-surface p-3 animate-fade-in">
+        <div
+          key={tag.id}
+          onClick={e => e.stopPropagation()}
+          className="flex flex-wrap items-center gap-2 rounded-lg border border-primary/50 bg-surface px-3 py-2 animate-fade-in"
+        >
           <input
             type="text"
             value={editName}
             onChange={e => setEditName(e.target.value)}
             onKeyDown={e => e.key === 'Enter' && handleUpdate(tag.id)}
-            onClick={e => e.stopPropagation()}
             autoFocus
-            className="h-8 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
+            className="h-8 min-w-40 flex-1 rounded-md border border-border bg-background px-3 text-sm text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
           />
           <ColorPicker value={editColor} onChange={setEditColor} />
-          <div className="flex gap-2">
-            <Button size="sm" onClick={() => handleUpdate(tag.id)}>Save</Button>
-            <Button variant="ghost" size="sm" onClick={() => setEditId(null)}>Cancel</Button>
-          </div>
+          <Button size="sm" onClick={() => handleUpdate(tag.id)}>Save</Button>
+          <Button variant="ghost" size="sm" onClick={() => setEditId(null)}>Cancel</Button>
         </div>
       )
     }
@@ -128,48 +129,44 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
       <div
         key={tag.id}
         onClick={() => onSelectTag(tag.id)}
+        style={getTagColorStyle(tag.color)}
         className={cn(
-          "group flex cursor-pointer items-center gap-2 rounded-lg border border-border bg-surface p-3 transition-smooth hover:border-primary/50 hover:shadow-card-hover",
+          "group inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-border px-2.5 py-1 text-sm font-medium transition-smooth hover:shadow-card-hover",
           count === 0 && "opacity-50"
         )}
       >
-        <TagBadge name={tag.name} color={tag.color} size="md" />
-        <span className="ml-auto flex shrink-0 items-center gap-0.5">
-          {/* Editing actions reserve space but only surface on hover so the
-              click-through cards stay uncluttered. */}
-          {confirmDeleteId === tag.id ? (
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" />
+        <span className="max-w-48 truncate">{tag.name}</span>
+        <span className="text-xs tabular-nums opacity-60">{count}</span>
+        {/* Actions surface on hover so the click-through pills stay uncluttered. */}
+        {confirmDeleteId === tag.id ? (
+          <button
+            type="button"
+            onClick={e => { e.stopPropagation(); handleDelete(tag.id) }}
+            className="rounded px-1 text-xs font-semibold text-destructive hover:bg-destructive/10 transition-smooth"
+          >
+            Confirm?
+          </button>
+        ) : (
+          <>
             <button
               type="button"
-              onClick={e => { e.stopPropagation(); handleDelete(tag.id) }}
-              className="rounded-md px-1.5 py-1 text-xs font-medium text-destructive hover:bg-destructive/10 transition-smooth"
+              title="Edit tag"
+              onClick={e => { e.stopPropagation(); startEdit(tag) }}
+              className="rounded p-0.5 opacity-0 hover:bg-surface-hover hover:opacity-100 transition-smooth group-hover:opacity-60 focus-visible:opacity-100"
             >
-              Confirm?
+              <Pencil className="h-3 w-3" />
             </button>
-          ) : (
-            <>
-              <button
-                type="button"
-                title="Edit tag"
-                onClick={e => { e.stopPropagation(); startEdit(tag) }}
-                className="rounded-md p-1.5 text-muted-foreground opacity-0 hover:bg-surface-hover hover:text-foreground transition-smooth group-hover:opacity-100 focus-visible:opacity-100"
-              >
-                <Pencil className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                title="Delete tag"
-                onClick={e => { e.stopPropagation(); setConfirmDeleteId(tag.id) }}
-                className="rounded-md p-1.5 text-muted-foreground opacity-0 hover:bg-destructive/10 hover:text-destructive transition-smooth group-hover:opacity-100 focus-visible:opacity-100"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </>
-          )}
-          <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
-            <Film className="h-3 w-3" />
-            {count}
-          </span>
-        </span>
+            <button
+              type="button"
+              title="Delete tag"
+              onClick={e => { e.stopPropagation(); setConfirmDeleteId(tag.id) }}
+              className="rounded p-0.5 opacity-0 hover:bg-destructive/10 hover:text-destructive hover:opacity-100 transition-smooth group-hover:opacity-60 focus-visible:opacity-100"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          </>
+        )}
       </div>
     )
   }
@@ -241,10 +238,7 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
                     </span>
                   </button>
                   {!collapsed && (
-                    <div
-                      className="grid gap-3 p-4"
-                      style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))' }}
-                    >
+                    <div className="flex flex-wrap items-center gap-2 px-4 py-3">
                       {group.tags.map(renderTagCard)}
                     </div>
                   )}
