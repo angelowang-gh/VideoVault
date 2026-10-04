@@ -405,14 +405,27 @@ export function VideoPlayerPage() {
     videoRef.current?.play().catch(() => {})
   }
 
-  // Video-site convention: single click toggles playback, double click toggles
-  // fullscreen. The pending timer tells the second click of a double-click apart
-  // from two separate single clicks.
+  // Video-site convention: single tap toggles playback, double tap seeks
+  // ±10s on the left/right thirds and toggles fullscreen in the middle. The
+  // pending timer tells the second tap of a double-tap apart from two
+  // separate single taps.
   const togglePlayback = () => {
     const el = videoRef.current
     if (!el) return
     if (el.paused) el.play().catch(() => {})
     else el.pause()
+  }
+
+  // Double-tap seek with a brief on-surface direction cue.
+  const [seekFeedback, setSeekFeedback] = useState<'back' | 'forward' | null>(null)
+  const seekFeedbackTimer = useRef<number | null>(null)
+  const seekBy = (delta: number) => {
+    const el = videoRef.current
+    if (!el || !Number.isFinite(el.duration)) return
+    el.currentTime = Math.min(Math.max(0, el.currentTime + delta), el.duration)
+    setSeekFeedback(delta < 0 ? 'back' : 'forward')
+    if (seekFeedbackTimer.current !== null) window.clearTimeout(seekFeedbackTimer.current)
+    seekFeedbackTimer.current = window.setTimeout(() => setSeekFeedback(null), 600)
   }
 
   const toggleFullscreen = () => {
@@ -422,13 +435,21 @@ export function VideoPlayerPage() {
     else container.requestFullscreen().catch(() => {})
   }
 
-  const handleSurfaceClick = () => {
+  const handleSurfaceClick = (e: ReactMouseEvent<HTMLVideoElement>) => {
     if (resumeInfo || showRecommend) return
     const el = videoRef.current
     if (!el) return
     if (surfaceClickTimer.current !== null) {
+      // Second tap inside the double-tap window (fires for mouse clicks and
+      // touch taps alike — iOS dblclick is unreliable): seek ±10s on the left
+      // and right thirds, fullscreen in the middle.
       window.clearTimeout(surfaceClickTimer.current)
       surfaceClickTimer.current = null
+      const rect = el.getBoundingClientRect()
+      const zone = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5
+      if (zone < 1 / 3) seekBy(-10)
+      else if (zone > 2 / 3) seekBy(10)
+      else toggleFullscreen()
       return
     }
     // Chromium already toggles playback natively on the surface click (observed:
@@ -440,14 +461,6 @@ export function VideoPlayerPage() {
       const target = videoRef.current
       if (target && target.paused === wasPaused) togglePlayback()
     }, 250)
-  }
-
-  const handleSurfaceDoubleClick = () => {
-    if (surfaceClickTimer.current !== null) {
-      window.clearTimeout(surfaceClickTimer.current)
-      surfaceClickTimer.current = null
-    }
-    toggleFullscreen()
   }
 
   // Hovering the native control strip shows the nearest captured shot. The
@@ -731,7 +744,6 @@ export function VideoPlayerPage() {
             x-webkit-airplay="allow"
             style={videoStyle}
             onClick={handleSurfaceClick}
-            onDoubleClick={handleSurfaceDoubleClick}
             onMouseMove={handleTimelineHover}
             onMouseLeave={clearHoverPreview}
             onPointerDown={clearHoverPreview}
@@ -772,6 +784,18 @@ export function VideoPlayerPage() {
           >
             Your browser does not support the video tag.
           </video>
+
+          {/* Double-tap seek direction cue */}
+          {seekFeedback && !showRecommend && (
+            <div
+              className={cn(
+                'pointer-events-none absolute top-1/2 z-10 -translate-y-1/2 rounded-full bg-background/75 px-4 py-2 text-sm font-semibold text-foreground shadow-card-hover backdrop-blur-sm animate-fade-in',
+                seekFeedback === 'back' ? 'left-10' : 'right-10',
+              )}
+            >
+              {seekFeedback === 'back' ? '« 10s' : '10s »'}
+            </div>
+          )}
 
           {/* Timeline hover preview */}
           {hoverPreview && hoverShot && (

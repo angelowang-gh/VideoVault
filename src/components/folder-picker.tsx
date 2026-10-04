@@ -39,7 +39,7 @@ export function FolderPicker({ open, title, onClose, onPick }: {
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4 animate-fade-in" onClick={onClose}>
       <div
-        className="flex max-h-[80vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-border bg-card shadow-card-hover"
+        className="flex max-h-[80dvh] w-[calc(100%-2rem)] max-w-lg flex-col overflow-hidden rounded-xl border border-border bg-card shadow-card-hover"
         onClick={e => e.stopPropagation()}
       >
         <div className="border-b border-border px-4 py-3">

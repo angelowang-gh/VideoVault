@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { useApp } from '@/lib/store'
+import { useIsTouchDevice } from '@/lib/use-touch'
 import { ChevronDown, ChevronRight, Pencil, Plus, Tags, Trash2 } from 'lucide-react'
 import { ColorPicker, getTagColorStyle } from './tag-badge'
 import { Button } from './ui/button'
@@ -55,6 +56,8 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
   const [editName, setEditName] = useState('')
   const [editColor, setEditColor] = useState('')
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+  // Touch devices have no hover: pill actions must stay visible.
+  const isTouch = useIsTouchDevice()
 
   const tagCounts: Record<string, number> = {}
   for (const v of videos) {
@@ -138,7 +141,8 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" />
         <span className="max-w-48 truncate">{tag.name}</span>
         <span className="text-xs tabular-nums opacity-60">{count}</span>
-        {/* Actions surface on hover so the click-through pills stay uncluttered. */}
+        {/* Actions surface on hover on desktop, stay visible on touch — there
+            is no pointer there to reveal them. */}
         {confirmDeleteId === tag.id ? (
           <button
             type="button"
@@ -153,7 +157,10 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
               type="button"
               title="Edit tag"
               onClick={e => { e.stopPropagation(); startEdit(tag) }}
-              className="rounded p-0.5 opacity-0 hover:bg-surface-hover hover:opacity-100 transition-smooth group-hover:opacity-60 focus-visible:opacity-100"
+              className={cn(
+                'rounded p-0.5 hover:bg-surface-hover hover:opacity-100 transition-smooth focus-visible:opacity-100',
+                isTouch ? 'opacity-100' : 'opacity-0 group-hover:opacity-60',
+              )}
             >
               <Pencil className="h-3 w-3" />
             </button>
@@ -161,7 +168,10 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
               type="button"
               title="Delete tag"
               onClick={e => { e.stopPropagation(); setConfirmDeleteId(tag.id) }}
-              className="rounded p-0.5 opacity-0 hover:bg-destructive/10 hover:text-destructive hover:opacity-100 transition-smooth group-hover:opacity-60 focus-visible:opacity-100"
+              className={cn(
+                'rounded p-0.5 hover:bg-destructive/10 hover:text-destructive hover:opacity-100 transition-smooth focus-visible:opacity-100',
+                isTouch ? 'opacity-100' : 'opacity-0 group-hover:opacity-60',
+              )}
             >
               <Trash2 className="h-3 w-3" />
             </button>

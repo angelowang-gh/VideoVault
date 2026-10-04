@@ -7,6 +7,7 @@ import {
 import { Thumbnail } from './video-card'
 import { Button } from './ui/button'
 import { toast } from './ui/toast'
+import { useIsTouchDevice } from '@/lib/use-touch'
 import { cn } from '@/lib/utils'
 import type { Collection } from '@/lib/types'
 
@@ -26,6 +27,8 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
   const [editName, setEditName] = useState('')
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [expandedId, setExpandedId] = useState<string | null>(null)
+  // Touch devices have no hover: row actions must stay visible.
+  const isTouch = useIsTouchDevice()
   const [busyId, setBusyId] = useState<string | null>(null)
 
   const byId = useMemo(() => new Map(videos.map(v => [v.id, v])), [videos])
@@ -183,7 +186,10 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
                   type="button"
                   title="Rename collection"
                   onClick={e => { e.stopPropagation(); setEditId(collection.id); setEditName(collection.name); setConfirmDeleteId(null) }}
-                  className="rounded-md p-1.5 text-muted-foreground opacity-0 hover:bg-surface-hover hover:text-foreground transition-smooth group-hover:opacity-100 focus-visible:opacity-100"
+                  className={cn(
+                    'rounded-md p-1.5 text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth focus-visible:opacity-100',
+                    isTouch ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+                  )}
                 >
                   <Pencil className="h-3.5 w-3.5" />
                 </button>
@@ -191,7 +197,10 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
                   type="button"
                   title="Delete collection"
                   onClick={e => { e.stopPropagation(); setConfirmDeleteId(collection.id) }}
-                  className="rounded-md p-1.5 text-muted-foreground opacity-0 hover:bg-destructive/10 hover:text-destructive transition-smooth group-hover:opacity-100 focus-visible:opacity-100"
+                  className={cn(
+                    'rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth focus-visible:opacity-100',
+                    isTouch ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+                  )}
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>

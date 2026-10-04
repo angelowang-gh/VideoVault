@@ -19,7 +19,7 @@ export function ConfirmDialog({
   // fixed overlay inside the card.
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm animate-fade-in">
-      <div className="w-full max-w-sm rounded-xl border border-border bg-card p-6 shadow-card-hover animate-scale-in">
+      <div className="max-h-[85dvh] w-[calc(100%-2rem)] max-w-sm overflow-y-auto rounded-xl border border-border bg-card p-6 shadow-card-hover animate-scale-in">
         <p className="text-sm text-foreground mb-6 whitespace-pre-line">{message}</p>
         <div className="flex justify-end gap-3">
           <Button variant="ghost" size="sm" onClick={onCancel}>Cancel</Button>
