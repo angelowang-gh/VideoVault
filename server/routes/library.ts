@@ -137,8 +137,13 @@ app.get('/api/scan-paths', (_req, res) => {
 // Directory listing for the folder picker: Windows drives at the root,
 // subdirectories below. Read-only companion to POST /api/scan-paths so a new
 // user never has to type a path by hand — one typo'd character silently
-// scanned nothing.
+// scanned nothing. Enumerating arbitrary paths (and drives) is a host-only
+// capability: a LAN client must not walk the server's filesystem.
 app.get('/api/browse-dir', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Folder browsing is only available to local clients' })
+    return
+  }
   const raw = typeof req.query.path === 'string' ? req.query.path.trim() : ''
   if (!raw) {
     const drives: Array<{ name: string; path: string }> = []
@@ -172,7 +177,13 @@ app.get('/api/browse-dir', (req, res) => {
   res.json({ success: true, data: { current, parent, entries } })
 })
 
+// Adding or removing scan paths decides which local folders the server reads
+// and watches — a host decision, not something a LAN client may make.
 app.post('/api/scan-paths', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Scan path changes are only available to local clients' })
+    return
+  }
   const { path: scanPath } = req.body
   if (!scanPath || typeof scanPath !== 'string') {
     res.status(400).json({ success: false, error: 'Path is required' })
@@ -194,6 +205,10 @@ app.post('/api/scan-paths', (req, res) => {
 })
 
 app.delete('/api/scan-paths', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Scan path changes are only available to local clients' })
+    return
+  }
   const { path: scanPath } = req.body
   const data = loadData()
   data.scanPaths = data.scanPaths.filter(p => p !== scanPath)

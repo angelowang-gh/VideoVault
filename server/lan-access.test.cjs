@@ -205,3 +205,31 @@ test('file-touching routes stay restricted to the host machine', async t => {
   assert.equal(response.status, 403)
   assert.match(response.body.error, /only available to local clients/)
 })
+
+test('filesystem enumeration and scan-path changes stay host-only', async t => {
+  const f = await fixture(t)
+  const browse = await f.server.request('GET', '/api/browse-dir', { remoteAddress: LAN_CLIENT })
+  assert.equal(browse.status, 403, 'a LAN client must not walk the server filesystem')
+  assert.match(browse.body.error, /only available to local clients/)
+
+  const add = await f.server.request('POST', '/api/scan-paths', {
+    body: { path: f.root },
+    remoteAddress: LAN_CLIENT,
+  })
+  assert.equal(add.status, 403)
+  assert.match(add.body.error, /only available to local clients/)
+
+  const remove = await f.server.request('DELETE', '/api/scan-paths', {
+    body: { path: f.root },
+    remoteAddress: LAN_CLIENT,
+  })
+  assert.equal(remove.status, 403)
+  assert.match(remove.body.error, /only available to local clients/)
+  assert.deepEqual([...f.server.state.getState().scanPaths], [path.join(f.root, 'library-a')], 'rejected changes must not touch the configured folders')
+
+  // The host keeps full access to the same routes.
+  const hostBrowse = await f.server.request('GET', '/api/browse-dir')
+  assert.equal(hostBrowse.status, 200, hostBrowse.text)
+  const hostAdd = await f.server.request('POST', '/api/scan-paths', { body: { path: f.root } })
+  assert.equal(hostAdd.status, 200)
+})

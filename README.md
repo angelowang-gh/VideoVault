@@ -198,13 +198,13 @@ npm run dev:server
 # TypeScript 检查与生产构建
 npm run build
 
-# 完整回归测试
-node --test src/lib/store.test.cjs server/app-data-backup.test.cjs server/batch-tags.test.cjs server/browse-dir.test.cjs server/cache-evict.test.cjs server/collections.test.cjs server/convert-cache.test.cjs server/decode-failure-cache.test.cjs server/dlna.test.cjs server/duplicates.test.cjs server/folder-isolation.test.cjs server/hls.test.cjs server/lan-access.test.cjs server/migrate-meta.test.cjs server/orphans.test.cjs server/person-names.test.cjs server/play-events.test.cjs server/remux.test.cjs server/shots.test.cjs server/trash.test.cjs server/video-files.test.cjs server/watch-state.test.cjs
+# 完整回归测试（客户端解析/剧集/存储 + 服务端全部模块）
+npm test
 ```
 
-测试覆盖查重队列与筛选、内容查重、目录数据边界、截图封面、文字姓名候选、观看进度状态、批量标签、移动重命名迁移、回收站、彻底删除与备份抹除、片单、数据备份导入、系统播放器打开端点、局域网写入策略、容器重封装、HLS 实时转码以及孤儿数据报告；无法解码的损坏源会在一次尝试后进入失败缓存（缩略图、截图与探测不再重试，转码进入冷却，手动「重新生成」可绕过），防止坏文件反复占用转码进程池。测试使用隔离数据；Windows 环境若无创建符号链接的权限，相关用例会跳过。
+测试覆盖查重队列与筛选、内容查重、目录数据边界、截图封面、文字姓名候选、观看进度状态、批量标签、移动重命名迁移、回收站、彻底删除与备份抹除、片单、数据备份导入、系统播放器打开端点、局域网写入策略、容器重封装、HLS 实时转码以及孤儿数据报告；无法解码的损坏源会在一次尝试后进入失败缓存（缩略图、截图与探测不再重试，转码进入冷却，手动「重新生成」可绕过），防止坏文件反复占用转码进程池。测试使用隔离数据；Windows 环境若无创建符号链接的权限，相关用例会跳过。新增测试文件后请同步把路径加进 `package.json` 的 `test` 脚本（显式列出以兼容 Windows 的 cmd，`node --test <目录>` 会误扫 .ts 源码）。
 
-`npm run preview` 仅预览构建后的前端，不会自动启动后端；API 服务仍需单独运行。当前没有 `npm test` 脚本，请使用上面的 `node --test` 命令。
+`npm run preview` 仅预览构建后的前端，不会自动启动后端；API 服务仍需单独运行。
 
 #### 数据与使用边界
 
@@ -212,7 +212,7 @@ node --test src/lib/store.test.cjs server/app-data-backup.test.cjs server/batch-
 - **缓存封面优先**：有手选封面时优先显示；否则使用 FFmpeg 自动封面。自动截帧会根据已知时长选择位置，并在部分情况下尝试回退，不保证固定取视频 25% 处。
 - **格式支持有区别**：能被目录扫描识别或由 FFmpeg 生成截图，不代表浏览器一定能够播放或提取人脸；实际播放取决于浏览器支持的容器和编解码器。
 - **流式播放**：后端支持 HTTP Range 请求，以便大文件起播和拖动进度条。
-- **本地使用**：应用按本地视频库场景设计，不要直接暴露到公网。局域网内其他设备（手机、平板访问 `http://局域网IP:3001`）可以正常浏览，并保存标签、评分、国家/场景/人物、片单与播放进度等元数据（同源请求即可，无需额外配置）；涉及主机自身的操作——系统播放器打开、资源管理器定位、删除/移动视频文件、回收站还原、数据导入导出与查重控制——仍仅限主机本机使用，所有来源不匹配的跨域请求一律拒绝。
+- **本地使用**：应用按本地视频库场景设计，不要直接暴露到公网。局域网内其他设备（手机、平板访问 `http://局域网IP:3001`）可以正常浏览，并保存标签、评分、国家/场景/人物、片单与播放进度等元数据（同源请求即可，无需额外配置）；涉及主机自身的操作——系统播放器打开、资源管理器定位、删除/移动视频文件、回收站还原、数据导入导出与查重控制、**文件夹浏览与扫描路径增删**——仍仅限主机本机使用，所有来源不匹配的跨域请求一律拒绝。
 
 #### 参与贡献
 
