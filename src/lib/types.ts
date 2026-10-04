@@ -119,6 +119,14 @@ export interface CacheRebuildProgress {
 
 // Live state of the on-the-fly HLS transcode ("transcode while playing") that
 // backs playback of codecs the browser cannot decode.
+// Directory listing behind the folder picker: drives at the root, then
+// subdirectories level by level.
+export interface FolderListing {
+  current: string | null
+  parent: string | null
+  entries: Array<{ name: string; path: string }>
+}
+
 // Manual live-transcode tiers (each caches server-side in its own directory).
 export type HlsQuality = '1080' | '720' | '480'
 

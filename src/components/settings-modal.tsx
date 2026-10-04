@@ -3,6 +3,7 @@ import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
 import { X, FolderPlus, Trash2, Plus, FolderOpen, Globe, Clapperboard, Users, ScanFace, GitMerge, BarChart3, DatabaseBackup, Download, Upload, Loader2, FileWarning, ScanSearch, Cpu, Image, RefreshCw } from 'lucide-react'
 import { Button } from './ui/button'
+import { FolderPicker } from './folder-picker'
 import { RenameMergeConfirmDialog, findSameNameClusters } from './person-rename-merge'
 import { useConfirm } from './ui/confirm'
 import { formatFileSize } from '@/lib/utils'
@@ -582,6 +583,7 @@ function ScanPathsSection({
 }) {
   const [newPath, setNewPath] = useState('')
   const [isAdding, setIsAdding] = useState(false)
+  const [picking, setPicking] = useState(false)
 
   const handleAdd = async () => {
     if (!newPath.trim()) return
@@ -616,11 +618,21 @@ function ScanPathsSection({
           onKeyDown={e => e.key === 'Enter' && handleAdd()}
           className="flex-1 h-9 rounded-lg border border-border bg-surface px-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
         />
+        <Button onClick={() => setPicking(true)} disabled={isAdding} variant="outline" size="sm" title="Browse for a folder">
+          <FolderOpen className="h-4 w-4 mr-1" />
+          Browse…
+        </Button>
         <Button onClick={handleAdd} disabled={isAdding || !newPath.trim()} size="sm">
           <FolderPlus className="h-4 w-4 mr-1" />
           Add
         </Button>
       </div>
+      <FolderPicker
+        open={picking}
+        title="Choose a video folder"
+        onClose={() => setPicking(false)}
+        onPick={folder => { setNewPath(folder); setPicking(false) }}
+      />
 
       {/* Path list */}
       <div className="space-y-2">

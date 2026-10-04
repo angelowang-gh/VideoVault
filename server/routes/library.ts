@@ -124,6 +124,44 @@ app.get('/api/scan-paths', (_req, res) => {
   res.json({ success: true, data: data.scanPaths })
 })
 
+// Directory listing for the folder picker: Windows drives at the root,
+// subdirectories below. Read-only companion to POST /api/scan-paths so a new
+// user never has to type a path by hand — one typo'd character silently
+// scanned nothing.
+app.get('/api/browse-dir', (req, res) => {
+  const raw = typeof req.query.path === 'string' ? req.query.path.trim() : ''
+  if (!raw) {
+    const drives: Array<{ name: string; path: string }> = []
+    for (let code = 65; code <= 90; code++) {
+      const drive = `${String.fromCharCode(code)}:\\`
+      try { if (fs.statSync(drive).isDirectory()) drives.push({ name: drive, path: drive }) } catch { /* no such drive */ }
+    }
+    res.json({ success: true, data: { current: null, parent: null, entries: drives } })
+    return
+  }
+  const current = path.resolve(raw)
+  let stat: fs.Stats
+  try { stat = fs.statSync(current) } catch {
+    res.status(400).json({ success: false, error: 'Path does not exist' })
+    return
+  }
+  if (!stat.isDirectory()) {
+    res.status(400).json({ success: false, error: 'Path is not a folder' })
+    return
+  }
+  const entries: Array<{ name: string; path: string }> = []
+  for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    // Windows system folders are never scan candidates and often throw.
+    if (entry.name.startsWith('$') || entry.name === 'System Volume Information') continue
+    const entryPath = path.join(current, entry.name)
+    try { if (fs.statSync(entryPath).isDirectory()) entries.push({ name: entry.name, path: entryPath }) } catch { /* inaccessible */ }
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name))
+  const parent = current === path.parse(current).root ? null : path.dirname(current)
+  res.json({ success: true, data: { current, parent, entries } })
+})
+
 app.post('/api/scan-paths', (req, res) => {
   const { path: scanPath } = req.body
   if (!scanPath || typeof scanPath !== 'string') {

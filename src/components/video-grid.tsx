@@ -6,7 +6,9 @@ import { SORT_OPTIONS } from '@/lib/types'
 import type { SortField, VideoFile } from '@/lib/types'
 import { VideoCard, VideoListItem } from './video-card'
 import { BatchActionBar } from './batch-bar'
-import { Film, FolderPlus, ArrowUpDown, ArrowUp, ArrowDown, Calendar, ChevronDown, ChevronRight, CheckSquare, Square } from 'lucide-react'
+import { FolderPicker } from './folder-picker'
+import { toast } from './ui/toast'
+import { Film, FolderPlus, ArrowUpDown, ArrowUp, ArrowDown, Calendar, ChevronDown, ChevronRight, CheckSquare, Square, Loader2 } from 'lucide-react'
 import { Button } from './ui/button'
 import { cn } from '@/lib/utils'
 
@@ -99,9 +101,34 @@ export function VideoGrid() {
     filteredVideos, viewMode, loading, filters, tags, setShowSettings, scanPaths,
     sortField, sortDirection, setSortField, setSortDirection,
     selectionMode, selectedVideoIds, setSelectedVideoIds,
+    addScanPath,
   } = useApp()
   const [collapsedMonths, setCollapsedMonths] = useState<Set<string>>(new Set())
   const [listWidth, setListWidth] = useState(0)
+  // First-run onboarding: folder picker + visible scan feedback, so an empty
+  // library never dead-ends in the settings page.
+  const [pickingFolder, setPickingFolder] = useState(false)
+  const [scanningPath, setScanningPath] = useState<string | null>(null)
+  const [scanSeconds, setScanSeconds] = useState(0)
+  useEffect(() => {
+    if (!scanningPath) return
+    setScanSeconds(0)
+    const timer = setInterval(() => setScanSeconds(s => s + 1), 1000)
+    return () => clearInterval(timer)
+  }, [scanningPath])
+  const startScan = async (folder: string) => {
+    setPickingFolder(false)
+    setScanningPath(folder)
+    try {
+      // Registers the path and rescans the library in one call; the grid
+      // takes over as soon as the videos land.
+      await addScanPath(folder)
+    } catch (err) {
+      toast(`Could not add folder: ${(err as Error).message}`, 'error')
+    } finally {
+      setScanningPath(null)
+    }
+  }
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const resizeObserverRef = useRef<ResizeObserver | null>(null)
   const anchorIdRef = useRef<string | null>(null)
@@ -276,25 +303,53 @@ export function VideoGrid() {
     )
   }
 
-  // Empty state - no scan paths
+  // Empty state - no scan paths: onboarding card (pick folder → scan → done).
   if (scanPaths.length === 0) {
     return (
-      <div className="flex flex-1 items-center justify-center">
-        <div className="text-center max-w-lg animate-fade-in">
+      <div className="flex flex-1 items-center justify-center p-6">
+        <div className="w-full max-w-lg text-center animate-fade-in">
           <img
             src="/images/empty-state.png"
             alt="VideoVault illustration"
             className="mx-auto mb-8 w-64 h-48 object-cover rounded-2xl opacity-80"
           />
           <h2 className="text-2xl font-bold text-foreground mb-3">Welcome to VideoVault</h2>
-          <p className="text-sm text-muted-foreground mb-8 leading-relaxed max-w-sm mx-auto">
-            Add a video folder to start managing your collection. All supported video formats will be automatically discovered.
+          <p className="text-sm text-muted-foreground mb-6 leading-relaxed max-w-sm mx-auto">
+            Pick the folder where your videos live. Everything playable gets discovered automatically — no typing paths.
           </p>
-          <Button onClick={() => setShowSettings(true)} className="h-11 px-6">
-            <FolderPlus className="h-4 w-4 mr-2" />
-            Add Video Folder
-          </Button>
+          {scanningPath ? (
+            <div className="mx-auto max-w-sm rounded-xl border border-border bg-card p-4 text-left">
+              <div className="flex items-center gap-2 text-sm text-foreground">
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-primary" />
+                <span>
+                  Scanning <span className="font-medium">{scanningPath.split(/[\\/]/).filter(Boolean).pop() || scanningPath}</span>…
+                </span>
+              </div>
+              <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-surface">
+                <div className="h-full w-full gradient-primary animate-pulse" />
+              </div>
+              <p className="mt-2 truncate text-[11px] text-muted-foreground" title={scanningPath}>
+                {scanningPath} · {scanSeconds}s · the first scan indexes every file
+              </p>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              <Button className="h-11 px-6" onClick={() => setPickingFolder(true)}>
+                <FolderPlus className="h-4 w-4 mr-2" />
+                Choose folder…
+              </Button>
+              <Button variant="ghost" className="h-11" onClick={() => setShowSettings(true)}>
+                Advanced: add by path
+              </Button>
+            </div>
+          )}
         </div>
+        <FolderPicker
+          open={pickingFolder}
+          title="Choose a video folder"
+          onClose={() => setPickingFolder(false)}
+          onPick={folder => void startScan(folder)}
+        />
       </div>
     )
   }

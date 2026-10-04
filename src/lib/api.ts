@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, CacheEvictionResult, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, HlsTranscodeStatus } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, HlsTranscodeStatus } from './types'
 
 const BASE = '/api'
 
@@ -235,6 +235,8 @@ export const api = {
     request<Collection>(`/collections/${id}/videos`, { method: 'PUT', body: JSON.stringify({ videoIds }) }),
 
   getScanPaths: () => request<string[]>('/scan-paths'),
+  getBrowseDir: (path?: string) =>
+    request<FolderListing>(`/browse-dir${path ? `?path=${encodeURIComponent(path)}` : ''}`),
   addScanPath: (path: string) =>
     request<string[]>('/scan-paths', { method: 'POST', body: JSON.stringify({ path }) }),
   removeScanPath: (path: string) =>
