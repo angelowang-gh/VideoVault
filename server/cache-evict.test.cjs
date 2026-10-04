@@ -1,0 +1,219 @@
+'use strict'
+
+// Tests for the derived-cache capacity limit: the byte cap persisted through
+// the settings endpoints, LRU eviction across the hls and remuxed caches, and
+// the access stamps that make playback count as recency.
+
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const http = require('node:http')
+const { createRequire } = require('node:module')
+const os = require('node:os')
+const path = require('node:path')
+const { test } = require('node:test')
+const vm = require('node:vm')
+
+const projectRoot = path.resolve(__dirname, '..')
+const projectRequire = createRequire(path.join(projectRoot, 'package.json'))
+const express = projectRequire('express')
+const sourcePath = path.join(__dirname, 'index.ts')
+const compiledServer = require('./server-bundle.cjs')
+
+function generateVideoId(filePath) {
+  let hash = 0
+  for (let i = 0; i < filePath.length; i++) {
+    const char = filePath.charCodeAt(i)
+    hash = ((hash << 5) - hash) + char
+    hash = hash & hash
+  }
+  return 'v_' + Math.abs(hash).toString(36)
+}
+
+async function startServer(tempRoot) {
+  let capturedApp
+  const wrappedExpress = Object.assign(function (...args) {
+    assert.equal(capturedApp, undefined)
+    capturedApp = express(...args)
+    capturedApp.listen = () => capturedApp
+    return capturedApp
+  }, express)
+  const isolatedProcess = Object.create(process, { cwd: { value: () => tempRoot } })
+  const module = { exports: {} }
+  vm.runInNewContext(compiledServer, {
+    require: id => {
+      if (id === 'express') return wrappedExpress
+      return projectRequire(id)
+    },
+    module,
+    exports: module.exports,
+    __filename: sourcePath,
+    __dirname,
+    process: isolatedProcess,
+    Buffer,
+    TextDecoder,
+    TextEncoder,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    setImmediate,
+    clearImmediate,
+  }, { filename: sourcePath, timeout: 10000 })
+  assert.equal(typeof capturedApp, 'function')
+  const closeDatabase = typeof module.exports.__closeDatabase === 'function'
+    ? module.exports.__closeDatabase
+    : null
+  const server = http.createServer(capturedApp)
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  return {
+    state: module.exports.__test,
+    async stop() {
+      if (typeof closeDatabase === 'function') closeDatabase()
+      if (!server.listening) return
+      await new Promise((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve())
+        server.closeAllConnections()
+      })
+    },
+    request(method, route, body) {
+      return new Promise((resolve, reject) => {
+        const payload = body === undefined ? undefined : JSON.stringify(body)
+        const req = http.request({
+          hostname: '127.0.0.1', port: server.address().port, path: route, method, agent: false,
+          headers: payload === undefined ? {} : {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload),
+          },
+        }, res => {
+          const chunks = []
+          res.on('data', chunk => chunks.push(chunk))
+          res.on('error', reject)
+          res.on('end', () => {
+            try {
+              resolve({
+                status: res.statusCode,
+                headers: res.headers,
+                buffer: Buffer.concat(chunks),
+                text: Buffer.concat(chunks).toString('utf8'),
+              })
+            } catch (error) { reject(error) }
+          })
+        })
+        req.on('error', reject)
+        req.setTimeout(10000, () => req.destroy(new Error(`${method} ${route} timed out`)))
+        req.end(payload)
+      })
+    },
+  }
+}
+
+async function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-cache-evict-'))
+  let server
+  t.after(async () => {
+    try { await server?.stop() } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+  const library = path.join(root, 'library')
+  fs.mkdirSync(library)
+  const videoPath = path.join(library, 'clip.mp4')
+  fs.writeFileSync(videoPath, Buffer.alloc(2048, 1))
+  const id = generateVideoId(videoPath)
+  server = await startServer(root)
+  const scan = await server.request('POST', '/api/scan-paths', { path: library })
+  assert.equal(scan.status, 200, scan.text)
+  const f = { root, id, server, library, videoPath, dataDir: path.join(root, 'data') }
+  // Reassigns the fixture closure too, so the after-hook stops the live
+  // instance — an open database wedges the Windows directory cleanup.
+  f.restart = async () => {
+    await server.stop()
+    server = await startServer(root)
+    f.server = server
+  }
+
+  // Plants a completed VOD cache (several "GB" of payload in test terms:
+  // 512 KiB of segments) plus a small remux twin, both stamped old — the hls
+  // dir older than the remux file so LRU order is unambiguous.
+  f.plantCaches = () => {
+    const hlsDir = path.join(f.dataDir, 'hls', id)
+    fs.mkdirSync(hlsDir, { recursive: true })
+    fs.writeFileSync(path.join(hlsDir, 'index.m3u8'), '#EXTM3U\n#EXT-X-ENDLIST\n')
+    fs.writeFileSync(path.join(hlsDir, 'segaaa_00000.ts'), Buffer.alloc(512 * 1024, 0x47))
+    fs.writeFileSync(path.join(hlsDir, 'segaaa_00001.ts'), Buffer.alloc(512 * 1024, 0x47))
+    const remuxFile = path.join(f.dataDir, 'remuxed', `${id}.mp4`)
+    fs.mkdirSync(path.dirname(remuxFile), { recursive: true })
+    fs.writeFileSync(remuxFile, Buffer.alloc(64 * 1024, 1))
+    const old = new Date(Date.now() - 60 * 60 * 1000)
+    fs.utimesSync(hlsDir, old, old)
+    fs.utimesSync(remuxFile, old, old)
+    return { hlsDir, remuxFile }
+  }
+  return f
+}
+
+test('the limit persists through the settings endpoints and shows in cache stats', async t => {
+  const f = await fixture(t)
+  const put = await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: 5 * 1024 * 1024 })
+  assert.equal(put.status, 200, put.text)
+  const stats = JSON.parse((await f.server.request('GET', '/api/library/cache-stats')).text).data
+  assert.equal(stats.cacheLimitBytes, 5 * 1024 * 1024)
+
+  const invalid = await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: -1 })
+  assert.equal(invalid.status, 400)
+  const invalid2 = await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: 'big' })
+  assert.equal(invalid2.status, 400)
+})
+
+test('LRU eviction drops the oldest cache first and spares the newer one', async t => {
+  const f = await fixture(t)
+  const { hlsDir, remuxFile } = f.plantCaches()
+
+  // 1 MiB hls + 64 KiB remux vs a 512 KiB cap: the older hls dir must go,
+  // the newer remux twin stays.
+  const put = await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: 512 * 1024 })
+  assert.equal(put.status, 200, put.text)
+  const evict = JSON.parse((await f.server.request('POST', '/api/library/cache-evict', {})).text).data
+  assert.ok(evict.freedBytes >= 1024 * 1024, `expected the hls cache freed, got ${evict.freedBytes}`)
+  assert.deepEqual(evict.evicted, [f.id])
+  assert.ok(!fs.existsSync(hlsDir), 'the oldest cache entry is evicted')
+  assert.ok(fs.existsSync(remuxFile), 'the newer remux twin survives')
+})
+
+test('playing a cache bumps its recency: the manifest serves and touches the dir', async t => {
+  const f = await fixture(t)
+  const { hlsDir } = f.plantCaches()
+  const planted = fs.statSync(hlsDir).mtimeMs
+
+  const manifest = await f.server.request('GET', `/video-stream/${f.id}/hls/index.m3u8`)
+  assert.equal(manifest.status, 200, manifest.text)
+  assert.ok(manifest.text.includes('#EXT-X-ENDLIST'))
+
+  const fresh = fs.statSync(hlsDir).mtimeMs
+  assert.ok(fresh > planted + 30 * 60 * 1000, 'serving the manifest must refresh the access stamp')
+})
+
+test('a zero limit disables eviction entirely', async t => {
+  const f = await fixture(t)
+  const { hlsDir, remuxFile } = f.plantCaches()
+  const put = await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: 0 })
+  assert.equal(put.status, 200, put.text)
+  const evict = JSON.parse((await f.server.request('POST', '/api/library/cache-evict', {})).text).data
+  assert.deepEqual(evict, { freedBytes: 0, evicted: [] })
+  assert.ok(fs.existsSync(hlsDir) && fs.existsSync(remuxFile), 'unlimited caches are never touched')
+})
+
+test('the limit and eviction survive a restart (persisted setting)', async t => {
+  const f = await fixture(t)
+  await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: 12345 })
+  const { hlsDir } = f.plantCaches()
+  await f.restart()
+  const stats = JSON.parse((await f.server.request('GET', '/api/library/cache-stats')).text).data
+  assert.equal(stats.cacheLimitBytes, 12345)
+  const evict = JSON.parse((await f.server.request('POST', '/api/library/cache-evict', {})).text).data
+  assert.ok(!fs.existsSync(hlsDir), 'the planted cache is over the persisted limit and evicted')
+})

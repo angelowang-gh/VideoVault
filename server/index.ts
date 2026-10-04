@@ -8,7 +8,7 @@ import {
   DB_FILE, DATA_DIR,
 } from './core/data'
 import { syncLibraryWatchers, markProductionListening } from './core/scan'
-import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle } from './routes/stream'
+import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, enforceDerivedCacheLimit } from './routes/stream'
 import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode } from './routes/stream'
 
@@ -47,6 +47,8 @@ if (servingDist) {
 }
 
 cleanupStaleHlsDirs()
+// Bring the derived caches back under the configured capacity before serving.
+try { enforceDerivedCacheLimit() } catch (err) { console.error('[cache-evict]', err) }
 
 // ffmpeg children must not outlive the server — a still-running transcode
 // would keep writing into a directory the next startup wipes as stale.

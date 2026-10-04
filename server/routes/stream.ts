@@ -44,6 +44,7 @@ app.get('/video-stream/:videoId', async (req, res) => {
   if (REMUX_EXTENSIONS.has(resolved.extension) && fs.existsSync(remuxedPath)) {
     servePath = remuxedPath
     contentType = 'video/mp4'
+    bumpCacheAccess(remuxedPath)
   } else if (req.query.remux === '1') {
     if (!REMUX_EXTENSIONS.has(resolved.extension)) {
       res.status(409).json({ success: false, error: 'This file already uses a browser-friendly container; remuxing cannot help' })
@@ -111,6 +112,7 @@ app.get('/video-stream/:videoId/hls/:file', (req, res) => {
     return
   }
   touchHlsActivity(videoId, quality)
+  bumpCacheAccess(getHlsTierDir(videoId, quality))
   const segPath = path.join(getHlsTierDir(videoId, quality), file)
   let stat: fs.Stats
   try {
@@ -224,6 +226,7 @@ function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number 
             percent: 100, speed: null, running: false,
             ...(code === 0 ? { done: true } : { error: `ffmpeg exited with code ${code}` }),
           })
+          if (code === 0) enforceCacheLimitQuietly()
           finish(code === 0)
         })
         proc.on('error', err => {
@@ -249,6 +252,88 @@ function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number 
   job.finally(() => remuxJobs.delete(videoId))
   return job
 }
+// --- Derived-cache access tracking + capacity eviction ---
+// data/hls and data/remuxed only ever grow on their own: a finished transcode
+// is a full VOD worth GBs. Every playback touch (manifest, segment, remux
+// serve) bumps the entry's mtime, so the filesystem itself carries the
+// last-access record the LRU eviction needs.
+
+// Serves count as cache access; a vanished entry is harmless.
+function bumpCacheAccess(target: string): void {
+  try {
+    const now = new Date()
+    fs.utimesSync(target, now, now)
+  } catch { /* gone already — eviction will handle it */ }
+}
+
+export interface CacheEvictionResult { freedBytes: number; evicted: string[] }
+
+// A failed eviction pass must never break the write that triggered it.
+function enforceCacheLimitQuietly(): void {
+  try { enforceDerivedCacheLimit() } catch (err) { console.error('[cache-evict]', err) }
+}
+
+// Evicts least-recently-used hls tier dirs and remux twins until the derived
+// caches fit the configured byte limit. Entries for videos with a running
+// live transcode are never touched. 0 disables the limit.
+export function enforceDerivedCacheLimit(): CacheEvictionResult {
+  const limit = loadData().cacheLimitBytes ?? 0
+  if (!(limit > 0)) return { freedBytes: 0, evicted: [] }
+  const protectedVideos = new Set([...hlsJobs.values()].map(job => job.videoId))
+
+  const dirSize = (dir: string): number => {
+    let bytes = 0
+    const walk = (d: string) => {
+      for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, entry.name)
+        if (entry.isDirectory()) walk(p)
+        else { try { bytes += fs.statSync(p).size } catch { /* vanished mid-walk */ } }
+      }
+    }
+    walk(dir)
+    return bytes
+  }
+  interface Candidate { path: string; bytes: number; mtime: number; videoId: string; hls: boolean }
+  const candidates: Candidate[] = []
+  try {
+    for (const entry of fs.readdirSync(HLS_DIR, { withFileTypes: true })) {
+      const tier = entry.isDirectory() ? hlsDirTier(entry.name) : null
+      if (!tier) continue
+      const dir = path.join(HLS_DIR, entry.name)
+      candidates.push({ path: dir, bytes: dirSize(dir), mtime: fs.statSync(dir).mtimeMs, videoId: tier.videoId, hls: true })
+    }
+  } catch { /* no hls dir yet */ }
+  try {
+    for (const entry of fs.readdirSync(REMUX_DIR, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.mp4')) continue
+      const p = path.join(REMUX_DIR, entry.name)
+      const stat = fs.statSync(p)
+      candidates.push({ path: p, bytes: stat.size, mtime: stat.mtimeMs, videoId: entry.name.replace(/\.mp4$/, ''), hls: false })
+    }
+  } catch { /* no remux dir yet */ }
+
+  let total = candidates.reduce((sum, c) => sum + c.bytes, 0)
+  const evicted: string[] = []
+  let freedBytes = 0
+  candidates.sort((a, b) => a.mtime - b.mtime)
+  for (const candidate of candidates) {
+    if (total <= limit) break
+    if (protectedVideos.has(candidate.videoId)) continue
+    try {
+      fs.rmSync(candidate.path, { recursive: true, force: true })
+    } catch { /* in use or gone — leave it for the next pass */ continue }
+    total -= candidate.bytes
+    freedBytes += candidate.bytes
+    evicted.push(path.basename(candidate.path))
+    if (candidate.hls) {
+      for (const key of [...hlsProgress.keys()]) {
+        if (key.startsWith(`${candidate.videoId}:`)) hlsProgress.delete(key)
+      }
+    }
+  }
+  return { freedBytes, evicted }
+}
+
 // --- On-the-fly HLS transcoding ("transcode while playing") ---
 // Files whose video codec no browser can decode (HEVC, WMV, MPEG-4 part 2...)
 // are transcoded into an HLS EVENT playlist — H.264/AAC in short MPEG-TS
@@ -334,6 +419,7 @@ function settleHlsJob(job: HlsJob, ok: boolean, error?: string): void {
   if (hlsJobs.get(hlsJobKey(job.videoId, job.quality)) === job) hlsJobs.delete(hlsJobKey(job.videoId, job.quality))
   if (ok && hlsManifestCompleted(job.videoId, job.quality)) {
     hlsProgress.set(hlsJobKey(job.videoId, job.quality), { percent: 100, speed: null, running: false, done: true })
+    enforceCacheLimitQuietly()
   } else {
     removeUnfinishedHlsDir(job.videoId, job.quality)
     hlsProgress.set(hlsJobKey(job.videoId, job.quality), { percent: 0, speed: null, running: false, error: error ?? 'Transcoding failed' })
@@ -481,6 +567,7 @@ function ensureFreshHlsState(videoId: string, quality: HlsQuality): void {
 
 async function answerHlsManifest(res: express.Response, videoId: string, quality: HlsQuality): Promise<void> {
   const manifestPath = hlsManifestPath(videoId, quality)
+  bumpCacheAccess(getHlsTierDir(videoId, quality))
   // The playlist is rewritten in place on every segment completion, so one
   // unlucky read can land mid-write; retry briefly before giving up.
   for (let attempt = 0; ; attempt++) {

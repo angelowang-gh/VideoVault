@@ -72,6 +72,9 @@ export interface AppData {
   convertEncoder?: string
   // libx264 CRF / hardware quality-equivalent; lower is better quality.
   convertQuality?: number
+  // Capacity cap for the hls + remuxed derived caches in bytes; 0 disables
+  // eviction. Least-recently-used entries go first.
+  cacheLimitBytes?: number
   faceProcessed: Record<string, boolean>
   faces: Record<string, FaceRecord>
   faceClusters: Record<string, FaceCluster>

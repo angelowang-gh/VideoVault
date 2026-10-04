@@ -17,8 +17,13 @@ function applyDataMigrations(data: AppData): AppData {
   if (!data.faceClusters) data.faceClusters = {}
   if (!data.watchState) data.watchState = {}
   if (!data.collections) data.collections = []
+  if (typeof data.cacheLimitBytes !== 'number') data.cacheLimitBytes = DEFAULT_CACHE_LIMIT_BYTES
   return data
 }
+
+// Transcode caches (hls + remuxed) may grow to several GB per movie; this cap
+// with LRU eviction keeps them bounded. 0 means unlimited.
+export const DEFAULT_CACHE_LIMIT_BYTES = 20 * 1024 * 1024 * 1024
 
 // A truncated file can still parse as JSON (e.g. `null`), so require a known
 // top-level section before trusting a parsed payload.
@@ -225,6 +230,7 @@ function loadAllData(): AppData {
     scanPaths: readSettingsList('scanPaths', []),
     convertEncoder: readSettingScalar('convertEncoder', 'auto'),
     convertQuality: readSettingScalar('convertQuality', 19),
+    cacheLimitBytes: readSettingScalar('cacheLimitBytes', DEFAULT_CACHE_LIMIT_BYTES),
     faceProcessed,
     faces,
     faceClusters,
@@ -539,6 +545,7 @@ function persistAllData(next: AppData): void {
     insertSetting.run('persons', JSON.stringify(next.persons))
     insertSetting.run('convertEncoder', JSON.stringify(next.convertEncoder ?? 'auto'))
     insertSetting.run('convertQuality', JSON.stringify(next.convertQuality ?? 19))
+    insertSetting.run('cacheLimitBytes', JSON.stringify(next.cacheLimitBytes ?? DEFAULT_CACHE_LIMIT_BYTES))
     const insertTag = db.prepare('INSERT INTO tags (id, name, color) VALUES (?, ?, ?)')
     for (const tag of next.tags) insertTag.run(tag.id, tag.name, tag.color)
     const insertVideoTag = db.prepare('INSERT INTO video_tags (video_id, tags) VALUES (?, ?)')

@@ -7,7 +7,7 @@ import { app } from '../app'
 import {
   loadData, stashDeletedVideo, persistSetting, persistVideoMeta, deleteDeletedRow, deleteSnapshotRow, scrubVideoFromBackups,
   getRecentlyDeleted, setRecentlyDeleted, readLibrarySnapshotRows, saveLibrarySnapshot,
-  persistVideoMigration, defaultMeta, collectCacheStats,
+  persistVideoMigration, defaultMeta, collectCacheStats, persistSettingScalar,
 } from '../core/data'
 import {
   getLibraryVersion, noteLibraryChanged, syncLibraryWatchers, invalidateScanCache,
@@ -17,7 +17,7 @@ import {
 import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs } from '../core/paths'
 import { captureProbeMeta, probeVideoInfoCached } from '../core/media'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
-import { ensureThumbnail, ensureShots } from './stream'
+import { ensureThumbnail, ensureShots, enforceDerivedCacheLimit } from './stream'
 import { syncDuplicatePaths, isInsideVideoRoot, videoStatKey, scanPathsKey, validateDuplicateFile } from './duplicates'
 
 app.get('/api/library-version', (_req, res) => {
@@ -617,7 +617,41 @@ let cacheRebuild: CacheRebuildState | null = null
 
 app.get('/api/library/cache-stats', (_req, res) => {
   const caches = collectCacheStats()
-  res.json({ success: true, data: { caches, videos: Object.keys(readLibrarySnapshotRows()).length } })
+  res.json({ success: true, data: { caches, videos: Object.keys(readLibrarySnapshotRows()).length, cacheLimitBytes: loadData().cacheLimitBytes ?? 0 } })
+})
+
+// Capacity cap for the hls + remuxed derived caches; 0 disables eviction.
+app.put('/api/library/cache-limit', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Cache settings are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const limit = (req.body ?? {}).limitBytes
+  if (!Number.isInteger(limit) || (limit as number) < 0 || (limit as number) > 4 * 1024 * 1024 * 1024 * 1024) {
+    res.status(400).json({ success: false, error: 'limitBytes must be an integer between 0 and 4 TiB (0 = unlimited)' })
+    return
+  }
+  const data = loadData()
+  data.cacheLimitBytes = limit
+  persistSettingScalar('cacheLimitBytes', limit)
+  res.json({ success: true, data: { limitBytes: limit } })
+})
+
+// Runs one LRU eviction pass right now and reports what it freed.
+app.post('/api/library/cache-evict', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Cache eviction is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  res.json({ success: true, data: enforceDerivedCacheLimit() })
 })
 
 app.post('/api/library/cache-rebuild', (req, res) => {

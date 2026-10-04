@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, HlsTranscodeStatus } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, CacheEvictionResult, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, HlsTranscodeStatus } from './types'
 
 const BASE = '/api'
 
@@ -62,6 +62,10 @@ export const api = {
       body: JSON.stringify(settings),
     }),
   getCacheStats: () => request<CacheStats>('/library/cache-stats'),
+  updateCacheLimit: (limitBytes: number) =>
+    request<{ limitBytes: number }>('/library/cache-limit', { method: 'PUT', body: JSON.stringify({ limitBytes }) }),
+  evictCaches: () =>
+    request<CacheEvictionResult>('/library/cache-evict', { method: 'POST', body: JSON.stringify({}) }),
   startCacheRebuild: () => request<{ started: boolean }>('/library/cache-rebuild', { method: 'POST', body: JSON.stringify({}) }),
   getCacheRebuildProgress: () => request<CacheRebuildProgress>('/library/cache-rebuild/progress'),
 
