@@ -217,3 +217,28 @@ test('the limit and eviction survive a restart (persisted setting)', async t => 
   const evict = JSON.parse((await f.server.request('POST', '/api/library/cache-evict', {})).text).data
   assert.ok(!fs.existsSync(hlsDir), 'the planted cache is over the persisted limit and evicted')
 })
+
+test('the cache census is memoized briefly and refreshed by eviction', async t => {
+  const f = await fixture(t)
+  const thumbs = path.join(f.dataDir, 'thumbnails')
+  fs.mkdirSync(thumbs, { recursive: true })
+  fs.writeFileSync(path.join(thumbs, 'a.jpg'), Buffer.alloc(100, 1))
+  assert.equal(f.server.state.collectCacheStats().thumbnails.files, 1)
+
+  // Within the TTL a second read is served from the memo, not re-walked.
+  fs.writeFileSync(path.join(thumbs, 'b.jpg'), Buffer.alloc(100, 2))
+  assert.equal(f.server.state.collectCacheStats().thumbnails.files, 1, 'the census must be memoized within the TTL')
+  f.server.state.resetCacheStatsMemo()
+  assert.equal(f.server.state.collectCacheStats().thumbnails.files, 2, 'an invalidation refreshes the census')
+
+  // Eviction invalidates: the settings panel must not keep counting evicted files.
+  const planted = f.plantCaches()
+  f.server.state.resetCacheStatsMemo()
+  assert.equal(f.server.state.collectCacheStats().hls.files, 3, 'the planted hls cache is counted')
+  const put = await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: 1024 })
+  assert.equal(put.status, 200, put.text)
+  const evict = JSON.parse((await f.server.request('POST', '/api/library/cache-evict', {})).text).data
+  assert.ok(evict.freedBytes > 0, 'the planted cache exceeds the 1 KiB limit')
+  assert.ok(!fs.existsSync(planted.hlsDir), 'the oversized hls cache is evicted')
+  assert.equal(f.server.state.collectCacheStats().hls.files, 0, 'a census after eviction must not serve the stale memo')
+})

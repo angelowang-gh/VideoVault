@@ -6,7 +6,7 @@ import ffmpegPath from 'ffmpeg-static'
 import type { AppData, VideoInfo } from '../core/types'
 import { v4 as uuidv4 } from 'uuid'
 import { app } from '../app'
-import { defaultMeta, loadData, persistVideoMeta, persistSettingScalar } from '../core/data'
+import { defaultMeta, loadData, persistVideoMeta, persistSettingScalar, resetCacheStatsMemo } from '../core/data'
 import { DATA_DIR, REMUX_DIR, HLS_DIR, SHOTS_DIR, THUMB_DIR, ensureDataDir, getThumbPath, getCoverPath, getRemuxPath, getHlsTierDir } from '../core/paths'
 import {
   lookupVideoRaw, findVideo, moveVideoFile, noteLibraryChanged, invalidateScanCache, hlsHook,
@@ -341,6 +341,7 @@ export function enforceDerivedCacheLimit(): CacheEvictionResult {
       }
     }
   }
+  if (freedBytes > 0) resetCacheStatsMemo()
   return { freedBytes, evicted }
 }
 

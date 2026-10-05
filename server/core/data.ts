@@ -822,8 +822,16 @@ export function persistSettingScalar(key: string, value: unknown): void {
 }
 
 // Cheap directory census for the backup manifest and the settings-page cache
-// panel: file counts and total bytes per derived-asset directory.
+// panel: file counts and total bytes per derived-asset directory. The walk is
+// one sync stat per cached file — milliseconds on an idle machine, seconds on
+// a loaded one — and the settings panel polls this endpoint, so the result is
+// memoized briefly. Backups read a census at most a few seconds stale, which
+// is fine for an informational manifest.
+const CACHE_STATS_TTL_MS = 5000
+let cacheStatsMemo: { stats: Record<string, { files: number; bytes: number }>; at: number } | null = null
+
 export function collectCacheStats(): Record<string, { files: number; bytes: number }> {
+  if (cacheStatsMemo && Date.now() - cacheStatsMemo.at < CACHE_STATS_TTL_MS) return cacheStatsMemo.stats
   const stats: Record<string, { files: number; bytes: number }> = {}
   for (const [name, dir] of [
     ['thumbnails', THUMB_DIR], ['faces', FACES_DIR], ['remuxed', REMUX_DIR],
@@ -857,9 +865,14 @@ export function collectCacheStats(): Record<string, { files: number; bytes: numb
       }
     } catch { /* no dir yet */ }
   }
+  cacheStatsMemo = { stats, at: Date.now() }
   return stats
 }
 export function resetBackupCheckGate(): void { lastBackupCheckAt = 0 }
+
+// Callers that just changed the derived caches (eviction, rebuilds) reset the
+// memo so the next census reflects reality immediately.
+export function resetCacheStatsMemo(): void { cacheStatsMemo = null }
 
 export {
   applyDataMigrations, looksLikeAppData, loadAllData, backupDatabaseFile, listDbBackups,

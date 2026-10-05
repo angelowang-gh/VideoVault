@@ -5,7 +5,7 @@ import { app, PORT } from './app'
 import {
   loadData, backupDatabaseFile, listDbBackups, closeDatabase, getState,
   readLibrarySnapshotRows, execSql, selectSql, reloadData, resetBackupCheckGate, seedState,
-  DB_FILE, DATA_DIR,
+  DB_FILE, DATA_DIR, collectCacheStats, resetCacheStatsMemo,
 } from './core/data'
 import { syncLibraryWatchers, markProductionListening } from './core/scan'
 import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, enforceDerivedCacheLimit } from './routes/stream'
@@ -118,5 +118,8 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     planLiveTranscode,
     // Auth scenarios within one fixture need clean session/throttle maps.
     authResetInMemoryState: resetAuthInMemoryState,
+    // The census memoizes for a few seconds; tests reset or read it directly.
+    collectCacheStats,
+    resetCacheStatsMemo,
   }
 }
