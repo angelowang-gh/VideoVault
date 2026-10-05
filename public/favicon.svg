@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- VideoVault app icon: vault dial + play key. Source of truth for the
+       generated PNGs in public/icons/ (any / maskable / apple-touch). -->
+  <rect width="512" height="512" rx="96" fill="#0b0d17"/>
+  <circle cx="256" cy="256" r="104" fill="#7c5cff" opacity="0.14"/>
+  <circle cx="256" cy="256" r="132" fill="none" stroke="#7c5cff" stroke-width="14"/>
+  <g stroke="#7c5cff" stroke-width="12" stroke-linecap="round">
+    <line x1="414" y1="256" x2="438" y2="256"/>
+    <line x1="392.8" y1="335" x2="413.6" y2="347"/>
+    <line x1="335" y1="392.8" x2="347" y2="413.6"/>
+    <line x1="256" y1="414" x2="256" y2="438"/>
+    <line x1="177" y1="392.8" x2="165" y2="413.6"/>
+    <line x1="119.2" y1="335" x2="98.4" y2="347"/>
+    <line x1="98" y1="256" x2="74" y2="256"/>
+    <line x1="119.2" y1="177" x2="98.4" y2="165"/>
+    <line x1="177" y1="119.2" x2="165" y2="98.4"/>
+    <line x1="256" y1="98" x2="256" y2="74"/>
+    <line x1="335" y1="119.2" x2="347" y2="98.4"/>
+    <line x1="392.8" y1="177" x2="413.6" y2="165"/>
+  </g>
+  <path d="M226 196 L226 316 L326 256 Z" fill="#eceefc" stroke="#eceefc" stroke-width="26" stroke-linejoin="round"/>
+</svg>
