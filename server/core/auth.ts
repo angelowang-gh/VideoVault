@@ -1,0 +1,225 @@
+import crypto from 'crypto'
+import fs from 'fs'
+import path from 'path'
+import express from 'express'
+import { isLocalControlRequest } from './access'
+import { DATA_DIR } from './paths'
+
+// --- Access password (opt-in LAN protection) ---
+// One shared password for the whole household: while set, only the host
+// machine (isLocalControlRequest) and browsers holding a session cookie get
+// through. With no password the server behaves exactly as before — a trusted
+// single-LAN setup. The hash lives in data/auth.json (never inside the
+// settings table, so it cannot ride along in app-data exports).
+//
+// The DLNA protocol cannot authenticate, so a set password also pins DLNA
+// sharing off (enforced in routes/dlna.ts and the settings switch route).
+
+const AUTH_FILE = path.join(DATA_DIR, 'auth.json')
+const SESSION_COOKIE = 'vv_session'
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
+const SCRYPT_KEYLEN = 32
+
+let passwordHash: string | null = readStoredHash()
+
+// VIDEOVAULT_PASSWORD is authoritative at boot: adopt it unless the stored
+// hash already matches (a matching hash must not wipe live sessions).
+const envPassword = process.env.VIDEOVAULT_PASSWORD
+if (typeof envPassword === 'string' && envPassword.length > 0) {
+  if (!(passwordHash && verifyAgainst(passwordHash, envPassword))) {
+    storePasswordHash(hashPassword(envPassword))
+    console.log('[auth] access password adopted from VIDEOVAULT_PASSWORD')
+  }
+}
+
+function readStoredHash(): string | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8')) as { passwordHash?: unknown }
+    return typeof raw.passwordHash === 'string' && raw.passwordHash.includes(':') ? raw.passwordHash : null
+  } catch {
+    return null
+  }
+}
+
+function storePasswordHash(hash: string | null): void {
+  passwordHash = hash
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true })
+    if (hash === null) fs.rmSync(AUTH_FILE, { force: true })
+    else fs.writeFileSync(AUTH_FILE, JSON.stringify({ passwordHash: hash }, null, 2))
+  } catch (err) {
+    console.error('[auth] persisting auth.json failed:', err instanceof Error ? err.message : err)
+  }
+}
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex')
+  return `${salt}:${crypto.scryptSync(password, salt, SCRYPT_KEYLEN).toString('hex')}`
+}
+
+function verifyAgainst(stored: string, password: string): boolean {
+  const [salt, expectedHex] = stored.split(':')
+  if (!salt || !expectedHex) return false
+  const actual = crypto.scryptSync(password, salt, SCRYPT_KEYLEN)
+  const expected = Buffer.from(expectedHex, 'hex')
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected)
+}
+
+export function hasPassword(): boolean {
+  return passwordHash !== null
+}
+
+export function verifyPassword(password: string): boolean {
+  return passwordHash !== null && verifyAgainst(passwordHash, password)
+}
+
+// Empty string clears the password (back to open-LAN mode). Any change drops
+// every live session so stale cookies never outlive their password.
+export function setPassword(password: string): void {
+  if (password.length === 0) {
+    storePasswordHash(null)
+  } else {
+    storePasswordHash(hashPassword(password))
+    destroyAllSessions()
+  }
+}
+
+// --- Sessions (in-memory on purpose: a restart signs everyone out instead of
+// leaving bearer tokens on disk) ---
+const sessions = new Map<string, number>()
+
+export function createSession(): string {
+  const token = crypto.randomBytes(32).toString('hex')
+  sessions.set(token, Date.now() + SESSION_TTL_MS)
+  if (sessions.size > 500) {
+    const now = Date.now()
+    for (const [token, expiresAt] of sessions) {
+      if (expiresAt <= now) sessions.delete(token)
+    }
+  }
+  return token
+}
+
+function sessionValid(token: string): boolean {
+  const expiresAt = sessions.get(token)
+  if (expiresAt === undefined) return false
+  if (Date.now() > expiresAt) {
+    sessions.delete(token)
+    return false
+  }
+  return true
+}
+
+function destroyAllSessions(): void {
+  sessions.clear()
+}
+
+export function sessionCookieHeader(res: express.Response, token: string): void {
+  res.setHeader('Set-Cookie',
+    `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`)
+}
+
+export function clearSessionCookieHeader(res: express.Response): void {
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`)
+}
+
+function readSessionToken(req: express.Request): string | null {
+  const header = req.headers.cookie
+  if (!header) return null
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=')
+    if (eq === -1) continue
+    if (part.slice(0, eq).trim() === SESSION_COOKIE) return part.slice(eq + 1).trim()
+  }
+  return null
+}
+
+export function requestAuthenticated(req: express.Request): boolean {
+  const token = readSessionToken(req)
+  return token !== null && sessionValid(token)
+}
+
+// Logout must kill the token server-side, not just drop the cookie.
+export function destroyRequestSession(req: express.Request): void {
+  const token = readSessionToken(req)
+  if (token !== null) sessions.delete(token)
+}
+
+// --- Login throttling: per-IP fixed window, enough to make brute force
+// pointless on a home LAN without growing unbounded ---
+const LOGIN_WINDOW_MS = 15 * 60 * 1000
+const LOGIN_MAX_FAILURES = 8
+const loginFailures = new Map<string, { count: number; windowStart: number }>()
+
+function loginBlocked(remote: string): boolean {
+  const entry = loginFailures.get(remote)
+  if (!entry || Date.now() - entry.windowStart > LOGIN_WINDOW_MS) return false
+  return entry.count >= LOGIN_MAX_FAILURES
+}
+
+function recordLoginFailure(remote: string): void {
+  const now = Date.now()
+  const entry = loginFailures.get(remote)
+  if (!entry || now - entry.windowStart > LOGIN_WINDOW_MS) {
+    loginFailures.set(remote, { count: 1, windowStart: now })
+  } else {
+    entry.count += 1
+  }
+}
+
+// --- The gate: mounted first in app.ts, ahead of every route and body
+// parser. Surfaces that must stay reachable without a session: the /auth
+// login page itself, /dlna (renderers cannot authenticate — routes/dlna.ts
+// answers 404 there while a password is set), and everything from the host
+// machine. API-ish paths answer 401 JSON; document navigations bounce to the
+// login page. ---
+function authGate(req: express.Request, res: express.Response, next: express.NextFunction): void {
+  if (!hasPassword()) { next(); return }
+  if (isLocalControlRequest(req)) { next(); return }
+  if (req.path === '/auth' || req.path.startsWith('/auth/')) { next(); return }
+  if (req.path.startsWith('/dlna')) { next(); return }
+  if (requestAuthenticated(req)) { next(); return }
+
+  const apiSurface = req.path.startsWith('/api') || req.path.startsWith('/video-stream')
+  const writeVerb = req.method !== 'GET' && req.method !== 'HEAD'
+  if (apiSurface || writeVerb) {
+    res.status(401).json({ success: false, error: 'Authentication required — sign in at /auth' })
+    return
+  }
+  res.redirect(302, `/auth?next=${encodeURIComponent(sanitizeNext(req.originalUrl) ?? '/')}`)
+}
+
+// Only same-app paths may be used as a post-login target (no //, no schemes).
+function sanitizeNext(url: string | undefined): string | null {
+  if (!url || !url.startsWith('/') || url.startsWith('//')) return null
+  return url
+}
+
+export function loginRateLimited(req: express.Request, res: express.Response): boolean {
+  const remote = req.socket.remoteAddress || 'unknown'
+  if (loginBlocked(remote)) {
+    res.status(429).json({ success: false, error: 'Too many failed attempts — try again later' })
+    return true
+  }
+  return false
+}
+
+export function noteLoginFailure(req: express.Request): void {
+  recordLoginFailure(req.socket.remoteAddress || 'unknown')
+}
+
+export function noteLoginSuccess(req: express.Request): void {
+  loginFailures.delete(req.socket.remoteAddress || 'unknown')
+}
+
+// Test hooks: each fixture compiles a fresh module, but one fixture may run
+// several scenarios — reset the in-memory maps between them.
+function resetInMemoryState(): void {
+  sessions.clear()
+  loginFailures.clear()
+}
+
+export {
+  authGate, sanitizeNext,
+  resetInMemoryState as __resetInMemoryState,
+}

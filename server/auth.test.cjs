@@ -1,0 +1,361 @@
+'use strict'
+
+// Regression tests for the access-password gate: with no password the server
+// behaves exactly like the trusted-LAN setup (open reads, same-origin writes);
+// with a password set, only the host machine and browsers holding a session
+// cookie get through — API surfaces answer 401 JSON, document navigations
+// bounce to /auth. A set password also pins DLNA off, since the DLNA protocol
+// cannot authenticate a renderer.
+
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const http = require('node:http')
+const { createRequire } = require('node:module')
+const os = require('node:os')
+const path = require('node:path')
+const { test } = require('node:test')
+const vm = require('node:vm')
+
+// The auth module adopts this variable at boot; tests manage passwords via
+// the HTTP surface, so it must stay unset.
+delete process.env.VIDEOVAULT_PASSWORD
+
+const projectRoot = path.resolve(__dirname, '..')
+const projectRequire = createRequire(path.join(projectRoot, 'package.json'))
+const express = projectRequire('express')
+const sourcePath = path.join(__dirname, 'index.ts')
+// Compile the actual routes without importing the production port-3001 listener.
+const compiledServer = require('./server-bundle.cjs')
+
+function generateVideoId(filePath) {
+  let hash = 0
+  for (let i = 0; i < filePath.length; i++) {
+    const char = filePath.charCodeAt(i)
+    hash = ((hash << 5) - hash) + char
+    hash = hash & hash
+  }
+  return 'v_' + Math.abs(hash).toString(36)
+}
+
+function makeFakeSpawn() {
+  return () => {
+    const child = new (projectRequire('events').EventEmitter)()
+    child.unref = () => {}
+    return child
+  }
+}
+
+async function startServer(tempRoot) {
+  let capturedApp
+  const remotes = new Map()
+  let requestNumber = 0
+  const wrappedExpress = Object.assign(function (...args) {
+    assert.equal(capturedApp, undefined)
+    capturedApp = express(...args)
+    capturedApp.listen = () => capturedApp
+    return capturedApp
+  }, express)
+  const isolatedProcess = Object.create(process, { cwd: { value: () => tempRoot } })
+  const module = { exports: {} }
+  vm.runInNewContext(compiledServer, {
+    require: id => {
+      if (id === 'express') return wrappedExpress
+      if (id === 'child_process' || id === 'node:child_process') {
+        return { ...projectRequire('child_process'), spawn: makeFakeSpawn() }
+      }
+      return projectRequire(id)
+    },
+    module,
+    exports: module.exports,
+    __filename: sourcePath,
+    __dirname,
+    process: isolatedProcess,
+    Buffer,
+    TextDecoder,
+    TextEncoder,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    setImmediate,
+    clearImmediate,
+  }, { filename: sourcePath, timeout: 10000 })
+  assert.equal(typeof capturedApp, 'function')
+  const closeDatabase = typeof module.exports.__closeDatabase === 'function'
+    ? module.exports.__closeDatabase
+    : null
+  const server = http.createServer((req, res) => {
+    const remote = remotes.get(req.headers['x-fixture-request'])
+    remotes.delete(req.headers['x-fixture-request'])
+    delete req.headers['x-fixture-request']
+    if (remote) Object.defineProperty(req.socket, 'remoteAddress', { value: remote })
+    capturedApp(req, res)
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  return {
+    state: module.exports.__test,
+    port: server.address().port,
+    async stop() {
+      if (typeof closeDatabase === 'function') closeDatabase()
+      if (!server.listening) return
+      await new Promise((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve())
+        server.closeAllConnections()
+      })
+    },
+    request(method, route, { body, headers, remoteAddress } = {}) {
+      return new Promise((resolve, reject) => {
+        const payload = body === undefined ? undefined : JSON.stringify(body)
+        const key = String(++requestNumber)
+        if (remoteAddress) remotes.set(key, remoteAddress)
+        const req = http.request({
+          hostname: '127.0.0.1', port: server.address().port, path: route, method, agent: false,
+          headers: {
+            ...(payload === undefined ? {} : {
+              'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload),
+            }),
+            ...headers,
+            'x-fixture-request': key,
+          },
+        }, res => {
+          const chunks = []
+          res.on('data', chunk => chunks.push(chunk))
+          res.on('error', reject)
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8')
+            let body = null
+            try { body = JSON.parse(text) } catch { /* non-JSON error pages resolve as null */ }
+            resolve({ status: res.statusCode, text, body, headers: res.headers })
+          })
+        })
+        req.on('error', reject)
+        req.setTimeout(15000, () => req.destroy(new Error(`${method} ${route} timed out`)))
+        req.end(payload)
+      })
+    },
+  }
+}
+
+async function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-auth-'))
+  let server
+  t.after(async () => {
+    try { await server?.stop() } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+  const dirA = path.join(root, 'library-a')
+  fs.mkdirSync(dirA)
+  const videoPath = path.join(dirA, 'clip.mp4')
+  fs.writeFileSync(videoPath, Buffer.alloc(2048, 7))
+  const id = generateVideoId(videoPath)
+  server = await startServer(root)
+  const scan = await server.request('POST', '/api/scan-paths', { body: { path: dirA } })
+  assert.equal(scan.status, 200)
+  const warm = await server.request('GET', '/api/videos')
+  assert.equal(warm.status, 200)
+  return { root, id, videoPath, server }
+}
+
+async function enablePassword(server, password) {
+  const response = await server.request('POST', '/auth/password', { body: { password } })
+  assert.equal(response.status, 200, response.text)
+  return response
+}
+
+async function login(server, password, remoteAddress) {
+  const response = await server.request('POST', '/auth/login', { body: { password }, remoteAddress })
+  const cookie = (response.headers['set-cookie']?.[0] || '').split(';')[0]
+  return { response, cookie }
+}
+
+const LAN_CLIENT = '192.168.1.50'
+const ROUTE = id => `/api/videos/${id}/classification`
+
+test('without a password the server stays an open trusted-LAN setup', async t => {
+  const f = await fixture(t)
+  const browse = await f.server.request('GET', '/api/videos', { remoteAddress: LAN_CLIENT })
+  assert.equal(browse.status, 200, 'no password means LAN clients browse as before')
+})
+
+test('removing cors() means cross-origin readers get no ACAO header', async t => {
+  const f = await fixture(t)
+  const response = await f.server.request('GET', '/api/videos', {
+    headers: { Origin: 'http://evil.example' },
+  })
+  assert.equal(response.status, 200)
+  assert.equal(response.headers['access-control-allow-origin'], undefined,
+    'a foreign page must not be able to read API responses')
+})
+
+test('a set password gates LAN reads, streams and writes behind 401', async t => {
+  const f = await fixture(t)
+  await enablePassword(f.server, 'hunter2')
+
+  const browse = await f.server.request('GET', '/api/videos', { remoteAddress: LAN_CLIENT })
+  assert.equal(browse.status, 401, browse.text)
+
+  const stream = await f.server.request('GET', `/video-stream/${f.id}`, { remoteAddress: LAN_CLIENT })
+  assert.equal(stream.status, 401)
+
+  const thumb = await f.server.request('GET', `/api/thumbnails/${f.id}`, { remoteAddress: LAN_CLIENT })
+  assert.equal(thumb.status, 401)
+
+  // Same-origin trust no longer buys anything without a session.
+  const write = await f.server.request('PUT', ROUTE(f.id), {
+    body: { tagIds: [], meta: { rating: 5 } },
+    remoteAddress: LAN_CLIENT,
+    headers: { Origin: `http://127.0.0.1:${f.server.port}` },
+  })
+  assert.equal(write.status, 401, 'same-origin LAN clients still need a session')
+})
+
+test('the host machine keeps full access without signing in', async t => {
+  const f = await fixture(t)
+  await enablePassword(f.server, 'hunter2')
+  const browse = await f.server.request('GET', '/api/videos')
+  assert.equal(browse.status, 200)
+  assert.equal(f.server.state.getState().videoMeta[f.id], undefined)
+})
+
+test('document navigations bounce to the login page, /auth itself stays open', async t => {
+  const f = await fixture(t)
+  await enablePassword(f.server, 'hunter2')
+
+  const root = await f.server.request('GET', '/', { remoteAddress: LAN_CLIENT })
+  assert.equal(root.status, 302)
+  assert.equal(root.headers.location, '/auth?next=%2F')
+
+  const deep = await f.server.request('GET', '/video/some-id?x=1', { remoteAddress: LAN_CLIENT })
+  assert.equal(deep.status, 302)
+  assert.equal(deep.headers.location, `/auth?next=${encodeURIComponent('/video/some-id?x=1')}`)
+
+  const page = await f.server.request('GET', '/auth', { remoteAddress: LAN_CLIENT })
+  assert.equal(page.status, 200)
+  assert.match(page.text, /<form id="form">/)
+  assert.match(page.headers['content-type'], /text\/html/)
+
+  const status = await f.server.request('GET', '/auth/status', { remoteAddress: LAN_CLIENT })
+  assert.equal(status.status, 200)
+  assert.deepEqual(status.body.data, { enabled: true, authenticated: false })
+})
+
+test('signing in with the right password grants a working session cookie', async t => {
+  const f = await fixture(t)
+  await enablePassword(f.server, 'hunter2')
+
+  const wrong = await login(f.server, 'wrong', LAN_CLIENT)
+  assert.equal(wrong.response.status, 401)
+  assert.equal(wrong.cookie, '', 'a failed login must not set a cookie')
+
+  const ok = await login(f.server, 'hunter2', LAN_CLIENT)
+  assert.equal(ok.response.status, 200, ok.response.text)
+  assert.match(ok.cookie, /^vv_session=[0-9a-f]{64}$/)
+  assert.match(ok.response.headers['set-cookie'][0], /HttpOnly/i)
+  assert.match(ok.response.headers['set-cookie'][0], /SameSite=Lax/)
+
+  const browse = await f.server.request('GET', '/api/videos', {
+    remoteAddress: LAN_CLIENT,
+    headers: { Cookie: ok.cookie },
+  })
+  assert.equal(browse.status, 200, browse.text)
+
+  const write = await f.server.request('PUT', ROUTE(f.id), {
+    body: { tagIds: [], meta: { rating: 5 } },
+    remoteAddress: LAN_CLIENT,
+    headers: { Cookie: ok.cookie },
+  })
+  assert.equal(write.status, 200, write.text)
+  assert.equal(f.server.state.getState().videoMeta[f.id].rating, 5)
+
+  // An authenticated /auth visit follows the sanitized next target.
+  const bounce = await f.server.request('GET', `/auth?next=${encodeURIComponent('//evil.example')}`, {
+    remoteAddress: LAN_CLIENT,
+    headers: { Cookie: ok.cookie },
+  })
+  assert.equal(bounce.status, 302)
+  assert.equal(bounce.headers.location, '/', 'an off-app next target must not survive sanitization')
+
+  const logout = await f.server.request('POST', '/auth/logout', {
+    remoteAddress: LAN_CLIENT,
+    headers: { Cookie: ok.cookie },
+  })
+  assert.equal(logout.status, 200)
+  const afterLogout = await f.server.request('GET', '/api/videos', {
+    remoteAddress: LAN_CLIENT,
+    headers: { Cookie: ok.cookie },
+  })
+  assert.equal(afterLogout.status, 401, 'logout must kill the session server-side')
+})
+
+test('password changes and removal behave like the settings panel expects', async t => {
+  const f = await fixture(t)
+  await enablePassword(f.server, 'hunter2')
+  const session = await login(f.server, 'hunter2', LAN_CLIENT)
+  assert.equal(session.response.status, 200)
+
+  const forbidden = await f.server.request('POST', '/auth/password', {
+    body: { password: 'newpass' },
+    remoteAddress: LAN_CLIENT,
+    headers: { Cookie: session.cookie },
+  })
+  assert.equal(forbidden.status, 403, 'only the host machine may change the password')
+
+  const change = await f.server.request('POST', '/auth/password', { body: { password: 'newpass' } })
+  assert.equal(change.status, 200)
+  assert.equal(change.body.data.enabled, true)
+  assert.match(change.body.data.message, /sign in again/)
+
+  const stale = await f.server.request('GET', '/api/videos', {
+    remoteAddress: LAN_CLIENT,
+    headers: { Cookie: session.cookie },
+  })
+  assert.equal(stale.status, 401, 'a password change must sign every device out')
+
+  const relogin = await login(f.server, 'newpass', LAN_CLIENT)
+  assert.equal(relogin.response.status, 200)
+
+  const remove = await f.server.request('POST', '/auth/password', { body: { password: '' } })
+  assert.equal(remove.status, 200)
+  assert.equal(remove.body.data.enabled, false)
+
+  const open = await f.server.request('GET', '/api/videos', { remoteAddress: LAN_CLIENT })
+  assert.equal(open.status, 200, 'removing the password restores open-LAN mode')
+
+  const status = await f.server.request('GET', '/auth/status', { remoteAddress: LAN_CLIENT })
+  assert.deepEqual(status.body.data, { enabled: false, authenticated: true })
+})
+
+test('a set password pins DLNA off at both the switch and the HTTP surface', async t => {
+  const f = await fixture(t)
+  await enablePassword(f.server, 'hunter2')
+
+  const dlna = await f.server.request('GET', '/dlna/device.xml', { remoteAddress: LAN_CLIENT })
+  assert.equal(dlna.status, 404, 'the DLNA surface must not leak around the gate')
+
+  const enable = await f.server.request('PUT', '/api/library/dlna', { body: { enabled: true } })
+  assert.equal(enable.status, 409)
+  assert.match(enable.body.error, /access password/)
+
+  const turnOff = await f.server.request('PUT', '/api/library/dlna', { body: { enabled: false } })
+  assert.equal(turnOff.status, 200, 'switching DLNA off stays allowed')
+})
+
+test('failed logins from one address are throttled', async t => {
+  const f = await fixture(t)
+  await enablePassword(f.server, 'hunter2')
+  for (let i = 0; i < 8; i++) {
+    const attempt = await login(f.server, `guess-${i}`, LAN_CLIENT)
+    assert.equal(attempt.response.status, 401)
+  }
+  const blocked = await login(f.server, 'hunter2', LAN_CLIENT)
+  assert.equal(blocked.response.status, 429, 'even the right password waits out the window')
+
+  f.server.state.authResetInMemoryState()
+  const recovered = await login(f.server, 'hunter2', LAN_CLIENT)
+  assert.equal(recovered.response.status, 200, 'a reset window accepts the right password again')
+})

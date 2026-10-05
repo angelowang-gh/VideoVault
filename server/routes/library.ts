@@ -17,6 +17,7 @@ import {
 import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs } from '../core/paths'
 import { captureProbeMeta, probeVideoInfoCached, isDecodeFailureCached } from '../core/media'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
+import { hasPassword } from '../core/auth'
 import { ensureThumbnail, ensureShots, enforceDerivedCacheLimit } from './stream'
 import { startDlna, stopDlna } from './dlna'
 import { syncDuplicatePaths, isInsideVideoRoot, videoStatKey, scanPathsKey, validateDuplicateFile } from './duplicates'
@@ -735,6 +736,12 @@ app.put('/api/library/dlna', (req, res) => {
   const { enabled } = req.body ?? {}
   if (typeof enabled !== 'boolean') {
     res.status(400).json({ success: false, error: 'enabled boolean is required' })
+    return
+  }
+  // The DLNA protocol has no way to authenticate a renderer, so while the
+  // access password is on, sharing must stay off entirely.
+  if (enabled && hasPassword()) {
+    res.status(409).json({ success: false, error: 'DLNA sharing cannot be enabled while the access password is on — the DLNA protocol cannot require a password' })
     return
   }
   const data = loadData()

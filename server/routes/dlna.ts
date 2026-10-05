@@ -5,6 +5,7 @@ import path from 'path'
 import express from 'express'
 import { app, PORT } from '../app'
 import { loadData, readLibrarySnapshotRows } from '../core/data'
+import { hasPassword } from '../core/auth'
 import { lookupVideoRaw } from '../core/scan'
 import { v4 as uuidv4 } from 'uuid'
 
@@ -33,9 +34,11 @@ const DLNA_MIME: Record<string, string> = {
 
 // When DLNA sharing is off, the whole HTTP surface (descriptions, Browse,
 // events) answers 404 — a disabled MediaServer must not half-exist for anyone
-// who learned the URL while it was on.
+// who learned the URL while it was on. The same applies while an access
+// password is set: DLNA cannot authenticate, so it must not leak the library
+// around the gate.
 app.use('/dlna', (_req, res, next) => {
-  if (loadData().dlnaEnabled !== false) { next(); return }
+  if (loadData().dlnaEnabled !== false && !hasPassword()) { next(); return }
   res.status(404).json({ success: false, error: 'DLNA sharing is disabled' })
 })
 
@@ -544,6 +547,10 @@ export function startDlna(): void {
   // real UDP sockets (or announce!) from a test VM.
   if (process.env.NODE_TEST_CONTEXT) {
     dlnaRunning = true
+    return
+  }
+  if (hasPassword()) {
+    console.log('[dlna] access password is on — discovery stays off')
     return
   }
   dlnaRunning = true

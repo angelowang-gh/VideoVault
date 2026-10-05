@@ -14,11 +14,40 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
     headers: { 'Content-Type': 'application/json' },
     ...options,
   })
+  // Session expired (or another device signed in): the gate wants a login.
+  if (res.status === 401) redirectToSignIn()
   const json: ApiResponse<T> = await res.json().catch(() => {
     throw new ApiError(`Request failed (${res.status})`, res.status)
   })
   if (!res.ok || !json.success) throw new ApiError(json.error || 'Request failed', res.status)
   return json.data as T
+}
+
+function redirectToSignIn(): never {
+  const current = window.location.pathname + window.location.search
+  window.location.replace(`/auth?next=${encodeURIComponent(current)}`)
+  throw new ApiError('Redirecting to sign-in', 401)
+}
+
+// --- Access password (/auth surface, outside the /api prefix) ---
+export async function getAuthStatus(): Promise<{ enabled: boolean; authenticated: boolean }> {
+  const res = await fetch('/auth/status')
+  const json: ApiResponse<{ enabled: boolean; authenticated: boolean }> = await res.json()
+  if (!res.ok || !json.success) throw new ApiError(json.error || 'Request failed', res.status)
+  return json.data as { enabled: boolean; authenticated: boolean }
+}
+
+export async function setAccessPassword(password: string): Promise<{ enabled: boolean; message: string }> {
+  const res = await fetch('/auth/password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  })
+  const json: ApiResponse<{ enabled: boolean; message: string }> = await res.json().catch(() => {
+    throw new ApiError(`Request failed (${res.status})`, res.status)
+  })
+  if (!res.ok || !json.success) throw new ApiError(json.error || 'Request failed', res.status)
+  return json.data as { enabled: boolean; message: string }
 }
 
 export const api = {

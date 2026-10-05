@@ -12,6 +12,7 @@ import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs
 import { startDlna, stopDlna } from './routes/dlna'
 import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode } from './routes/stream'
+import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
 
 // Route modules register their handlers on import; the order mirrors the
 // original single-file registration order.
@@ -25,6 +26,7 @@ import './routes/people'
 import './routes/stream'
 import './routes/backup'
 import './routes/dlna'
+import './routes/auth'
 
 // --- Production static hosting ---
 // `npm start` builds the client (tsc -b && vite build) and serves dist/ from
@@ -66,8 +68,15 @@ app.listen(PORT, () => {
   syncLibraryWatchers(loadData(true).scanPaths)
   // Advertise the DLNA MediaServer once the HTTP side is actually serving —
   // renderers that discover it will immediately fetch device.xml. Off by
-  // setting; the switch route starts/stops it live.
-  if (loadData().dlnaEnabled !== false) startDlna()
+  // setting; the switch route starts/stops it live. A set access password
+  // pins DLNA off: the protocol has no way to authenticate a renderer.
+  if (loadData().dlnaEnabled !== false) {
+    if (hasPassword()) {
+      console.log('[auth] access password is on — DLNA sharing stays disabled (the protocol cannot authenticate)')
+    } else {
+      startDlna()
+    }
+  }
   console.log(servingDist
     ? `VideoVault running at http://localhost:${PORT} (production, serving dist/)`
     : `VideoVault API server running at http://localhost:${PORT}`)
@@ -107,5 +116,7 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     hashFlushNow: flushHashWrites,
     // Pure planner for the live transcode: exercised directly by tests.
     planLiveTranscode,
+    // Auth scenarios within one fixture need clean session/throttle maps.
+    authResetInMemoryState: resetAuthInMemoryState,
   }
 }

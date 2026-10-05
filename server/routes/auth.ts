@@ -1,0 +1,149 @@
+import express from 'express'
+import { app } from '../app'
+import { isLocalControlRequest } from '../core/access'
+import {
+  hasPassword, verifyPassword, setPassword,
+  createSession, sessionCookieHeader, clearSessionCookieHeader,
+  requestAuthenticated, destroyRequestSession, sanitizeNext,
+  loginRateLimited, noteLoginFailure, noteLoginSuccess,
+} from '../core/auth'
+
+// --- /auth: the password gate's own surface ---
+// Reachable without a session by design (the gate exempts the prefix). The
+// login page is a self-contained HTML document — no build step, no asset
+// requests — because it must render before the SPA (and its API calls) can.
+// Password management itself stays a local-control route: LAN clients may
+// verify the password, never change it.
+
+const LOGIN_PAGE = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VideoVault — Sign in</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { min-height: 100vh; display: flex; align-items: center; justify-content: center;
+         background: #101014; color: #e7e7ea; font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; }
+  .card { width: min(360px, calc(100vw - 32px)); padding: 32px 28px; border-radius: 14px;
+          background: #1a1a20; border: 1px solid #2c2c34; }
+  h1 { font-size: 18px; font-weight: 600; letter-spacing: .02em; }
+  p.hint { margin: 8px 0 20px; font-size: 12.5px; color: #9a9aa5; line-height: 1.5; }
+  label { display: block; font-size: 12px; color: #9a9aa5; margin-bottom: 6px; }
+  input[type=password] { width: 100%; height: 40px; padding: 0 12px; border-radius: 8px;
+         border: 1px solid #2c2c34; background: #101014; color: #e7e7ea; font-size: 14px; outline: none; }
+  input[type=password]:focus { border-color: #6c8cff; }
+  button { width: 100%; height: 40px; margin-top: 14px; border: none; border-radius: 8px;
+           background: #6c8cff; color: #0d0d12; font-size: 14px; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: default; }
+  .error { min-height: 18px; margin-top: 12px; font-size: 12.5px; color: #ff7a7a; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>VideoVault</h1>
+  <p class="hint">This library is protected by an access password. The host machine is always trusted.</p>
+  <form id="form">
+    <label for="password">Access password</label>
+    <input id="password" type="password" autocomplete="current-password" autofocus>
+    <button type="submit" id="go">Sign in</button>
+    <div class="error" id="error" role="alert"></div>
+  </form>
+</div>
+<script>
+  var params = new URLSearchParams(location.search)
+  var next = params.get('next') || '/'
+  if (next.charAt(0) !== '/' || next.indexOf('//') === 0) next = '/'
+  var busy = false
+  document.getElementById('form').addEventListener('submit', function (event) {
+    event.preventDefault()
+    if (busy) return
+    busy = true
+    var button = document.getElementById('go')
+    var error = document.getElementById('error')
+    button.disabled = true
+    error.textContent = ''
+    fetch('/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: document.getElementById('password').value }),
+    }).then(function (res) {
+      if (res.ok) { location.replace(next); return null }
+      return res.json().catch(function () { return {} })
+    }).then(function (body) {
+      if (!body) return
+      error.textContent = (body && body.error) || 'Sign in failed'
+      button.disabled = false
+      busy = false
+      document.getElementById('password').select()
+    }).catch(function () {
+      error.textContent = 'Sign in failed'
+      button.disabled = false
+      busy = false
+    })
+  })
+</script>
+</body>
+</html>`
+
+app.get('/auth', (req, res) => {
+  if (hasPassword() && requestAuthenticated(req)) {
+    res.redirect(302, sanitizeNext(req.query.next as string) ?? '/')
+    return
+  }
+  res.type('html').send(LOGIN_PAGE)
+})
+
+app.post('/auth/login', express.json({ limit: '8kb' }), (req, res) => {
+  if (!hasPassword()) {
+    res.json({ success: true, data: { next: '/' } })
+    return
+  }
+  if (loginRateLimited(req, res)) return
+  const password = (req.body ?? {}).password
+  if (typeof password !== 'string' || !verifyPassword(password)) {
+    noteLoginFailure(req)
+    res.status(401).json({ success: false, error: 'Wrong password' })
+    return
+  }
+  noteLoginSuccess(req)
+  sessionCookieHeader(res, createSession())
+  res.json({ success: true, data: { next: sanitizeNext((req.body ?? {}).next) ?? '/' } })
+})
+
+app.post('/auth/logout', (req, res) => {
+  destroyRequestSession(req)
+  clearSessionCookieHeader(res)
+  res.json({ success: true, data: {} })
+})
+
+// Public status: the settings panel reads it to render the password section.
+app.get('/auth/status', (req, res) => {
+  res.json({ success: true, data: { enabled: hasPassword(), authenticated: requestAuthenticated(req) || !hasPassword() } })
+})
+
+// Changing the password is a host-machine control, like scan paths and file
+// deletion: the gate never even asks a LAN client for it.
+app.post('/auth/password', express.json({ limit: '8kb' }), (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Password settings are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const password = (req.body ?? {}).password
+  if (typeof password !== 'string' || (password.length > 0 && password.length < 4) || password.length > 256) {
+    res.status(400).json({ success: false, error: 'password must be a string of 4-256 characters (empty string removes the password)' })
+    return
+  }
+  const wasEnabled = hasPassword()
+  setPassword(password)
+  res.json({
+    success: true,
+    data: { enabled: hasPassword(), message: !hasPassword()
+      ? 'Access password removed — LAN access is open again'
+      : wasEnabled ? 'Access password changed — all devices must sign in again' : 'Access password enabled' },
+  })
+})
