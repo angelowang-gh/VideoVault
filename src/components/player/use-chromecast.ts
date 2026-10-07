@@ -28,7 +28,6 @@ interface CastFramework {
       getCurrentSession: () => CastSession | null
       addEventListener: (type: string, handler: (event: { sessionState: string }) => void) => void
       requestSession: () => Promise<unknown>
-      SessionState: Record<string, string>
     }
   }
   messages: {
@@ -36,7 +35,6 @@ interface CastFramework {
     GenericMediaMetadata: new () => { title?: string; images?: Array<{ url: string }> }
     LoadRequest: new (media: MediaInformationInstance) => Record<string, unknown>
   }
-  AutoJoinPolicy: Record<string, string>
 }
 
 interface CastSession {
@@ -82,34 +80,41 @@ export function useChromecast(video: { id: string; name: string } | null, mediaU
   useEffect(() => {
     const f = framework()
     if (!available || !f) return
-    const context = f.CastContext.getInstance()
-    context.setOptions({
-      receiverApplicationId: DEFAULT_MEDIA_RECEIVER_APP_ID,
-      autoJoinPolicy: f.AutoJoinPolicy.ORIGIN_SCOPED,
-    })
-    const onSessionState = (event: { sessionState: string }) => {
-      const started = event.sessionState === f.CastContext.getInstance().SessionState.SESSION_STARTED
-      const resumed = event.sessionState === f.CastContext.getInstance().SessionState.SESSION_RESUMED
-      const ended = event.sessionState === f.CastContext.getInstance().SessionState.SESSION_ENDED
-      if (started || resumed) {
-        setConnected(true)
-        setDeviceName(context.getCurrentSession()?.getCastDevice()?.friendlyName ?? 'Chromecast')
-      } else if (ended) {
-        setConnected(false)
-        setDeviceName(null)
+    // The SDK assembles itself from gstatic in stages and can surface a
+    // half-initialized framework — present, but missing its enums. Reading
+    // one took the whole player page down once, so the documented string
+    // literals replace the enum reads and any further SDK surprise degrades
+    // to a dead cast button instead of unmounting the player.
+    try {
+      const context = f.CastContext.getInstance()
+      context.setOptions({
+        receiverApplicationId: DEFAULT_MEDIA_RECEIVER_APP_ID,
+        autoJoinPolicy: 'origin_scoped',
+      })
+      const onSessionState = (event: { sessionState: string }) => {
+        const state = event.sessionState
+        if (state === 'session_started' || state === 'session_resumed') {
+          setConnected(true)
+          setDeviceName(context.getCurrentSession()?.getCastDevice()?.friendlyName ?? 'Chromecast')
+        } else if (state === 'session_ended') {
+          setConnected(false)
+          setDeviceName(null)
+        }
       }
-    }
-    context.addEventListener(f.CastContext.getInstance().SessionState.SESSION_STARTED, onSessionState)
-    context.addEventListener(f.CastContext.getInstance().SessionState.SESSION_RESUMED, onSessionState)
-    context.addEventListener(f.CastContext.getInstance().SessionState.SESSION_ENDED, onSessionState)
-    if (context.getCurrentSession()) setConnected(true)
+      context.addEventListener('session_started', onSessionState)
+      context.addEventListener('session_resumed', onSessionState)
+      context.addEventListener('session_ended', onSessionState)
+      if (context.getCurrentSession()) setConnected(true)
+    } catch { /* half-initialized SDK — cast stays unavailable */ }
   }, [available])
 
   // Push the current video to the receiver whenever it changes mid-session.
   useEffect(() => {
     const f = framework()
-    const session = f?.CastContext.getInstance().getCurrentSession()
-    if (!connected || !session || !video) return
+    if (!connected || !video || !f) return
+    let session: CastSession | null
+    try { session = f.CastContext.getInstance().getCurrentSession() } catch { return }
+    if (!session) return
     void (async () => {
       let origin = window.location.origin
       if (/localhost|127\.0\.0\.1/.test(origin)) {
@@ -134,15 +139,16 @@ export function useChromecast(video: { id: string; name: string } | null, mediaU
   }, [connected, video])
 
   const requestConnect = useCallback(() => {
-    const f = framework()
-    if (!f) return
-    void f.CastContext.getInstance().requestSession().catch(() => { /* picker dismissed */ })
+    try {
+      void framework()?.CastContext.getInstance().requestSession().catch(() => { /* picker dismissed */ })
+    } catch { /* SDK not ready — nothing to connect to */ }
   }, [])
 
   const stop = useCallback(() => {
-    const f = framework()
-    const session = f?.CastContext.getInstance().getCurrentSession()
-    try { session?.endSession(false) } catch { /* already gone */ }
+    try {
+      const session = framework()?.CastContext.getInstance().getCurrentSession() ?? null
+      session?.endSession(false)
+    } catch { /* already gone or SDK not ready */ }
   }, [])
 
   return { available, connected, deviceName, requestConnect, stop }
