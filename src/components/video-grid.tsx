@@ -132,7 +132,13 @@ export function VideoGrid() {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const resizeObserverRef = useRef<ResizeObserver | null>(null)
   const anchorIdRef = useRef<string | null>(null)
-  const filteredVideoIds = filteredVideos.map(video => video.id).join('|')
+  // The virtualizer re-renders this component on every scroll frame; joining
+  // every video id into a string each time costs real milliseconds on large
+  // libraries, so it is memoized on the filter result identity.
+  const filteredVideoIds = useMemo(
+    () => filteredVideos.map(video => video.id).join('|'),
+    [filteredVideos],
+  )
 
   // Restore the position the library was left at when the user navigated to
   // the player. The scroll div only mounts once videos are loaded, so the

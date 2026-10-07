@@ -191,6 +191,7 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
       <img
         src={thumbnailUrl}
         alt=""
+        decoding="async"
         onLoad={() => { loadedThumbUrls.add(thumbnailUrl); setLoaded(true) }}
         onError={() => { failedThumbUrls.add(thumbnailUrl); setFailed(true) }}
         className={cn(
@@ -209,6 +210,7 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
           key={preview.url}
           src={preview.url}
           alt=""
+          decoding="async"
           className={cn("absolute inset-0 h-full w-full object-cover", className)}
         />
       )}
