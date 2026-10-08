@@ -215,3 +215,42 @@ test('cleanup refuses remote clients and invalid payloads', async t => {
     assert.equal(response.status, 400, JSON.stringify(body))
   }
 })
+
+test('the report flags offline folders and cleanup is refused', async t => {
+  const f = await fixture(t)
+  const orphanId = 'v_orphan1'
+  plantOrphan(f, orphanId)
+
+  // The drive holding the library goes offline.
+  fs.rmSync(f.dirA, { recursive: true, force: true })
+
+  const report = await f.server.request('GET', '/api/library/orphans')
+  assert.equal(report.status, 200, report.text)
+  assert.equal(report.body.data.scanHealth.complete, false, 'the scan must be flagged incomplete')
+  assert.equal(report.body.data.scanHealth.paths[0].status, 'offline')
+
+  const health = await f.server.request('GET', '/api/library/scan-health')
+  assert.equal(health.status, 200, health.text)
+  assert.equal(health.body.data.complete, false)
+
+  // Everything under the offline folder poses as orphaned; a cleanup run in
+  // this state would erase real organization data and scrub the backups.
+  const cleanup = await f.server.request('POST', '/api/library/orphans/cleanup', { body: { ids: [orphanId] } })
+  assert.equal(cleanup.status, 409, cleanup.text)
+  const state = f.server.state.getState()
+  assert.equal(state.videoMeta[orphanId].rating, 3, 'the orphan metadata is untouched')
+  assert.equal(state.watchState[orphanId].position, 10, 'the orphan watch state is untouched')
+})
+
+test('an offline folder keeps its snapshot entries and migrations are skipped', async t => {
+  const f = await fixture(t)
+  fs.rmSync(f.dirA, { recursive: true, force: true })
+
+  const catalog = await f.server.request('GET', '/api/videos')
+  assert.equal(catalog.status, 200, catalog.text)
+  assert.deepEqual(catalog.body.data.migrations, [], 'an incomplete scan never migrates')
+
+  const snapshot = f.server.state.getSnapshot()
+  assert.ok(snapshot[f.id], 'the offline video must stay in the snapshot')
+  assert.equal(snapshot[f.id].path, f.videoPath)
+})

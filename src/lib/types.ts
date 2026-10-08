@@ -75,6 +75,16 @@ export interface OrphanEntry {
   kinds: string[]
 }
 
+// Reachability of one loaded folder, judged by the server when it last looked:
+// 'offline' = path not present (drive unplugged), 'failed' = present but
+// unreadable. Anything but 'online' means the library scan was incomplete.
+export type ScanPathStatus = 'online' | 'offline' | 'failed'
+
+export interface ScanPathHealth {
+  path: string
+  status: ScanPathStatus
+}
+
 // Live state of the background transcode queue.
 export interface ConvertQueueStatus {
   running: boolean

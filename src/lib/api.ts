@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, HlsTranscodeStatus } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, HlsTranscodeStatus } from './types'
 
 const BASE = '/api'
 
@@ -234,7 +234,8 @@ export const api = {
     request<{ purged: number }>(`/trash/${videoId}/purge`, { method: 'POST', body: JSON.stringify({}) }),
   revealTrashFolder: (videoId: string) =>
     request<null>(`/trash/${videoId}/reveal`, { method: 'POST', body: JSON.stringify({}) }),
-  getOrphans: () => request<{ entries: OrphanEntry[] }>('/library/orphans'),
+  getOrphans: () => request<{ entries: OrphanEntry[]; scanHealth: { complete: boolean; paths: ScanPathHealth[] } }>('/library/orphans'),
+  getScanHealth: () => request<{ complete: boolean; paths: ScanPathHealth[] }>('/library/scan-health'),
   cleanupOrphans: (ids: string[]) =>
     request<{ cleaned: number; backupsScrubbed: number }>('/library/orphans/cleanup', {
       method: 'POST',

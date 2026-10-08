@@ -1,8 +1,21 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { FolderPlus, FolderOpen, Trash2 } from 'lucide-react'
+import { api } from '@/lib/api'
 import { Button } from '../ui/button'
 import { FolderPicker } from '../folder-picker'
 import { toast } from '../ui/toast'
+import type { ScanPathHealth, ScanPathStatus } from '@/lib/types'
+
+const STATUS_DOT: Record<ScanPathStatus, string> = {
+  online: 'bg-green-500',
+  offline: 'bg-amber-500',
+  failed: 'bg-red-500',
+}
+const STATUS_LABEL: Record<ScanPathStatus, string> = {
+  online: 'online',
+  offline: 'offline',
+  failed: 'unreadable',
+}
 
 export function ScanPathsSection({
   scanPaths,
@@ -16,6 +29,20 @@ export function ScanPathsSection({
   const [newPath, setNewPath] = useState('')
   const [isAdding, setIsAdding] = useState(false)
   const [picking, setPicking] = useState(false)
+  const [health, setHealth] = useState<ScanPathHealth[]>([])
+
+  // Reachability per folder, refetched whenever the folder list changes — an
+  // unplugged external drive must be visible here, not just silently missing
+  // from the library.
+  useEffect(() => {
+    let cancelled = false
+    api.getScanHealth()
+      .then(({ paths }) => { if (!cancelled) setHealth(paths) })
+      .catch(() => { /* badges are informational */ })
+    return () => { cancelled = true }
+  }, [scanPaths])
+
+  const healthByPath = new Map(health.map(entry => [entry.path, entry.status]))
 
   const handleAdd = async () => {
     if (!newPath.trim()) return
@@ -68,20 +95,29 @@ export function ScanPathsSection({
 
       {/* Path list */}
       <div className="space-y-2">
-        {scanPaths.map(p => (
-          <div key={p} className="flex items-center justify-between rounded-lg border border-border bg-surface px-4 py-2.5">
-            <div className="flex items-center gap-2 min-w-0">
-              <FolderOpen className="h-4 w-4 text-muted-foreground shrink-0" />
-              <span className="text-sm text-foreground truncate">{p}</span>
+        {scanPaths.map(p => {
+          const status = healthByPath.get(p)
+          return (
+            <div key={p} className="flex items-center justify-between rounded-lg border border-border bg-surface px-4 py-2.5">
+              <div className="flex items-center gap-2 min-w-0">
+                <FolderOpen className="h-4 w-4 text-muted-foreground shrink-0" />
+                <span className="text-sm text-foreground truncate">{p}</span>
+                {status && (
+                  <span className="ml-1 flex items-center gap-1.5 shrink-0" title={status === 'online' ? 'Folder is readable' : 'Videos in this folder are temporarily missing from the library'}>
+                    <span className={`h-1.5 w-1.5 rounded-full ${STATUS_DOT[status]}`} />
+                    <span className="text-[11px] text-muted-foreground">{STATUS_LABEL[status]}</span>
+                  </span>
+                )}
+              </div>
+              <button
+                onClick={() => { onRemove(p); toast('Folder removed', 'info') }}
+                className="ml-2 rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth"
+              >
+                <Trash2 className="h-4 w-4" />
+              </button>
             </div>
-            <button
-              onClick={() => { onRemove(p); toast('Folder removed', 'info') }}
-              className="ml-2 rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth"
-            >
-              <Trash2 className="h-4 w-4" />
-            </button>
-          </div>
-        ))}
+          )
+        })}
         {scanPaths.length === 0 && (
           <div className="rounded-lg border border-dashed border-border px-6 py-8 text-center">
             <FolderOpen className="h-8 w-8 text-muted-foreground/30 mx-auto mb-2" />

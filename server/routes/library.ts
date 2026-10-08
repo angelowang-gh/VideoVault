@@ -12,8 +12,9 @@ import {
 import {
   getLibraryVersion, noteLibraryChanged, syncLibraryWatchers, invalidateScanCache,
   scanDirectoryRaw, scanDirectory, purgeVideoData, moveVideoFile, hlsHook,
-  classifyDuration, findVideo, generateVideoId,
+  classifyDuration, findVideo, generateVideoId, scanPathsHealth, isScanComplete,
 } from '../core/scan'
+import type { ScanPathHealth } from '../core/scan'
 import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs } from '../core/paths'
 import { captureProbeMeta, probeVideoInfoCached, isDecodeFailureCached } from '../core/media'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
@@ -87,10 +88,12 @@ app.get('/api/videos', (_req, res) => {
   // Restarts and imports change the folder list without touching the endpoints
   // above; the no-op key check keeps this free in the steady state.
   syncLibraryWatchers(data.scanPaths)
+  const health = scanPathsHealth(data.scanPaths)
+  const scanComplete = isScanComplete(health)
   const allVideos: VideoInfo[] = []
 
-  for (const scanPath of data.scanPaths) {
-    if (fs.existsSync(scanPath)) {
+  for (const { path: scanPath, status } of health) {
+    if (status === 'online') {
       const videos = scanDirectory(scanPath, data.videoTags, data.videoMeta, data.watchState)
       allVideos.push(...videos)
     }
@@ -103,7 +106,13 @@ app.get('/api/videos', (_req, res) => {
     return true
   })
 
-  const migrations = reconcileLibrary(data, unique)
+  // While a folder is offline, its videos must neither be migrated away by a
+  // false match nor dropped from the snapshot — the reconcile knows to carry
+  // those entries forward.
+  const offlinePaths = scanComplete
+    ? undefined
+    : health.filter(entry => entry.status !== 'online').map(entry => path.resolve(entry.path))
+  const migrations = reconcileLibrary(data, unique, offlinePaths)
   if (migrations.length) {
     // The scan projected each video before the migration moved tags, meta and
     // watch state onto the new ids; re-project the affected entries.
@@ -446,8 +455,22 @@ app.post('/api/videos/batch-move', (req, res) => {
 })
 // --- Orphaned data report + cleanup ---
 
-app.get('/api/library/orphans', (req, res) => {
-  res.json({ success: true, data: { entries: listOrphanEntries() } })
+app.get('/api/library/orphans', (_req, res) => {
+  const scanHealth = scanPathsHealth(loadData().scanPaths)
+  res.json({
+    success: true,
+    data: {
+      entries: listOrphanEntries(),
+      scanHealth: { complete: isScanComplete(scanHealth), paths: scanHealth },
+    },
+  })
+})
+
+// Per-folder reachability for the settings page: which loaded folders are
+// currently online, offline (not present) or failed (present but unreadable).
+app.get('/api/library/scan-health', (_req, res) => {
+  const scanHealth = scanPathsHealth(loadData().scanPaths)
+  res.json({ success: true, data: { complete: isScanComplete(scanHealth), paths: scanHealth } })
 })
 
 app.post('/api/library/orphans/cleanup', (req, res) => {
@@ -463,6 +486,20 @@ app.post('/api/library/orphans/cleanup', (req, res) => {
   if (!Array.isArray(ids) || ids.length === 0
     || ids.some((id: unknown) => typeof id !== 'string' || !/^v_[a-z0-9]{1,16}$/.test(id))) {
     res.status(400).json({ success: false, error: 'A non-empty ids array of valid video ids is required' })
+    return
+  }
+  // An offline or unreadable folder makes everything under it pose as orphaned
+  // — a cleanup run in that state would erase real organization data (and
+  // scrub it from the backups). Refuse until every loaded folder reads again;
+  // removing the folder from the list is the explicit way out.
+  const health = scanPathsHealth(loadData().scanPaths)
+  const incomplete = health.filter(entry => entry.status !== 'online')
+  if (incomplete.length > 0) {
+    const listing = incomplete.map(entry => `${entry.path} (${entry.status})`).join(', ')
+    res.status(409).json({
+      success: false,
+      error: `Scan is incomplete — not readable right now: ${listing}. Their videos would be misreported as orphans. Reconnect the folders (or remove them from the library) before cleaning.`,
+    })
     return
   }
   const data = loadData(true)
@@ -563,14 +600,19 @@ function migrateVideoData(data: AppData, oldId: string, newId: string) {
 // their labels, ratings, covers, watch state and face records over. Only unique,
 // confident matches migrate: equal size is required and the file name must agree,
 // because duplicate files of the same size exist legitimately.
-function reconcileLibrary(data: AppData, current: VideoInfo[]): Array<{ videoId: string; oldId: string; name: string }> {
+// `offlinePaths` marks a scan that could not see whole folders (drive offline,
+// directory unreadable): move detection is skipped — the whole offline folder
+// would pose as "disappeared" and a same-size newcomer could steal its
+// identity — and snapshot entries under those paths are carried forward so
+// detection still works once the folder returns.
+function reconcileLibrary(data: AppData, current: VideoInfo[], offlinePaths?: string[]): Array<{ videoId: string; oldId: string; name: string }> {
   const snapshot = loadLibrarySnapshot()
   const currentIds = new Set(current.map(v => v.id))
   const disappeared = Object.keys(snapshot).filter(id => !currentIds.has(id))
   const added = current.filter(v => !snapshot[v.id])
   const migrations: Array<{ videoId: string; oldId: string; name: string }> = []
 
-  if (disappeared.length && added.length) {
+  if (!offlinePaths?.length && disappeared.length && added.length) {
     const norm = (s: string) => s.trim().toLowerCase()
     const candidates = new Map<string, Array<{ oldId: string; score: number; sameName: boolean }>>()
     for (const addedVideo of added) {
@@ -609,6 +651,13 @@ function reconcileLibrary(data: AppData, current: VideoInfo[]): Array<{ videoId:
   const nextSnapshot: LibrarySnapshot = {}
   for (const video of current) {
     nextSnapshot[video.id] = { path: video.path, name: video.name, size: video.size }
+  }
+  if (offlinePaths?.length) {
+    const prefixes = offlinePaths.map(p => (p.endsWith(path.sep) ? p : p + path.sep))
+    for (const [id, entry] of Object.entries(snapshot)) {
+      if (nextSnapshot[id]) continue
+      if (prefixes.some(prefix => entry.path.startsWith(prefix))) nextSnapshot[id] = entry
+    }
   }
   if (JSON.stringify(nextSnapshot) !== JSON.stringify(snapshot)) {
     saveLibrarySnapshot(nextSnapshot)

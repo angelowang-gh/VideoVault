@@ -225,6 +225,41 @@ function scanDirectory(
   }))
 }
 
+// --- Scan path health ---
+// The scan itself cannot distinguish an unplugged external drive from an
+// empty folder — both yield zero entries because readdir errors are swallowed
+// per directory. Anything that concludes "the videos are gone" from a scan
+// (orphan cleanup, move detection, snapshot rebuilds) must check this verdict
+// first: 'offline' means the path is not there right now, 'failed' means it
+// exists but cannot be enumerated.
+export type ScanPathStatus = 'online' | 'offline' | 'failed'
+
+export interface ScanPathHealth {
+  path: string
+  status: ScanPathStatus
+}
+
+function scanPathStatus(scanPath: string): ScanPathStatus {
+  let stat: fs.Stats
+  try {
+    stat = fs.statSync(scanPath)
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'offline' : 'failed'
+  }
+  if (!stat.isDirectory()) return 'failed'
+  try { fs.readdirSync(scanPath, { withFileTypes: true }) } catch { return 'failed' }
+  return 'online'
+}
+
+function scanPathsHealth(scanPaths: string[]): ScanPathHealth[] {
+  return scanPaths.map(path => ({ path, status: scanPathStatus(path) }))
+}
+
+// True only when every loaded folder was readable for this scan.
+function isScanComplete(health: ScanPathHealth[]): boolean {
+  return health.every(entry => entry.status === 'online')
+}
+
 function getActiveVideoIds(data: AppData): Set<string> {
   const ids = new Set<string>()
   for (const scanPath of data.scanPaths) {
@@ -351,5 +386,5 @@ export function getLibraryVersion(): number { return libraryVersion }
 export {
   generateVideoId, classifyDuration, classifyResolution, classifyOrientation, scanDirectoryRaw, invalidateScanCache, scanDirectory,
   getActiveVideoIds, noteLibraryChanged, syncLibraryWatchers, purgeVideoData, moveVideoFile,
-  lookupVideoRaw, findVideo,
+  lookupVideoRaw, findVideo, scanPathStatus, scanPathsHealth, isScanComplete,
 }

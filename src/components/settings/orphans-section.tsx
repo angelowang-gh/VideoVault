@@ -1,23 +1,25 @@
 import { useState } from 'react'
 import { api } from '@/lib/api'
-import { FileWarning, ScanSearch, Trash2, Loader2 } from 'lucide-react'
+import { FileWarning, ScanSearch, Trash2, Loader2, Unplug } from 'lucide-react'
 import { Button } from '../ui/button'
 import { useConfirm } from '../ui/confirm'
 import { formatFileSize } from '@/lib/utils'
 import { toast } from '../ui/toast'
-import type { OrphanEntry } from '@/lib/types'
+import type { OrphanEntry, ScanPathHealth } from '@/lib/types'
 
 export function OrphanDataSection() {
   const { confirm, dialog } = useConfirm()
   const [scanning, setScanning] = useState(false)
   const [entries, setEntries] = useState<OrphanEntry[] | null>(null)
+  const [unreachable, setUnreachable] = useState<ScanPathHealth[]>([])
   const [cleaning, setCleaning] = useState<string | null>(null)
 
   const scan = async () => {
     setScanning(true)
     try {
-      const { entries } = await api.getOrphans()
+      const { entries, scanHealth } = await api.getOrphans()
       setEntries(entries)
+      setUnreachable(scanHealth.complete ? [] : scanHealth.paths.filter(entry => entry.status !== 'online'))
       if (entries.length === 0) toast('No orphaned data found — the library is clean', 'success')
     } catch (err) {
       toast(`Scan failed: ${(err as Error).message}`, 'error')
@@ -60,7 +62,8 @@ export function OrphanDataSection() {
             variant="outline"
             size="sm"
             className="text-destructive hover:text-destructive"
-            disabled={cleaning !== null}
+            disabled={cleaning !== null || unreachable.length > 0}
+            title={unreachable.length > 0 ? 'Cleanup is blocked while some folders are unreachable' : undefined}
             onClick={() => clean(entries.map(entry => entry.id), `all ${entries.length} orphaned entries`)}
           >
             {cleaning === entries.map(entry => entry.id).join(',') ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1 h-3.5 w-3.5" />}
@@ -69,6 +72,26 @@ export function OrphanDataSection() {
         )}
         {entries && entries.length === 0 && <span className="text-xs text-muted-foreground">Nothing to clean.</span>}
       </div>
+      {unreachable.length > 0 && (
+        <div className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5">
+          <div className="flex items-center gap-2">
+            <Unplug className="h-4 w-4 shrink-0 text-amber-500" />
+            <p className="text-xs font-medium text-foreground">
+              Cleanup is disabled — {unreachable.length === 1 ? 'this folder is' : 'these folders are'} not readable right now:
+            </p>
+          </div>
+          <ul className="mt-1.5 ml-6 space-y-0.5">
+            {unreachable.map(entry => (
+              <li key={entry.path} className="truncate text-[11px] text-muted-foreground" title={entry.path}>
+                {entry.path} · {entry.status === 'offline' ? 'offline' : 'unreadable'}
+              </li>
+            ))}
+          </ul>
+          <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
+            Their videos would wrongly appear as orphans below. Reconnect the folders and scan again; removing a folder from Video Folders also re-enables cleanup.
+          </p>
+        </div>
+      )}
       {entries && entries.length > 0 && (
         <div className="mt-3 space-y-1.5 max-h-64 overflow-y-auto scrollbar-thin">
           {entries.map(entry => (
@@ -85,8 +108,8 @@ export function OrphanDataSection() {
                 variant="ghost"
                 size="sm"
                 className="text-destructive hover:text-destructive shrink-0"
-                disabled={cleaning !== null}
-                title="Clean this orphaned entry"
+                disabled={cleaning !== null || unreachable.length > 0}
+                title={unreachable.length > 0 ? 'Cleanup is blocked while some folders are unreachable' : 'Clean this orphaned entry'}
                 onClick={() => clean([entry.id], `"${entry.name}"`)}
               >
                 {cleaning === entry.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
