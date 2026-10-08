@@ -42,7 +42,25 @@ const faceQueue: string[] = []
 let facePaused = false
 export function setFaceProcessingPaused(paused: boolean): void {
   facePaused = paused
-  if (paused) faceQueue.length = 0
+  if (paused) {
+    // Queued jobs never reach runFaceJob, so their in-flight marker would
+    // never clear and the videos could never be re-queued after unpausing.
+    for (const queued of faceQueue.splice(0)) faceProcessing.delete(queued)
+  }
+}
+
+// Slot handoff must recurse: a one-shot "start one more" continuation stops
+// after a single hop and leaves the rest of the backlog stuck until an
+// unrelated card load happens to free a slot.
+function startNextQueued(): void {
+  if (facePaused || faceActive >= FACE_MAX_CONCURRENT) return
+  const next = faceQueue.shift()
+  if (!next) return
+  faceActive++
+  runFaceJob(next).finally(() => {
+    faceActive--
+    startNextQueued()
+  })
 }
 
 async function processFaces(videoId: string): Promise<void> {
@@ -52,12 +70,7 @@ async function processFaces(videoId: string): Promise<void> {
     faceActive++
     runFaceJob(videoId).finally(() => {
       faceActive--
-      if (facePaused) return
-      const next = faceQueue.shift()
-      if (next) {
-        faceActive++
-        runFaceJob(next).finally(() => { faceActive-- })
-      }
+      startNextQueued()
     })
   } else {
     faceQueue.push(videoId)
