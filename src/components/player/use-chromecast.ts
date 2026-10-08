@@ -101,10 +101,18 @@ export function useChromecast(video: { id: string; name: string } | null, mediaU
           setDeviceName(null)
         }
       }
-      context.addEventListener('session_started', onSessionState)
-      context.addEventListener('session_resumed', onSessionState)
-      context.addEventListener('session_ended', onSessionState)
-      if (context.getCurrentSession()) setConnected(true)
+      // 'sessionstatechanged' (CastContextEventType.SESSION_STATE_CHANGED) is
+      // the one event type the SDK dispatches; the state strings compared in
+      // onSessionState are payload values, not event names — registered as
+      // types those listeners would never fire.
+      context.addEventListener('sessionstatechanged', onSessionState)
+      // Covers a session auto-joined before the listener above attached;
+      // the normal path is the session_resumed event.
+      const existing = context.getCurrentSession()
+      if (existing) {
+        setConnected(true)
+        setDeviceName(existing.getCastDevice()?.friendlyName ?? 'Chromecast')
+      }
     } catch { /* half-initialized SDK — cast stays unavailable */ }
   }, [available])
 
