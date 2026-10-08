@@ -272,3 +272,42 @@ test('copying a file is not mistaken for a move', async t => {
   assert.deepEqual(catalog.videos.find(v => v.id === copyId).tagIds, [], 'the copy starts fresh')
   assert.deepEqual(catalog.videos.find(v => v.id === f.ids.a).tagIds, [redTagId], 'the original keeps its tags')
 })
+
+test('faces keep pointing at the video after a move and a full reload', async t => {
+  const f = await fixture(t, { a: 'clip01.mp4' })
+  const clusterId = 'cluster-1'
+  const faceId = 'face-1'
+  f.server.state.setState({
+    ...f.readData(),
+    faceProcessed: { [f.ids.a]: true },
+    faces: { [faceId]: { id: faceId, videoId: f.ids.a, clusterId, descriptor: [0.1, 0.2, 0.3], createdAt: 1 } },
+    faceClusters: { [clusterId]: { id: clusterId, name: 'Alice', centroid: [0.1, 0.2, 0.3], faceIds: [faceId], createdAt: 1 } },
+  })
+
+  const target = path.join(f.library, 'clip01-moved.mp4')
+  fs.renameSync(path.join(f.library, 'clip01.mp4'), target)
+  const newId = generateVideoId(target)
+
+  const catalog = await f.api('GET', '/api/videos')
+  assert.equal(catalog.migrations.length, 1, 'the move migrates')
+  assert.equal(f.readData().faces[faceId].videoId, newId, 'the live session follows the move')
+
+  // The restart regression: loadAllData() rebuilds faces from the persisted
+  // JSON, so a column-only video_id update used to revert the association
+  // right here.
+  f.server.state.reload()
+  const reloaded = f.readData()
+  assert.equal(reloaded.faces[faceId].videoId, newId, 'the association survives a restart')
+  assert.equal(reloaded.faceProcessed[f.ids.a], undefined)
+  assert.equal(reloaded.faceProcessed[newId], true)
+  // faceIds is rebuilt inside the VM sandbox; copy it out so deepEqual
+  // compares same-realm arrays instead of prototypes.
+  assert.deepEqual([...reloaded.faceClusters[clusterId].faceIds], [faceId])
+
+  // Libraries damaged by the old build heal on load: the column was always
+  // written from live memory, so it wins over the stale JSON blob.
+  const stale = { ...JSON.parse(JSON.stringify(reloaded.faces[faceId])), videoId: f.ids.a }
+  f.server.state.exec('UPDATE faces SET data = ? WHERE id = ?', JSON.stringify(stale), faceId)
+  f.server.state.reload()
+  assert.equal(f.readData().faces[faceId].videoId, newId, 'a stale JSON blob heals from the column')
+})

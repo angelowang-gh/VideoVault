@@ -193,10 +193,17 @@ function loadAllData(): AppData {
     faceProcessed[row.video_id] = true
   }
   const faces: AppData['faces'] = {}
-  for (const row of db.prepare('SELECT data FROM faces').all() as Array<{ data: string }>) {
+  for (const row of db.prepare('SELECT video_id, data FROM faces').all() as Array<{ video_id: string; data: string }>) {
     try {
       const face = JSON.parse(row.data)
-      if (face && typeof face.id === 'string') faces[face.id] = face
+      if (face && typeof face.id === 'string') {
+        // Older builds moved a video by updating only this column; the JSON
+        // blob kept the stale videoId and a restart severed the association.
+        // Every write path sets column and JSON together from live memory, so
+        // a divergence can only come from that bug and the column wins.
+        if (face.videoId !== row.video_id) face.videoId = row.video_id
+        faces[face.id] = face
+      }
     } catch { /* skip a corrupt row */ }
   }
   const faceClusters: AppData['faceClusters'] = {}
@@ -499,8 +506,16 @@ const persistVideoMigrationTx = () => db.transaction((oldId: string, newId: stri
   // Session history follows the video to its new id so statistics survive
   // moves and renames.
   db.prepare('UPDATE play_events SET video_id = ? WHERE video_id = ?').run(newId, oldId)
-  db.prepare('UPDATE faces SET video_id = ? WHERE video_id = ?').run(newId, oldId)
   db.prepare('UPDATE collection_items SET video_id = ? WHERE video_id = ?').run(newId, oldId)
+  // Faces must be rewritten from memory, not by a column UPDATE: each row's
+  // data JSON carries its own videoId copy, and loadAllData() rebuilds the
+  // in-memory faces purely from that JSON — a column-only update reverts on
+  // the next start and severs the face↔video association.
+  db.prepare('DELETE FROM faces WHERE video_id = ?').run(oldId)
+  const upsertFace = upsertFaceRow()
+  for (const face of Object.values(data.faces)) {
+    if (face && face.videoId === newId) upsertFace.run(face.id, face.videoId, face.clusterId, JSON.stringify(face))
+  }
 })
 
 function persistVideoMigration(oldId: string, newId: string): void {
