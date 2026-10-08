@@ -303,6 +303,9 @@ export interface FaceRecommendation {
   repFaceUrl: string
   distance: number
   videoCount: number
+  // Which submitted descriptor drove this match — with several faces in one
+  // frame the caller must bind the same face, not "the first one".
+  descriptorIndex: number
 }
 
 export interface FaceMergePerson {
@@ -321,7 +324,10 @@ export interface FaceMergeSuggestion {
 
 export interface FaceMergeSuggestionsResult {
   suggestions: FaceMergeSuggestion[]
+  // Total qualifying pairs after exclusions; `suggestions` is one page of 20
+  // starting at `offset`.
   total: number
+  offset: number
 }
 
 export interface ClusterNameCandidate {

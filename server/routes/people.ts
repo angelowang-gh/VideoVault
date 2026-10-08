@@ -4,7 +4,7 @@ import express from 'express'
 import { v4 as uuidv4 } from 'uuid'
 import type { AppData, FaceCluster, FaceRecord, VideoInfo } from '../core/types'
 import { app } from '../app'
-import { defaultMeta, loadData, persistFaces, persistSetting, persistVideoMeta } from '../core/data'
+import { defaultMeta, getSettingValue, loadData, persistFaces, persistSetting, persistSettingScalar, persistVideoMeta } from '../core/data'
 import { getFaceThumbPath, saveFaceThumb } from '../core/paths'
 import { getActiveVideoIds, scanDirectory, findVideo } from '../core/scan'
 import { streamFile } from '../core/media'
@@ -106,7 +106,7 @@ function meanNearestFaceDistance(representatives: FaceRecord[], faces: FaceRecor
   return total / representatives.length
 }
 
-function getFaceMergeSuggestions(data: AppData): { suggestions: FaceMergeSuggestion[], total: number } {
+function getFaceMergeSuggestions(data: AppData, offset = 0): { suggestions: FaceMergeSuggestion[]; total: number; offset: number } {
   // Validate historical descriptors before calculating suggestion centroids.
   const clusters = getActiveFaceClusters(data, getActiveVideoIds(data), false)
     .sort((a, b) => compareStableIds(a.id, b.id))
@@ -128,12 +128,14 @@ function getFaceMergeSuggestions(data: AppData): { suggestions: FaceMergeSuggest
       return [{ person, faces, representatives }]
     })
 
+  const excludedPairs = getExcludedMergePairs()
   const suggestions: FaceMergeSuggestion[] = []
   for (let i = 0; i < clusters.length; i++) {
     for (let j = i + 1; j < clusters.length; j++) {
       const left = clusters[i]
       const right = clusters[j]
       if (left.person.id === right.person.id) continue
+      if (excludedPairs.has(mergePairKey(left.person.id, right.person.id))) continue
       // Each representative is compared with all valid active faces opposite it.
       const distance = Math.max(
         meanNearestFaceDistance(left.representatives, right.faces),
@@ -148,12 +150,31 @@ function getFaceMergeSuggestions(data: AppData): { suggestions: FaceMergeSuggest
     || compareStableIds(a.left.id, b.left.id)
     || compareStableIds(a.right.id, b.right.id))
   return {
-    suggestions: suggestions.slice(0, 20).map(suggestion => ({
+    // Paged: the closest page first, and pairs the user dismissed as "not the
+    // same person" are gone for good instead of re-occupying the top slots.
+    suggestions: suggestions.slice(offset, offset + FACE_MERGE_SUGGESTION_PAGE).map(suggestion => ({
       ...suggestion,
       distance: Math.round(suggestion.distance * 1000) / 1000,
     })),
     total: suggestions.length,
+    offset,
   }
+}
+
+// Pairs the user dismissed as "not the same person" never come back as
+// suggestions; stored as sorted "idA|idB" keys in the settings table.
+const FACE_MERGE_SUGGESTION_PAGE = 20
+const FACE_MERGE_EXCLUSIONS_KEY = 'faceMergeExclusions'
+
+function mergePairKey(a: string, b: string): string {
+  return compareStableIds(a, b) <= 0 ? `${a}|${b}` : `${b}|${a}`
+}
+
+function getExcludedMergePairs(): Set<string> {
+  const stored = getSettingValue<unknown>(FACE_MERGE_EXCLUSIONS_KEY, [])
+  return new Set(Array.isArray(stored)
+    ? stored.filter((value): value is string => typeof value === 'string' && /^[^|]+\|[^|]+$/.test(value))
+    : [])
 }
 export interface NameEvidence {
   kind: 'filename' | 'subtitle' | 'providedText' | 'manualLabel'
@@ -487,12 +508,16 @@ app.post('/api/faces/match', (req, res) => {
   const recommendations = getActiveFaceClusters(data, getActiveVideoIds(data))
     .map(cluster => {
       let minDist = Infinity
-      for (const d of descriptors) {
-        if (!Array.isArray(d) || d.length !== 128) continue
+      let bestIndex = -1
+      // Which descriptor drove the match matters: with several people in one
+      // frame the minimum alone does not say whose face matched, and binding
+      // a different face than the one that matched reads as a wrong person.
+      descriptors.forEach((d, index) => {
+        if (!Array.isArray(d) || d.length !== 128) return
         const dist = euclideanDistance(d.map(Number), cluster.centroid)
-        if (dist < minDist) minDist = dist
-      }
-      return { cluster, distance: minDist }
+        if (dist < minDist) { minDist = dist; bestIndex = index }
+      })
+      return { cluster, distance: minDist, descriptorIndex: bestIndex }
     })
     // Only matches that would qualify for the cluster itself are worth
     // suggesting; anything looser is noise and reads as a wrong person.
@@ -505,6 +530,7 @@ app.post('/api/faces/match', (req, res) => {
       repFaceUrl: r.cluster.faceIds.length > 0 ? `/api/face-thumbs/${r.cluster.faceIds[0]}` : '',
       distance: Math.round(r.distance * 1000) / 1000,
       videoCount: new Set(r.cluster.faceIds.map(fid => data.faces[fid]?.videoId).filter((v): v is string => !!v)).size,
+      descriptorIndex: r.descriptorIndex,
     }))
   res.json({ success: true, data: { recommendations } })
 })
@@ -593,10 +619,37 @@ app.get('/api/face-thumbs/:faceId', (req, res) => {
   }
 })
 
-app.get('/api/face-clusters/merge-suggestions', (_req, res) => {
+app.get('/api/face-clusters/merge-suggestions', (req, res) => {
   // Even a first request with no data file must not create records or directories.
+  const raw = req.query.offset
+  const offset = typeof raw === 'string' && /^\d{1,6}$/.test(raw) ? Number(raw) : 0
   const data = loadData(true)
-  res.json({ success: true, data: getFaceMergeSuggestions(data) })
+  res.json({ success: true, data: getFaceMergeSuggestions(data, offset) })
+})
+
+// Marks a suggested pair as "not the same person": stored persistently and
+// filtered out of every future suggestion list. Pairs whose clusters have
+// since been deleted or merged away are pruned on write.
+app.post('/api/face-clusters/merge-suggestions/exclude', (req, res) => {
+  const { leftId, rightId } = req.body ?? {}
+  if (typeof leftId !== 'string' || !leftId.trim()
+    || typeof rightId !== 'string' || !rightId.trim() || leftId === rightId) {
+    res.status(400).json({ success: false, error: 'leftId and rightId must be distinct non-empty strings' })
+    return
+  }
+  const data = loadData(true)
+  if (!data.faceClusters[leftId] || !data.faceClusters[rightId]) {
+    res.status(404).json({ success: false, error: 'Cluster not found' })
+    return
+  }
+  const excluded = getExcludedMergePairs()
+  excluded.add(mergePairKey(leftId, rightId))
+  const live = [...excluded].filter(key => {
+    const [a, b] = key.split('|')
+    return !!data.faceClusters[a] && !!data.faceClusters[b]
+  })
+  persistSettingScalar(FACE_MERGE_EXCLUSIONS_KEY, live.sort())
+  res.json({ success: true, data: { pairKey: mergePairKey(leftId, rightId), excluded: live.length } })
 })
 
 // --- Cluster name suggestions (metadata inference, nothing leaves the machine) ---

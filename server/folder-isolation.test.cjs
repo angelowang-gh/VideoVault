@@ -589,11 +589,11 @@ const suggestionSide = (id, faceIds, videoCount = 1, faceCount = faceIds.length)
 test('merge suggestions are empty with zero or one active cluster and never suggest self-merges', async t => {
   const f = await fixture(t, [])
   let before = f.diskState()
-  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0 })
+  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0, offset: 0 })
   assert.deepEqual(f.diskState(), before)
   await f.api('POST', `/api/videos/${f.ids.incoming}/face-assign`, { faces: [detectedFace(0)] })
   before = f.diskState()
-  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0 })
+  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0, offset: 0 })
   assert.deepEqual(f.diskState(), before)
 })
 
@@ -614,6 +614,7 @@ test('merge suggestions sort unique pairs by raw distance before rounding and en
   const before = f.diskState()
   const expected = {
     total: 3,
+    offset: 0,
     suggestions: [
       { left: suggestionSide('b', ['b-face']), right: suggestionSide('c', ['c-face']), distance: 0.123 },
       { left: suggestionSide('a', ['a-face']), right: suggestionSide('z', ['z-face']), distance: 0.123 },
@@ -710,7 +711,7 @@ test('merge suggestions ignore old-first hidden faces on a cold restart, reflect
   assert.deepEqual([withoutNested.suggestions[0].left, withoutNested.suggestions[0].right]
     .find(side => side.id === 'mixed'), suggestionSide('mixed', ['current-first', 'current-second']))
   fs.unlinkSync(f.files.current)
-  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0 })
+  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0, offset: 0 })
   assert.deepEqual(f.diskState(), before, 'missing videos must not delete historical face records or images')
   assert.deepEqual(modifiedTimes(), timesBefore)
 })
@@ -817,9 +818,9 @@ test('merge keeps target identity, all global historical faces, videos and image
     assert.deepEqual(thumb.body, thumbBytes)
   }
   const afterMerge = f.diskState()
-  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0 })
+  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0, offset: 0 })
   await f.restart()
-  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0 })
+  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0, offset: 0 })
   assert.deepEqual(f.diskState(), afterMerge)
 })
 
@@ -858,13 +859,13 @@ test('removing a folder invalidates an already offered merge in either direction
   await f.api('DELETE', '/api/scan-paths', { path: f.dirs.current })
   assertRetainedData(before, f.readData())
   const afterRemoval = f.diskState()
-  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0 })
+  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0, offset: 0 })
   await f.api('POST', '/api/face-clusters/merge', {
     sourceId: 'parent-person', targetId: 'nested-person',
   }, 404)
   assert.deepEqual(f.diskState(), afterRemoval)
   await f.restart()
-  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0 })
+  assert.deepEqual(await mergeSuggestions(f), { suggestions: [], total: 0, offset: 0 })
   await f.api('POST', '/api/face-clusters/merge', {
     sourceId: 'nested-person', targetId: 'parent-person',
   }, 404)
@@ -1122,4 +1123,52 @@ test('classification requires JSON and rejects foreign or malformed origins whil
     assert.deepEqual(result.body, { success: true, data: { id: f.ids.current, tagIds: body.tagIds, meta } })
     assertClassificationSaved(f, before, f.ids.current, body.tagIds, meta, writesBefore)
   }
+})
+
+test('match reports which descriptor drove each recommendation', async t => {
+  const f = await fixture(t)
+  // A two-person frame: only the second face resembles the active cluster,
+  // and the recommendation must say so instead of leaving the caller to bind
+  // "the first face" and hit the wrong person.
+  const recommendations = await match(f, 2.4, 0.2)
+  assert.equal(recommendations.length, 1)
+  assert.equal(recommendations[0].clusterId, 'mixed')
+  assert.equal(recommendations[0].descriptorIndex, 1)
+  assert.equal((await match(f, 0.2))[0].descriptorIndex, 0)
+})
+
+test('merge suggestions page their results and exclusions persist across restarts', async t => {
+  const f = await fixture(t, [
+    ['alpha', [['alpha-face', 'current', 0]]],
+    ['beta', [['beta-face', 'nested', 0.2]]],
+    ['gamma', [['gamma-face', 'current', 0.4]]],
+    ['far', [['far-face', 'nested', 5]]],
+  ])
+
+  const pairs = data => data.suggestions.map(s => `${s.left.id}:${s.right.id}`)
+  const first = await f.api('GET', '/api/face-clusters/merge-suggestions')
+  assert.equal(first.total, 3, 'the far cluster stays beyond the suggestion threshold')
+  assert.equal(first.suggestions.length, 3)
+  assert.deepEqual(pairs(first), ['alpha:beta', 'beta:gamma', 'alpha:gamma'])
+  assert.equal(first.offset, 0)
+
+  const second = await f.api('GET', '/api/face-clusters/merge-suggestions?offset=1')
+  assert.equal(second.total, 3)
+  assert.equal(second.offset, 1)
+  assert.deepEqual(pairs(second), ['beta:gamma', 'alpha:gamma'])
+
+  const excluded = await f.api('POST', '/api/face-clusters/merge-suggestions/exclude', { leftId: 'alpha', rightId: 'beta' })
+  assert.equal(excluded.pairKey, 'alpha|beta')
+  await f.api('POST', '/api/face-clusters/merge-suggestions/exclude', { leftId: 'alpha', rightId: 'alpha' }, 400)
+  await f.api('POST', '/api/face-clusters/merge-suggestions/exclude', { leftId: 'alpha', rightId: 'no-such-cluster' }, 404)
+
+  const after = await f.api('GET', '/api/face-clusters/merge-suggestions')
+  assert.equal(after.total, 2, 'an excluded pair leaves the list and the total')
+  assert.deepEqual(pairs(after), ['beta:gamma', 'alpha:gamma'])
+
+  // The dismissal must survive a restart, not just the current session.
+  await f.restart()
+  const reloaded = await f.api('GET', '/api/face-clusters/merge-suggestions')
+  assert.equal(reloaded.total, 2)
+  assert.deepEqual(pairs(reloaded), ['beta:gamma', 'alpha:gamma'])
 })

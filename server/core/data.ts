@@ -836,6 +836,12 @@ export function persistSettingScalar(key: string, value: unknown): void {
     .run(key, JSON.stringify(value))
 }
 
+// Read counterpart for settings a domain module owns without a place in the
+// AppData shape (e.g. dismissed merge suggestions).
+export function getSettingValue<T>(key: string, fallback: T): T {
+  return readSettingScalar(key, fallback)
+}
+
 // Cheap directory census for the backup manifest and the settings-page cache
 // panel: file counts and total bytes per derived-asset directory. The walk is
 // one sync stat per cached file — milliseconds on an idle machine, seconds on

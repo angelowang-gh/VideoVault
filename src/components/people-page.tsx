@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
-import { Pencil, Check, X, Users, User, Film, Merge, RefreshCw, Sparkles, Wand2 } from 'lucide-react'
+import { Pencil, Check, X, Users, User, Film, Merge, RefreshCw, Sparkles, Wand2, UserX } from 'lucide-react'
 import { Button } from './ui/button'
+import { useConfirm } from './ui/confirm'
+import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
 import { RenameMergeConfirmDialog, findSameNameClusters } from './person-rename-merge'
 import type { FaceClusterInfo, FaceMergePerson, FaceMergeSuggestion, FaceMergeSuggestionsResult, ClusterNameSuggestion, ClusterNameSuggestionsResult } from '@/lib/types'
@@ -103,6 +105,7 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
 
 function MergeSuggestions() {
   const { faceClusters, scanPaths, mergeFaceClusters } = useApp()
+  const { confirm, dialog } = useConfirm()
   const [revision, setRevision] = useState(0)
   const [result, setResult] = useState<{
     clusters: FaceClusterInfo[]
@@ -111,12 +114,17 @@ function MergeSuggestions() {
     data?: FaceMergeSuggestionsResult
     error?: string
   } | null>(null)
+  // Pages beyond the first 20 pairs, appended by "Load more"; a dismissed pair
+  // shrinks the server-side total, so accumulated length stays a valid offset.
+  const [extraPages, setExtraPages] = useState<FaceMergeSuggestion[]>([])
+  const [loadingMore, setLoadingMore] = useState(false)
   const [selected, setSelected] = useState<FaceMergeSuggestion | null>(null)
   const [message, setMessage] = useState<{ paths: string[]; text: string } | null>(null)
 
   useEffect(() => {
     let cancelled = false
     setSelected(null)
+    setExtraPages([])
     const scope = { clusters: faceClusters, paths: scanPaths, revision }
     api.getFaceMergeSuggestions()
       .then(data => { if (!cancelled) setResult({ ...scope, data }) })
@@ -126,7 +134,34 @@ function MergeSuggestions() {
 
   const current = result?.clusters === faceClusters && result.paths === scanPaths && result.revision === revision ? result : null
   const suggestions = current?.data?.suggestions ?? []
-  const activeSelection = selected && suggestions.includes(selected) ? selected : null
+  const shown = [...suggestions, ...extraPages]
+  const activeSelection = selected && shown.includes(selected) ? selected : null
+  const remaining = current?.data ? current.data.total - shown.length : 0
+
+  const loadMore = async () => {
+    if (!current?.data || loadingMore) return
+    setLoadingMore(true)
+    try {
+      const data = await api.getFaceMergeSuggestions(shown.length)
+      setExtraPages(pages => [...pages, ...data.suggestions])
+    } catch (err) {
+      toast(`Could not load more suggestions: ${(err as Error).message}`, 'error')
+    } finally {
+      setLoadingMore(false)
+    }
+  }
+
+  const excludePair = async (suggestion: FaceMergeSuggestion) => {
+    const ok = await confirm(`Mark "${suggestion.left.name}" and "${suggestion.right.name}" as different people?\nThe pair is remembered and never suggested again. Merging stays possible through Edit on the People page.`)
+    if (!ok) return
+    try {
+      await api.excludeMergeSuggestion(suggestion.left.id, suggestion.right.id)
+      setMessage({ paths: scanPaths, text: `Marked "${suggestion.left.name}" and "${suggestion.right.name}" as different people` })
+      setRevision(value => value + 1)
+    } catch (err) {
+      toast(`Could not exclude the pair: ${(err as Error).message}`, 'error')
+    }
+  }
 
   const confirmMerge = async (sourceId: string, targetId: string, name: string) => {
     await mergeFaceClusters(sourceId, targetId)
@@ -156,9 +191,9 @@ function MergeSuggestions() {
         <p className="py-5 text-sm text-muted-foreground">No merge suggestions right now; that does not guarantee every person is correctly separated.</p>
       ) : (
         <>
-          <p className="mt-3 text-xs text-muted-foreground">{current.data!.total} candidate pair(s), showing the closest {suggestions.length}; a smaller distance means more similar — this is not a confidence probability.</p>
+          <p className="mt-3 text-xs text-muted-foreground">{current.data!.total} candidate pair(s), showing the closest {shown.length}; a smaller distance means more similar — this is not a confidence probability.</p>
           <div className="mt-3 grid gap-3 xl:grid-cols-2">
-            {suggestions.map(suggestion => (
+            {shown.map(suggestion => (
               <div key={`${suggestion.left.id}:${suggestion.right.id}`} className="rounded-lg border border-border bg-background/50 p-3">
                 <div className="grid grid-cols-2 gap-3">
                   <MergePersonPreview person={suggestion.left} />
@@ -166,16 +201,36 @@ function MergeSuggestions() {
                 </div>
                 <div className="mt-3 flex items-center justify-between gap-2 border-t border-border pt-3">
                   <span className="text-xs text-muted-foreground">Distance {suggestion.distance.toFixed(3)}</span>
-                  <Button variant="outline" size="sm" onClick={() => setSelected(suggestion)}>Review & merge</Button>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      title="Never suggest merging these two"
+                      onClick={() => void excludePair(suggestion)}
+                    >
+                      <UserX className="mr-1 h-3.5 w-3.5" />
+                      Not the same person
+                    </Button>
+                    <Button variant="outline" size="sm" onClick={() => setSelected(suggestion)}>Review & merge</Button>
+                  </div>
                 </div>
               </div>
             ))}
           </div>
+          {remaining > 0 && (
+            <div className="mt-3">
+              <Button variant="outline" size="sm" disabled={loadingMore} onClick={() => void loadMore()}>
+                <RefreshCw className={cn('mr-1 h-3.5 w-3.5', loadingMore && 'animate-spin')} />
+                {loadingMore ? 'Loading…' : `Load more (${remaining} left)`}
+              </Button>
+            </div>
+          )}
         </>
       )}
       {activeSelection && (
         <MergeConfirmation suggestion={activeSelection} onClose={() => setSelected(null)} onConfirm={confirmMerge} />
       )}
+      {dialog}
     </section>
   )
 }

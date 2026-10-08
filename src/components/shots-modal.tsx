@@ -8,6 +8,7 @@ import type { VideoFile, VideoShot, FaceRecommendation } from '@/lib/types'
 import { X, RefreshCw, Check, UserPlus, ChevronLeft, ChevronRight, Trash2 } from 'lucide-react'
 import { PersonNameSuggestionsDialog } from './person-name-suggestions'
 import { useConfirm } from './ui/confirm'
+import { toast } from './ui/toast'
 
 interface ShotsModalProps {
   video: VideoFile
@@ -32,6 +33,11 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
   const [error, setError] = useState<string | null>(null)
   const [regenerating, setRegenerating] = useState(false)
   const [detectedFaces, setDetectedFaces] = useState<DetectedFace[] | null>(null)
+  // Faces are assigned one at a time: recommendations from a whole frame can
+  // be driven by a different face than the one that gets bound, so the user
+  // picks the face first, then its person.
+  const [selectedFaceIndex, setSelectedFaceIndex] = useState(0)
+  const [assignedIndices, setAssignedIndices] = useState<Set<number>>(new Set())
   const [recommendations, setRecommendations] = useState<FaceRecommendation[] | null>(null)
   const [assigning, setAssigning] = useState(false)
   const [assignedName, setAssignedName] = useState<string | null>(null)
@@ -45,6 +51,8 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     setSelectedIndex(null)
     setError(null)
     setDetectedFaces(null)
+    setAssignedIndices(new Set())
+    setSelectedFaceIndex(0)
     setRecommendations(null)
     setAssignedName(null)
     api.getVideoShots(video.id)
@@ -53,8 +61,8 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     return () => { cancelled = true }
   }, [video.id])
 
-  // Detect actor faces across the shots once they are loaded, then ask the
-  // server which known clusters they resemble.
+  // Detect actor faces across the shots once they are loaded; the matched
+  // person suggestions follow per selected face in the effect below.
   useEffect(() => {
     if (!shots) return
     let cancelled = false
@@ -88,17 +96,27 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
       const unique = dedupeFaces(all)
       if (cancelled) return
       setDetectedFaces(unique)
-      if (unique.length > 0) {
-        try {
-          const result = await api.matchFaces(unique.map(f => f.descriptor))
-          if (!cancelled) setRecommendations(result.recommendations)
-        } catch {
-          if (!cancelled) setRecommendations([])
-        }
-      }
+      setAssignedIndices(new Set())
+      setSelectedFaceIndex(0)
     })()
     return () => { cancelled = true }
   }, [shots, version])
+
+  // Recommendations are per face: matching a whole multi-person frame at once
+  // answers "which cluster is anywhere in here", not "who is this face".
+  useEffect(() => {
+    const face = detectedFaces?.[selectedFaceIndex]
+    if (!face || assignedIndices.has(selectedFaceIndex)) {
+      setRecommendations(null)
+      return
+    }
+    let cancelled = false
+    setRecommendations(null)
+    api.matchFaces([face.descriptor])
+      .then(result => { if (!cancelled) setRecommendations(result.recommendations) })
+      .catch(() => { if (!cancelled) setRecommendations([]) })
+    return () => { cancelled = true }
+  }, [detectedFaces, selectedFaceIndex, assignedIndices])
 
   useEffect(() => {
     const dialog = previewRef.current
@@ -152,6 +170,8 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     setCoverError(null)
     setCoverSaved(false)
     setDetectedFaces(null)
+    setAssignedIndices(new Set())
+    setSelectedFaceIndex(0)
     setRecommendations(null)
     setAssignedName(null)
     try {
@@ -168,12 +188,24 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
   }
 
   const handleAssign = async (clusterId: string | null) => {
-    if (!detectedFaces || detectedFaces.length === 0 || assigning || assignedName) return
+    if (!detectedFaces || assigning || assignedName) return
+    const face = detectedFaces[selectedFaceIndex]
+    if (!face || assignedIndices.has(selectedFaceIndex)) return
     setAssigning(true)
     try {
-      const result = await api.assignFaces(video.id, clusterId, detectedFaces)
+      const result = await api.assignFaces(video.id, clusterId, [face])
       await refreshFaces()
-      setAssignedName(result.name ?? 'New person')
+      const nextAssigned = new Set(assignedIndices)
+      nextAssigned.add(selectedFaceIndex)
+      setAssignedIndices(nextAssigned)
+      const name = result.name ?? 'New person'
+      const remaining = detectedFaces.length - nextAssigned.size
+      if (remaining === 0) {
+        setAssignedName(name)
+      } else {
+        toast(`Face added to "${name}" — ${remaining} left in this video`, 'success')
+        setSelectedFaceIndex(detectedFaces.findIndex((_, index) => !nextAssigned.has(index)))
+      }
     } catch {
       // Keep the choices visible so the user can retry
     } finally {
@@ -337,8 +369,35 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
             </p>
           ) : (
             <div className="flex flex-wrap items-center gap-2">
+              {detectedFaces.length > 1 && (
+                <div className="flex w-full flex-wrap items-center gap-1.5">
+                  {detectedFaces.map((face, index) => {
+                    const assigned = assignedIndices.has(index)
+                    const isSelected = index === selectedFaceIndex
+                    return (
+                      <button
+                        key={index}
+                        type="button"
+                        disabled={assigned || assigning}
+                        onClick={() => setSelectedFaceIndex(index)}
+                        title={assigned ? 'Already assigned' : `Assign face ${index + 1} of ${detectedFaces.length}`}
+                        className={cn(
+                          'relative h-9 w-9 shrink-0 overflow-hidden rounded-full border-2 transition-smooth',
+                          assigned ? 'border-primary/40 opacity-40' : isSelected ? 'border-primary' : 'border-transparent opacity-70 hover:opacity-100',
+                        )}
+                      >
+                        <img src={face.thumbDataUrl} alt={`Detected face ${index + 1}`} className="h-full w-full object-cover" />
+                        {assigned && <Check className="absolute inset-0 m-auto h-4 w-4 text-primary" />}
+                      </button>
+                    )
+                  })}
+                  <span className="text-[10px] text-muted-foreground">
+                    Pick a face first — the choices below apply to the selected face only.
+                  </span>
+                </div>
+              )}
               {recommendations !== null && recommendations.length === 0 && (
-                <p className="text-xs text-muted-foreground">Faces were detected but none closely match an existing person; you can create a new one.</p>
+                <p className="text-xs text-muted-foreground">This face does not closely match an existing person; you can create a new one.</p>
               )}
               {recommendations?.map(rec => (
                 <button
@@ -361,11 +420,11 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
                 <button
                   disabled={assigning}
                   onClick={() => handleAssign(null)}
-                  title="Create a new people album"
+                  title="Create a new people album from the selected face"
                   className="flex items-center gap-1.5 rounded-full border border-dashed border-muted-foreground/40 py-1 pl-1 pr-3 text-xs text-muted-foreground transition-smooth hover:border-primary hover:text-primary disabled:pointer-events-none disabled:opacity-50"
                 >
                   <img
-                    src={detectedFaces[0].thumbDataUrl}
+                    src={(detectedFaces[selectedFaceIndex] ?? detectedFaces[0]).thumbDataUrl}
                     alt="New person"
                     className="h-9 w-9 rounded-full border border-border object-cover"
                   />
@@ -389,8 +448,8 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
                 if (others.length === 0) return null
                 return (
                   <select
-                    aria-label="Assign to an existing person from the library"
-                    title="Assign these faces to any person already in the library"
+                    aria-label="Assign the selected face to an existing person from the library"
+                    title="Assign the selected face to any person already in the library"
                     disabled={assigning}
                     value=""
                     onChange={e => {

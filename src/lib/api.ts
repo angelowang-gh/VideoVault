@@ -291,7 +291,13 @@ export const api = {
     request<void>(`/face-clusters/${id}`, { method: 'PUT', body: JSON.stringify({ name }) }),
   deleteFaceCluster: (id: string) =>
     request<void>(`/face-clusters/${id}`, { method: 'DELETE' }),
-  getFaceMergeSuggestions: () => request<FaceMergeSuggestionsResult>('/face-clusters/merge-suggestions'),
+  getFaceMergeSuggestions: (offset = 0) =>
+    request<FaceMergeSuggestionsResult>(`/face-clusters/merge-suggestions?offset=${offset}`),
+  excludeMergeSuggestion: (leftId: string, rightId: string) =>
+    request<{ pairKey: string; excluded: number }>('/face-clusters/merge-suggestions/exclude', {
+      method: 'POST',
+      body: JSON.stringify({ leftId, rightId }),
+    }),
   getClusterNameSuggestions: () => request<ClusterNameSuggestionsResult>('/face-clusters/name-suggestions'),
   applyClusterName: (clusterId: string, name: string, expectedClusterName: string) =>
     request<{ cluster: { id: string; name: string }; videos: number }>(`/face-clusters/${clusterId}/apply-name`, {
