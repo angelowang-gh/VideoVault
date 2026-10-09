@@ -192,8 +192,81 @@ test('a cross-origin forgery from a LAN client is rejected without saving', asyn
     headers: { Origin: 'http://evil.example' },
   })
   assert.equal(response.status, 403, response.text)
-  assert.match(response.body.error, /Video editing/)
+  // The shared write guard phrases every rejection the same way now.
+  assert.match(response.body.error, /Library editing/)
   assert.equal(f.server.state.getState().videoMeta[f.id]?.rating, undefined, 'rejected writes must not save')
+})
+
+test('every meta.ts write route rejects a cross-origin forgery', async t => {
+  const f = await fixture(t)
+  const cases = [
+    ['POST', '/api/tags', { name: 'Injected', color: 'red' }],
+    ['PUT', `/api/tags/${f.id}`, { name: 'Renamed' }],
+    ['DELETE', '/api/tags/whatever'],
+    ['PUT', `/api/videos/${f.id}/tags`, { tagIds: [] }],
+    ['PUT', `/api/videos/${f.id}/meta`, { rating: 5 }],
+    ['POST', '/api/videos/batch-meta', { updates: { [f.id]: { rating: 5 } } }],
+    ['POST', '/api/videos/batch-tags', { videoIds: [f.id], mode: 'replace', tagIds: [] }],
+    ['PUT', '/api/countries', { countries: ['Evil'] }],
+    ['PUT', '/api/scenes', { scenes: ['Evil'] }],
+    ['PUT', '/api/persons', { persons: ['Evil'] }],
+  ]
+  for (const [method, route, body] of cases) {
+    const response = await f.server.request(method, route, {
+      body,
+      remoteAddress: LAN_CLIENT,
+      headers: { Origin: 'http://evil.example' },
+    })
+    assert.equal(response.status, 403, `${method} ${route} must reject a forged origin, got ${response.status}`)
+  }
+  const state = f.server.state.getState()
+  assert.equal(state.tags.some(t => t.name === 'Injected' || t.name === 'Renamed'), false,
+    'no tag may be created or renamed by a forged request')
+  assert.equal(state.videoMeta[f.id]?.rating, undefined, 'no metadata may be written by a forged request')
+  assert.deepEqual(state.countries.includes('Evil'), false, 'no classification list may be rewritten')
+})
+
+test('the writable metadata whitelist rejects probed and unknown fields', async t => {
+  const f = await fixture(t)
+  // `width`, `codec` and `undecodable` are ffmpeg-owned; a request must not be
+  // able to forge them, and an entirely unknown key must not be spread into
+  // the persisted row either.
+  for (const patch of [
+    { width: 9999 },
+    { codec: 'h264' },
+    { undecodable: true },
+    { duration: 12345 },
+    { rating: 9 },
+    { notAField: 'x' },
+    'notanobject',
+    ['array'],
+  ]) {
+    const response = await f.server.request('PUT', `/api/videos/${f.id}/meta`, { body: patch })
+    assert.equal(response.status, 400, `PATCH ${JSON.stringify(patch)} must be rejected`)
+  }
+  // A legitimate user-owned patch still lands.
+  const ok = await f.server.request('PUT', `/api/videos/${f.id}/meta`, { body: { rating: 4, synopsis: 'ok' } })
+  assert.equal(ok.status, 200, ok.text)
+  const stored = f.server.state.getState().videoMeta[f.id]
+  assert.equal(stored.rating, 4)
+  assert.equal(stored.synopsis, 'ok')
+})
+
+test('batch-meta refuses an unbounded or partially invalid payload', async t => {
+  const f = await fixture(t)
+  const empty = await f.server.request('POST', '/api/videos/batch-meta', { body: { updates: {} } })
+  assert.equal(empty.status, 400, 'an empty update set is pointless and must be refused')
+
+  // A valid entry followed by an invalid one must write neither: validation
+  // completes before the first persist, not interleaved with it. Note the
+  // rejected id has to be genuinely malformed — the id alphabet is [a-z0-9]
+  // after "v_", so "v_bad" would be perfectly legal.
+  const mixed = await f.server.request('POST', '/api/videos/batch-meta', {
+    body: { updates: { [f.id]: { rating: 5 }, 'v_../../etc': { rating: 1 } } },
+  })
+  assert.equal(mixed.status, 400, JSON.stringify(mixed.body))
+  assert.equal(f.server.state.getState().videoMeta[f.id], undefined,
+    'a rejected batch must not leave its earlier entries applied')
 })
 
 test('file-touching routes stay restricted to the host machine', async t => {

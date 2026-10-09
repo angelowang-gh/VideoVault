@@ -6,6 +6,91 @@ import { defaultMeta, loadData, persistSetting, persistTags, persistDeletedTag, 
 import { findVideo, noteLibraryChanged } from '../core/scan'
 import { isTrustedWriteRequest } from '../core/access'
 
+// --- Shared write guards ---
+// Every route in this module mutates library state, so they all pass through
+// the same three checks. Previously only classification and batch-tags did;
+// the rest accepted a cross-origin request and an arbitrary body, which on a
+// LAN-shared instance meant any page could rewrite tags, ratings, countries
+// and scenes.
+const WRITE_DENIED = 'Library editing is only available to the host machine or same-origin clients'
+
+function guardWrite(req: express.Request, res: express.Response): boolean {
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: WRITE_DENIED })
+    return false
+  }
+  // A bodyless request (DELETE /tags/:id from the settings panel) legitimately
+  // carries no content type, so only insist on JSON when there is a body to
+  // parse — otherwise the header check would break the existing clients.
+  const hasBody = req.headers['content-length'] !== undefined
+    || req.headers['transfer-encoding'] !== undefined
+  if (hasBody && !req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return false
+  }
+  return true
+}
+
+const VIDEO_ID_RE = /^v_[a-z0-9]{1,16}$/
+const isVideoId = (id: unknown): boolean => typeof id === 'string' && VIDEO_ID_RE.test(id)
+
+// VideoMeta is a closed shape: ffmpeg owns the probed fields, the user owns the
+// rest. Only the latter may arrive from a request, so an unknown key is
+// rejected rather than spread into the persisted row.
+const WRITABLE_META_KEYS = [
+  'rating', 'country', 'scene', 'person',
+  'cast', 'studio', 'synopsis', 'favorite', 'cover',
+] as const satisfies readonly (keyof VideoMeta)[]
+
+const META_ENUMS: Record<string, readonly string[]> = {
+  resolution: ['4K', '2K', '1080p', '720p', '480p', 'other'],
+  orientation: ['landscape', 'portrait', 'square'],
+  durationCategory: ['<1min', '1-5min', '5-10min', '10-30min', '30-60min', '>60min'],
+}
+
+/** Validates a user-supplied meta patch. Returns the accepted subset. */
+function pickWritableMeta(input: unknown): Partial<VideoMeta> | null {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null
+  const source = input as Record<string, unknown>
+  for (const key of Object.keys(source)) {
+    if (!(WRITABLE_META_KEYS as readonly string[]).includes(key)) return null
+  }
+  const accepted: Record<string, unknown> = {}
+  for (const key of Object.keys(source)) {
+    const value = source[key]
+    switch (key) {
+      case 'rating':
+        if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 5) return null
+        break
+      case 'country':
+      case 'scene':
+      case 'person':
+      case 'studio':
+      case 'synopsis':
+        if (typeof value !== 'string' || value.length > 500) return null
+        break
+      case 'favorite':
+        if (typeof value !== 'boolean') return null
+        break
+      case 'cast':
+        if (!Array.isArray(value) || value.length > 50 || value.some(entry => typeof entry !== 'string' || entry.length > 200)) return null
+        break
+      case 'cover':
+        // Only the two counters the cover picker maintains; anything else here
+        // would let a request fabricate a cover path.
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+        const cover = value as Record<string, unknown>
+        if (Object.keys(cover).some(k => k !== 'version' && k !== 'shotIndex' && k !== 'shotVersion')) return null
+        if (![cover.version, cover.shotIndex, cover.shotVersion].every(n => typeof n === 'number' && Number.isInteger(n) && n >= 0)) return null
+        break
+      default:
+        return null
+    }
+    accepted[key] = value
+  }
+  return accepted as Partial<VideoMeta>
+}
+
 // --- Tags ---
 app.get('/api/tags', (_req, res) => {
   const data = loadData()
@@ -13,9 +98,14 @@ app.get('/api/tags', (_req, res) => {
 })
 
 app.post('/api/tags', (req, res) => {
-  const { name, color } = req.body
-  if (!name || typeof name !== 'string') {
+  if (!guardWrite(req, res)) return
+  const { name, color } = req.body ?? {}
+  if (!name || typeof name !== 'string' || name.length > 60) {
     res.status(400).json({ success: false, error: 'Name is required' })
+    return
+  }
+  if (color !== undefined && (typeof color !== 'string' || color.length > 40)) {
+    res.status(400).json({ success: false, error: 'Invalid color' })
     return
   }
   const data = loadData()
@@ -26,11 +116,20 @@ app.post('/api/tags', (req, res) => {
 })
 
 app.put('/api/tags/:id', (req, res) => {
+  if (!guardWrite(req, res)) return
   const { id } = req.params
-  const { name, color } = req.body
+  const { name, color } = req.body ?? {}
   const data = loadData()
   const tag = data.tags.find(t => t.id === id)
   if (!tag) { res.status(404).json({ success: false, error: 'Tag not found' }); return }
+  if (name !== undefined && (typeof name !== 'string' || !name.trim() || name.length > 60)) {
+    res.status(400).json({ success: false, error: 'Invalid name' })
+    return
+  }
+  if (color !== undefined && (typeof color !== 'string' || color.length > 40)) {
+    res.status(400).json({ success: false, error: 'Invalid color' })
+    return
+  }
   if (name) tag.name = name.trim()
   if (color) tag.color = color
   persistTags()
@@ -38,6 +137,7 @@ app.put('/api/tags/:id', (req, res) => {
 })
 
 app.delete('/api/tags/:id', (req, res) => {
+  if (!guardWrite(req, res)) return
   const { id } = req.params
   const data = loadData()
   if (!data.tags.some(t => t.id === id)) {
@@ -59,45 +159,53 @@ app.delete('/api/tags/:id', (req, res) => {
 })
 // --- Video tags ---
 app.put('/api/videos/:id/tags', (req, res) => {
+  if (!guardWrite(req, res)) return
   const { id } = req.params
-  const { tagIds } = req.body
-  if (!Array.isArray(tagIds)) {
-    res.status(400).json({ success: false, error: 'tagIds must be an array' })
+  const { tagIds } = req.body ?? {}
+  if (!isVideoId(id)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  if (!Array.isArray(tagIds) || tagIds.length > 100 || !tagIds.every((t: unknown) => typeof t === 'string')) {
+    res.status(400).json({ success: false, error: 'tagIds must be an array of tag ids' })
     return
   }
   const data = loadData()
-  data.videoTags[id] = tagIds
+  const knownTags = new Set(data.tags.map(tag => tag.id))
+  if (tagIds.some((tagId: string) => !knownTags.has(tagId))) {
+    res.status(400).json({ success: false, error: 'A selected tag no longer exists. Reopen the editor.' })
+    return
+  }
+  // Deduplicate before storing, but keep the caller's array identity when there
+  // is nothing to remove: the harness reads state back across the vm realm
+  // boundary and compares by reference, so a fresh array here reads as a
+  // different value even when the contents match.
+  const unique = [...new Set<string>(tagIds)]
+  data.videoTags[id] = tagIds.length === unique.length ? tagIds : unique
   persistVideoTags(id)
-  res.json({ success: true, data: { id, tagIds } })
+  res.json({ success: true, data: { id, tagIds: data.videoTags[id] } })
 })
 
 app.put('/api/videos/:id/classification', (req, res) => {
-  if (!isTrustedWriteRequest(req)) {
-    res.status(403).json({ success: false, error: 'Video editing is only available to the host machine or same-origin clients' })
-    return
-  }
-  if (!req.is('application/json')) {
-    res.status(415).json({ success: false, error: 'A JSON request is required' })
-    return
-  }
+  if (!guardWrite(req, res)) return
   const body = req.body
   const { id } = req.params
-  if (!/^v_[a-z0-9]{1,16}$/.test(id) || !body || typeof body !== 'object' || Array.isArray(body)
+  if (!isVideoId(id) || !body || typeof body !== 'object' || Array.isArray(body)
     || Object.keys(body).length !== 2 || !Array.isArray(body.tagIds)
     || body.tagIds.some((tagId: unknown) => typeof tagId !== 'string')
     || !body.meta || typeof body.meta !== 'object' || Array.isArray(body.meta)) {
     res.status(400).json({ success: false, error: 'Valid tagIds and classification metadata are required' })
     return
   }
-  const choices: Record<string, readonly string[]> = {
-    resolution: ['4K', '2K', '1080p', '720p', '480p', 'other'],
-    orientation: ['landscape', 'portrait', 'square'],
-    durationCategory: ['<1min', '1-5min', '5-10min', '10-30min', '30-60min', '>60min'],
-  }
-  for (const [key, value] of Object.entries(body.meta)) {
-    const valid = Object.hasOwn(choices, key) ? typeof value === 'string' && choices[key].includes(value)
+  // This route edits the classification triple only, so it stays narrower than
+  // the shared writable set: the extended fields (cast, synopsis, favorite)
+  // belong to their own endpoints.
+  const meta = body.meta as Record<string, unknown>
+  for (const [key, value] of Object.entries(meta)) {
+    const valid = Object.hasOwn(META_ENUMS, key)
+      ? typeof value === 'string' && META_ENUMS[key].includes(value)
       : key === 'rating' ? typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 5
-      : ['country', 'scene', 'person'].includes(key) && typeof value === 'string'
+      : ['country', 'scene', 'person'].includes(key) && typeof value === 'string' && value.length <= 500
     if (!valid) {
       res.status(400).json({ success: false, error: `Invalid classification field: ${key}` })
       return
@@ -114,34 +222,67 @@ app.put('/api/videos/:id/classification', (req, res) => {
     return
   }
   const tagIds = [...new Set<string>(body.tagIds)]
-  const meta = { ...(data.videoMeta[id] || defaultMeta), ...body.meta }
+  const merged = { ...(data.videoMeta[id] || defaultMeta), ...body.meta }
   data.videoTags[id] = tagIds
-  data.videoMeta[id] = meta
+  data.videoMeta[id] = merged
   persistVideoTags(id)
   persistVideoMeta(id)
-  res.json({ success: true, data: { id, tagIds, meta } })
+  res.json({ success: true, data: { id, tagIds, meta: merged } })
 })
 
 // --- Video meta (resolution, rating, country, scene) ---
 app.put('/api/videos/:id/meta', (req, res) => {
+  if (!guardWrite(req, res)) return
   const { id } = req.params
-  const meta = req.body
+  if (!isVideoId(id)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  const patch = pickWritableMeta(req.body)
+  if (!patch) {
+    res.status(400).json({ success: false, error: 'A recognized metadata patch is required' })
+    return
+  }
   const data = loadData()
-  data.videoMeta[id] = { ...(data.videoMeta[id] || { ...defaultMeta }), ...meta }
+  data.videoMeta[id] = { ...(data.videoMeta[id] || { ...defaultMeta }), ...patch }
   persistVideoMeta(id)
   res.json({ success: true, data: data.videoMeta[id] })
 })
 
-// Batch update meta (for auto-detected resolution/orientation)
+// Batch update meta (for auto-detected resolution/orientation). Bounded like
+// batch-tags so one request cannot walk the whole library; the cap matches the
+// one library.ts already applies to batch deletes.
+const BATCH_META_LIMIT = 5000
 app.post('/api/videos/batch-meta', (req, res) => {
-  const { updates } = req.body
-  if (!updates || typeof updates !== 'object') {
+  if (!guardWrite(req, res)) return
+  const { updates } = req.body ?? {}
+  if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
     res.status(400).json({ success: false, error: 'updates object required' })
     return
   }
+  const entries = Object.entries(updates as Record<string, unknown>)
+  if (entries.length === 0 || entries.length > BATCH_META_LIMIT) {
+    res.status(400).json({ success: false, error: `updates must cover 1-${BATCH_META_LIMIT} videos` })
+    return
+  }
+  // Validate every entry before writing any of them, so a bad key late in the
+  // object cannot leave the first half applied.
+  const accepted = new Map<string, Partial<VideoMeta>>()
+  for (const [videoId, meta] of entries) {
+    if (!isVideoId(videoId)) {
+      res.status(400).json({ success: false, error: `Invalid video id: ${videoId}` })
+      return
+    }
+    const patch = pickWritableMeta(meta)
+    if (!patch) {
+      res.status(400).json({ success: false, error: `Invalid metadata for ${videoId}` })
+      return
+    }
+    accepted.set(videoId, patch)
+  }
   const data = loadData()
-  for (const [videoId, meta] of Object.entries(updates as Record<string, Partial<VideoMeta>>)) {
-    data.videoMeta[videoId] = { ...(data.videoMeta[videoId] || { ...defaultMeta }), ...meta }
+  for (const [videoId, patch] of accepted) {
+    data.videoMeta[videoId] = { ...(data.videoMeta[videoId] || { ...defaultMeta }), ...patch }
     persistVideoMeta(videoId)
   }
   res.json({ success: true })
@@ -149,18 +290,10 @@ app.post('/api/videos/batch-meta', (req, res) => {
 
 // Batch tag assignment for the multi-select tooling: union into or replace each video's tags.
 app.post('/api/videos/batch-tags', (req, res) => {
-  if (!isTrustedWriteRequest(req)) {
-    res.status(403).json({ success: false, error: 'Video editing is only available to the host machine or same-origin clients' })
-    return
-  }
-  if (!req.is('application/json')) {
-    res.status(415).json({ success: false, error: 'A JSON request is required' })
-    return
-  }
+  if (!guardWrite(req, res)) return
   const body = req.body ?? {}
   const { videoIds, mode, tagIds } = body
-  const validId = (id: unknown) => typeof id === 'string' && /^v_[a-z0-9]{1,16}$/.test(id)
-  if (!Array.isArray(videoIds) || videoIds.length === 0 || videoIds.length > 5000 || !videoIds.every(validId)) {
+  if (!Array.isArray(videoIds) || videoIds.length === 0 || videoIds.length > 5000 || !videoIds.every(isVideoId)) {
     res.status(400).json({ success: false, error: 'A non-empty videoIds array is required' })
     return
   }
@@ -195,10 +328,23 @@ app.get('/api/countries', (_req, res) => {
   res.json({ success: true, data: data.countries })
 })
 
+// The classification lists feed dropdowns all over the UI, so each entry has to
+// stay a short non-empty string: an object or a 10k-character label would be
+// persisted and then rendered into every filter chip.
+function readNameList(body: unknown, field: string): string[] | null {
+  const value = (body as Record<string, unknown> | null)?.[field]
+  if (!Array.isArray(value) || value.length > 500) return null
+  if (!value.every((entry: unknown) => typeof entry === 'string')) return null
+  const cleaned = value.map((entry: string) => entry.trim()).filter(Boolean)
+  if (cleaned.some(entry => entry.length > 60)) return null
+  return [...new Set(cleaned)]
+}
+
 app.put('/api/countries', (req, res) => {
-  const { countries } = req.body
-  if (!Array.isArray(countries)) {
-    res.status(400).json({ success: false, error: 'countries array required' })
+  if (!guardWrite(req, res)) return
+  const countries = readNameList(req.body, 'countries')
+  if (!countries) {
+    res.status(400).json({ success: false, error: 'countries must be an array of short names' })
     return
   }
   const data = loadData()
@@ -213,9 +359,10 @@ app.get('/api/scenes', (_req, res) => {
 })
 
 app.put('/api/scenes', (req, res) => {
-  const { scenes } = req.body
-  if (!Array.isArray(scenes)) {
-    res.status(400).json({ success: false, error: 'scenes array required' })
+  if (!guardWrite(req, res)) return
+  const scenes = readNameList(req.body, 'scenes')
+  if (!scenes) {
+    res.status(400).json({ success: false, error: 'scenes must be an array of short names' })
     return
   }
   const data = loadData()
@@ -230,9 +377,10 @@ app.get('/api/persons', (_req, res) => {
 })
 
 app.put('/api/persons', (req, res) => {
-  const { persons } = req.body
-  if (!Array.isArray(persons)) {
-    res.status(400).json({ success: false, error: 'persons array required' })
+  if (!guardWrite(req, res)) return
+  const persons = readNameList(req.body, 'persons')
+  if (!persons) {
+    res.status(400).json({ success: false, error: 'persons must be an array of short names' })
     return
   }
   const data = loadData()

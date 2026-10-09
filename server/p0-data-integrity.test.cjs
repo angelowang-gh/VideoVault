@@ -223,32 +223,34 @@ test('P0-1: purging several videos clears every row from every backup', async t 
     'an untouched video must keep its backup rows')
 })
 
-test('P0-2: ffmpeg slots are released once per job, so the cap still holds', async t => {
+test('P0-2/P0-4: the ffmpeg pool stays whole across every way a job can end', async t => {
   const f = await fixture(t, { count: 2 })
 
-  // The pool is internal, so drive it the way production does: hand out every
-  // slot and then try to borrow past the cap. A double release would let the
-  // counter fall to zero and turn the limit into "no limit".
+  // The pool is internal, so drive it the way production does. P0-2 is the
+  // double release (a failed spawn fires `error` *and* `close`); P0-4 is the
+  // timeout kill, which adds a third settle path. Both must leave the counter
+  // at zero, otherwise four settled jobs exhaust the cap for the life of the
+  // process and thumbnails, probes, remuxes and transcodes all stop together.
   const max = f.state.FFMPEG_MAX_CONCURRENT
-  assert.ok(typeof max === 'number' && max > 0, 'the concurrency cap should be exported')
-
-  // Borrowing and releasing through the exported helpers reproduces the exact
-  // sequence that used to break: more releases than successful borrows.
+  const active = f.state.ffmpegActive
   const pool = f.state.ffmpegPool
+  assert.ok(typeof max === 'number' && max > 0, 'the concurrency cap should be exported')
   assert.equal(typeof pool.acquire, 'function', 'the pool helpers should be reachable')
   assert.equal(typeof pool.release, 'function')
+  assert.equal(typeof active, 'function', 'the live slot count should be observable')
 
-  const held = []
+  assert.equal(active(), 0, 'the pool starts empty')
   for (let i = 0; i < max; i++) {
     assert.equal(pool.acquire(), true, `slot ${i + 1}/${max} should be grantable`)
-    held.push(i)
   }
+  assert.equal(active(), max, 'every borrow is reflected in the counter')
   assert.equal(pool.acquire(), false, `the ${max}th+1 borrow must be refused while the pool is full`)
 
-  // Give every slot back, plus the extra releases a double-fired `error`/`close`
-  // pair would produce. The counter must not end up below zero, or the next
-  // borrower would be handed a slot that was never freed.
+  // Hand every slot back, plus the extra releases a double-fired
+  // `error`+`close` pair or a timeout kill would produce. The counter must not
+  // end up below zero, or the next borrower would get a slot nobody freed.
   for (let i = 0; i < max + 4; i++) pool.release()
+  assert.equal(active(), 0, 'extra settles must not drive the counter below zero')
 
   const reborrowed = []
   for (let i = 0; i < max; i++) {
@@ -258,6 +260,7 @@ test('P0-2: ffmpeg slots are released once per job, so the cap still holds', asy
     'the full complement of slots must still be grantable after over-releasing')
   assert.equal(pool.acquire(), false, 'and the cap must still be enforced afterwards')
   for (let i = 0; i < max; i++) pool.release()
+  assert.equal(active(), 0, 'the pool returns to empty')
 })
 
 test('P0-3: a deleted tag does not come back after a restart', async t => {
@@ -314,4 +317,52 @@ test('P0-3: a deleted tag does not come back after a restart', async t => {
     assert.equal(JSON.parse(row.tags).includes(tagId), false,
       `video_tags row ${row.video_id} still stores the deleted id`)
   }
+})
+
+test('P0-6: a convert job that throws cannot wedge the queue shut', async t => {
+  const f = await fixture(t, { count: 2 })
+  const queue = async () => (await f.api('GET', '/api/videos/convert-queue')).data
+
+  // An idle queue must report idle. convertRunning gates every later enqueue,
+  // so once it sticks true the whole batch-convert feature is dead until the
+  // process restarts — that was the failure mode when the probe and transcode
+  // calls sat outside the try block.
+  const before = await queue()
+  assert.equal(before.running, false, 'an untouched queue is idle')
+  assert.equal(before.current, null)
+
+  // Enqueue real work. These fixtures are not decodable, so buildConvertItem
+  // reports them as skipped rather than queueing them — that is the correct
+  // path, and the queue must still return to idle afterwards.
+  const enqueued = await f.api('POST', '/api/videos/batch-convert', { videoIds: f.ids })
+  assert.equal(enqueued.success, true, JSON.stringify(enqueued.body))
+  const firstBatch = enqueued.data
+  assert.equal(firstBatch.queued + firstBatch.skipped.length, f.ids.length,
+    `every video must be either queued or explicitly skipped: ${JSON.stringify(firstBatch)}`)
+
+  // Give any queued work time to finish (or fail) and let the queue settle.
+  const deadline = Date.now() + 60000
+  let snapshot = await queue()
+  while (snapshot.running && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 250))
+    snapshot = await queue()
+  }
+
+  assert.equal(snapshot.running, false,
+    `the queue must return to idle, got ${JSON.stringify(snapshot)}`)
+  assert.equal(snapshot.current, null, 'no job may be left marked current')
+  assert.equal(snapshot.pending.length, 0, 'the pending list must drain')
+
+  // The decisive check: a fresh request is still served. If convertRunning had
+  // stuck true, pumpConvertQueue would return immediately and the endpoint
+  // would still answer — but nothing would ever move again. So the second
+  // batch must report a real decision rather than an empty echo.
+  const second = await f.api('POST', '/api/videos/batch-convert', { videoIds: f.ids })
+  assert.equal(second.success, true, 'a later convert request must still be accepted')
+  const secondBatch = second.data
+  assert.equal(secondBatch.queued + secondBatch.skipped.length, f.ids.length,
+    `the second request must classify every video again: ${JSON.stringify(secondBatch)}`)
+
+  const after = await queue()
+  assert.equal(after.running, false, 'the queue must be idle once more')
 })

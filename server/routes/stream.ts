@@ -1319,13 +1319,18 @@ function pumpConvertQueue(): void {
   convertRunning = true
   convertCurrent = item
   void (async () => {
-    remuxProgress.set(item.videoId, { percent: 0, speed: null, running: true })
-    // Already-compatible audio (AAC/MP3) copies through untouched; only exotic
-    // tracks re-encode. The probe shares the ffmpeg pool and its result cache.
-    const audioCodec = (await probeVideoInfoCached(item.videoId, item.srcPath)).audioCodec
-    await runTranscode(item.videoId, item.srcPath, item.tmpPath, item.duration, audioCodec)
-    const status = remuxProgress.get(item.videoId)
+    // The probe, the transcode and the progress write all sit inside the guard
+    // because any of them can throw. convertRunning gates the whole queue, so
+    // an escape here left it stuck true and every later convert request became
+    // a no-op until the process restarted. The finally block is what keeps the
+    // queue draining, and it also hands the next item a turn.
     try {
+      remuxProgress.set(item.videoId, { percent: 0, speed: null, running: true })
+      // Already-compatible audio (AAC/MP3) copies through untouched; only exotic
+      // tracks re-encode. The probe shares the ffmpeg pool and its result cache.
+      const audioCodec = (await probeVideoInfoCached(item.videoId, item.srcPath)).audioCodec
+      await runTranscode(item.videoId, item.srcPath, item.tmpPath, item.duration, audioCodec)
+      const status = remuxProgress.get(item.videoId)
       if (status?.done && fs.existsSync(item.tmpPath) && fs.statSync(item.tmpPath).size > 0) {
         moveVideoFile(item.tmpPath, item.outPath)
         // Stamp the copy with the source's modification time so it lands in
@@ -1342,15 +1347,19 @@ function pumpConvertQueue(): void {
         else convertFailures.push({ videoId: item.videoId, name: item.name, reason, at: Date.now() })
       }
     } catch (err) {
+      // An unexpected throw (unreadable source, a full disk, a rename race) must
+      // still be recorded and, above all, must not escape the finally below.
       const reason = (err as Error).message
-      remuxProgress.set(item.videoId, { percent: 0, speed: null, running: false, error: reason })
+      try { remuxProgress.set(item.videoId, { percent: 0, speed: null, running: false, error: reason }) } catch { /* best effort */ }
+      try { if (fs.existsSync(item.tmpPath)) fs.unlinkSync(item.tmpPath) } catch { /* best effort */ }
       const existing = convertFailures.find(entry => entry.videoId === item.videoId)
       if (existing) { existing.reason = reason; existing.at = Date.now() }
       else convertFailures.push({ videoId: item.videoId, name: item.name, reason, at: Date.now() })
+    } finally {
+      convertRunning = false
+      convertCurrent = null
+      pumpConvertQueue()
     }
-    convertRunning = false
-    convertCurrent = null
-    pumpConvertQueue()
   })()
 }
 

@@ -102,8 +102,29 @@ function runFfmpegCollect(args: string[], timeoutMs = 60000): Promise<string> {
   })
 }
 
-function runFfmpeg(args: string[]): Promise<boolean> {
+// Writes exactly one frame to disk, so it needs no long-running budget. The
+// timeout is not optional: this drives every thumbnail in the library, and a
+// scan path pointing at an unplugged network drive or a pathological file can
+// leave ffmpeg hanging forever. Without a kill, four such jobs hold all four
+// slots for the life of the process and thumbnails, shots, probes and
+// transcodes all stop together.
+function runFfmpeg(args: string[], timeoutMs = 60000): Promise<boolean> {
   return new Promise(resolve => {
+    let settled = false
+    let timer: NodeJS.Timeout | undefined
+    const finish = (ok: boolean) => {
+      // A failed spawn emits `error` before `close`, and the timeout fires
+      // alongside whichever of the two lands first; without this guard the
+      // shared counter would be decremented more than once per job and the
+      // concurrency cap would silently stop holding.
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      activeFfmpeg--
+      const next = ffmpegWaiters.shift()
+      if (next) next()
+      resolve(ok)
+    }
     const launch = () => {
       if (activeFfmpeg >= FFMPEG_MAX_CONCURRENT) {
         ffmpegWaiters.push(launch)
@@ -112,20 +133,14 @@ function runFfmpeg(args: string[]): Promise<boolean> {
       if (!ffmpegPath) { resolve(false); return }
       activeFfmpeg++
       const proc = spawn(ffmpegPath, ['-hide_banner', '-loglevel', 'error', '-y', ...args], { windowsHide: true })
+      timer = setTimeout(() => {
+        console.error('[ffmpeg] timed out after', timeoutMs, 'ms:', args[args.length - 1])
+        proc.kill()
+        finish(false)
+      }, timeoutMs)
       proc.stderr?.on('data', (d: Buffer) => console.error('[ffmpeg]', d.toString().trim()))
       proc.on('close', code => finish(code === 0))
       proc.on('error', (err: Error) => { console.error('[ffmpeg spawn error]', err.message); finish(false) })
-      let settled = false
-      function finish(ok: boolean) {
-        // A failed spawn emits `error` before `close`; without this guard both
-        // would run and decrement the shared counter twice.
-        if (settled) return
-        settled = true
-        activeFfmpeg--
-        const next = ffmpegWaiters.shift()
-        if (next) next()
-        resolve(ok)
-      }
     }
     launch()
   })
@@ -339,6 +354,10 @@ export function releaseFfmpegSlot(): void {
   if (next) next()
 }
 export function deferFfmpegLaunch(launch: () => void): void { ffmpegWaiters.push(launch) }
+
+// Lets a test assert the pool is whole again after a job ends — by timeout,
+// spawn failure or normal exit — without reaching into module internals.
+export function activeFfmpegCount(): number { return activeFfmpeg }
 
 export {
   streamFile, parseRangeHeader, THUMB_WIDTH, FFMPEG_MAX_CONCURRENT,
