@@ -115,7 +115,12 @@ function runFfmpeg(args: string[]): Promise<boolean> {
       proc.stderr?.on('data', (d: Buffer) => console.error('[ffmpeg]', d.toString().trim()))
       proc.on('close', code => finish(code === 0))
       proc.on('error', (err: Error) => { console.error('[ffmpeg spawn error]', err.message); finish(false) })
+      let settled = false
       function finish(ok: boolean) {
+        // A failed spawn emits `error` before `close`; without this guard both
+        // would run and decrement the shared counter twice.
+        if (settled) return
+        settled = true
         activeFfmpeg--
         const next = ffmpegWaiters.shift()
         if (next) next()
@@ -323,6 +328,12 @@ export function acquireFfmpegSlot(): boolean {
   return true
 }
 export function releaseFfmpegSlot(): void {
+  // Idempotent by contract: Node fires `error` *and* `close` when a spawn
+  // fails, so a single job's cleanup path can reach here twice. An unguarded
+  // decrement would let a few spawn failures drive the counter to zero and
+  // silently lift the concurrency cap, so never let it go below the number of
+  // slots actually held.
+  if (activeFfmpeg <= 0) return
   activeFfmpeg--
   const next = ffmpegWaiters.shift()
   if (next) next()

@@ -12,6 +12,7 @@ import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs
 import { startDlna, stopDlna } from './routes/dlna'
 import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode } from './routes/stream'
+import { acquireFfmpegSlot, releaseFfmpegSlot, FFMPEG_MAX_CONCURRENT } from './core/media'
 import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
 
 // Route modules register their handlers on import; the order mirrors the
@@ -121,5 +122,10 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     // The census memoizes for a few seconds; tests reset or read it directly.
     collectCacheStats,
     resetCacheStatsMemo,
+    // The ffmpeg pool is module-private, but the concurrency cap is an
+    // invariant worth asserting directly: a job that releases its slot twice
+    // used to drive the counter to zero and lift the limit entirely.
+    FFMPEG_MAX_CONCURRENT,
+    ffmpegPool: { acquire: acquireFfmpegSlot, release: releaseFfmpegSlot },
   }
 }

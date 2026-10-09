@@ -340,6 +340,27 @@ function persistVideoTags(videoId: string): void {
   }
 }
 
+// Deleting a tag has to retire it from every video that referenced it, and
+// persistTags() alone only rewrites the `tags` table — the video_tags rows kept
+// their dangling ids, so loadAllData() projected them straight back into
+// VideoInfo.tagIds on the next start and the "deleted" tag came back to life.
+// Both halves run in one transaction: a failure must not leave the tag row and
+// the membership rows disagreeing. Only the tag row and the videos that
+// actually referenced it are touched, so unrelated tags are never at risk.
+//
+// The transaction body is bound to a local before it runs, matching
+// persistTags() above: calling db.transaction(fn)(...) in one expression makes
+// better-sqlite3 build the wrapper against a different realm under the test
+// harness and the body silently never executes.
+export function persistDeletedTag(tagId: string, affectedVideoIds: string[]): void {
+  const write = db.transaction(() => {
+    db.prepare('DELETE FROM tags WHERE id = ?').run(tagId)
+    for (const videoId of affectedVideoIds) persistVideoTags(videoId)
+  })
+  write()
+  maybeAutoBackupDatabase()
+}
+
 function persistVideoMeta(videoId: string): void {
   const meta = data.videoMeta[videoId]
   if (meta) upsertMetaRow().run(videoId, JSON.stringify(meta))
@@ -792,17 +813,27 @@ function deleteSnapshotRow(videoId: string): void {
 // cannot be opened is skipped and logged. Returns how many backups were
 // scrubbed.
 function scrubVideoFromBackups(videoIds: string[]): number {
+  if (!videoIds.length) return 0
   let scrubbed = 0
   for (const name of listDbBackups()) {
     try {
       const backupDb = new Database(path.join(DATA_DIR, name))
-      backupDb.transaction(() => {
-        for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'library_snapshot', 'play_events']) {
-          backupDb.prepare(`DELETE FROM ${table} WHERE video_id = ?`).run(videoIds)
+      // better-sqlite3 only expands a bound array for an `IN (?)` placeholder; a
+      // bare `= ?` throws RangeError on more than one value. Build one explicit
+      // placeholder per id so a multi-video permanent delete really lands in
+      // every backup instead of being swallowed by the catch below.
+      const byId = [...new Set(videoIds)]
+      const placeholders = byId.map(() => '?').join(', ')
+      // Bind the transaction to a local before running it, like persistTags():
+      // calling backupDb.transaction(fn)(...) as one expression leaves the body
+      // with no reachable bindings for the placeholders under the test
+      // harness, and the deletes would silently never run.
+      const scrubBackup = backupDb.transaction(() => {
+        for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'library_snapshot', 'play_events', 'faces', 'collection_items']) {
+          backupDb.prepare(`DELETE FROM ${table} WHERE video_id IN (${placeholders})`).run(...byId)
         }
-        backupDb.prepare('DELETE FROM faces WHERE video_id = ?').run(videoIds)
-        backupDb.prepare('DELETE FROM collection_items WHERE video_id = ?').run(videoIds)
-      })()
+      })
+      scrubBackup()
       backupDb.close()
       scrubbed++
     } catch (err) {

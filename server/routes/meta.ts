@@ -2,7 +2,7 @@ import express from 'express'
 import { v4 as uuidv4 } from 'uuid'
 import type { Tag, VideoMeta } from '../core/types'
 import { app } from '../app'
-import { defaultMeta, loadData, persistSetting, persistTags, persistVideoTags, persistVideoMeta } from '../core/data'
+import { defaultMeta, loadData, persistSetting, persistTags, persistDeletedTag, persistVideoTags, persistVideoMeta } from '../core/data'
 import { findVideo, noteLibraryChanged } from '../core/scan'
 import { isTrustedWriteRequest } from '../core/access'
 
@@ -40,12 +40,22 @@ app.put('/api/tags/:id', (req, res) => {
 app.delete('/api/tags/:id', (req, res) => {
   const { id } = req.params
   const data = loadData()
-  data.tags = data.tags.filter(t => t.id !== id)
-  for (const videoId of Object.keys(data.videoTags)) {
-    data.videoTags[videoId] = data.videoTags[videoId].filter(tid => tid !== id)
+  if (!data.tags.some(t => t.id === id)) {
+    res.status(404).json({ success: false, error: 'Tag not found' })
+    return
   }
-  persistTags()
-  res.json({ success: true })
+  data.tags = data.tags.filter(t => t.id !== id)
+  const affected: string[] = []
+  for (const videoId of Object.keys(data.videoTags)) {
+    if (!data.videoTags[videoId].includes(id)) continue
+    data.videoTags[videoId] = data.videoTags[videoId].filter(tid => tid !== id)
+    affected.push(videoId)
+  }
+  // Rewrites the tags table *and* the affected video_tags rows in one
+  // transaction. persistTags() alone left the membership rows on disk, so the
+  // deleted tag id reappeared in every card after a restart.
+  persistDeletedTag(id, affected)
+  res.json({ success: true, data: { id, affectedVideos: affected.length } })
 })
 // --- Video tags ---
 app.put('/api/videos/:id/tags', (req, res) => {

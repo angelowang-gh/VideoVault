@@ -209,6 +209,7 @@ function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number 
         }
         if (!ffmpegPath) { releaseFfmpegSlot(); resolve(false); return }
         let buffer = ''
+        let settled = false
         // faststart moves the index to the head so playback starts from the
         // first range request; -progress reports out_time for the UI.
         const proc = spawn(ffmpegPath, [
@@ -245,6 +246,10 @@ function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number 
           finish(false)
         })
         function finish(ok: boolean) {
+          // `error` precedes `close` on a failed spawn; both reach this handler,
+          // so releasing the shared ffmpeg slot twice would lift the cap.
+          if (settled) return
+          settled = true
           releaseFfmpegSlot()
           resolve(ok)
         }
@@ -1405,6 +1410,7 @@ function runTranscode(videoId: string, srcPath: string, outPath: string, duratio
         return
       }
       let buffer = ''
+      let settled = false
       // Resolve the encoder at job start so a settings change applies to the
       // next item without a restart; the H.264/AAC pair is what every browser
       // decodes, only the video encoder varies.
@@ -1452,6 +1458,9 @@ function runTranscode(videoId: string, srcPath: string, outPath: string, duratio
         finish()
       })
       function finish() {
+        // Same double-release guard as the remux path above.
+        if (settled) return
+        settled = true
         releaseFfmpegSlot()
         resolve()
       }
