@@ -2,14 +2,20 @@ import fs from 'fs'
 import path from 'path'
 import express from 'express'
 import { v4 as uuidv4 } from 'uuid'
-import type { AppData, FaceCluster, FaceRecord, VideoInfo } from '../core/types'
+import type { AppData, FaceCluster, FaceRecord, SuppressedFace, VideoInfo } from '../core/types'
 import { app } from '../app'
-import { defaultMeta, getSettingValue, loadData, persistFaces, persistSetting, persistSettingScalar, persistVideoMeta } from '../core/data'
+import { defaultMeta, getSettingValue, loadData, persistFaces, persistSetting, persistSettingScalar, persistSuppressedFaces, persistVideoMeta } from '../core/data'
 import { getFaceThumbPath, saveFaceThumb } from '../core/paths'
 import { getActiveVideoIds, scanDirectory, findVideo } from '../core/scan'
 import { streamFile } from '../core/media'
+import { getFacePipelineStatus, setFacePipelinePaused, reanalyzeFaces } from '../core/face-pipeline'
+import { FACE_ENGINE_ID, FACE_MERGE_SUGGESTION_SIMILARITY, cosineSimilarity, isValidFaceDescriptorForEngine } from '../core/face-engine'
 
 // --- Face clustering helpers ---
+
+// The legacy browser engine's auto-join threshold, in euclidean distance on
+// its raw 128-d descriptors. The server engine joins on cosine similarity
+// (FACE_JOIN_SIMILARITY) instead; see face-engine.ts.
 const FACE_DISTANCE_THRESHOLD = 0.55
 // Suggestions require explicit confirmation and do not change automatic matching.
 const FACE_MERGE_SUGGESTION_THRESHOLD = 0.65
@@ -20,6 +26,37 @@ function isValidFaceDescriptor(descriptor: unknown): descriptor is number[] {
     if (typeof value !== 'number' || !Number.isFinite(value)) return false
   }
   return true
+}
+
+// Which vector space a record lives in: explicit engine field, derived from
+// the descriptor length for rows that predate the field. Malformed historical
+// descriptors (planted nulls, non-finite values) resolve to the legacy engine
+// instead of throwing — they are filtered out later by shape validation.
+function engineOfDescriptor(descriptor: number[], engine?: string): string {
+  if (engine) return engine
+  if (!Array.isArray(descriptor)) return 'faceapi'
+  return descriptor.length === 512 ? FACE_ENGINE_ID : 'faceapi'
+}
+
+function faceClusterEngine(data: AppData, cluster: FaceCluster): string {
+  if (cluster.engine) return cluster.engine
+  for (const faceId of cluster.faceIds) {
+    const descriptor = data.faces[faceId]?.descriptor
+    if (descriptor?.length) return engineOfDescriptor(descriptor)
+  }
+  return 'faceapi'
+}
+
+// Per-engine distance for merge suggestions: legacy euclidean on raw
+// descriptors, server-engine cosine distance (1 - similarity) on the
+// L2-normalized ArcFace vectors. Both land in a comparable 0..2 range.
+function faceDistance(a: number[], b: number[], engine: string): number {
+  if (engine === FACE_ENGINE_ID) return 1 - cosineSimilarity(a, b)
+  return euclideanDistance(a, b)
+}
+
+function mergeSuggestionThreshold(engine: string): number {
+  return engine === FACE_ENGINE_ID ? 1 - FACE_MERGE_SUGGESTION_SIMILARITY : FACE_MERGE_SUGGESTION_THRESHOLD
 }
 
 function computeFaceCentroid(descriptors: number[][]): number[] {
@@ -42,8 +79,9 @@ function euclideanDistance(a: number[], b: number[]): number {
   return Math.sqrt(sum)
 }
 
-function getActiveFaceClusters(data: AppData, videoIds: Set<string>, calculateCentroid = true): FaceCluster[] {
+function getActiveFaceClusters(data: AppData, videoIds: Set<string>, calculateCentroid = true, engine?: string): FaceCluster[] {
   return Object.values(data.faceClusters).flatMap(cluster => {
+    if (engine && faceClusterEngine(data, cluster) !== engine) return []
     const faces = cluster.faceIds
       .map(id => data.faces[id])
       .filter(face => face && videoIds.has(face.videoId))
@@ -94,12 +132,12 @@ function selectRepresentativeFaces(faces: FaceRecord[], centroid: number[]): Fac
   return selected
 }
 
-function meanNearestFaceDistance(representatives: FaceRecord[], faces: FaceRecord[]): number {
+function meanNearestFaceDistance(representatives: FaceRecord[], faces: FaceRecord[], engine: string): number {
   let total = 0
   for (const representative of representatives) {
     let nearest = Infinity
     for (const face of faces) {
-      nearest = Math.min(nearest, euclideanDistance(representative.descriptor, face.descriptor))
+      nearest = Math.min(nearest, faceDistance(representative.descriptor, face.descriptor, engine))
     }
     total += nearest
   }
@@ -111,9 +149,12 @@ function getFaceMergeSuggestions(data: AppData, offset = 0): { suggestions: Face
   const clusters = getActiveFaceClusters(data, getActiveVideoIds(data), false)
     .sort((a, b) => compareStableIds(a.id, b.id))
     .flatMap(cluster => {
+      const engine = faceClusterEngine(data, cluster)
       const faces = [...new Set(cluster.faceIds)]
         .map(id => data.faces[id])
-        .filter(face => face && isValidFaceDescriptor(face.descriptor))
+        .filter(face => face
+          && engineOfDescriptor(face.descriptor, face.engine) === engine
+          && isValidFaceDescriptorForEngine(face.descriptor, engine))
         .sort((a, b) => compareStableIds(a.id, b.id))
       if (faces.length === 0) return []
       const centroid = computeFaceCentroid(faces.map(face => face.descriptor))
@@ -125,7 +166,7 @@ function getFaceMergeSuggestions(data: AppData, offset = 0): { suggestions: Face
         videoCount: new Set(faces.map(face => face.videoId)).size,
         faceUrls: representatives.map(face => `/api/face-thumbs/${face.id}`),
       }
-      return [{ person, faces, representatives }]
+      return [{ person, faces, representatives, engine }]
     })
 
   const excludedPairs = getExcludedMergePairs()
@@ -135,13 +176,17 @@ function getFaceMergeSuggestions(data: AppData, offset = 0): { suggestions: Face
       const left = clusters[i]
       const right = clusters[j]
       if (left.person.id === right.person.id) continue
+      // Different engines live in different vector spaces; their numbers
+      // cannot be compared, so such pairs are never suggested.
+      if (left.engine !== right.engine) continue
       if (excludedPairs.has(mergePairKey(left.person.id, right.person.id))) continue
       // Each representative is compared with all valid active faces opposite it.
+      const threshold = mergeSuggestionThreshold(left.engine)
       const distance = Math.max(
-        meanNearestFaceDistance(left.representatives, right.faces),
-        meanNearestFaceDistance(right.representatives, left.faces)
+        meanNearestFaceDistance(left.representatives, right.faces, left.engine),
+        meanNearestFaceDistance(right.representatives, left.faces, left.engine)
       )
-      if (Number.isFinite(distance) && distance <= FACE_MERGE_SUGGESTION_THRESHOLD) {
+      if (Number.isFinite(distance) && distance <= threshold) {
         suggestions.push({ left: left.person, right: right.person, distance })
       }
     }
@@ -427,6 +472,12 @@ app.put('/api/videos/:videoId/person-name', (req, res) => {
   }
 })
 // --- Face recognition ---
+// Legacy upload path from the old browser-side (face-api) pipeline, kept so
+// a stale client cannot corrupt data mid-upgrade: everything it creates is
+// explicitly tagged with the legacy engine and only ever clusters within it.
+// The server pipeline (face-pipeline) is the active path.
+const LEGACY_FACE_ENGINE = 'faceapi'
+
 app.post('/api/faces/batch', (req, res) => {
   const { videoId, faces } = req.body
   if (!videoId || typeof videoId !== 'string') {
@@ -456,10 +507,10 @@ app.post('/api/faces/batch', (req, res) => {
     if (!face.thumbDataUrl || typeof face.thumbDataUrl !== 'string' || !face.thumbDataUrl.startsWith('data:image/')) continue
     const descriptor: number[] = face.descriptor.map(Number)
 
-    // Find the nearest existing cluster
+    // Find the nearest existing cluster within the same (legacy) vector space
     let bestCluster: FaceCluster | null = null
     let bestDist = Infinity
-    for (const cluster of getActiveFaceClusters(data, activeVideoIds)) {
+    for (const cluster of getActiveFaceClusters(data, activeVideoIds, true, LEGACY_FACE_ENGINE)) {
       const dist = euclideanDistance(descriptor, cluster.centroid)
       if (dist < bestDist) { bestDist = dist; bestCluster = data.faceClusters[cluster.id] }
     }
@@ -471,7 +522,7 @@ app.post('/api/faces/batch', (req, res) => {
       const n = bestCluster.faceIds.length
       bestCluster.centroid = bestCluster.centroid.map((c, i) => (c * n + descriptor[i]) / (n + 1))
       bestCluster.faceIds.push(faceId)
-      data.faces[faceId] = { id: faceId, videoId, clusterId: bestCluster.id, descriptor, createdAt: Date.now() }
+      data.faces[faceId] = { id: faceId, videoId, clusterId: bestCluster.id, descriptor, createdAt: Date.now(), engine: LEGACY_FACE_ENGINE }
       existingClusterIds.add(bestCluster.id)
       touchedFaceIds.add(faceId)
       touchedClusterIds.add(bestCluster.id)
@@ -481,8 +532,8 @@ app.post('/api/faces/batch', (req, res) => {
       const faceId = uuidv4()
       const clusterId = uuidv4()
       const name = `Person ${Object.keys(data.faceClusters).length + 1}`
-      data.faceClusters[clusterId] = { id: clusterId, name, centroid: [...descriptor], faceIds: [faceId], createdAt: Date.now() }
-      data.faces[faceId] = { id: faceId, videoId, clusterId, descriptor, createdAt: Date.now() }
+      data.faceClusters[clusterId] = { id: clusterId, name, centroid: [...descriptor], faceIds: [faceId], createdAt: Date.now(), engine: LEGACY_FACE_ENGINE }
+      data.faces[faceId] = { id: faceId, videoId, clusterId, descriptor, createdAt: Date.now(), engine: LEGACY_FACE_ENGINE }
       existingClusterIds.add(clusterId)
       touchedFaceIds.add(faceId)
       touchedClusterIds.add(clusterId)
@@ -490,7 +541,8 @@ app.post('/api/faces/batch', (req, res) => {
     }
   }
 
-  // Mark as processed even when no faces were detected
+  // Mark as processed even when no faces were detected (legacy engine rows
+  // never block the server engine from analyzing the same video).
   data.faceProcessed[videoId] = true
   persistFaces(touchedFaceIds, touchedClusterIds, [videoId])
   res.json({ success: true, data: { created } })
@@ -505,7 +557,7 @@ app.post('/api/faces/match', (req, res) => {
     return
   }
   const data = loadData()
-  const recommendations = getActiveFaceClusters(data, getActiveVideoIds(data))
+  const recommendations = getActiveFaceClusters(data, getActiveVideoIds(data), true, LEGACY_FACE_ENGINE)
     .map(cluster => {
       let minDist = Infinity
       let bestIndex = -1
@@ -555,7 +607,8 @@ app.post('/api/videos/:videoId/face-assign', (req, res) => {
   )
   const touchedFaceIds = new Set<string>()
   let target: FaceCluster | null = clusterId ? data.faceClusters[clusterId] ?? null : null
-  if (clusterId && (!target || !getActiveFaceClusters(data, activeVideoIds).some(c => c.id === clusterId))) {
+  if (clusterId && (!target || faceClusterEngine(data, target) !== LEGACY_FACE_ENGINE
+    || !getActiveFaceClusters(data, activeVideoIds, true, LEGACY_FACE_ENGINE).some(c => c.id === clusterId))) {
     res.status(404).json({ success: false, error: 'Cluster not found in loaded folders' })
     return
   }
@@ -569,7 +622,7 @@ app.post('/api/videos/:videoId/face-assign', (req, res) => {
     if (!target) {
       const newClusterId = uuidv4()
       const name = `Person ${Object.keys(data.faceClusters).length + 1}`
-      target = { id: newClusterId, name, centroid: [...descriptor], faceIds: [], createdAt: Date.now() }
+      target = { id: newClusterId, name, centroid: [...descriptor], faceIds: [], createdAt: Date.now(), engine: LEGACY_FACE_ENGINE }
       data.faceClusters[newClusterId] = target
     }
     if (existingClusterIds.has(target.id)) continue
@@ -577,7 +630,7 @@ app.post('/api/videos/:videoId/face-assign', (req, res) => {
     const n = target.faceIds.length
     target.centroid = target.centroid.map((c, i) => (c * n + descriptor[i]) / (n + 1))
     target.faceIds.push(faceId)
-    data.faces[faceId] = { id: faceId, videoId, clusterId: target.id, descriptor, createdAt: Date.now() }
+    data.faces[faceId] = { id: faceId, videoId, clusterId: target.id, descriptor, createdAt: Date.now(), engine: LEGACY_FACE_ENGINE }
     existingClusterIds.add(target.id)
     touchedFaceIds.add(faceId)
     if (saveFaceThumb(faceId, face.thumbDataUrl)) created++
@@ -600,6 +653,7 @@ app.get('/api/faces', (_req, res) => {
         faceCount: c.faceIds.length,
         videoIds,
         repFaceUrl: c.faceIds.length > 0 ? `/api/face-thumbs/${c.faceIds[0]}` : '',
+        engine: faceClusterEngine(data, c),
       }
     })
     .sort((a, b) => b.videoIds.length - a.videoIds.length)
@@ -661,13 +715,44 @@ app.post('/api/face-clusters/merge-suggestions/exclude', (req, res) => {
 
 const AUTO_CLUSTER_NAME_RE = /^Person\s+\d+$/i
 
+const CJK_NAME_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]/
+// A capitalized Latin word, allowing internal apostrophes/hyphens (O'Brien,
+// Jean-Luc) but demanding an uppercase first letter and lowercase interior:
+// real name tokens in filenames look like that, while release tags (x264,
+// 1080p, HEVC) and CamelCase compounds (handled separately below) do not.
+const LATIN_NAME_WORD = "[A-Z][\\p{Ll}\\p{M}'’-]{1,15}"
+// Two or three such words joined by the filename separators — "Alice_Smith",
+// "Bob.Jones". Capped at two words on purpose: a third greedy word swallows
+// the title that usually follows the name ("Alice_Smith.Beach" would become
+// "Alice Smith Beach"), and first+last is the dominant filename convention.
+const LATIN_NAME_PHRASE_RE = new RegExp(
+  `(?:^|[^\\p{L}\\p{M}])(${LATIN_NAME_WORD}[ ._-]${LATIN_NAME_WORD})(?=$|[^\\p{L}\\p{M}])`,
+  'gu'
+)
+// CamelCase compound ("AliceSmith") splits into two capitalized words.
+const CAMEL_NAME_RE = /^[A-Z][a-z]{2,15}[A-Z][a-z]{2,15}(?:[A-Z][a-z]{2,15})*$/
+
 function tokenizeNameCandidates(stem: string): string[] {
   const tokens = new Set<string>()
   for (const raw of stem.split(/[^\p{L}\p{M}]+/u)) {
     if (raw.length < 2 || raw.length > 12) continue
-    if (!/[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]/.test(raw)) continue
-    if (!normalizePersonName(raw)) continue
-    tokens.add(raw)
+    // CJK names survive as whole tokens, exactly as before.
+    if (CJK_NAME_CHAR_RE.test(raw)) {
+      if (normalizePersonName(raw)) tokens.add(raw)
+      continue
+    }
+    // CamelCase compounds become spaced name candidates ("AliceSmith" ->
+    // "Alice Smith"); plain lowercase or acronym tokens are noise.
+    if (CAMEL_NAME_RE.test(raw)) {
+      const split = raw.replace(/([a-z])([A-Z])/g, '$1 $2')
+      if (normalizePersonName(split)) tokens.add(split)
+    }
+  }
+  // Multiword capitalized phrases spanning separators ("Alice_Smith",
+  // "Jean.Luc_Picard") are the strongest Latin filename signal.
+  for (const match of stem.matchAll(LATIN_NAME_PHRASE_RE)) {
+    const phrase = match[1].replace(/[._-]+/g, ' ').replace(/\s+/gu, ' ').trim()
+    if (normalizePersonName(phrase)) tokens.add(phrase)
   }
   return [...tokens]
 }
@@ -824,13 +909,21 @@ app.delete('/api/face-clusters/:id', (req, res) => {
   const data = loadData()
   const cluster = data.faceClusters[id]
   if (!cluster) { res.status(404).json({ success: false, error: 'Cluster not found' }); return }
+  const memberVideoIds = new Set<string>()
   for (const faceId of cluster.faceIds) {
+    const face = data.faces[faceId]
+    if (face) memberVideoIds.add(face.videoId)
     delete data.faces[faceId]
     const thumb = getFaceThumbPath(faceId)
     if (fs.existsSync(thumb)) fs.unlinkSync(thumb)
   }
   delete data.faceClusters[id]
-  persistFaces(cluster.faceIds, [id], [])
+  // Deleting a group must not be a dead end: the member videos become
+  // un-processed for every engine, so the pipeline re-detects their faces
+  // (minus the ones the user marked as false positives) and can rebuild
+  // better groups. Without this reset the videos could never be re-analyzed.
+  for (const videoId of memberVideoIds) delete data.faceProcessed[videoId]
+  persistFaces(cluster.faceIds, [id], [...memberVideoIds])
   res.json({ success: true })
 })
 
@@ -851,6 +944,12 @@ app.post('/api/face-clusters/merge', (req, res) => {
     res.status(404).json({ success: false, error: 'Cluster not found in loaded folders' })
     return
   }
+  // Merging mixes two vector spaces into one meaningless centroid; only
+  // clusters from the same engine can combine.
+  if (faceClusterEngine(data, source) !== faceClusterEngine(data, target)) {
+    res.status(400).json({ success: false, error: 'Clusters were built by different engines and cannot be merged' })
+    return
+  }
   // Confirmation merges the whole identity, including unloaded historical faces.
   const targetFaceIds = new Set(target.faceIds)
   const movedFaceIds = new Set<string>()
@@ -869,4 +968,205 @@ app.post('/api/face-clusters/merge', (req, res) => {
   persistFaces(movedFaceIds, [targetId, sourceId], [])
   res.json({ success: true, data: target })
 })
+
+// --- Face engine (server pipeline) management ---
+
+app.get('/api/faces/engine/status', (_req, res) => {
+  res.json({ success: true, data: getFacePipelineStatus() })
+})
+
+app.post('/api/faces/engine/pause', (req, res) => {
+  const body = req.body ?? {}
+  if (typeof body.paused !== 'boolean') {
+    res.status(400).json({ success: false, error: 'A boolean `paused` is required' })
+    return
+  }
+  setFacePipelinePaused(body.paused)
+  res.json({ success: true, data: getFacePipelineStatus() })
+})
+
+// Re-run face analysis for specific videos or the whole library. Existing
+// analysis of each target is replaced; suppressed false positives stay gone.
+app.post('/api/faces/engine/reanalyze', (req, res) => {
+  const body = req.body === undefined ? {} : req.body
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+    || (body.videoIds !== undefined && (!Array.isArray(body.videoIds)
+      || body.videoIds.some((id: unknown) => typeof id !== 'string' || !/^v_[a-z0-9]+$/.test(String(id)))))) {
+    res.status(400).json({ success: false, error: 'videoIds must be an array of video ids when present' })
+    return
+  }
+  const queued = reanalyzeFaces(body.videoIds as string[] | undefined)
+  res.json({ success: true, data: { queued } })
+})
+
+// --- Single-face management (split clusters, mark false positives) ---
+
+interface FaceCatalogEntry {
+  id: string
+  videoId: string
+  videoName: string | null
+  clusterId: string
+  clusterName: string
+  thumbUrl: string
+  engine: string
+  createdAt: number
+}
+
+function toFaceCatalogEntry(data: AppData, face: FaceRecord): FaceCatalogEntry {
+  const cluster = data.faceClusters[face.clusterId]
+  const video = findVideo(data, face.videoId)
+  return {
+    id: face.id,
+    videoId: face.videoId,
+    videoName: video?.name ?? null,
+    clusterId: face.clusterId,
+    clusterName: cluster?.name ?? '',
+    thumbUrl: `/api/face-thumbs/${face.id}`,
+    engine: engineOfDescriptor(face.descriptor, face.engine),
+    createdAt: face.createdAt,
+  }
+}
+
+// All faces of one group, for the split/review UI.
+app.get('/api/face-clusters/:id/faces', (req, res) => {
+  const { id } = req.params
+  const data = loadData(true)
+  const cluster = data.faceClusters[id]
+  if (!cluster) { res.status(404).json({ success: false, error: 'Cluster not found' }); return }
+  const faces = cluster.faceIds
+    .map(faceId => data.faces[faceId])
+    .filter((face): face is FaceRecord => !!face)
+    .sort((a, b) => compareStableIds(a.id, b.id))
+    .map(face => toFaceCatalogEntry(data, face))
+  res.json({ success: true, data: { faces, engine: faceClusterEngine(data, cluster) } })
+})
+
+// Every detected face of one video, for the per-video review UI.
+app.get('/api/videos/:videoId/faces', (req, res) => {
+  const { videoId } = req.params
+  const data = loadData(true)
+  if (!getActiveVideoIds(data).has(videoId)) {
+    res.status(404).json({ success: false, error: 'Video not found in loaded folders' })
+    return
+  }
+  const faces = Object.values(data.faces)
+    .filter(face => face && face.videoId === videoId)
+    .sort((a, b) => compareStableIds(a.id, b.id))
+    .map(face => toFaceCatalogEntry(data, face))
+  res.json({ success: true, data: { faces } })
+})
+
+// Move faces between groups, or split them out into a new group. All selected
+// faces must share one engine: centroids are per vector space.
+app.post('/api/faces/move', (req, res) => {
+  const body = req.body ?? {}
+  const { faceIds, clusterId, newClusterName } = body ?? {}
+  if (!Array.isArray(faceIds) || faceIds.length === 0 || !faceIds.every(id => typeof id === 'string')
+    || (clusterId !== undefined && clusterId !== null && (typeof clusterId !== 'string' || !clusterId.trim()))
+    || (newClusterName !== undefined && (typeof newClusterName !== 'string' || newClusterName.length > 80))) {
+    res.status(400).json({ success: false, error: 'faceIds array and a target clusterId or newClusterName are required' })
+    return
+  }
+  const data = loadData()
+  const faces = [...new Set(faceIds as string[])]
+    .map(faceId => data.faces[faceId])
+    .filter((face): face is FaceRecord => !!face)
+  if (faces.length === 0) {
+    res.status(404).json({ success: false, error: 'No matching faces found' })
+    return
+  }
+  const engines = new Set(faces.map(face => engineOfDescriptor(face.descriptor, face.engine)))
+  if (engines.size > 1) {
+    res.status(400).json({ success: false, error: 'Faces from different engines cannot be moved together' })
+    return
+  }
+  const engine = [...engines][0]
+
+  const sourceClusterIds = new Set<string>()
+  let target: FaceCluster | null = null
+  if (typeof clusterId === 'string' && clusterId.trim()) {
+    target = data.faceClusters[clusterId] ?? null
+    if (!target || faceClusterEngine(data, target) !== engine) {
+      res.status(400).json({ success: false, error: 'Target group was not found in the same engine' })
+      return
+    }
+  } else {
+    const name = typeof newClusterName === 'string' && newClusterName.trim()
+      ? newClusterName.trim()
+      : `Person ${Object.keys(data.faceClusters).length + 1}`
+    target = { id: uuidv4(), name, centroid: [], faceIds: [], createdAt: Date.now(), engine }
+    data.faceClusters[target.id] = target
+  }
+
+  const touchedFaceIds = new Set<string>()
+  for (const face of faces) {
+    if (face.clusterId === target.id) continue
+    sourceClusterIds.add(face.clusterId)
+    const previous = data.faceClusters[face.clusterId]
+    if (previous) previous.faceIds = previous.faceIds.filter(faceId => faceId !== face.id)
+    face.clusterId = target.id
+    if (!target.faceIds.includes(face.id)) target.faceIds.push(face.id)
+    touchedFaceIds.add(face.id)
+  }
+  for (const clusterId of sourceClusterIds) {
+    const cluster = data.faceClusters[clusterId]
+    if (!cluster) continue
+    if (cluster.faceIds.length === 0) delete data.faceClusters[clusterId]
+  }
+  // Centroids are recomputed from members, never nudged: the moved faces'
+  // old groups may have lost several faces at once.
+  for (const clusterId of [...sourceClusterIds, target.id]) {
+    const cluster = data.faceClusters[clusterId]
+    if (!cluster) continue
+    const descriptors = cluster.faceIds
+      .map(faceId => data.faces[faceId]?.descriptor)
+      .filter((descriptor): descriptor is number[] => Array.isArray(descriptor) && descriptor.length > 0)
+    cluster.centroid = descriptors.length > 0
+      ? descriptors[0].map((_, i) => descriptors.reduce((sum, descriptor) => sum + descriptor[i], 0) / descriptors.length)
+      : []
+  }
+  persistFaces(touchedFaceIds, [...sourceClusterIds, target.id], [])
+  res.json({ success: true, data: { moved: touchedFaceIds.size, clusterId: target.id, name: target.name } })
+})
+
+// Remove a face. By default it is remembered as a false positive: its
+// descriptor lands in the suppression list, so re-analyzing the video drops
+// the same wrong detection instead of re-adding it. `?suppress=0` deletes the
+// record without suppressing (the face may come back on re-analysis).
+app.delete('/api/faces/:faceId', (req, res) => {
+  const { faceId } = req.params
+  const suppress = req.query.suppress !== '0'
+  const data = loadData()
+  const face = data.faces[faceId]
+  if (!face) { res.status(404).json({ success: false, error: 'Face not found' }); return }
+  const engine = engineOfDescriptor(face.descriptor, face.engine)
+  const cluster = data.faceClusters[face.clusterId]
+  if (cluster) {
+    cluster.faceIds = cluster.faceIds.filter(id => id !== faceId)
+    const descriptors = cluster.faceIds
+      .map(id => data.faces[id]?.descriptor)
+      .filter((descriptor): descriptor is number[] => Array.isArray(descriptor) && descriptor.length > 0)
+    if (cluster.faceIds.length === 0) delete data.faceClusters[face.clusterId]
+    else cluster.centroid = descriptors[0].map((_, i) => descriptors.reduce((sum, descriptor) => sum + descriptor[i], 0) / descriptors.length)
+  }
+  delete data.faces[faceId]
+  const thumb = getFaceThumbPath(faceId)
+  if (fs.existsSync(thumb)) fs.unlinkSync(thumb)
+
+  let suppressedEntry: SuppressedFace | null = null
+  if (suppress) {
+    suppressedEntry = {
+      id: uuidv4(),
+      videoId: face.videoId,
+      descriptor: face.descriptor,
+      engine,
+      createdAt: Date.now(),
+    }
+    data.faceSuppressed[suppressedEntry.id] = suppressedEntry
+  }
+  persistFaces([faceId], cluster ? [cluster.id] : [], [])
+  if (suppressedEntry) persistSuppressedFaces([suppressedEntry.id], [])
+  res.json({ success: true, data: { suppressed: !!suppressedEntry } })
+})
+
 export { isValidFaceDescriptor, computeFaceCentroid, compareStableIds, euclideanDistance }

@@ -10,11 +10,11 @@
     "build": "tsc -b && vite build",
     "start": "npm run build && tsx server/index.ts",
     "preview": "vite preview",
-    "test": "node --test src/lib/filters-query.test.mjs src/lib/meta-suggest.test.cjs src/lib/series.test.cjs src/lib/store.test.cjs server/app-data-backup.test.cjs server/auth.test.cjs server/batch-tags.test.cjs server/browse-dir.test.cjs server/cache-evict.test.cjs server/collections.test.cjs server/convert-cache.test.cjs server/decode-failure-cache.test.cjs server/dlna.test.cjs server/duplicates.test.cjs server/folder-isolation.test.cjs server/hls.test.cjs server/lan-access.test.cjs server/migrate-meta.test.cjs server/orphans.test.cjs server/p0-data-integrity.test.cjs server/person-names.test.cjs server/play-events.test.cjs server/remux.test.cjs server/shots.test.cjs server/trash.test.cjs server/video-files.test.cjs server/watch-state.test.cjs"
+    "test": "node --test src/lib/filters-query.test.mjs src/lib/meta-suggest.test.cjs src/lib/series.test.cjs src/lib/store.test.cjs server/app-data-backup.test.cjs server/auth.test.cjs server/batch-tags.test.cjs server/browse-dir.test.cjs server/cache-evict.test.cjs server/collections.test.cjs server/convert-cache.test.cjs server/decode-failure-cache.test.cjs server/dlna.test.cjs server/duplicates.test.cjs server/face-pipeline.test.cjs server/folder-isolation.test.cjs server/hls.test.cjs server/lan-access.test.cjs server/migrate-meta.test.cjs server/orphans.test.cjs server/p0-data-integrity.test.cjs server/person-names.test.cjs server/play-events.test.cjs server/remux.test.cjs server/shots.test.cjs server/trash.test.cjs server/video-files.test.cjs server/watch-state.test.cjs"
   },
   "dependencies": {
     "@tanstack/react-virtual": "^3.14.13",
-    "@vladmandic/face-api": "^1.7.15",
+    "adm-zip": "^0.6.1",
     "better-sqlite3": "^13.0.3",
     "chokidar": "^5.0.0",
     "class-variance-authority": "^0.7.1",
@@ -24,7 +24,9 @@
     "ffmpeg-static": "^5.3.0",
     "fluent-ffmpeg": "^2.1.3",
     "hls.js": "^1.7.3",
+    "jpeg-js": "^0.4.4",
     "lucide-react": "^0.468.0",
+    "onnxruntime-node": "^1.30.0",
     "pinyin-pro": "^3.29.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",

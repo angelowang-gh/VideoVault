@@ -11,7 +11,6 @@ import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
 import { api, getThumbnailUrl, isLocalClient } from '@/lib/api'
-import { maybeProcessFaces } from '@/lib/thumbnail'
 import { useVideoDevice } from '@/lib/device'
 import { ShotsModal } from './shots-modal'
 import { AddToCollectionButton } from './add-to-collection'
@@ -164,11 +163,6 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
       unregister?.()
     }
   }, [videoId, registerVisibleDuplicateVideo])
-
-  // Kick off background face detection once the thumbnail has actually loaded
-  useEffect(() => {
-    if (loaded && !failed) maybeProcessFaces(videoId)
-  }, [loaded, failed, videoId])
 
   if (failed) {
     return (

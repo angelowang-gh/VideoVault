@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceRecommendation, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, HlsTranscodeStatus } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus } from './types'
 
 const BASE = '/api'
 
@@ -306,10 +306,27 @@ export const api = {
     }),
   mergeFaceClusters: (sourceId: string, targetId: string) =>
     request<void>('/face-clusters/merge', { method: 'POST', body: JSON.stringify({ sourceId, targetId }) }),
-  matchFaces: (descriptors: number[][]) =>
-    request<{ recommendations: FaceRecommendation[] }>('/faces/match', { method: 'POST', body: JSON.stringify({ descriptors }) }),
-  assignFaces: (videoId: string, clusterId: string | null, faces: Array<{ descriptor: number[]; thumbDataUrl: string }>) =>
-    request<{ clusterId: string | null; name: string | null; created: number }>(`/videos/${videoId}/face-assign`, { method: 'POST', body: JSON.stringify({ clusterId, faces }) }),
+
+  // --- Server-side face engine (detection never runs in the browser) ---
+  getFaceEngineStatus: () => request<FaceEngineStatus>('/faces/engine/status'),
+  setFaceEnginePaused: (paused: boolean) =>
+    request<FaceEngineStatus>('/faces/engine/pause', { method: 'POST', body: JSON.stringify({ paused }) }),
+  reanalyzeFaces: (videoIds?: string[]) =>
+    request<{ queued: number }>('/faces/engine/reanalyze', {
+      method: 'POST',
+      body: JSON.stringify(videoIds ? { videoIds } : {}),
+    }),
+  getClusterFaces: (id: string) =>
+    request<{ faces: FaceCatalogEntry[]; engine: string }>(`/face-clusters/${id}/faces`),
+  getVideoFaces: (videoId: string) =>
+    request<{ faces: FaceCatalogEntry[] }>(`/videos/${videoId}/faces`),
+  moveFaces: (faceIds: string[], target: { clusterId?: string; newClusterName?: string }) =>
+    request<{ moved: number; clusterId: string; name: string }>('/faces/move', {
+      method: 'POST',
+      body: JSON.stringify({ faceIds, ...target }),
+    }),
+  deleteFace: (faceId: string, suppress = true) =>
+    request<{ suppressed: boolean }>(`/faces/${faceId}${suppress ? '' : '?suppress=0'}`, { method: 'DELETE' }),
 }
 
 export function getVideoStreamUrl(videoId: string): string {
@@ -332,15 +349,6 @@ export const isLocalClient = ['localhost', '127.0.0.1', '[::1]'].includes(window
 
 export function getThumbnailUrl(videoId: string, coverVersion?: number): string {
   return `/api/thumbnails/${videoId}${coverVersion ? `?v=${coverVersion}` : ''}`
-}
-
-export async function uploadFaces(videoId: string, faces: Array<{ descriptor: number[]; thumbDataUrl: string }>): Promise<void> {
-  const res = await fetch('/api/faces/batch', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ videoId, faces }),
-  })
-  if (!res.ok) throw new Error('Failed to upload faces')
 }
 
 export type { VideoFile, Tag }

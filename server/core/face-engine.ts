@@ -1,0 +1,525 @@
+import fs from 'fs'
+import path from 'path'
+import { createRequire } from 'node:module'
+import type { InferenceSession, Tensor } from 'onnxruntime-node'
+import { MODELS_DIR, ensureDataDir } from './paths'
+
+// --- Server-side face engine (insightface buffalo family) ---
+// Detection (SCRFD-10GF) and recognition (ArcFace r50) run fully on the server
+// through onnxruntime-node: the browser is never involved, so closing every
+// tab (or watching a video) cannot stop the pipeline. The two models come from
+// the official insightface buffalo_l release; they are downloaded once on
+// demand into data/models/.
+
+// The require is built at call time so merely importing this module never
+// loads onnxruntime (the VM test harness stubs half the world and must not
+// pay for a native ML runtime it never uses). __filename does not exist in
+// ESM contexts (tsx dev runs this file as ESM), so resolve from the project
+// root then.
+function lazyRequire() {
+  const base = typeof __filename === 'string'
+    ? __filename
+    : path.join(process.cwd(), 'package.json')
+  return createRequire(base)
+}
+
+export const FACE_ENGINE_ID = 'buffalo-l-arc512'
+// insightface's ArcFace reference: descriptor length doubles face-api's, and
+// cosine similarity on the L2-normalized vectors is the similarity metric.
+export const FACE_DESCRIPTOR_LENGTH = 512
+// Legacy browser-engine records keep their 128-d descriptors; they stay valid
+// for display and can only cluster among themselves.
+export const LEGACY_FACE_DESCRIPTOR_LENGTH = 128
+
+// Cosine similarity thresholds. Same-person scores for buffalo_l land mostly
+// above 0.5, different-person mostly below 0.35; the auto-join bar sits well
+// inside the gap because a wrong automatic merge is far worse than a missed
+// one (merge suggestions catch the borderline pairs).
+export const FACE_JOIN_SIMILARITY = 0.45
+export const FACE_MERGE_SUGGESTION_SIMILARITY = 0.36
+// Duplicate faces of one person within a single video (many frames, same
+// head) are near-identical; this only needs to separate "same head" from
+// "different person", not impostors.
+export const FACE_VIDEO_DEDUPE_SIMILARITY = 0.6
+// A detection whose descriptor is this close to a suppressed (user-marked
+// false-positive) descriptor is the same wrong face again — drop it.
+export const FACE_SUPPRESS_SIMILARITY = 0.6
+
+export type FaceModelState = 'ready' | 'missing' | 'downloading' | 'error' | 'disabled'
+
+export interface FaceModelStatus {
+  state: FaceModelState
+  receivedBytes: number
+  totalBytes: number
+  error?: string
+}
+
+const DETECTOR_FILE = 'det_10g.onnx'
+const RECOGNIZER_FILE = 'w600k_r50.onnx'
+// The official model zoo package; both models ship inside this one archive.
+const MODEL_PACKAGE_URL = 'https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip'
+
+function modelPath(file: string): string {
+  return path.join(MODELS_DIR, file)
+}
+
+function hasModels(): boolean {
+  try {
+    return fs.existsSync(modelPath(DETECTOR_FILE)) && fs.existsSync(modelPath(RECOGNIZER_FILE))
+  } catch {
+    return false
+  }
+}
+
+export function hasFaceModels(): boolean {
+  return hasModels()
+}
+
+// --- One-time model download ---
+// Runs only when the library actually has folders to scan, so fresh installs
+// (and the test harness, which never configures scan paths) stay offline.
+
+let download: Promise<void> | null = null
+const modelStatus: FaceModelStatus = { state: hasModels() ? 'ready' : 'missing', receivedBytes: 0, totalBytes: 0 }
+
+function setModelState(state: FaceModelState, patch: Partial<FaceModelStatus> = {}): void {
+  modelStatus.state = state
+  modelStatus.receivedBytes = patch.receivedBytes ?? modelStatus.receivedBytes
+  modelStatus.totalBytes = patch.totalBytes ?? modelStatus.totalBytes
+  modelStatus.error = patch.error
+}
+
+export function getFaceModelStatus(): FaceModelStatus {
+  if (modelStatus.state === 'missing' && hasModels()) setModelState('ready')
+  return { ...modelStatus }
+}
+
+async function downloadModels(): Promise<void> {
+  ensureDataDir()
+  fs.mkdirSync(MODELS_DIR, { recursive: true })
+  const zipPath = path.join(MODELS_DIR, 'buffalo_l.zip')
+  setModelState('downloading', { receivedBytes: 0, totalBytes: 0 })
+  try {
+    const response = await fetch(MODEL_PACKAGE_URL, { redirect: 'follow' })
+    if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`)
+    const total = Number(response.headers.get('content-length') || 0)
+    setModelState('downloading', { receivedBytes: 0, totalBytes: total })
+    const chunks: Buffer[] = []
+    let received = 0
+    for await (const chunk of response.body) {
+      const buffer = chunk as Buffer
+      chunks.push(buffer)
+      received += buffer.length
+      modelStatus.receivedBytes = received
+      if (total > 0) modelStatus.totalBytes = total
+    }
+    fs.writeFileSync(zipPath, Buffer.concat(chunks))
+    const AdmZip = lazyRequire()('adm-zip') as new (data: Buffer) => {
+      getEntries: () => Array<{ entryName: string }>
+      extractEntryTo: (entryName: string, targetPath: string, maintainEntryPath: boolean, overwrite: boolean) => boolean
+    }
+    const zip = new AdmZip(fs.readFileSync(zipPath))
+    const names = zip.getEntries().map(entry => entry.entryName)
+    for (const file of [DETECTOR_FILE, RECOGNIZER_FILE]) {
+      const entryName = names.find(name => name === file || name.endsWith(`/${file}`))
+      if (!entryName) throw new Error(`package is missing ${file}`)
+      zip.extractEntryTo(entryName, MODELS_DIR, false, true)
+    }
+    if (!hasModels()) throw new Error('models did not land on disk')
+    fs.rmSync(zipPath, { force: true })
+    setModelState('ready', { receivedBytes: received, totalBytes: received })
+  } catch (err) {
+    try { fs.rmSync(zipPath, { force: true }) } catch { /* best effort */ }
+    setModelState('error', { error: err instanceof Error ? err.message : String(err) })
+    throw err
+  }
+}
+
+// Kick the download off once; `force` lets the settings panel retry after a
+// failure. Resolves only when the models are on disk.
+export function ensureFaceModels(options: { force?: boolean } = {}): Promise<void> {
+  if (hasModels()) return Promise.resolve()
+  if (download && !options.force) return download
+  download = downloadModels().finally(() => { download = null })
+  return download
+}
+
+// --- Raw model sessions ---
+
+interface ScrfdFace {
+  bbox: [number, number, number, number] // x1, y1, x2, y2 in source pixels
+  score: number
+  kps: Array<[number, number]> // 5 landmarks in source pixels
+}
+
+export interface AlignedFace {
+  // RGBA pixels of the aligned 112x112 crop, ready for the recognizer.
+  rgba: Uint8Array
+  size: number
+}
+
+interface Sessions {
+  detect: { run: InferenceSession['run']; inputNames: readonly string[] }
+  recognize: { run: InferenceSession['run']; inputNames: readonly string[] }
+}
+
+let sessions: Sessions | null = null
+let sessionsPromise: Promise<Sessions> | null = null
+
+async function loadSessions(): Promise<Sessions> {
+  await ensureFaceModels()
+  const ort = lazyRequire()('onnxruntime-node')
+  const [detect, recognize] = await Promise.all([
+    ort.InferenceSession.create(modelPath(DETECTOR_FILE), { graphOptimizationLevel: 'all' }),
+    ort.InferenceSession.create(modelPath(RECOGNIZER_FILE), { graphOptimizationLevel: 'all' }),
+  ])
+  return {
+    detect: { run: detect.run.bind(detect), inputNames: detect.inputNames },
+    recognize: { run: recognize.run.bind(recognize), inputNames: recognize.inputNames },
+  }
+}
+
+async function getSessions(): Promise<Sessions | null> {
+  if (!sessions) {
+    if (!sessionsPromise) {
+      sessionsPromise = loadSessions().then(result => {
+        sessions = result
+        setModelState('ready')
+        return result
+      }, err => {
+        sessionsPromise = null
+        throw err
+      })
+    }
+    try {
+      await sessionsPromise
+    } catch {
+      return null
+    }
+  }
+  return sessions
+}
+
+// --- SCRFD-10GF decoding ---
+
+const DETECT_SIZE = 640
+const DETECT_STRIDES = [8, 16, 32]
+const DETECT_ANCHORS = 2
+const DETECT_SCORE_THRESHOLD = 0.5
+const DETECT_NMS_IOU = 0.4
+
+// insightface letterboxes the frame into 640x640 (fit + pad, then round up to
+// the stride grid); detected coordinates divide by the scale to get back to
+// source pixels.
+function letterbox(width: number, height: number): { paddedWidth: number; paddedHeight: number; scale: number } {
+  const scale = Math.min(DETECT_SIZE / width, DETECT_SIZE / height)
+  let paddedWidth = Math.round(width * scale)
+  let paddedHeight = Math.round(height * scale)
+  paddedWidth += (DETECT_STRIDES[0] - paddedWidth % DETECT_STRIDES[0]) % DETECT_STRIDES[0]
+  paddedHeight += (DETECT_STRIDES[0] - paddedHeight % DETECT_STRIDES[0]) % DETECT_STRIDES[0]
+  return { paddedWidth, paddedHeight, scale }
+}
+
+function iou(a: ScrfdFace, b: ScrfdFace): number {
+  const x1 = Math.max(a.bbox[0], b.bbox[0])
+  const y1 = Math.max(a.bbox[1], b.bbox[1])
+  const x2 = Math.min(a.bbox[2], b.bbox[2])
+  const y2 = Math.min(a.bbox[3], b.bbox[3])
+  const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1)
+  const areaA = (a.bbox[2] - a.bbox[0]) * (a.bbox[3] - a.bbox[1])
+  const areaB = (b.bbox[2] - b.bbox[0]) * (b.bbox[3] - b.bbox[1])
+  const union = areaA + areaB - inter
+  return union > 0 ? inter / union : 0
+}
+
+function nms(faces: ScrfdFace[]): ScrfdFace[] {
+  const sorted = [...faces].sort((a, b) => b.score - a.score)
+  const kept: ScrfdFace[] = []
+  for (const face of sorted) {
+    if (kept.some(other => iou(face, other) > DETECT_NMS_IOU)) continue
+    kept.push(face)
+  }
+  return kept
+}
+
+// The det_10g graph exports its nine outputs under opaque numeric names, so
+// they are identified by shape instead: three levels, each contributing a
+// score column (…,1), a bbox distance row (…,4) and a keypoints row (…,10)
+// with the same anchor count. A level's anchor count is
+// ceil(width/stride) * ceil(height/stride) * 2, which pins it to its stride.
+// Within a level the rows are position-major with the two anchors
+// interleaved, matching insightface's SCRFD head layout.
+function decodeScrfdOutputs(outputs: Record<string, { dims: readonly number[]; data: Float32Array }>, paddedWidth: number, paddedHeight: number, scale: number): ScrfdFace[] {
+  const byKind: Record<'score' | 'bbox' | 'kps', Array<{ count: number; data: Float32Array }>> = { score: [], bbox: [], kps: [] }
+  for (const tensor of Object.values(outputs)) {
+    const dims = tensor.dims
+    if (dims.length !== 2) continue
+    if (dims[1] === 1) byKind.score.push({ count: dims[0], data: tensor.data })
+    else if (dims[1] === 4) byKind.bbox.push({ count: dims[0], data: tensor.data })
+    else if (dims[1] === 10) byKind.kps.push({ count: dims[0], data: tensor.data })
+  }
+  const faces: ScrfdFace[] = []
+  for (const stride of DETECT_STRIDES) {
+    const expected = Math.ceil(paddedWidth / stride) * Math.ceil(paddedHeight / stride) * DETECT_ANCHORS
+    const score = byKind.score.find(tensor => tensor.count === expected)
+    const bbox = byKind.bbox.find(tensor => tensor.count === expected)
+    const kps = byKind.kps.find(tensor => tensor.count === expected)
+    if (!score || !bbox || !kps) continue
+    const cols = Math.ceil(paddedWidth / stride)
+    const rows = Math.ceil(paddedHeight / stride)
+    const scores = score.data
+    const bboxes = bbox.data
+    const kpss = kps.data
+    for (let row = 0; row < rows; row++) {
+      for (let col = 0; col < cols; col++) {
+        const anchorX = col * stride
+        const anchorY = row * stride
+        for (let anchor = 0; anchor < DETECT_ANCHORS; anchor++) {
+          const index = (row * cols + col) * DETECT_ANCHORS + anchor
+          const score = scores[index]
+          if (score < DETECT_SCORE_THRESHOLD) continue
+          // The raw outputs are distances in stride units: scale them up
+          // before mapping back through the letterbox factor.
+          const base = index * 4
+          const x1 = (anchorX - bboxes[base] * stride) / scale
+          const y1 = (anchorY - bboxes[base + 1] * stride) / scale
+          const x2 = (anchorX + bboxes[base + 2] * stride) / scale
+          const y2 = (anchorY + bboxes[base + 3] * stride) / scale
+          const kps: Array<[number, number]> = []
+          for (let point = 0; point < 5; point++) {
+            const kbase = index * 10 + point * 2
+            kps.push([(anchorX + kpss[kbase] * stride) / scale, (anchorY + kpss[kbase + 1] * stride) / scale])
+          }
+          faces.push({ bbox: [x1, y1, x2, y2], score, kps })
+        }
+      }
+    }
+  }
+  return nms(faces)
+}
+
+// --- Similarity transform (Umeyama, no reflection) for ArcFace alignment ---
+
+// The five standard landmark targets inside a 112x112 ArcFace crop.
+const ARCFACE_REFERENCE: Array<[number, number]> = [
+  [38.2946, 51.6963],
+  [73.5318, 51.5014],
+  [56.0252, 71.7366],
+  [41.5493, 92.3655],
+  [70.7299, 92.2041],
+]
+
+function estimateSimilarityTransform(src: Array<[number, number]>, dst: Array<[number, number]>): { c: number; cos: number; sin: number; tx: number; ty: number } {
+  let meanSrcX = 0, meanSrcY = 0, meanDstX = 0, meanDstY = 0
+  for (let i = 0; i < src.length; i++) {
+    meanSrcX += src[i][0]; meanSrcY += src[i][1]
+    meanDstX += dst[i][0]; meanDstY += dst[i][1]
+  }
+  meanSrcX /= src.length; meanSrcY /= src.length
+  meanDstX /= dst.length; meanDstY /= dst.length
+  let a = 0, b = 0, srcNorm = 0
+  for (let i = 0; i < src.length; i++) {
+    const sx = src[i][0] - meanSrcX
+    const sy = src[i][1] - meanSrcY
+    const dx = dst[i][0] - meanDstX
+    const dy = dst[i][1] - meanDstY
+    a += sx * dx + sy * dy
+    b += sx * dy - sy * dx
+    srcNorm += sx * sx + sy * sy
+  }
+  const norm = Math.sqrt(a * a + b * b)
+  if (norm < 1e-9 || srcNorm < 1e-9) return { c: 1, cos: 1, sin: 0, tx: meanDstX - meanSrcX, ty: meanDstY - meanSrcY }
+  const c = norm / srcNorm
+  const cos = a / norm
+  const sin = b / norm
+  // t = meanDst - c * R * meanSrc
+  const tx = meanDstX - c * (cos * meanSrcX - sin * meanSrcY)
+  const ty = meanDstY - c * (sin * meanSrcX + cos * meanSrcY)
+  return { c, cos, sin, tx, ty }
+}
+
+function applySimilarity(matrix: { c: number; cos: number; sin: number; tx: number; ty: number }, x: number, y: number): [number, number] {
+  return [matrix.c * (matrix.cos * x - matrix.sin * y) + matrix.tx, matrix.c * (matrix.sin * x + matrix.cos * y) + matrix.ty]
+}
+
+// Warp the source RGBA frame into an aligned 112x112 RGBA crop by inverse
+// mapping (output pixel -> source pixel, bilinear).
+export function alignFace(rgba: Uint8Array, width: number, height: number, kps: Array<[number, number]>): AlignedFace | null {
+  if (kps.length !== 5) return null
+  const matrix = estimateSimilarityTransform(kps, ARCFACE_REFERENCE)
+  const size = 112
+  const out = new Uint8Array(size * size * 4)
+  // The inverse transform maps destination pixels back into the source image.
+  const det = matrix.c * (matrix.cos * matrix.cos + matrix.sin * matrix.sin)
+  if (!Number.isFinite(det) || det < 1e-9) return null
+  const invC = 1 / matrix.c
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      // src = R^-1 ((dst - t) / c)
+      const ox = x - matrix.tx
+      const oy = y - matrix.ty
+      const sx = invC * (matrix.cos * ox + matrix.sin * oy)
+      const sy = invC * (-matrix.sin * ox + matrix.cos * oy)
+      const x0 = Math.floor(sx)
+      const y0 = Math.floor(sy)
+      const fx = sx - x0
+      const fy = sy - y0
+      const outIndex = (y * size + x) * 4
+      if (x0 < 0 || y0 < 0 || x0 + 1 >= width || y0 + 1 >= height) continue
+      for (let channel = 0; channel < 4; channel++) {
+        const p00 = rgba[(y0 * width + x0) * 4 + channel]
+        const p10 = rgba[(y0 * width + x0 + 1) * 4 + channel]
+        const p01 = rgba[((y0 + 1) * width + x0) * 4 + channel]
+        const p11 = rgba[((y0 + 1) * width + x0 + 1) * 4 + channel]
+        const top = p00 + (p10 - p00) * fx
+        const bottom = p01 + (p11 - p01) * fx
+        out[outIndex + channel] = top + (bottom - top) * fy
+      }
+    }
+  }
+  return { rgba: out, size }
+}
+
+// Square crop around the detection box (with margin), downscaled to `size` —
+// the stored avatar, same idea as the old client-side crop but server-side.
+export function cropFaceThumb(rgba: Uint8Array, width: number, height: number, bbox: [number, number, number, number], size = 96): { rgba: Uint8Array; size: number } {
+  const boxWidth = bbox[2] - bbox[0]
+  const boxHeight = bbox[3] - bbox[1]
+  const boxSize = Math.max(boxWidth, boxHeight) * 1.5
+  const cx = (bbox[0] + bbox[2]) / 2
+  const cy = (bbox[1] + bbox[3]) / 2
+  let sx = Math.max(0, cx - boxSize / 2)
+  let sy = Math.max(0, cy - boxSize / 2)
+  let cropSize = Math.min(boxSize, width - sx, height - sy)
+  if (cropSize < 10) {
+    sx = 0
+    sy = 0
+    cropSize = Math.min(width, height)
+  }
+  const out = new Uint8Array(size * size * 4)
+  for (let y = 0; y < size; y++) {
+    const sourceY = Math.min(height - 1, sy + (y / size) * cropSize)
+    const y0 = Math.floor(sourceY)
+    const fy = sourceY - y0
+    for (let x = 0; x < size; x++) {
+      const sourceX = Math.min(width - 1, sx + (x / size) * cropSize)
+      const x0 = Math.floor(sourceX)
+      const fx = sourceX - x0
+      const outIndex = (y * size + x) * 4
+      for (let channel = 0; channel < 4; channel++) {
+        const p00 = rgba[(y0 * width + x0) * 4 + channel]
+        const p10 = rgba[(y0 * width + Math.min(width - 1, x0 + 1)) * 4 + channel]
+        const p01 = rgba[(Math.min(height - 1, y0 + 1) * width + x0) * 4 + channel]
+        const p11 = rgba[(Math.min(height - 1, y0 + 1) * width + Math.min(width - 1, x0 + 1)) * 4 + channel]
+        const top = p00 + (p10 - p00) * fx
+        const bottom = p01 + (p11 - p01) * fx
+        out[outIndex + channel] = top + (bottom - top) * fy
+      }
+    }
+  }
+  return { rgba: out, size }
+}
+
+// --- Public engine surface ---
+
+export interface EngineDetection {
+  descriptor: number[]
+  score: number
+  bbox: [number, number, number, number]
+  // 96x96 RGBA avatar crop for the stored thumbnail.
+  thumbRgba: Uint8Array
+}
+
+export interface FaceEngine {
+  detect: (rgba: Uint8Array, width: number, height: number) => Promise<EngineDetection[]>
+}
+
+// Faces smaller than this (in source pixels) yield unreliable descriptors —
+// the same trade-off the old client pipeline made with its 8%-of-frame rule,
+// but an absolute floor suits the server because frames arrive at a fixed
+// working width.
+export const MIN_FACE_PIXELS = 28
+
+export function getFaceEngine(): FaceEngine | null {
+  return {
+    async detect(rgba, width, height) {
+      const loaded = await getSessions()
+      if (!loaded) throw new Error('face models are not available')
+      const ort = lazyRequire()('onnxruntime-node')
+      const { paddedWidth, paddedHeight, scale } = letterbox(width, height)
+      const input = new Float32Array(3 * paddedHeight * paddedWidth)
+      // Letterbox into NCHW (channels first — the onnx blob layout): RGB,
+      // mean 127.5 / std 127.5 normalization, padded with zeros (= mid-gray
+      // after normalization) at the bottom/right.
+      const plane = paddedHeight * paddedWidth
+      for (let y = 0; y < height; y++) {
+        const sourceRow = y * width * 4
+        const scaledY = Math.round(y * scale)
+        const destRow = scaledY * paddedWidth
+        for (let x = 0; x < width; x++) {
+          const source = sourceRow + x * 4
+          const dest = destRow + Math.round(x * scale)
+          input[dest] = (rgba[source] - 127.5) / 127.5
+          input[plane + dest] = (rgba[source + 1] - 127.5) / 127.5
+          input[2 * plane + dest] = (rgba[source + 2] - 127.5) / 127.5
+        }
+      }
+      const feeds: Record<string, Tensor> = { [loaded.detect.inputNames[0]]: new ort.Tensor('float32', input, [1, 3, paddedHeight, paddedWidth]) }
+      const outputs = await loaded.detect.run(feeds) as Record<string, { dims: readonly number[]; data: Float32Array }>
+      const faces = decodeScrfdOutputs(outputs, paddedWidth, paddedHeight, scale)
+      const results: EngineDetection[] = []
+      for (const face of faces) {
+        const faceSize = Math.max(face.bbox[2] - face.bbox[0], face.bbox[3] - face.bbox[1])
+        if (faceSize < MIN_FACE_PIXELS) continue
+        const aligned = alignFace(rgba, width, height, face.kps)
+        if (!aligned) continue
+        const pixels = new Float32Array(3 * aligned.size * aligned.size)
+        const facePlane = aligned.size * aligned.size
+        for (let i = 0; i < facePlane; i++) {
+          pixels[i] = (aligned.rgba[i * 4] - 127.5) / 127.5
+          pixels[facePlane + i] = (aligned.rgba[i * 4 + 1] - 127.5) / 127.5
+          pixels[2 * facePlane + i] = (aligned.rgba[i * 4 + 2] - 127.5) / 127.5
+        }
+        const embedFeeds: Record<string, Tensor> = { [loaded.recognize.inputNames[0]]: new ort.Tensor('float32', pixels, [1, 3, aligned.size, aligned.size]) }
+        const embedOutputs = await loaded.recognize.run(embedFeeds) as Record<string, { dims: readonly number[]; data: Float32Array }>
+        const embedding = embedOutputs[loaded.recognize.inputNames[1] ?? 'fc1']?.data ?? Object.values(embedOutputs)[0]?.data
+        if (!embedding || embedding.length !== FACE_DESCRIPTOR_LENGTH) continue
+        let norm = 0
+        for (let i = 0; i < embedding.length; i++) norm += embedding[i] * embedding[i]
+        norm = Math.sqrt(norm) || 1
+        const descriptor = new Array<number>(embedding.length)
+        for (let i = 0; i < embedding.length; i++) descriptor[i] = embedding[i] / norm
+        results.push({
+          descriptor,
+          score: face.score,
+          bbox: face.bbox,
+          thumbRgba: cropFaceThumb(rgba, width, height, face.bbox).rgba,
+        })
+      }
+      return results
+    },
+  }
+}
+
+// --- Descriptor helpers shared with the route layer ---
+
+export function faceEngineOfDescriptor(descriptor: number[]): string {
+  return descriptor.length === FACE_DESCRIPTOR_LENGTH ? FACE_ENGINE_ID : 'faceapi'
+}
+
+export function isValidFaceDescriptorForEngine(descriptor: unknown, engine: string): descriptor is number[] {
+  if (!Array.isArray(descriptor)) return false
+  const expected = engine === FACE_ENGINE_ID ? FACE_DESCRIPTOR_LENGTH : LEGACY_FACE_DESCRIPTOR_LENGTH
+  if (descriptor.length !== expected) return false
+  for (const value of descriptor) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return false
+  }
+  return true
+}
+
+export function cosineSimilarity(a: number[], b: number[]): number {
+  let dot = 0
+  const length = Math.min(a.length, b.length)
+  for (let i = 0; i < length; i++) dot += a[i] * b[i]
+  return dot
+}

@@ -13,6 +13,11 @@ const FACES_DIR = path.join(DATA_DIR, 'faces')
 const SHOTS_DIR = path.join(DATA_DIR, 'shots')
 const REMUX_DIR = path.join(DATA_DIR, 'remuxed')
 const HLS_DIR = path.join(DATA_DIR, 'hls')
+// Face engine model weights (insightface buffalo_l), downloaded on demand.
+const MODELS_DIR = path.join(DATA_DIR, 'models')
+// Per-video frame extractions for face analysis; transient, deleted after the
+// video's face job finishes so they never add to the derived-cache census.
+const FACE_FRAMES_DIR = path.join(DATA_DIR, 'face-frames')
 
 // Video extensions
 const VIDEO_EXTENSIONS = new Set([
@@ -78,7 +83,7 @@ function getAllHlsDirs(videoId: string): string[] {
 
 export {
   DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE,
-  THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR,
+  THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, MODELS_DIR, FACE_FRAMES_DIR,
   VIDEO_EXTENSIONS, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS,
   ensureDataDir, getFaceThumbPath, saveFaceThumb, getThumbPath, getCoverPath,
   getRemuxPath, getHlsDir, getHlsTierDir, getAllHlsDirs,

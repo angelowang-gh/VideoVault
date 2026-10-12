@@ -1,0 +1,454 @@
+import fs from 'fs'
+import path from 'path'
+import { createRequire } from 'node:module'
+import { v4 as uuidv4 } from 'uuid'
+import type { AppData, FaceCluster, VideoInfo } from './types'
+import {
+  FACE_ENGINE_ID, FACE_JOIN_SIMILARITY, FACE_VIDEO_DEDUPE_SIMILARITY, FACE_SUPPRESS_SIMILARITY,
+  getFaceEngine, getFaceModelStatus, ensureFaceModels, hasFaceModels, type EngineDetection, type FaceEngine,
+} from './face-engine'
+import { FACES_DIR, FACE_FRAMES_DIR } from './paths'
+import { loadData, getSettingValue, persistFaces, persistSettingScalar } from './data'
+import { findVideo, getActiveVideoIds, isProductionListening } from './scan'
+import {
+  runFfmpeg, runFfmpegCollect, probeVideoInfoCached,
+  isDecodeFailureCached, recordDecodeFailure,
+} from './media'
+
+// --- Server-side face pipeline ---
+// A persistent server-owned queue replaces the old browser-side one: frames
+// are extracted with the shared ffmpeg pool, the onnx face engine runs on the
+// server, and the queue drains no matter whether any browser tab is open —
+// closing the library or watching a video never stops or pauses it again.
+
+// More source frames than the old 36-shot cap, scene-cut preferred, so short
+// appearances and profile angles actually get sampled. Frames are transient:
+// the per-video directory is deleted when the job ends.
+const FACE_FRAME_COUNT = 72
+const FACE_FRAME_WIDTH = 1152
+const FACE_SCENE_THRESHOLD = 0.3
+const FACE_SCENE_MIN_CUTS = 2
+// Detection passes only leave small margin above the engine's absolute floor;
+// this percentage floor reproduces the old "8% of the frame" rule against
+// tiny noisy detections at the new frame width.
+const MIN_FACE_FRAME_FRACTION = 0.03
+
+function jpegCodec(): typeof import('jpeg-js') {
+  return createRequire(typeof __filename === 'string' ? __filename : path.join(process.cwd(), 'package.json'))('jpeg-js')
+}
+
+// --- Clustering helpers (same vector space only) ---
+
+function faceEngineOf(face: { descriptor: number[]; engine?: string }): string {
+  return face.engine || (face.descriptor.length === 512 ? FACE_ENGINE_ID : 'faceapi')
+}
+
+function cosine(a: number[], b: number[]): number {
+  let dot = 0
+  for (let i = 0; i < Math.min(a.length, b.length); i++) dot += a[i] * b[i]
+  return dot
+}
+
+function meanCentroid(descriptors: number[][]): number[] {
+  if (descriptors.length === 0) return []
+  return descriptors[0].map((_, i) =>
+    descriptors.reduce((sum, descriptor) => sum + descriptor[i] / descriptors.length, 0)
+  )
+}
+
+function recomputeClusterCentroid(data: AppData, cluster: FaceCluster): void {
+  cluster.centroid = meanCentroid(cluster.faceIds
+    .map(faceId => data.faces[faceId]?.descriptor)
+    .filter((descriptor): descriptor is number[] => Array.isArray(descriptor) && descriptor.length > 0))
+}
+
+// Remove every face record of a video (both engines), fixing up the affected
+// clusters (centroid, deletion when they run empty). Used when a video is
+// re-analyzed and right before a fresh analysis is stored.
+function removeFacesOfVideo(data: AppData, videoId: string): { removedFaceIds: string[]; affectedClusterIds: string[] } {
+  const removedFaceIds: string[] = []
+  const affected = new Set<string>()
+  for (const [faceId, face] of Object.entries(data.faces)) {
+    if (!face || face.videoId !== videoId) continue
+    affected.add(face.clusterId)
+    removedFaceIds.push(faceId)
+    delete data.faces[faceId]
+    try { fs.rmSync(path.join(FACES_DIR, `${faceId}.jpg`), { force: true }) } catch { /* best effort */ }
+  }
+  for (const clusterId of affected) {
+    const cluster = data.faceClusters[clusterId]
+    if (!cluster) continue
+    cluster.faceIds = cluster.faceIds.filter(id => !removedFaceIds.includes(id))
+    if (cluster.faceIds.length === 0) delete data.faceClusters[clusterId]
+    else recomputeClusterCentroid(data, cluster)
+  }
+  return { removedFaceIds, affectedClusterIds: [...affected] }
+}
+
+export interface AnalyzableFace {
+  descriptor: number[]
+  // RGBA avatar crop; tests inject tiny stand-ins, the real engine crops the
+  // source frame around the detection.
+  thumbRgba: Uint8Array
+  thumbSize: number
+}
+
+// The data layer of one video's face analysis: dedupe within the video, drop
+// detections the user already marked as false positives, cluster the rest
+// into the engine's vector space, store faces + thumbnails and mark the video
+// processed. Replaces any previous analysis of the video (both engines).
+function analyzeFrames(data: AppData, videoId: string, faces: AnalyzableFace[]): { created: number; clustersTouched: string[] } {
+  const suppressed = Object.values(data.faceSuppressed)
+    .filter(entry => entry.videoId === videoId && entry.descriptor.length === 512)
+  const kept: AnalyzableFace[] = []
+  for (const face of faces) {
+    if (!Array.isArray(face.descriptor) || face.descriptor.length !== 512) continue
+    // One face per person per video, same rule as the old client pipeline.
+    if (kept.some(other => cosine(face.descriptor, other.descriptor) >= FACE_VIDEO_DEDUPE_SIMILARITY)) continue
+    // A detection the user marked as a false positive must not come back the
+    // moment the video is re-analyzed.
+    if (suppressed.some(entry => cosine(face.descriptor, entry.descriptor) >= FACE_SUPPRESS_SIMILARITY)) continue
+    kept.push(face)
+  }
+
+  const { removedFaceIds, affectedClusterIds } = removeFacesOfVideo(data, videoId)
+  const touchedClusters = new Set<string>(affectedClusterIds)
+  const touchedFaces = new Set<string>(removedFaceIds)
+  const existingClusterIds = new Set(
+    Object.values(data.faces).filter(face => face && face.videoId === videoId).map(face => face.clusterId)
+  )
+  const activeClusters = (): FaceCluster[] => Object.values(data.faceClusters)
+    .filter(cluster => cluster && (cluster.engine || faceEngineOf({ descriptor: cluster.centroid })) === FACE_ENGINE_ID)
+
+  let created = 0
+  for (const face of kept) {
+    let bestCluster: FaceCluster | null = null
+    let bestSimilarity = -Infinity
+    for (const cluster of activeClusters()) {
+      if (cluster.centroid.length !== 512) continue
+      const similarity = cosine(face.descriptor, cluster.centroid)
+      if (similarity > bestSimilarity) {
+        bestSimilarity = similarity
+        bestCluster = cluster
+      }
+    }
+
+    const thumb = jpegCodec().encode({ data: Buffer.from(face.thumbRgba), width: face.thumbSize, height: face.thumbSize }, 80)
+    const thumbDataUrl = `data:image/jpeg;base64,${thumb.data.toString('base64')}`
+
+    const faceId = uuidv4()
+    if (bestCluster && bestSimilarity >= FACE_JOIN_SIMILARITY) {
+      // One face per person per video: when this video already has a face in
+      // the matched cluster, the new detection is that same person again —
+      // drop it instead of stacking a second record (same rule as the old
+      // client pipeline's cluster skip).
+      if (existingClusterIds.has(bestCluster.id)) continue
+      const n = bestCluster.faceIds.length
+      bestCluster.centroid = bestCluster.centroid.map((value, i) => (value * n + face.descriptor[i]) / (n + 1))
+      bestCluster.faceIds.push(faceId)
+      data.faces[faceId] = { id: faceId, videoId, clusterId: bestCluster.id, descriptor: face.descriptor, createdAt: Date.now(), engine: FACE_ENGINE_ID }
+      existingClusterIds.add(bestCluster.id)
+      touchedFaces.add(faceId)
+      touchedClusters.add(bestCluster.id)
+      saveThumb(faceId, thumbDataUrl)
+      created++
+    } else {
+      const clusterId = uuidv4()
+      const cluster: FaceCluster = {
+        id: clusterId,
+        name: `Person ${Object.keys(data.faceClusters).length + 1}`,
+        centroid: [...face.descriptor],
+        faceIds: [faceId],
+        createdAt: Date.now(),
+        engine: FACE_ENGINE_ID,
+      }
+      data.faceClusters[clusterId] = cluster
+      data.faces[faceId] = { id: faceId, videoId, clusterId, descriptor: face.descriptor, createdAt: Date.now(), engine: FACE_ENGINE_ID }
+      existingClusterIds.add(clusterId)
+      touchedFaces.add(faceId)
+      touchedClusters.add(clusterId)
+      saveThumb(faceId, thumbDataUrl)
+      created++
+    }
+  }
+
+  // Mark processed even with zero faces, so an analyzed video never loops
+  // through the queue again.
+  data.faceProcessed[videoId] = true
+  persistFaces(touchedFaces, touchedClusters, [videoId])
+  return { created, clustersTouched: [...touchedClusters] }
+}
+
+function saveThumb(faceId: string, dataUrl: string): void {
+  try {
+    const base64 = dataUrl.split(',')[1]
+    if (!base64) return
+    fs.mkdirSync(FACES_DIR, { recursive: true })
+    fs.writeFileSync(path.join(FACES_DIR, `${faceId}.jpg`), Buffer.from(base64, 'base64'))
+  } catch { /* a missing thumbnail must not fail the analysis */ }
+}
+
+// --- Frame extraction ---
+
+function getFaceFramesDir(videoId: string): string {
+  return path.join(FACE_FRAMES_DIR, videoId)
+}
+
+function uniformFaceTimes(duration: number): number[] {
+  const lo = Math.min(0.5, duration)
+  const hi = Math.max(lo, duration - 0.5)
+  const times: number[] = []
+  for (let i = 0; i < FACE_FRAME_COUNT; i++) times.push(lo + Math.random() * (hi - lo))
+  return [...new Set(times.map(time => Math.round(time * 100) / 100))].sort((a, b) => a - b)
+}
+
+function capFaceTimes(times: number[]): number[] {
+  if (times.length <= FACE_FRAME_COUNT) return times
+  const picked: number[] = []
+  for (let i = 0; i < FACE_FRAME_COUNT; i++) {
+    picked.push(times[Math.round(i * (times.length - 1) / (FACE_FRAME_COUNT - 1))])
+  }
+  return [...new Set(picked)]
+}
+
+// Scene-cut detection mirrors the shots pipeline but with a lower threshold
+// (faces matter in calmer cuts than chapter marks do) and more slots.
+async function detectFaceSceneCuts(videoPath: string): Promise<number[] | null> {
+  const args = [
+    '-hide_banner', '-nostats', '-skip_frame', 'nokey', '-i', videoPath,
+    '-an', '-sn', '-dn',
+    '-vf', `scale=320:-2,select='gt(scene,${FACE_SCENE_THRESHOLD})',showinfo`,
+    '-f', 'null', '-',
+  ]
+  return runFfmpegCollect(args, 120000).then(output => {
+    const times: number[] = []
+    const pattern = /pts_time:([0-9]+(?:\.[0-9]+)?)/g
+    let match: RegExpExecArray | null
+    while ((match = pattern.exec(output)) !== null) {
+      const time = Number(match[1])
+      if (Number.isFinite(time) && time >= 0) times.push(time)
+    }
+    times.sort((a, b) => a - b)
+    const collapsed: number[] = []
+    for (const time of times) {
+      if (!collapsed.length || time - collapsed[collapsed.length - 1] > 0.5) collapsed.push(time)
+    }
+    return collapsed.length >= FACE_SCENE_MIN_CUTS ? collapsed : null
+  }, () => null)
+}
+
+async function captureFaceFrame(videoPath: string, seekPos: number, outPath: string): Promise<boolean> {
+  const tmpPath = outPath.replace(/\.jpg$/, '.tmp.jpg')
+  try {
+    const ok = await runFfmpeg(['-ss', seekPos.toFixed(1), '-i', videoPath, '-frames:v', '1', '-vf', `scale=${FACE_FRAME_WIDTH}:-2`, '-q:v', '4', tmpPath])
+    if (ok && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
+      fs.renameSync(tmpPath, outPath)
+      return true
+    }
+    return false
+  } finally {
+    fs.rmSync(tmpPath, { force: true })
+  }
+}
+
+// Extract the analysis frames; null means the source is unreadable (already
+// recorded in the decode-failure cache) and must not be retried in a loop.
+async function extractFaceFrames(video: VideoInfo): Promise<string[] | null> {
+  let duration = video.meta.duration
+  if (!duration || !Number.isFinite(duration) || duration <= 0) {
+    duration = (await probeVideoInfoCached(video.id, video.path)).duration
+  }
+  if (!duration || !Number.isFinite(duration) || duration <= 0) {
+    recordDecodeFailure(video.id)
+    return null
+  }
+  const dir = getFaceFramesDir(video.id)
+  fs.rmSync(dir, { recursive: true, force: true })
+  fs.mkdirSync(dir, { recursive: true })
+  const cuts = await detectFaceSceneCuts(video.path)
+  const times = capFaceTimes(cuts ?? uniformFaceTimes(duration))
+  const framePath = (i: number) => path.join(dir, `${i + 1}.jpg`)
+  const probeIndexes = [0, Math.floor((times.length - 1) / 2), times.length - 1]
+  const probeOk = await Promise.all(probeIndexes.map(i => captureFaceFrame(video.path, times[i], framePath(i))))
+  if (probeOk.every(ok => !ok)) {
+    fs.rmSync(dir, { recursive: true, force: true })
+    recordDecodeFailure(video.id)
+    return null
+  }
+  await Promise.all(times.map((t, i) => (
+    probeIndexes.includes(i) || fs.existsSync(framePath(i)) ? null : captureFaceFrame(video.path, t, framePath(i))
+  )))
+  const frames = times
+    .map((_, i) => framePath(i))
+    .filter(filePath => fs.existsSync(filePath))
+  if (frames.length === 0) {
+    fs.rmSync(dir, { recursive: true, force: true })
+    recordDecodeFailure(video.id)
+    return null
+  }
+  return frames
+}
+
+// --- Queue ---
+
+let processing = false
+let currentVideoId: string | null = null
+let lastError: string | null = null
+const priorityQueue: string[] = []
+// Snapshot for the status endpoint, refreshed by the tick so polling the UI
+// never triggers a library scan of its own.
+let queueSnapshot = { pending: 0, processed: 0 }
+
+let engineProvider: () => FaceEngine | null = () => getFaceEngine()
+
+// The test harness swaps in a fake engine (and feeds analyzeFrames directly),
+// so no onnx runtime or model download is ever needed to test the queue's
+// data layer.
+export function __setFaceEngineForTests(provider: (() => FaceEngine | null) | null): void {
+  engineProvider = provider ?? (() => getFaceEngine())
+}
+
+export function __resetFaceQueueForTests(): void {
+  priorityQueue.length = 0
+  processing = false
+  currentVideoId = null
+  lastError = null
+}
+
+function isPaused(): boolean {
+  return getSettingValue<boolean>('faceEnginePaused', false) === true
+}
+
+function computePending(data: AppData): string[] {
+  if (!data.scanPaths.length) return []
+  const active = getActiveVideoIds(data)
+  const pending: string[] = []
+  for (const videoId of active) {
+    if (data.faceProcessed[videoId]) continue
+    if (isDecodeFailureCached(videoId)) continue
+    pending.push(videoId)
+  }
+  return pending
+}
+
+export function getFacePipelineStatus() {
+  const data = loadData(true)
+  return {
+    engine: FACE_ENGINE_ID,
+    model: getFaceModelStatus(),
+    paused: isPaused(),
+    running: processing,
+    currentVideoId,
+    lastError,
+    pendingCount: queueSnapshot.pending + priorityQueue.length,
+    processedCount: queueSnapshot.processed,
+    suppressedCount: Object.keys(data.faceSuppressed).length,
+  }
+}
+
+export function setFacePipelinePaused(paused: boolean): void {
+  persistSettingScalar('faceEnginePaused', paused === true)
+}
+
+async function processVideo(video: VideoInfo): Promise<void> {
+  const engine = engineProvider()
+  if (!engine) throw new Error('face engine is not available')
+  const frames = await extractFaceFrames(video)
+  if (!frames) return
+  try {
+    const jpeg = jpegCodec()
+    const analyzable: AnalyzableFace[] = []
+    for (const framePath of frames) {
+      let image: { data: Uint8Array; width: number; height: number }
+      try {
+        image = jpeg.decode(fs.readFileSync(framePath), { useTArray: true, formatAsRGBA: true })
+      } catch {
+        continue
+      }
+      const minFaceSize = Math.min(image.width, image.height) * MIN_FACE_FRAME_FRACTION
+      let detections: EngineDetection[] = []
+      try {
+        detections = await engine.detect(image.data as Uint8Array, image.width, image.height)
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err)
+        continue
+      }
+      for (const detection of detections) {
+        const faceSize = Math.max(detection.bbox[2] - detection.bbox[0], detection.bbox[3] - detection.bbox[1])
+        if (faceSize < minFaceSize) continue
+        analyzable.push({ descriptor: detection.descriptor, thumbRgba: detection.thumbRgba, thumbSize: 96 })
+      }
+    }
+    analyzeFrames(loadData(), video.id, analyzable)
+  } finally {
+    fs.rmSync(getFaceFramesDir(video.id), { recursive: true, force: true })
+  }
+}
+
+async function tick(): Promise<void> {
+  if (processing) return
+  if (process.env.VIDEOVAULT_FACE_PIPELINE === '0') return
+  // The pipeline only exists for the real, listening server. The VM test
+  // harness stubs app.listen, so every tick must stay a no-op there: no
+  // library scans, no ffmpeg children, no model downloads.
+  if (!isProductionListening()) return
+  const data = loadData(true)
+  if (!data.scanPaths.length) return
+  if (isPaused()) return
+  if (!hasFaceModels()) {
+    // A library with folders is a real install: fetch the models once. Test
+    // sandboxes never configure scan paths, so they stay fully offline.
+    void ensureFaceModels().catch(() => { /* surfaced through the model status */ })
+    return
+  }
+  let nextId = priorityQueue.shift() ?? null
+  if (!nextId) {
+    const pending = computePending(data)
+    queueSnapshot = { pending: pending.length, processed: Object.keys(data.faceProcessed).filter(id => data.faceProcessed[id]).length }
+    nextId = pending[0] ?? null
+  }
+  if (!nextId) return
+  const video = findVideo(loadData(), nextId)
+  if (!video) return
+  processing = true
+  currentVideoId = nextId
+  try {
+    await processVideo(video)
+    lastError = null
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : String(err)
+    console.error('[face-pipeline]', nextId, lastError)
+  } finally {
+    processing = false
+    currentVideoId = null
+  }
+}
+
+// Re-run face analysis: without ids, the whole library. Existing analysis of
+// each target is replaced; suppressed false positives stay suppressed.
+export function reanalyzeFaces(videoIds?: string[]): number {
+  const data = loadData()
+  const activeIds = getActiveVideoIds(data)
+  const targets = videoIds
+    ? videoIds.filter(id => activeIds.has(id))
+    : [...activeIds]
+  for (const videoId of targets) {
+    const { removedFaceIds, affectedClusterIds } = removeFacesOfVideo(data, videoId)
+    delete data.faceProcessed[videoId]
+    persistFaces(removedFaceIds, affectedClusterIds, [videoId])
+    if (!priorityQueue.includes(videoId)) priorityQueue.push(videoId)
+  }
+  void tick()
+  return targets.length
+}
+
+let ticker: NodeJS.Timeout | null = null
+
+export function startFacePipeline(): void {
+  if (ticker) return
+  ticker = setInterval(() => { void tick() }, 15_000)
+  ticker.unref?.()
+  void tick()
+}
+
+export { analyzeFrames, removeFacesOfVideo, computePending, isPaused as isFacePipelinePaused }

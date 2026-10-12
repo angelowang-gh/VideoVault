@@ -290,11 +290,44 @@ export interface FaceClusterInfo {
   faceCount: number
   videoIds: string[]
   repFaceUrl: string
+  // Which engine's vector space this group lives in: 'faceapi' for legacy
+  // browser-era groups, the server engine id for everything new.
+  engine?: string
 }
 
 export interface FacesResult {
   clusters: FaceClusterInfo[]
   processedVideoIds: string[]
+}
+
+// One detected face as listed by the per-cluster / per-video catalog
+// endpoints that back the face management UI.
+export interface FaceCatalogEntry {
+  id: string
+  videoId: string
+  videoName: string | null
+  clusterId: string
+  clusterName: string
+  thumbUrl: string
+  engine: string
+  createdAt: number
+}
+
+export interface FaceEngineStatus {
+  engine: string
+  model: {
+    state: 'ready' | 'missing' | 'downloading' | 'error' | 'disabled'
+    receivedBytes: number
+    totalBytes: number
+    error?: string
+  }
+  paused: boolean
+  running: boolean
+  currentVideoId: string | null
+  lastError: string | null
+  pendingCount: number
+  processedCount: number
+  suppressedCount: number
 }
 
 export interface FaceRecommendation {

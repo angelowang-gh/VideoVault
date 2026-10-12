@@ -46,6 +46,9 @@ function validateImportedAppData(raw: unknown): { data: AppData } | { error: str
     faceProcessed: isRecord(value.faceProcessed) ? (value.faceProcessed as AppData['faceProcessed']) : {},
     faces: isRecord(value.faces) ? (value.faces as AppData['faces']) : {},
     faceClusters: isRecord(value.faceClusters) ? (value.faceClusters as AppData['faceClusters']) : {},
+    // Suppressed false-positive faces are optional like the rest of the face
+    // sections; older backups predate them.
+    faceSuppressed: isRecord(value.faceSuppressed) ? (value.faceSuppressed as AppData['faceSuppressed']) : {},
     watchState: isRecord(value.watchState) ? (value.watchState as AppData['watchState']) : {},
     // Collections are optional on import; malformed entries are dropped, not fatal.
     collections: Array.isArray(value.collections)

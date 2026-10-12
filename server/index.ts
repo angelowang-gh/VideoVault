@@ -14,6 +14,7 @@ import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode } from './routes/stream'
 import { acquireFfmpegSlot, releaseFfmpegSlot, activeFfmpegCount, FFMPEG_MAX_CONCURRENT } from './core/media'
 import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
+import { startFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, reanalyzeFaces } from './core/face-pipeline'
 
 // Route modules register their handlers on import; the order mirrors the
 // original single-file registration order.
@@ -54,6 +55,9 @@ if (servingDist) {
 cleanupStaleHlsDirs()
 // Bring the derived caches back under the configured capacity before serving.
 try { enforceDerivedCacheLimit() } catch (err) { console.error('[cache-evict]', err) }
+// The face pipeline is server-owned: it keeps draining (and pauses only when
+// explicitly asked) regardless of any browser tab.
+startFacePipeline()
 
 // ffmpeg children must not outlive the server — a still-running transcode
 // would keep writing into a directory the next startup wipes as stale.
@@ -104,6 +108,17 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     // transaction, like an import. Values JSON cannot represent (Infinity)
     // are normalized exactly like a real restart would.
     setState: seedState,
+    // Face pipeline test hooks: swap the engine for a fake, reset queue state,
+    // and drive the analysis data layer directly (no ffmpeg / no onnx).
+    setFaceEngine: __setFaceEngineForTests,
+    faceTest: {
+      resetQueue: __resetFaceQueueForTests,
+      analyze: (videoId: string, faces: Parameters<typeof analyzeFrames>[2]) => analyzeFrames(getState(), videoId, faces),
+      removeVideoFaces: (videoId: string) => removeFacesOfVideo(getState(), videoId),
+      status: getFacePipelineStatus,
+      setPaused: setFacePipelinePaused,
+      reanalyze: reanalyzeFaces,
+    },
     DB_FILE,
     DATA_DIR,
     // Lets the HLS tests shrink the abandoned-transcode idle window.

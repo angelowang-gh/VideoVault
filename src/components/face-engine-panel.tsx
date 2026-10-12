@@ -1,0 +1,129 @@
+import { useEffect, useState } from 'react'
+import { api } from '@/lib/api'
+import { Button } from './ui/button'
+import { useConfirm } from './ui/confirm'
+import { toast } from './ui/toast'
+import { cn } from '@/lib/utils'
+import type { FaceEngineStatus } from '@/lib/types'
+import { Pause, Play, RefreshCw, ScanFace } from 'lucide-react'
+
+// Live status of the server-side face pipeline: model download, queue
+// progress, pause/resume and the whole-library re-analysis escape hatch.
+// The pipeline itself never depends on this component (or on any browser) —
+// this is a window into it.
+export function FaceEnginePanel({ className }: { className?: string }) {
+  const { confirm, dialog } = useConfirm()
+  const [status, setStatus] = useState<FaceEngineStatus | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const poll = async () => {
+      try {
+        const next = await api.getFaceEngineStatus()
+        if (!cancelled) setStatus(next)
+      } catch { /* transient; keep the last snapshot */ }
+      if (!cancelled) timer = setTimeout(poll, 5000)
+    }
+    void poll()
+    return () => {
+      cancelled = true
+      if (timer) clearTimeout(timer)
+    }
+  }, [])
+
+  const setPaused = async (paused: boolean) => {
+    setBusy(true)
+    try {
+      setStatus(await api.setFaceEnginePaused(paused))
+    } catch (err) {
+      toast(`Could not ${paused ? 'pause' : 'resume'} the pipeline: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const reanalyzeAll = async () => {
+    const ok = await confirm(
+      'Re-analyze every video with the server engine?\nExisting faces are rebuilt (named people keep their names); faces you marked as false positives stay removed. Large libraries take a while — the queue keeps draining in the background.'
+    )
+    if (!ok) return
+    setBusy(true)
+    try {
+      const result = await api.reanalyzeFaces()
+      toast(`${result.queued} video(s) queued for re-analysis`, 'success')
+    } catch (err) {
+      toast(`Could not queue re-analysis: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const model = status?.model
+  const modelLabel = !model ? 'checking…'
+    : model.state === 'ready' ? 'model ready'
+    : model.state === 'downloading' ? `downloading model (${model.totalBytes ? Math.round(model.receivedBytes / model.totalBytes * 100) : Math.round(model.receivedBytes / (1024 * 1024)) + ' MB'})`
+    : model.state === 'error' ? `model download failed${model.error ? `: ${model.error}` : ''}`
+    : model.state === 'disabled' ? 'model disabled'
+    : 'model not downloaded'
+
+  return (
+    <section aria-label="Face recognition engine" className={cn('rounded-xl border border-border bg-card p-4', className)}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <ScanFace className="h-5 w-5 text-primary" />
+          <h3 className="text-sm font-semibold text-foreground">Face Recognition Engine</h3>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy || !status}
+            onClick={() => void setPaused(!status?.paused)}
+          >
+            {status?.paused ? <><Play className="mr-1 h-3.5 w-3.5" />Resume</> : <><Pause className="mr-1 h-3.5 w-3.5" />Pause</>}
+          </Button>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => void reanalyzeAll()}>
+            <RefreshCw className={cn('mr-1 h-3.5 w-3.5', busy && 'animate-spin')} />
+            Re-analyze all
+          </Button>
+        </div>
+      </div>
+      <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+        Detection runs on the server and keeps going with every browser closed. Opening or watching videos never pauses it — only the pause button does.
+      </p>
+      {status && (
+        <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-3">
+          <div>
+            <dt className="text-muted-foreground">Model</dt>
+            <dd className={cn('font-medium', model?.state === 'ready' ? 'text-green-600' : model?.state === 'error' || model?.state === 'missing' ? 'text-amber-600' : 'text-foreground')}>
+              {modelLabel}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-muted-foreground">Queue</dt>
+            <dd className="font-medium text-foreground">
+              {status.running ? 'processing…' : status.paused ? 'paused' : status.pendingCount > 0 ? `${status.pendingCount} pending` : 'idle'}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-muted-foreground">Processed</dt>
+            <dd className="font-medium text-foreground">{status.processedCount} video(s)</dd>
+          </div>
+          <div>
+            <dt className="text-muted-foreground">Suppressed false positives</dt>
+            <dd className="font-medium text-foreground">{status.suppressedCount}</dd>
+          </div>
+          {status.lastError && (
+            <div className="col-span-2 sm:col-span-3">
+              <dt className="text-muted-foreground">Last error</dt>
+              <dd className="break-words text-destructive">{status.lastError}</dd>
+            </div>
+          )}
+        </dl>
+      )}
+      {dialog}
+    </section>
+  )
+}

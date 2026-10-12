@@ -2,10 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api } from '@/lib/api'
 import { useApp } from '@/lib/store'
-import { loadFaceModels, detectFacesInCanvas, dedupeFaces, type DetectedFace } from '@/lib/face-detect'
 import { cn, formatDuration } from '@/lib/utils'
-import type { VideoFile, VideoShot, FaceRecommendation } from '@/lib/types'
-import { X, RefreshCw, Check, UserPlus, ChevronLeft, ChevronRight, Trash2 } from 'lucide-react'
+import type { VideoFile, VideoShot, FaceCatalogEntry } from '@/lib/types'
+import { X, RefreshCw, Check, ChevronLeft, ChevronRight, Trash2, UserMinus } from 'lucide-react'
 import { PersonNameSuggestionsDialog } from './person-name-suggestions'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
@@ -32,91 +31,66 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
   const [mode, setMode] = useState<'scene' | 'random'>('random')
   const [error, setError] = useState<string | null>(null)
   const [regenerating, setRegenerating] = useState(false)
-  const [detectedFaces, setDetectedFaces] = useState<DetectedFace[] | null>(null)
-  // Faces are assigned one at a time: recommendations from a whole frame can
-  // be driven by a different face than the one that gets bound, so the user
-  // picks the face first, then its person.
-  const [selectedFaceIndex, setSelectedFaceIndex] = useState(0)
-  const [assignedIndices, setAssignedIndices] = useState<Set<number>>(new Set())
-  const [recommendations, setRecommendations] = useState<FaceRecommendation[] | null>(null)
-  const [assigning, setAssigning] = useState(false)
-  const [assignedName, setAssignedName] = useState<string | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [deleteError, setDeleteError] = useState<string | null>(null)
+  // Faces are detected by the server pipeline; this modal reviews and fixes
+  // its output per video: move a face to another person, mark it as a false
+  // positive, or re-run the analysis.
+  const [videoFaces, setVideoFaces] = useState<FaceCatalogEntry[] | null>(null)
+  const [busyFaceId, setBusyFaceId] = useState<string | null>(null)
+  const [reanalyzing, setReanalyzing] = useState(false)
 
   useEffect(() => {
     let cancelled = false
     setShots(null)
     setSelectedIndex(null)
     setError(null)
-    setDetectedFaces(null)
-    setAssignedIndices(new Set())
-    setSelectedFaceIndex(0)
-    setRecommendations(null)
-    setAssignedName(null)
     api.getVideoShots(video.id)
       .then(data => { if (!cancelled) { setShots(data.shots); setVersion(data.version); setMode(data.mode ?? 'random') } })
       .catch(err => { if (!cancelled) setError((err as Error).message) })
     return () => { cancelled = true }
   }, [video.id])
 
-  // Detect actor faces across the shots once they are loaded; the matched
-  // person suggestions follow per selected face in the effect below.
+  const loadFaces = () => {
+    api.getVideoFaces(video.id)
+      .then(data => setVideoFaces(data.faces))
+      .catch(() => setVideoFaces([]))
+  }
+
   useEffect(() => {
-    if (!shots) return
+    loadFaces()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [video.id])
+
+  // Re-analysis runs server-side; poll until the queue is done with this
+  // video, then refresh the face list.
+  useEffect(() => {
+    if (!reanalyzing) return
     let cancelled = false
-    ;(async () => {
-      const ok = await loadFaceModels()
-      if (!ok || cancelled) {
-        if (!cancelled) setDetectedFaces([])
+    const poll = async () => {
+      for (let i = 0; i < 200 && !cancelled; i++) {
+        await new Promise(resolve => setTimeout(resolve, 2500))
+        if (cancelled) return
+        try {
+          const status = await api.getFaceEngineStatus()
+          if (status.running && status.currentVideoId === video.id) continue
+          if (status.running) continue // this video is queued behind another
+        } catch {
+          continue
+        }
+        if (!cancelled) {
+          loadFaces()
+          setReanalyzing(false)
+        }
         return
       }
-      const all: DetectedFace[] = []
-      // Every other shot keeps per-person recall at half the detection cost;
-      // descriptors from one clean frame are enough to match a person.
-      for (let i = 0; i < shots.length; i += 2) {
-        const shot = shots[i]
-        try {
-          const img = new Image()
-          img.src = `${shot.url}?v=${version}`
-          await img.decode()
-          if (cancelled) return
-          const canvas = document.createElement('canvas')
-          canvas.width = Math.min(800, img.naturalWidth)
-          canvas.height = Math.round(img.naturalHeight * canvas.width / img.naturalWidth)
-          const ctx = canvas.getContext('2d')
-          if (!ctx) continue
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
-          all.push(...await detectFacesInCanvas(canvas))
-        } catch {
-          // Skip undecodable frames
-        }
-      }
-      const unique = dedupeFaces(all)
-      if (cancelled) return
-      setDetectedFaces(unique)
-      setAssignedIndices(new Set())
-      setSelectedFaceIndex(0)
-    })()
-    return () => { cancelled = true }
-  }, [shots, version])
-
-  // Recommendations are per face: matching a whole multi-person frame at once
-  // answers "which cluster is anywhere in here", not "who is this face".
-  useEffect(() => {
-    const face = detectedFaces?.[selectedFaceIndex]
-    if (!face || assignedIndices.has(selectedFaceIndex)) {
-      setRecommendations(null)
-      return
+      if (!cancelled) setReanalyzing(false)
     }
-    let cancelled = false
-    setRecommendations(null)
-    api.matchFaces([face.descriptor])
-      .then(result => { if (!cancelled) setRecommendations(result.recommendations) })
-      .catch(() => { if (!cancelled) setRecommendations([]) })
+    void poll()
     return () => { cancelled = true }
-  }, [detectedFaces, selectedFaceIndex, assignedIndices])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reanalyzing, video.id])
 
   useEffect(() => {
     const dialog = previewRef.current
@@ -169,11 +143,6 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     setSelectedIndex(null)
     setCoverError(null)
     setCoverSaved(false)
-    setDetectedFaces(null)
-    setAssignedIndices(new Set())
-    setSelectedFaceIndex(0)
-    setRecommendations(null)
-    setAssignedName(null)
     try {
       const data = await api.regenerateVideoShots(video.id)
       setShots(data.shots)
@@ -187,29 +156,66 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     }
   }
 
-  const handleAssign = async (clusterId: string | null) => {
-    if (!detectedFaces || assigning || assignedName) return
-    const face = detectedFaces[selectedFaceIndex]
-    if (!face || assignedIndices.has(selectedFaceIndex)) return
-    setAssigning(true)
+  const handleReanalyze = async () => {
+    if (reanalyzing) return
+    setReanalyzing(true)
     try {
-      const result = await api.assignFaces(video.id, clusterId, [face])
+      await api.reanalyzeFaces([video.id])
+    } catch (err) {
+      setReanalyzing(false)
+      toast(`Could not queue re-analysis: ${(err as Error).message}`, 'error')
+    }
+  }
+
+  const handleMoveFace = async (face: FaceCatalogEntry, clusterId: string) => {
+    if (busyFaceId) return
+    setBusyFaceId(face.id)
+    try {
+      const result = await api.moveFaces([face.id], { clusterId })
       await refreshFaces()
-      const nextAssigned = new Set(assignedIndices)
-      nextAssigned.add(selectedFaceIndex)
-      setAssignedIndices(nextAssigned)
-      const name = result.name ?? 'New person'
-      const remaining = detectedFaces.length - nextAssigned.size
-      if (remaining === 0) {
-        setAssignedName(name)
-      } else {
-        toast(`Face added to "${name}" — ${remaining} left in this video`, 'success')
-        setSelectedFaceIndex(detectedFaces.findIndex((_, index) => !nextAssigned.has(index)))
-      }
-    } catch {
-      // Keep the choices visible so the user can retry
+      loadFaces()
+      toast(`Face moved to "${result.name}"`, 'success')
+    } catch (err) {
+      toast(`Could not move the face: ${(err as Error).message}`, 'error')
     } finally {
-      setAssigning(false)
+      setBusyFaceId(null)
+    }
+  }
+
+  const handleNewPersonForFace = async (face: FaceCatalogEntry) => {
+    if (busyFaceId) return
+    setBusyFaceId(face.id)
+    try {
+      const result = await api.moveFaces([face.id], {})
+      await refreshFaces()
+      loadFaces()
+      toast(`Face moved to the new person "${result.name}"`, 'success')
+    } catch (err) {
+      toast(`Could not create a person: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusyFaceId(null)
+    }
+  }
+
+  // Removing marks the face as a false positive: the server remembers its
+  // descriptor and drops the same wrong detection on every re-analysis.
+  const handleRemoveFace = async (face: FaceCatalogEntry) => {
+    if (busyFaceId) return
+    let ok = false
+    try {
+      ok = await confirm(`Remove this face and mark it as a false positive?\n"${face.clusterName || 'Unnamed person'}" loses this face and re-analysis will not re-add it.`)
+    } catch { /* dialog dismissed */ }
+    if (!ok) return
+    setBusyFaceId(face.id)
+    try {
+      await api.deleteFace(face.id, true)
+      await refreshFaces()
+      loadFaces()
+      toast('Face removed and marked as false positive', 'success')
+    } catch (err) {
+      toast(`Could not remove the face: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusyFaceId(null)
     }
   }
 
@@ -353,120 +359,73 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
           )}
         </div>
 
-        {/* Actor recommendations from face detection on the shots */}
+        {/* Faces the server pipeline found in this video — review and fix */}
         <div className="shrink-0 border-t border-border px-4 py-3">
-          {detectedFaces === null ? (
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-foreground">
+              Faces in this video{videoFaces ? ` (${videoFaces.length})` : ''}
+            </p>
+            <button
+              type="button"
+              onClick={() => void handleReanalyze()}
+              disabled={reanalyzing}
+              className="flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-primary disabled:pointer-events-none disabled:opacity-50"
+            >
+              <RefreshCw className={cn('h-3 w-3', reanalyzing && 'animate-spin')} />
+              {reanalyzing ? 'Re-analyzing…' : 'Re-analyze faces'}
+            </button>
+          </div>
+          {videoFaces === null ? (
             <p className="flex items-center gap-2 text-xs text-muted-foreground">
               <span className="h-3.5 w-3.5 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />
-              Detecting actor faces…
+              Loading detected faces…
             </p>
-          ) : detectedFaces.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No faces detected</p>
-          ) : assignedName ? (
-            <p className="flex items-center gap-1.5 text-xs font-medium text-primary">
-              <Check className="h-3.5 w-3.5" />
-              Added to the "{assignedName}" album
+          ) : videoFaces.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              {reanalyzing ? 'Re-analysis is queued — faces appear when it finishes.' : 'No faces detected in this video yet.'}
             </p>
           ) : (
-            <div className="flex flex-wrap items-center gap-2">
-              {detectedFaces.length > 1 && (
-                <div className="flex w-full flex-wrap items-center gap-1.5">
-                  {detectedFaces.map((face, index) => {
-                    const assigned = assignedIndices.has(index)
-                    const isSelected = index === selectedFaceIndex
-                    return (
-                      <button
-                        key={index}
-                        type="button"
-                        disabled={assigned || assigning}
-                        onClick={() => setSelectedFaceIndex(index)}
-                        title={assigned ? 'Already assigned' : `Assign face ${index + 1} of ${detectedFaces.length}`}
-                        className={cn(
-                          'relative h-9 w-9 shrink-0 overflow-hidden rounded-full border-2 transition-smooth',
-                          assigned ? 'border-primary/40 opacity-40' : isSelected ? 'border-primary' : 'border-transparent opacity-70 hover:opacity-100',
-                        )}
-                      >
-                        <img src={face.thumbDataUrl} alt={`Detected face ${index + 1}`} className="h-full w-full object-cover" />
-                        {assigned && <Check className="absolute inset-0 m-auto h-4 w-4 text-primary" />}
-                      </button>
-                    )
-                  })}
-                  <span className="text-[10px] text-muted-foreground">
-                    Pick a face first — the choices below apply to the selected face only.
+            <div className="flex flex-wrap items-start gap-3">
+              {videoFaces.map(face => (
+                <div key={face.id} className="flex w-24 flex-col items-center gap-1 rounded-lg border border-border bg-background/50 p-2">
+                  <img
+                    src={face.thumbUrl}
+                    alt={`Face from ${face.videoName ?? 'video'}`}
+                    className="h-12 w-12 rounded-full border border-border object-cover"
+                  />
+                  <span className="w-full truncate text-center text-[10px] text-muted-foreground" title={face.clusterName}>
+                    {face.clusterName || 'Unnamed'}
                   </span>
-                </div>
-              )}
-              {recommendations !== null && recommendations.length === 0 && (
-                <p className="text-xs text-muted-foreground">This face does not closely match an existing person; you can create a new one.</p>
-              )}
-              {recommendations?.map(rec => (
-                <button
-                  key={rec.clusterId}
-                  disabled={assigning}
-                  onClick={() => handleAssign(rec.clusterId)}
-                  title={`Distance ${rec.distance} (smaller = closer)`}
-                  className="flex items-center gap-2 rounded-full border border-border py-1 pl-1 pr-3 transition-smooth hover:border-primary disabled:pointer-events-none disabled:opacity-50"
-                >
-                  <img
-                    src={rec.repFaceUrl}
-                    alt={rec.name}
-                    className="h-9 w-9 rounded-full border border-border object-cover"
-                  />
-                  <span className="text-xs text-foreground">{rec.name}</span>
-                  <span className="text-[10px] text-muted-foreground">{rec.videoCount}</span>
-                </button>
-              ))}
-              {recommendations !== null && (
-                <button
-                  disabled={assigning}
-                  onClick={() => handleAssign(null)}
-                  title="Create a new people album from the selected face"
-                  className="flex items-center gap-1.5 rounded-full border border-dashed border-muted-foreground/40 py-1 pl-1 pr-3 text-xs text-muted-foreground transition-smooth hover:border-primary hover:text-primary disabled:pointer-events-none disabled:opacity-50"
-                >
-                  <img
-                    src={(detectedFaces[selectedFaceIndex] ?? detectedFaces[0]).thumbDataUrl}
-                    alt="New person"
-                    className="h-9 w-9 rounded-full border border-border object-cover"
-                  />
-                  <UserPlus className="h-3.5 w-3.5" />
-                  New person
-                </button>
-              )}
-              {recommendations !== null && faceClusters.length > 0 && (() => {
-                const suggested = new Set(recommendations.map(rec => rec.clusterId))
-                // Named people first (alphabetical), auto-generated "Person N"
-                // placeholders last (numerical), so real names are easy to find.
-                const isUnnamed = (name: string) => /^Person\s+\d+$/i.test(name)
-                const others = faceClusters
-                  .filter(cluster => !suggested.has(cluster.id))
-                  .sort((a, b) => {
-                    const ua = isUnnamed(a.name) ? 1 : 0
-                    const ub = isUnnamed(b.name) ? 1 : 0
-                    if (ua !== ub) return ua - ub
-                    return a.name.localeCompare(b.name, undefined, { numeric: true })
-                  })
-                if (others.length === 0) return null
-                return (
                   <select
-                    aria-label="Assign the selected face to an existing person from the library"
-                    title="Assign the selected face to any person already in the library"
-                    disabled={assigning}
+                    aria-label={`Move this face to another person (currently ${face.clusterName || 'unnamed'})`}
                     value=""
+                    disabled={busyFaceId !== null}
                     onChange={e => {
-                      const clusterId = e.target.value
-                      if (clusterId) void handleAssign(clusterId)
+                      const target = e.target.value
+                      if (!target) return
+                      if (target === '__new__') void handleNewPersonForFace(face)
+                      else void handleMoveFace(face, target)
                     }}
-                    className="h-9 max-w-52 rounded-full border border-dashed border-muted-foreground/40 bg-transparent px-3 text-xs text-muted-foreground transition-smooth hover:border-primary hover:text-primary disabled:pointer-events-none disabled:opacity-50"
+                    className="h-6 w-full rounded border border-border bg-surface px-1 text-[10px] text-foreground disabled:opacity-50"
                   >
-                    <option value="">Assign to existing person…</option>
-                    {others.map(cluster => (
-                      <option key={cluster.id} value={cluster.id}>
-                        {cluster.name} ({cluster.videoIds.length})
-                      </option>
+                    <option value="">Move to…</option>
+                    <option value="__new__">New person</option>
+                    {faceClusters.filter(c => c.id !== face.clusterId).map(cluster => (
+                      <option key={cluster.id} value={cluster.id}>{cluster.name}</option>
                     ))}
                   </select>
-                )
-              })()}
+                  <button
+                    type="button"
+                    disabled={busyFaceId !== null}
+                    onClick={() => void handleRemoveFace(face)}
+                    title="Remove this face and mark it as a false positive (re-analysis will not re-add it)"
+                    className="flex items-center gap-1 text-[10px] text-red-500 transition-smooth hover:text-red-600 disabled:pointer-events-none disabled:opacity-50"
+                  >
+                    <UserMinus className="h-3 w-3" />
+                    False positive
+                  </button>
+                </div>
+              ))}
             </div>
           )}
         </div>

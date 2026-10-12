@@ -277,6 +277,11 @@ function purgeVideoData(data: AppData, videoId: string) {
   for (const collection of data.collections ?? []) {
     collection.items = collection.items.filter(item => item.videoId !== videoId)
   }
+  // Suppressed false positives of a purged video are meaningless without it.
+  const removedSuppressedIds = Object.entries(data.faceSuppressed ?? {})
+    .filter(([, entry]) => entry && entry.videoId === videoId)
+    .map(([id]) => id)
+  for (const id of removedSuppressedIds) delete data.faceSuppressed[id]
   const removedFaces = Object.entries(data.faces)
     .filter(([, face]) => face && face.videoId === videoId)
     .map(([faceId]) => faceId)
@@ -299,7 +304,7 @@ function purgeVideoData(data: AppData, videoId: string) {
     try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* best effort */ }
   }
   hlsHook.forgetProgress(videoId)
-  persistVideoPurge(videoId, [...affectedClusters])
+  persistVideoPurge(videoId, [...affectedClusters], removedSuppressedIds)
 }
 // Cross-device renames fail, so a move falls back to copy + verify + unlink.
 function moveVideoFile(from: string, to: string) {
@@ -381,6 +386,11 @@ export const hlsHook: {
 } = { abandon: () => {}, forgetProgress: () => {} }
 
 export function markProductionListening(): void { productionListening = true }
+// True once the real HTTP listener is up. Background workers (the face
+// pipeline) gate on this so the VM test harness — which stubs app.listen and
+// would otherwise see every tick scan folders, fork ffmpeg or start network
+// downloads — stays completely idle.
+export function isProductionListening(): boolean { return productionListening }
 export function getLibraryVersion(): number { return libraryVersion }
 
 export {

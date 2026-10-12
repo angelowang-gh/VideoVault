@@ -13,10 +13,9 @@ import { SettingsPanel } from '@/components/settings-modal'
 import { ConvertQueueIndicator } from '@/components/convert-queue-indicator'
 import { ToastContainer, toast } from '@/components/ui/toast'
 import { FilterUrlSync } from '@/components/filter-url-sync'
-import { setFaceContext } from '@/lib/thumbnail'
 
 function MainPage() {
-  const { showSettings, setShowSettings, faceProcessedIds, refreshFaces, setFilter, lastScanMigrations, trashItems } = useApp()
+  const { showSettings, setShowSettings, setFilter, lastScanMigrations, trashItems } = useApp()
   const [tab, setTab] = useState<MainTab>('videos')
   const prevTab = useRef<MainTab>('videos')
 
@@ -44,11 +43,6 @@ function MainPage() {
     setShowSettings(false)
     setTab(t => (t === 'settings' ? prevTab.current : t))
   }
-
-  // Wire face processing context (processed video IDs + refresh after uploads)
-  useEffect(() => {
-    setFaceContext(() => new Set(faceProcessedIds), () => { refreshFaces() })
-  }, [faceProcessedIds, refreshFaces])
 
   const nav = useSidebarNav()
 

@@ -1,9 +1,10 @@
 import fs from 'fs'
 import path from 'path'
 import Database from 'better-sqlite3'
-import type { AppData, PlayStats, VideoInfo, VideoMeta, WatchState } from './types'
+import type { AppData, PlayStats, SuppressedFace, VideoInfo, VideoMeta, WatchState } from './types'
 import { v4 as uuidv4 } from 'uuid'
 import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, ensureDataDir } from './paths'
+import { FACE_ENGINE_ID } from './face-engine'
 
 
 function applyDataMigrations(data: AppData): AppData {
@@ -15,6 +16,7 @@ function applyDataMigrations(data: AppData): AppData {
   if (!data.faceProcessed) data.faceProcessed = {}
   if (!data.faces) data.faces = {}
   if (!data.faceClusters) data.faceClusters = {}
+  if (!data.faceSuppressed) data.faceSuppressed = {}
   if (!data.watchState) data.watchState = {}
   if (!data.collections) data.collections = []
   if (typeof data.cacheLimitBytes !== 'number') data.cacheLimitBytes = DEFAULT_CACHE_LIMIT_BYTES
@@ -68,7 +70,14 @@ CREATE TABLE IF NOT EXISTS video_meta (
   meta TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS face_processed (
-  video_id TEXT PRIMARY KEY
+  video_id TEXT NOT NULL,
+  engine TEXT NOT NULL,
+  PRIMARY KEY (video_id, engine)
+);
+CREATE TABLE IF NOT EXISTS face_suppressed (
+  id TEXT PRIMARY KEY,
+  video_id TEXT NOT NULL,
+  data TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS faces (
   id TEXT PRIMARY KEY,
@@ -142,8 +151,27 @@ function openDatabase(): Database.Database {
   // avoiding an fsync per progress report; a power loss may lose only the
   // last transactions, never corrupt the database.
   opened.pragma('synchronous = NORMAL')
+  migrateFaceProcessedEngine(opened)
   opened.exec(DB_SCHEMA)
   return opened
+}
+
+// face_processed predates multi-engine support: it was keyed by video alone.
+// The column projection below (rows carry an engine) is what lets the server
+// engine re-process a video the legacy browser engine already covered. Rows
+// from the old shape belong to the legacy engine; both shapes coexist through
+// a rename-and-copy that keeps every existing "already processed" verdict.
+function migrateFaceProcessedEngine(db: Database.Database): void {
+  const columns = db.prepare('PRAGMA table_info(face_processed)').all() as Array<{ name: string }>
+  if (columns.length === 0 || columns.some(column => column.name === 'engine')) return
+  db.exec('ALTER TABLE face_processed RENAME TO face_processed_legacy')
+  db.exec(`CREATE TABLE face_processed (
+    video_id TEXT NOT NULL,
+    engine TEXT NOT NULL,
+    PRIMARY KEY (video_id, engine)
+  )`)
+  db.exec("INSERT OR IGNORE INTO face_processed (video_id, engine) SELECT video_id, 'faceapi' FROM face_processed_legacy")
+  db.exec('DROP TABLE face_processed_legacy')
 }
 
 function readSettingsList(key: string, fallback: string[]): string[] {
@@ -189,8 +217,17 @@ function loadAllData(): AppData {
     try { videoTags[row.video_id] = JSON.parse(row.tags) } catch { /* skip a corrupt row */ }
   }
   const faceProcessed: AppData['faceProcessed'] = {}
-  for (const row of db.prepare('SELECT video_id FROM face_processed').all() as Array<{ video_id: string }>) {
+  // Only rows for the current engine count as "already processed": a legacy
+  // engine's verdict never blocks the server engine from analyzing a video.
+  for (const row of db.prepare('SELECT video_id FROM face_processed WHERE engine = ?').all(FACE_ENGINE_ID) as Array<{ video_id: string }>) {
     faceProcessed[row.video_id] = true
+  }
+  const faceSuppressed: AppData['faceSuppressed'] = {}
+  for (const row of db.prepare('SELECT id, data FROM face_suppressed').all() as Array<{ id: string; data: string }>) {
+    try {
+      const suppressed = JSON.parse(row.data) as SuppressedFace
+      if (suppressed && typeof suppressed.id === 'string') faceSuppressed[suppressed.id] = suppressed
+    } catch { /* skip a corrupt row */ }
   }
   const faces: AppData['faces'] = {}
   for (const row of db.prepare('SELECT video_id, data FROM faces').all() as Array<{ video_id: string; data: string }>) {
@@ -243,6 +280,7 @@ function loadAllData(): AppData {
     faceProcessed,
     faces,
     faceClusters,
+    faceSuppressed,
     watchState,
     collections,
   })
@@ -309,9 +347,10 @@ function closeDatabase(): void {
 const upsertMetaRow = () => db.prepare('INSERT INTO video_meta (video_id, meta) VALUES (?, ?) ON CONFLICT(video_id) DO UPDATE SET meta = excluded.meta')
 const upsertVideoTagsRow = () => db.prepare('INSERT INTO video_tags (video_id, tags) VALUES (?, ?) ON CONFLICT(video_id) DO UPDATE SET tags = excluded.tags')
 const upsertWatchRow = () => db.prepare('INSERT INTO watch_state (video_id, position, duration, watched, last_played_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(video_id) DO UPDATE SET position = excluded.position, duration = excluded.duration, watched = excluded.watched, last_played_at = excluded.last_played_at')
-const upsertFaceProcessedRow = () => db.prepare('INSERT INTO face_processed (video_id) VALUES (?) ON CONFLICT(video_id) DO NOTHING')
+const upsertFaceProcessedRow = () => db.prepare('INSERT INTO face_processed (video_id, engine) VALUES (?, ?) ON CONFLICT(video_id, engine) DO NOTHING')
 const upsertFaceRow = () => db.prepare('INSERT INTO faces (id, video_id, cluster_id, data) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET video_id = excluded.video_id, cluster_id = excluded.cluster_id, data = excluded.data')
 const upsertFaceClusterRow = () => db.prepare('INSERT INTO face_clusters (id, name, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, data = excluded.data')
+const upsertSuppressedFaceRow = () => db.prepare('INSERT INTO face_suppressed (id, video_id, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET video_id = excluded.video_id, data = excluded.data')
 
 function persistSetting(key: 'scanPaths' | 'countries' | 'scenes' | 'persons'): void {
   db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
@@ -501,13 +540,30 @@ const persistFacesTx = () => db.transaction((faceIds: Iterable<string>, clusterI
     else db.prepare('DELETE FROM face_clusters WHERE id = ?').run(clusterId)
   }
   for (const videoId of processedVideoIds) {
-    if (data.faceProcessed[videoId]) upsertFaceProcessedRow().run(videoId)
+    if (data.faceProcessed[videoId]) upsertFaceProcessedRow().run(videoId, FACE_ENGINE_ID)
     else db.prepare('DELETE FROM face_processed WHERE video_id = ?').run(videoId)
   }
 })
 
 function persistFaces(faceIds: Iterable<string>, clusterIds: Iterable<string>, processedVideoIds: Iterable<string>): void {
   persistFacesTx()(faceIds, clusterIds, processedVideoIds)
+  maybeAutoBackupDatabase()
+}
+
+// Suppressed (false-positive) faces change one at a time from the face
+// management UI; both directions happen inside one transaction so a face can
+// never be half-migrated between `faces` and `face_suppressed`.
+function persistSuppressedFaces(upsertIds: Iterable<string>, deleteIds: Iterable<string>): void {
+  const write = db.transaction(() => {
+    for (const id of upsertIds) {
+      const suppressed = data.faceSuppressed[id]
+      if (suppressed) upsertSuppressedFaceRow().run(id, suppressed.videoId, JSON.stringify(suppressed))
+    }
+    for (const id of deleteIds) {
+      if (!data.faceSuppressed[id]) db.prepare('DELETE FROM face_suppressed WHERE id = ?').run(id)
+    }
+  })
+  write()
   maybeAutoBackupDatabase()
 }
 
@@ -523,7 +579,8 @@ const persistVideoMigrationTx = () => db.transaction((oldId: string, newId: stri
   const watch = data.watchState[newId]
   if (watch) upsertWatchRow().run(newId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
   db.prepare('DELETE FROM face_processed WHERE video_id = ?').run(oldId)
-  if (data.faceProcessed[newId]) upsertFaceProcessedRow().run(newId)
+  if (data.faceProcessed[newId]) upsertFaceProcessedRow().run(newId, FACE_ENGINE_ID)
+  db.prepare('UPDATE face_suppressed SET video_id = ? WHERE video_id = ?').run(newId, oldId)
   // Session history follows the video to its new id so statistics survive
   // moves and renames.
   db.prepare('UPDATE play_events SET video_id = ? WHERE video_id = ?').run(newId, oldId)
@@ -545,9 +602,12 @@ function persistVideoMigration(oldId: string, newId: string): void {
 
 // Remove every persisted trace of a deleted video. Caller has already applied
 // the memory-side purge (purgeVideoData).
-const persistVideoPurgeTx = () => db.transaction((videoId: string, affectedClusterIds: string[]) => {
-  for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'play_events']) {
+const persistVideoPurgeTx = () => db.transaction((videoId: string, affectedClusterIds: string[], suppressedFaceIds: string[]) => {
+  for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'face_suppressed', 'play_events']) {
     db.prepare(`DELETE FROM ${table} WHERE video_id = ?`).run(videoId)
+  }
+  for (const id of suppressedFaceIds) {
+    if (!data.faceSuppressed[id]) db.prepare('DELETE FROM face_suppressed WHERE id = ?').run(id)
   }
   db.prepare('DELETE FROM faces WHERE video_id = ?').run(videoId)
   for (const clusterId of affectedClusterIds) {
@@ -560,8 +620,8 @@ const persistVideoPurgeTx = () => db.transaction((videoId: string, affectedClust
   }
 })
 
-function persistVideoPurge(videoId: string, affectedClusterIds: string[]): void {
-  persistVideoPurgeTx()(videoId, affectedClusterIds)
+function persistVideoPurge(videoId: string, affectedClusterIds: string[], suppressedFaceIds: string[] = []): void {
+  persistVideoPurgeTx()(videoId, affectedClusterIds, suppressedFaceIds)
   persistCollections()
 }
 
@@ -573,7 +633,7 @@ function persistAllData(next: AppData): void {
     // library_snapshot is deliberately untouched: the snapshot tracks the last
     // on-disk scan and is independent of the imported metadata, exactly like
     // the legacy import never rewrote library-snapshot.json.
-    for (const table of ['settings', 'tags', 'video_tags', 'video_meta', 'face_processed', 'faces', 'face_clusters', 'watch_state', 'collections', 'collection_items']) {
+    for (const table of ['settings', 'tags', 'video_tags', 'video_meta', 'face_processed', 'faces', 'face_clusters', 'face_suppressed', 'watch_state', 'collections', 'collection_items']) {
       db.prepare(`DELETE FROM ${table}`).run()
     }
     const insertSetting = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)')
@@ -593,8 +653,8 @@ function persistAllData(next: AppData): void {
     }
     const insertMeta = db.prepare('INSERT INTO video_meta (video_id, meta) VALUES (?, ?)')
     for (const [videoId, meta] of Object.entries(next.videoMeta)) insertMeta.run(videoId, JSON.stringify(meta))
-    const insertProcessed = db.prepare('INSERT INTO face_processed (video_id) VALUES (?)')
-    for (const videoId of Object.keys(next.faceProcessed)) insertProcessed.run(videoId)
+    const insertProcessed = db.prepare('INSERT INTO face_processed (video_id, engine) VALUES (?, ?)')
+    for (const videoId of Object.keys(next.faceProcessed)) insertProcessed.run(videoId, FACE_ENGINE_ID)
     const insertFace = db.prepare('INSERT INTO faces (id, video_id, cluster_id, data) VALUES (?, ?, ?, ?)')
     for (const face of Object.values(next.faces)) {
       insertFace.run(face.id, face.videoId, face.clusterId, JSON.stringify(face))
@@ -602,6 +662,10 @@ function persistAllData(next: AppData): void {
     const insertCluster = db.prepare('INSERT INTO face_clusters (id, name, data) VALUES (?, ?, ?)')
     for (const cluster of Object.values(next.faceClusters)) {
       insertCluster.run(cluster.id, cluster.name, JSON.stringify(cluster))
+    }
+    const insertSuppressed = db.prepare('INSERT INTO face_suppressed (id, video_id, data) VALUES (?, ?, ?)')
+    for (const suppressed of Object.values(next.faceSuppressed ?? {})) {
+      insertSuppressed.run(suppressed.id, suppressed.videoId, JSON.stringify(suppressed))
     }
     const insertWatch = db.prepare('INSERT INTO watch_state (video_id, position, duration, watched, last_played_at) VALUES (?, ?, ?, ?, ?)')
     for (const [videoId, watch] of Object.entries(next.watchState)) {
@@ -708,6 +772,7 @@ function initializePersistence(): void {
         faceProcessed: {},
         faces: {},
         faceClusters: {},
+        faceSuppressed: {},
         watchState: {},
         collections: [],
       })
@@ -829,7 +894,7 @@ function scrubVideoFromBackups(videoIds: string[]): number {
       // with no reachable bindings for the placeholders under the test
       // harness, and the deletes would silently never run.
       const scrubBackup = backupDb.transaction(() => {
-        for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'library_snapshot', 'play_events', 'faces', 'collection_items']) {
+        for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'face_suppressed', 'library_snapshot', 'play_events', 'faces', 'collection_items']) {
           backupDb.prepare(`DELETE FROM ${table} WHERE video_id IN (${placeholders})`).run(...byId)
         }
       })
@@ -930,6 +995,7 @@ export {
   applyDataMigrations, looksLikeAppData, loadAllData, backupDatabaseFile, listDbBackups,
   closeDatabase, persistSetting, persistTags, persistVideoTags, persistVideoMeta, persistWatch,
   clearWatchRows, saveLibrarySnapshot, readLibrarySnapshotRows, persistCollections, persistFaces,
+  persistSuppressedFaces,
   persistVideoMigration, persistVideoPurge, persistAllData, listLegacyBackups, readLegacyAppData,
   readLegacySnapshot, renameMigratedFile, loadData, stashDeletedVideo, persistDeletedRecord,
   deleteDeletedRow, deleteSnapshotRow, scrubVideoFromBackups, defaultMeta, DB_FILE, DATA_DIR,

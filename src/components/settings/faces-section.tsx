@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { GitMerge, ScanFace } from 'lucide-react'
 import { Button } from '../ui/button'
 import { RenameMergeConfirmDialog, findSameNameClusters } from '../person-rename-merge'
+import { FaceEnginePanel } from '../face-engine-panel'
 import { toast } from '../ui/toast'
 import type { FaceClusterInfo } from '@/lib/types'
 
@@ -66,12 +67,13 @@ export function FaceManagementSection({
 
   return (
     <section>
+      <FaceEnginePanel className="mb-6" />
       <div className="flex items-center gap-2 mb-4">
         <ScanFace className="h-5 w-5 text-primary" />
         <h3 className="text-sm font-semibold text-foreground">People (Face Recognition)</h3>
       </div>
       <p className="text-xs text-muted-foreground mb-4">
-        People are detected automatically from video frames. Rename, merge or remove groups here.
+        People are detected automatically by the server, even with the browser closed. Rename, merge or remove groups here — deleting a group re-queues its videos for detection (faces you marked as false positives stay removed).
       </p>
 
       <div className="space-y-2">
@@ -125,7 +127,7 @@ export function FaceManagementSection({
                 </div>
                 {confirmDeleteId === c.id && (
                   <div className="mt-2 flex items-center justify-between rounded-md bg-destructive/10 px-3 py-2 animate-fade-in">
-                    <p className="text-xs text-foreground">Delete “{c.name}” and its face data?</p>
+                    <p className="text-xs text-foreground">Delete “{c.name}” and its face data? Its videos will be re-detected.</p>
                     <Button variant="destructive" size="sm" onClick={() => handleDelete(c.id)}>Delete</Button>
                   </div>
                 )}

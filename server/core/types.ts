@@ -40,6 +40,10 @@ export interface FaceRecord {
   clusterId: string
   descriptor: number[]
   createdAt: number
+  // Which engine produced the descriptor: legacy browser records (128-d
+  // face-api) predate the field and stay undefined; the server engine writes
+  // its id explicitly. Faces only cluster within one engine's vector space.
+  engine?: string
 }
 
 export interface FaceCluster {
@@ -47,6 +51,18 @@ export interface FaceCluster {
   name: string
   centroid: number[]
   faceIds: string[]
+  createdAt: number
+  engine?: string
+}
+
+// A face the user explicitly marked as a false positive. Its descriptor is
+// remembered so automatic re-detection of the same video drops the same wrong
+// detection (a logo, a poster face, a background extra) instead of re-adding it.
+export interface SuppressedFace {
+  id: string
+  videoId: string
+  descriptor: number[]
+  engine?: string
   createdAt: number
 }
 
@@ -85,6 +101,7 @@ export interface AppData {
   faceProcessed: Record<string, boolean>
   faces: Record<string, FaceRecord>
   faceClusters: Record<string, FaceCluster>
+  faceSuppressed: Record<string, SuppressedFace>
   watchState: Record<string, WatchState>
   collections: Collection[]
 }

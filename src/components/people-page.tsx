@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
-import { Pencil, Check, X, Users, User, Film, Merge, RefreshCw, Sparkles, Wand2, UserX } from 'lucide-react'
+import { Pencil, Check, X, Users, User, Film, Merge, RefreshCw, Sparkles, Wand2, UserX, LayoutGrid } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
 import { RenameMergeConfirmDialog, findSameNameClusters } from './person-rename-merge'
+import { FaceEnginePanel } from './face-engine-panel'
+import { FaceClusterManager } from './face-cluster-manager'
 import type { FaceClusterInfo, FaceMergePerson, FaceMergeSuggestion, FaceMergeSuggestionsResult, ClusterNameSuggestion, ClusterNameSuggestionsResult } from '@/lib/types'
 
 const CONFIDENCE_LABELS: Record<ClusterNameSuggestion['confidence'], string> = {
@@ -21,6 +23,7 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
   const [editingId, setEditingId] = useState<string | null>(null)
   const [showSuggestions, setShowSuggestions] = useState(false)
   const [showNameIdeas, setShowNameIdeas] = useState(false)
+  const [managing, setManaging] = useState<FaceClusterInfo | null>(null)
 
   return (
     <div className="flex flex-1 min-h-0 flex-col">
@@ -63,6 +66,7 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
       </div>
 
       <div className="flex-1 overflow-y-auto scrollbar-thin p-6">
+        <FaceEnginePanel className="mb-6" />
         {showSuggestions && <MergeSuggestions />}
         {showNameIdeas && <NameSuggestionsPanel />}
         {faceClusters.length === 0 ? (
@@ -94,11 +98,13 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
                 onStartEdit={() => setEditingId(c.id)}
                 onStopEdit={() => setEditingId(null)}
                 onOpen={() => onSelectCluster(c.id)}
+                onManage={() => setManaging(c)}
               />
             ))}
           </div>
         )}
       </div>
+      {managing && <FaceClusterManager cluster={managing} onClose={() => setManaging(null)} />}
     </div>
   )
 }
@@ -482,13 +488,14 @@ function MergeConfirmation({ suggestion, onClose, onConfirm }: {
   )
 }
 
-function PersonCard({ cluster, editMode, editing, onStartEdit, onStopEdit, onOpen }: {
+function PersonCard({ cluster, editMode, editing, onStartEdit, onStopEdit, onOpen, onManage }: {
   cluster: FaceClusterInfo
   editMode: boolean
   editing: boolean
   onStartEdit: () => void
   onStopEdit: () => void
   onOpen: () => void
+  onManage: () => void
 }) {
   const { faceClusters, renameFaceCluster, mergeFaceClusters } = useApp()
   const [draft, setDraft] = useState(cluster.name)
@@ -576,6 +583,17 @@ function PersonCard({ cluster, editMode, editing, onStartEdit, onStopEdit, onOpe
     >
       {avatar}
       {nameBlock}
+      {editMode && !editing && (
+        <button
+          type="button"
+          onClick={e => { e.stopPropagation(); onManage() }}
+          className="flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[10px] text-muted-foreground transition-smooth hover:border-primary hover:text-primary"
+          title="Review every face in this group: split wrong faces out or mark them as false positives"
+        >
+          <LayoutGrid className="h-3 w-3" />
+          Manage faces
+        </button>
+      )}
       <div className="flex items-center gap-2 text-[10px] text-muted-foreground">
         <span className="flex items-center gap-0.5" title="Videos">
           <Film className="h-3 w-3" />

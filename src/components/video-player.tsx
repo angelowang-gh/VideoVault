@@ -1,6 +1,5 @@
 import { useApp } from '@/lib/store'
 import { api, getVideoStreamUrl, isLocalClient } from '@/lib/api'
-import { setFaceProcessingPaused } from '@/lib/thumbnail'
 import { formatDuration } from '@/lib/utils'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { Cast, FolderOpen } from 'lucide-react'
@@ -187,13 +186,6 @@ export function VideoPlayerPage() {
       toast(`Could not open the folder: ${(error as Error).message}`, 'error')
     }
   }
-
-  // Hidden face-detection streams would compete with playback for disk seeks
-  // and bandwidth; pause the background jobs for as long as the player is open.
-  useEffect(() => {
-    setFaceProcessingPaused(true)
-    return () => setFaceProcessingPaused(false)
-  }, [])
 
   // The <video> element is remounted per video (key), so re-apply the rate.
   useEffect(() => {
