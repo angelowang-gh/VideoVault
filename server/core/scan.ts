@@ -1,4 +1,5 @@
 import fs from 'fs'
+import fsp from 'fs/promises'
 import path from 'path'
 import chokidar, { type FSWatcher } from 'chokidar'
 import type { AppData, VideoInfo, VideoMeta, WatchState } from './types'
@@ -96,20 +97,127 @@ function computeRootSignature(dirPath: string): string | null {
   }
 }
 
-function getCachedEntries(dirPath: string): RawVideoEntry[] | null {
-  const cached = scanCache.get(dirPath)
-  const signature = computeRootSignature(dirPath)
-  // An unreadable path counts as changed, so stale entries never outlive it.
-  if (signature === null || !cached || signature !== cached.rootSignature) {
-    scanCache.delete(dirPath)
+// Async twin of computeRootSignature — byte-identical output for an unchanged
+// tree, so signatures computed on the cold (synchronous) path stay comparable
+// with the ones the background revalidation produces. Running off the request
+// thread is the whole point: the sync version blocks the event loop for as
+// long as the tree has directories.
+async function computeRootSignatureAsync(dirPath: string): Promise<string | null> {
+  try {
+    let signature = ''
+    const visit = async (dir: string, prefix: string): Promise<void> => {
+      const items = await fsp.readdir(dir, { withFileTypes: true })
+      for (const item of items) {
+        if (item.isDirectory()) {
+          const sub = path.join(dir, item.name)
+          let mtimeMs = 0
+          try { mtimeMs = (await fsp.stat(sub)).mtimeMs } catch { /* unreadable: the name still distinguishes it */ }
+          signature += `${prefix}${item.name}|d|${mtimeMs}\n`
+          await visit(sub, `${prefix}${item.name}/`)
+        } else {
+          signature += `${prefix}${item.name}|${item.isFile() ? 'f' : 'o'}\n`
+        }
+      }
+    }
+    await visit(dirPath, '')
+    return signature
+  } catch {
     return null
   }
-  return cached.entries
+}
+
+async function scanDirectoryRawAsync(dirPath: string): Promise<RawVideoEntry[]> {
+  const entries: RawVideoEntry[] = []
+  async function walk(dir: string): Promise<void> {
+    let items: fs.Dirent[]
+    try {
+      items = await fsp.readdir(dir, { withFileTypes: true })
+    } catch {
+      return // skip directories we can't read, exactly like the sync walk
+    }
+    for (const entry of items) {
+      const fullPath = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        await walk(fullPath)
+      } else if (entry.isFile()) {
+        const ext = path.extname(entry.name).toLowerCase()
+        if (VIDEO_EXTENSIONS.has(ext)) {
+          try {
+            const stat = await fsp.stat(fullPath)
+            entries.push({
+              id: generateVideoId(fullPath),
+              name: entry.name,
+              path: fullPath,
+              size: stat.size,
+              extension: ext.slice(1),
+              lastModified: stat.mtimeMs,
+            })
+          } catch { /* the file vanished mid-walk; the next revalidation drops it */ }
+        }
+      }
+    }
+  }
+  await walk(dirPath)
+  return entries
+}
+
+// Revalidation bookkeeping: at most one background refresh per scan path, and
+// at most one start per interval, so a burst of requests costs one walk.
+const scanRevalidateInFlight = new Map<string, Promise<void>>()
+const scanRevalidateStartedAt = new Map<string, number>()
+const SCAN_REVALIDATE_MIN_INTERVAL_MS = 2000
+
+function scheduleScanRevalidate(dirPath: string): void {
+  if (scanRevalidateInFlight.has(dirPath)) return
+  const now = Date.now()
+  if (now - (scanRevalidateStartedAt.get(dirPath) ?? 0) < SCAN_REVALIDATE_MIN_INTERVAL_MS) return
+  scanRevalidateStartedAt.set(dirPath, now)
+  const work = (async () => {
+    const signature = await computeRootSignatureAsync(dirPath)
+    // An unreadable path counts as gone, exactly like the old synchronous check.
+    if (signature === null) {
+      scanCache.delete(dirPath)
+      return
+    }
+    const cached = scanCache.get(dirPath)
+    if (cached && cached.rootSignature === signature) return
+    const entries = await scanDirectoryRawAsync(dirPath)
+    // Only a still-present, still-stale entry is replaced; an invalidation
+    // that landed meanwhile already scheduled its own synchronous rescan.
+    const current = scanCache.get(dirPath)
+    if (!current || current.rootSignature !== signature) {
+      scanCache.set(dirPath, { entries, rootSignature: await computeRootSignatureAsync(dirPath) ?? signature })
+      // The tree moved without the watcher seeing it (depth > 16, network
+      // drives): bump the version so clients still learn to refetch.
+      noteLibraryChanged()
+    }
+  })()
+  const tracked = work.catch(() => { /* best effort; the next request revalidates again */ })
+    .finally(() => { scanRevalidateInFlight.delete(dirPath) })
+  scanRevalidateInFlight.set(dirPath, tracked)
 }
 
 function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
-  const cached = getCachedEntries(dirPath)
-  if (cached) return cached
+  const cached = scanCache.get(dirPath)
+  if (cached && productionListening) {
+    // Served without any tree walk: the signature used to readdir every
+    // directory synchronously on every request, blocking the event loop on
+    // larger libraries. Freshness now comes from the watcher-driven
+    // invalidation plus the background revalidation.
+    scheduleScanRevalidate(dirPath)
+    return cached.entries
+  }
+  if (cached) {
+    // No watcher is running (the test harness never marks production
+    // listening), so this synchronous signature check is the only change
+    // detector — and those callers need live freshness on the next request.
+    const signature = computeRootSignature(dirPath)
+    if (signature === null || signature !== cached.rootSignature) {
+      scanCache.delete(dirPath)
+    } else {
+      return cached.entries
+    }
+  }
 
   const entries: RawVideoEntry[] = []
 

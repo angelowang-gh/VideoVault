@@ -1,5 +1,6 @@
 import fs from 'fs'
 import path from 'path'
+import { spawn } from 'child_process'
 import express from 'express'
 import { app, PORT } from './app'
 import {
@@ -8,6 +9,7 @@ import {
   DB_FILE, DATA_DIR, collectCacheStats, resetCacheStatsMemo,
 } from './core/data'
 import { syncLibraryWatchers, markProductionListening } from './core/scan'
+import { HLS_DIR } from './core/paths'
 import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, enforceDerivedCacheLimit } from './routes/stream'
 import { startDlna, stopDlna } from './routes/dlna'
 import { flushHashWrites } from './routes/duplicates'
@@ -52,7 +54,9 @@ if (servingDist) {
   })
 }
 
-cleanupStaleHlsDirs()
+// The wiped stale directories are also the fingerprint of orphaned ffmpeg
+// writers, remembered for the post-listen sweep.
+const staleHlsDirs = cleanupStaleHlsDirs()
 // Bring the derived caches back under the configured capacity before serving.
 try { enforceDerivedCacheLimit() } catch (err) { console.error('[cache-evict]', err) }
 // The face pipeline is server-owned: it keeps draining (and pauses only when
@@ -66,8 +70,43 @@ process.on('exit', () => {
   stopDlna()
 })
 
+// 'exit' only runs on a graceful Node shutdown. Ctrl+C and SIGTERM terminate
+// the process without it, so ffmpeg children would survive them. The handlers
+// cover every signal-led shutdown; a force kill (taskkill /F) cannot run any
+// handler at all — the orphan sweep below reaps what that leaves behind.
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) {
+  process.on(signal, () => {
+    killAllHlsTranscodes()
+    stopDlna()
+    process.exit(0)
+  })
+}
+
+// A previous run that died by force can leave ffmpeg processes still encoding
+// into this installation's HLS cache directory. Kill any whose command line
+// references it, scoped to our own directory and to orphans only (parent
+// process already gone) so a live server's own transcodes are never touched.
+// Runs once the listener is up — never in the test harness, which stubs
+// app.listen — and never delays serving.
+function sweepOrphanFfmpeg(staleHlsDirs: number): void {
+  // Stale directories are the fingerprint of a force-killed run with active
+  // transcodes; a clean shutdown leaves none, so a clean boot spends nothing.
+  if (staleHlsDirs === 0) return
+  if (process.platform !== 'win32') return
+  const pattern = HLS_DIR.replace(/'/g, "''")
+  const sweep = spawn('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-Command',
+    "Get-CimInstance Win32_Process -Filter \"Name='ffmpeg.exe'\" | "
+    + `Where-Object { $_.CommandLine -like '*${pattern}*' -and -not (Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue) } | `
+    + 'ForEach-Object { Stop-Process -Id $_.ProcessId -Force }',
+  ], { windowsHide: true, stdio: 'ignore' })
+  sweep.on('error', () => { /* no PowerShell or blocked — the directory sweep at boot still cleans the cache */ })
+  sweep.unref?.()
+}
+
 app.listen(PORT, () => {
   markProductionListening()
+  sweepOrphanFfmpeg(staleHlsDirs)
   // Restarts must resume watching the configured folders without waiting for
   // a first client request; resyncs afterwards are no-op key comparisons.
   syncLibraryWatchers(loadData(true).scanPaths)

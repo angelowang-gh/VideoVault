@@ -5,7 +5,7 @@ import { v4 as uuidv4 } from 'uuid'
 import type { AppData, FaceCluster, FaceRecord, SuppressedFace, VideoInfo } from '../core/types'
 import { app } from '../app'
 import { defaultMeta, getSettingValue, loadData, persistFaces, persistSetting, persistSettingScalar, persistSuppressedFaces, persistVideoMeta } from '../core/data'
-import { getFaceThumbPath, saveFaceThumb } from '../core/paths'
+import { FACES_DIR, getFaceThumbPath, saveFaceThumb } from '../core/paths'
 import { getActiveVideoIds, scanDirectory, findVideo } from '../core/scan'
 import { streamFile } from '../core/media'
 import { getFacePipelineStatus, setFacePipelinePaused, reanalyzeFaces } from '../core/face-pipeline'
@@ -663,7 +663,20 @@ app.get('/api/faces', (_req, res) => {
 
 app.get('/api/face-thumbs/:faceId', (req, res) => {
   const { faceId } = req.params
+  // The id is interpolated into a filesystem path below, so it must never
+  // carry separators, dots or path-ish characters: ids in the data are plain
+  // token strings (UUIDs from the pipeline), and anything else is a probe.
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(faceId)) {
+    res.status(400).json({ success: false, error: 'Invalid face id' })
+    return
+  }
   const thumbPath = getFaceThumbPath(faceId)
+  // Defense in depth: even a future id shape change cannot push the resolved
+  // path outside the faces directory.
+  if (!path.resolve(thumbPath).startsWith(path.resolve(FACES_DIR) + path.sep)) {
+    res.status(400).json({ success: false, error: 'Invalid face id' })
+    return
+  }
   if (fs.existsSync(thumbPath)) {
     res.setHeader('Content-Type', 'image/jpeg')
     res.setHeader('Cache-Control', 'public, max-age=86400')

@@ -345,6 +345,30 @@ function closeDatabase(): void {
   try { db.pragma('wal_checkpoint(TRUNCATE)') } catch { /* already closed */ }
   try { db.close() } catch { /* already closed */ }
 }
+
+// A failed persist (disk full, SQLITE_BUSY, corruption) must not leave the
+// authoritative in-memory state ahead of the database: the change would look
+// live until the next restart, then silently vanish. Reload both shared
+// structures from the database and rethrow, so the requesting route fails
+// loudly while the runtime stays consistent with what a restart would restore.
+function resyncMemoryFromDb(): void {
+  try {
+    data = loadAllData()
+    loadRecentlyDeleted()
+  } catch (err) {
+    console.error('[data] could not re-sync in-memory state from the database:', err)
+  }
+}
+
+function guardedPersist(write: () => void): void {
+  try {
+    write()
+  } catch (err) {
+    console.error('[data] persist failed — re-syncing in-memory state from the database:', err)
+    resyncMemoryFromDb()
+    throw err
+  }
+}
 // --- Persist helpers ---
 
 const upsertMetaRow = () => db.prepare('INSERT INTO video_meta (video_id, meta) VALUES (?, ?) ON CONFLICT(video_id) DO UPDATE SET meta = excluded.meta')
@@ -356,8 +380,10 @@ const upsertFaceClusterRow = () => db.prepare('INSERT INTO face_clusters (id, na
 const upsertSuppressedFaceRow = () => db.prepare('INSERT INTO face_suppressed (id, video_id, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET video_id = excluded.video_id, data = excluded.data')
 
 function persistSetting(key: 'scanPaths' | 'countries' | 'scenes' | 'persons'): void {
-  db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-    .run(key, JSON.stringify(data[key]))
+  guardedPersist(() => {
+    db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(key, JSON.stringify(data[key]))
+  })
   maybeAutoBackupDatabase()
 }
 
@@ -367,19 +393,21 @@ function persistTags(): void {
     const insert = db.prepare('INSERT INTO tags (id, name, color) VALUES (?, ?, ?)')
     for (const tag of data.tags) insert.run(tag.id, tag.name, tag.color)
   })
-  write()
+  guardedPersist(write)
   maybeAutoBackupDatabase()
 }
 
 function persistVideoTags(videoId: string): void {
   // The row exists whenever the key does, even for an empty tag list, so an
   // explicit "no tags" survives reloads exactly like the legacy JSON shape.
-  const tags = data.videoTags[videoId]
-  if (tags) {
-    upsertVideoTagsRow().run(videoId, JSON.stringify(tags))
-  } else {
-    db.prepare('DELETE FROM video_tags WHERE video_id = ?').run(videoId)
-  }
+  guardedPersist(() => {
+    const tags = data.videoTags[videoId]
+    if (tags) {
+      upsertVideoTagsRow().run(videoId, JSON.stringify(tags))
+    } else {
+      db.prepare('DELETE FROM video_tags WHERE video_id = ?').run(videoId)
+    }
+  })
 }
 
 // Deleting a tag has to retire it from every video that referenced it, and
@@ -404,26 +432,32 @@ export function persistDeletedTag(tagId: string, affectedVideoIds: string[]): vo
 }
 
 function persistVideoMeta(videoId: string): void {
-  const meta = data.videoMeta[videoId]
-  if (meta) upsertMetaRow().run(videoId, JSON.stringify(meta))
-  else db.prepare('DELETE FROM video_meta WHERE video_id = ?').run(videoId)
+  guardedPersist(() => {
+    const meta = data.videoMeta[videoId]
+    if (meta) upsertMetaRow().run(videoId, JSON.stringify(meta))
+    else db.prepare('DELETE FROM video_meta WHERE video_id = ?').run(videoId)
+  })
 }
 
 function persistWatch(videoId: string): void {
-  const watch = data.watchState[videoId]
-  if (watch) {
-    upsertWatchRow().run(videoId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
-  } else {
-    // Removing the history record also removes the video's contribution to
-    // watch statistics, so both views always tell the same story.
-    db.prepare('DELETE FROM watch_state WHERE video_id = ?').run(videoId)
-    db.prepare('DELETE FROM play_events WHERE video_id = ?').run(videoId)
-  }
+  guardedPersist(() => {
+    const watch = data.watchState[videoId]
+    if (watch) {
+      upsertWatchRow().run(videoId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
+    } else {
+      // Removing the history record also removes the video's contribution to
+      // watch statistics, so both views always tell the same story.
+      db.prepare('DELETE FROM watch_state WHERE video_id = ?').run(videoId)
+      db.prepare('DELETE FROM play_events WHERE video_id = ?').run(videoId)
+    }
+  })
 }
 
 function clearWatchRows(): void {
-  db.prepare('DELETE FROM watch_state').run()
-  db.prepare('DELETE FROM play_events').run()
+  guardedPersist(() => {
+    db.prepare('DELETE FROM watch_state').run()
+    db.prepare('DELETE FROM play_events').run()
+  })
 }
 
 // --- Play events (per-session watch statistics) ---
@@ -438,18 +472,20 @@ const PLAY_EVENT_MAX_CREDIT_S = 60
 // Records one progress report into the session log: extends the open session
 // while reports keep arriving, otherwise opens a new one.
 function recordPlayEvent(videoId: string, position: number): void {
-  const now = Date.now()
-  const open = db.prepare(
-    'SELECT id, last_active_at, last_position FROM play_events WHERE video_id = ? ORDER BY started_at DESC, id DESC LIMIT 1'
-  ).get(videoId) as { id: number; last_active_at: number; last_position: number } | undefined
-  if (open && now - open.last_active_at <= PLAY_SESSION_GAP_MS) {
-    const credit = position - open.last_position
-    db.prepare('UPDATE play_events SET last_active_at = ?, last_position = ?, seconds_watched = seconds_watched + ? WHERE id = ?')
-      .run(now, position, credit > 0 && credit <= PLAY_EVENT_MAX_CREDIT_S ? credit : 0, open.id)
-  } else {
-    db.prepare('INSERT INTO play_events (video_id, started_at, last_active_at, last_position, seconds_watched) VALUES (?, ?, ?, ?, 0)')
-      .run(videoId, now, now, position)
-  }
+  guardedPersist(() => {
+    const now = Date.now()
+    const open = db.prepare(
+      'SELECT id, last_active_at, last_position FROM play_events WHERE video_id = ? ORDER BY started_at DESC, id DESC LIMIT 1'
+    ).get(videoId) as { id: number; last_active_at: number; last_position: number } | undefined
+    if (open && now - open.last_active_at <= PLAY_SESSION_GAP_MS) {
+      const credit = position - open.last_position
+      db.prepare('UPDATE play_events SET last_active_at = ?, last_position = ?, seconds_watched = seconds_watched + ? WHERE id = ?')
+        .run(now, position, credit > 0 && credit <= PLAY_EVENT_MAX_CREDIT_S ? credit : 0, open.id)
+    } else {
+      db.prepare('INSERT INTO play_events (video_id, started_at, last_active_at, last_position, seconds_watched) VALUES (?, ?, ?, ?, 0)')
+        .run(videoId, now, now, position)
+    }
+  })
 }
 
 // Watch statistics over the session log. `days` scopes the daily curve; the
@@ -501,7 +537,7 @@ function saveLibrarySnapshot(snapshot: Record<string, { path: string; name: stri
     const insert = db.prepare('INSERT INTO library_snapshot (video_id, path, name, size) VALUES (?, ?, ?, ?)')
     for (const [videoId, entry] of Object.entries(snapshot)) insert.run(videoId, entry.path, entry.name, entry.size)
   })
-  write()
+  guardedPersist(write)
 }
 
 function readLibrarySnapshotRows(): Record<string, { path: string; name: string; size: number }> {
@@ -525,7 +561,7 @@ function persistCollections(): void {
       })
     })
   })
-  write()
+  guardedPersist(write)
   maybeAutoBackupDatabase()
 }
 
@@ -549,7 +585,7 @@ const persistFacesTx = () => db.transaction((faceIds: Iterable<string>, clusterI
 })
 
 function persistFaces(faceIds: Iterable<string>, clusterIds: Iterable<string>, processedVideoIds: Iterable<string>): void {
-  persistFacesTx()(faceIds, clusterIds, processedVideoIds)
+  guardedPersist(() => persistFacesTx()(faceIds, clusterIds, processedVideoIds))
   maybeAutoBackupDatabase()
 }
 
@@ -566,7 +602,7 @@ function persistSuppressedFaces(upsertIds: Iterable<string>, deleteIds: Iterable
       if (!data.faceSuppressed[id]) db.prepare('DELETE FROM face_suppressed WHERE id = ?').run(id)
     }
   })
-  write()
+  guardedPersist(write)
   maybeAutoBackupDatabase()
 }
 
@@ -744,7 +780,35 @@ let recentlyDeleted: DeletedVideoRecord[] = []
 
 function initializePersistence(): void {
   ensureDataDir()
+  try {
+    openAndLoadDatabase()
+  } catch (firstErr) {
+    // A database that fails to open, fails its integrity check or cannot be
+    // loaded must not brick the server: set the unusable files aside, fall
+    // back to the newest daily backup and retry. Only when even that fails
+    // does the server start from an empty database.
+    console.error('[data] database failed to open or load — attempting recovery:',
+      firstErr instanceof Error ? firstErr.message : firstErr)
+    try {
+      setAsideUnusableDatabase()
+      restoreNewestDatabaseBackup()
+      openAndLoadDatabase()
+    } catch (secondErr) {
+      console.error('[data] backup restore is unusable too — starting with an empty database:',
+        secondErr instanceof Error ? secondErr.message : secondErr)
+      setAsideUnusableDatabase()
+      openAndLoadDatabase()
+    }
+  }
+}
+
+function openAndLoadDatabase(): void {
   db = openDatabase()
+  // Opening a corrupt file usually succeeds — the first read is what errors,
+  // and random requests failing mid-session is far worse than paying one
+  // whole-file walk at startup. quick_check is the cheaper integrity pragma.
+  const check = db.pragma('quick_check', { simple: true }) as unknown
+  if (check !== 'ok') throw new Error(`integrity check failed: ${String(check)}`)
   const hasInitialized = !!db.prepare("SELECT value FROM settings WHERE key = 'initialized'").get()
   if (!hasInitialized) {
     const legacy = readLegacyAppData()
@@ -785,6 +849,28 @@ function initializePersistence(): void {
   data = loadAllData()
   loadRecentlyDeleted()
   lastBackupCheckAt = Date.now()
+}
+
+// Renames the database plus its WAL sidecars out of the way with a timestamp,
+// preserving the broken bytes for a manual salvage attempt. The open handle
+// must be released first — Windows refuses to rename a file that is open.
+function setAsideUnusableDatabase(): void {
+  closeDatabase()
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+  for (const suffix of ['', '-wal', '-shm'] as const) {
+    try { fs.renameSync(DB_FILE + suffix, `${DB_FILE}${suffix}.corrupt-${stamp}`) } catch { /* not present */ }
+  }
+}
+
+function restoreNewestDatabaseBackup(): void {
+  const backups = listDbBackups()
+  const latest = backups[backups.length - 1]
+  if (!latest) {
+    console.error('[data] no database backup exists — continuing with an empty database')
+    return
+  }
+  fs.copyFileSync(path.join(DATA_DIR, latest), DB_FILE)
+  console.error(`[data] restored database from backup ${latest}`)
 }
 
 initializePersistence()
@@ -838,17 +924,17 @@ const upsertDeletedRow = () => db.prepare(
 )
 
 function persistDeletedRecord(record: DeletedVideoRecord): void {
-  upsertDeletedRow().run(
+  guardedPersist(() => upsertDeletedRow().run(
     record.videoId, record.path, record.name, record.size, record.deletedAt,
     record.meta ? JSON.stringify(record.meta) : null,
     JSON.stringify(record.tagIds),
     record.watch ? JSON.stringify(record.watch) : null,
     JSON.stringify(record.collectionIds),
-  )
+  ))
 }
 
 function deleteDeletedRow(videoId: string): void {
-  db.prepare('DELETE FROM recently_deleted WHERE video_id = ?').run(videoId)
+  guardedPersist(() => db.prepare('DELETE FROM recently_deleted WHERE video_id = ?').run(videoId))
 }
 
 // Stash metadata for a video that is about to be recycled.
@@ -873,7 +959,7 @@ function stashDeletedVideo(data: AppData, video: VideoInfo): void {
 
 const defaultMeta: VideoMeta = { rating: 0, country: '', scene: '', person: '' }
 function deleteSnapshotRow(videoId: string): void {
-  db.prepare('DELETE FROM library_snapshot WHERE video_id = ?').run(videoId)
+  guardedPersist(() => db.prepare('DELETE FROM library_snapshot WHERE video_id = ?').run(videoId))
 }
 
 // A permanent delete must not survive in the daily backups either: open each
@@ -940,8 +1026,10 @@ export function withDbTransaction<T>(fn: () => T): T {
 // Scalar settings live in the same table as the list settings; domain modules
 // persist through here instead of touching the database handle directly.
 export function persistSettingScalar(key: string, value: unknown): void {
-  db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-    .run(key, JSON.stringify(value))
+  guardedPersist(() => {
+    db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(key, JSON.stringify(value))
+  })
 }
 
 // Read counterpart for settings a domain module owns without a place in the

@@ -379,6 +379,11 @@ async function processVideo(video: VideoInfo): Promise<void> {
         analyzable.push({ descriptor: detection.descriptor, thumbRgba: detection.thumbRgba, thumbSize: 96 })
       }
     }
+    // Frames and detections take seconds per video and the library may have
+    // changed underneath (batch delete, move/rename). Applying results for a
+    // purged or migrated id would resurrect rows the purge/migration just
+    // cleaned up — drop them instead; the video is re-enqueued if it returns.
+    if (!findVideo(loadData(), video.id)) return
     analyzeFrames(loadData(), video.id, analyzable)
   } finally {
     fs.rmSync(getFaceFramesDir(video.id), { recursive: true, force: true })

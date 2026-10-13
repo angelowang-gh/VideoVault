@@ -1650,16 +1650,18 @@ function hlsDirTier(name: string): { videoId: string; quality: HlsQuality } | nu
   return null
 }
 
-export function cleanupStaleHlsDirs(): void {
+export function cleanupStaleHlsDirs(): number {
+  let wiped = 0
   try {
     for (const entry of fs.readdirSync(HLS_DIR, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue
       const tier = hlsDirTier(entry.name)
       if (tier && !hlsManifestCompleted(tier.videoId, tier.quality)) {
-        try { fs.rmSync(path.join(HLS_DIR, entry.name), { recursive: true, force: true }) } catch { /* best effort */ }
+        try { fs.rmSync(path.join(HLS_DIR, entry.name), { recursive: true, force: true }); wiped++ } catch { /* best effort */ }
       }
     }
   } catch { /* no hls cache dir yet */ }
+  return wiped
 }
 
 export function killAllHlsTranscodes(): void {
