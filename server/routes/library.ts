@@ -7,7 +7,7 @@ import { app } from '../app'
 import {
   loadData, stashDeletedVideo, persistSetting, persistVideoMeta, deleteDeletedRow, deleteSnapshotRow, scrubVideoFromBackups,
   getRecentlyDeleted, setRecentlyDeleted, readLibrarySnapshotRows, saveLibrarySnapshot,
-  persistVideoMigration, defaultMeta, collectCacheStats, persistSettingScalar,
+  persistVideoMigration, defaultMeta, collectCacheStats, persistSettingScalar, withDbTransaction,
 } from '../core/data'
 import {
   getLibraryVersion, noteLibraryChanged, syncLibraryWatchers, invalidateScanCache,
@@ -379,18 +379,30 @@ app.post('/api/videos/batch-delete', async (req, res) => {
   const kept: Array<{ id: string; error: string }> = []
   const snapshot = loadLibrarySnapshot()
   let snapshotChanged = false
-  for (const video of videos) {
-    if (fs.existsSync(video.path)) {
-      kept.push({ id: video.id, error: 'file still exists (locked or cancelled)' })
-      continue
-    }
-    deleted.push(video.id)
-    stashDeletedVideo(data, video)
-    purgeVideoData(data, video.id)
-    if (snapshot[video.id]) { delete snapshot[video.id]; snapshotChanged = true }
-  }
-  if (snapshotChanged) {
-    saveLibrarySnapshot(snapshot)
+  // One transaction for the whole batch: the per-video purge writes land as
+  // savepoints, so a failure part-way rolls every video back instead of
+  // leaving the database half-purged.
+  try {
+    withDbTransaction(() => {
+      for (const video of videos) {
+        if (fs.existsSync(video.path)) {
+          kept.push({ id: video.id, error: 'file still exists (locked or cancelled)' })
+          continue
+        }
+        deleted.push(video.id)
+        stashDeletedVideo(data, video)
+        purgeVideoData(data, video.id)
+        if (snapshot[video.id]) { delete snapshot[video.id]; snapshotChanged = true }
+      }
+      if (snapshotChanged) {
+        saveLibrarySnapshot(snapshot)
+      }
+    })
+  } catch (err) {
+    // The transaction rolled back, so the database still knows every video;
+    // report instead of hanging the request on an unhandled rejection.
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Batch delete failed' })
+    return
   }
   invalidateScanCache()
   res.json({ success: true, data: { deleted, kept } })
@@ -427,28 +439,38 @@ app.post('/api/videos/batch-move', (req, res) => {
   const failed: Array<{ id: string; error: string }> = []
   const snapshot = loadLibrarySnapshot()
   let snapshotChanged = false
-  for (const video of videos) {
-    const source = path.resolve(video.path)
-    const destination = path.join(target, video.name)
-    try {
-      if (source === destination) throw new Error('already in the target folder')
-      if (fs.existsSync(destination)) throw new Error('a file with the same name exists in the target folder')
-      moveVideoFile(source, destination)
-    } catch (err) {
-      failed.push({ id: video.id, error: err instanceof Error ? err.message : 'move failed' })
-      continue
-    }
-    const newId = generateVideoId(destination)
-    migrateVideoData(data, video.id, newId)
-    if (snapshot[video.id]) {
-      delete snapshot[video.id]
-      snapshot[newId] = { path: destination, name: video.name, size: fs.statSync(destination).size }
-      snapshotChanged = true
-    }
-    moved.push({ oldId: video.id, newId, name: video.name, path: destination })
-  }
-  if (snapshotChanged) {
-    saveLibrarySnapshot(snapshot)
+  // One transaction for the whole batch, like batch-delete: a failure part-way
+  // rolls every migration back instead of leaving half the ids migrated.
+  try {
+    withDbTransaction(() => {
+      for (const video of videos) {
+        const source = path.resolve(video.path)
+        const destination = path.join(target, video.name)
+        try {
+          if (source === destination) throw new Error('already in the target folder')
+          if (fs.existsSync(destination)) throw new Error('a file with the same name exists in the target folder')
+          moveVideoFile(source, destination)
+        } catch (err) {
+          failed.push({ id: video.id, error: err instanceof Error ? err.message : 'move failed' })
+          continue
+        }
+        const newId = generateVideoId(destination)
+        migrateVideoData(data, video.id, newId)
+        if (snapshot[video.id]) {
+          delete snapshot[video.id]
+          snapshot[newId] = { path: destination, name: video.name, size: fs.statSync(destination).size }
+          snapshotChanged = true
+        }
+        moved.push({ oldId: video.id, newId, name: video.name, path: destination })
+      }
+      if (snapshotChanged) {
+        saveLibrarySnapshot(snapshot)
+      }
+    })
+  } catch (err) {
+    // Rolled back with the transaction — see batch-delete.
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Batch move failed' })
+    return
   }
   invalidateScanCache()
   res.json({ success: true, data: { moved, failed } })

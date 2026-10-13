@@ -52,6 +52,8 @@ export function HistoryPage() {
 
   const removeEntry = async (video: VideoFile) => {
     if (busy) return
+    const ok = await confirm(`Remove "${video.name}" from history?\nIts watch progress and watched flag will be cleared.`)
+    if (!ok) return
     setBusy(true)
     try {
       await setVideoWatched(video.id, false)

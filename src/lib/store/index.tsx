@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react'
 import { api } from '../api'
 import { buildSeriesIndex } from '../series'
+import { toast } from '../../components/ui/toast'
 import type { Collection, VideoMeta, VideoClassification, SortField, SortDirection, PersonNameConfirmation, WatchState } from '../types'
 import type { AppContextType, AppState, Filters } from './types'
 import { defaultFilters } from './types'
@@ -133,8 +134,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           faceClusterId: faces.clusters.some(c => c.id === s.filters.faceClusterId) ? s.filters.faceClusterId : null,
         },
       }))
-    } catch (err) { console.error('Failed to load videos:', err) }
-    finally {
+    } catch (err) {
+      console.error('Failed to load videos:', err)
+      // The grid keeps showing the previous library; without this the refresh
+      // just silently does nothing from the user's point of view.
+      toast(`Library refresh failed: ${(err as Error).message}`, 'error')
+    } finally {
       if (revision === libraryRevision.current) {
         refreshingLibrary.current = false
         // Restart even on failure, when scanPaths retains its previous identity.
@@ -147,34 +152,52 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     try {
       const tags = await api.getTags()
       setState(s => ({ ...s, tags }))
-    } catch (err) { console.error('Failed to load tags:', err) }
+    } catch (err) {
+      console.error('Failed to load tags:', err)
+      toast(`Tag refresh failed: ${(err as Error).message}`, 'error')
+    }
   }, [])
 
   const refreshCountries = useCallback(async () => {
     try { const c = await api.getCountries(); setState(s => ({ ...s, countries: c })) }
-    catch (err) { console.error('Failed to load countries:', err) }
+    catch (err) {
+      console.error('Failed to load countries:', err)
+      toast(`Country list refresh failed: ${(err as Error).message}`, 'error')
+    }
   }, [])
 
   const refreshScenes = useCallback(async () => {
     try { const sc = await api.getScenes(); setState(s => ({ ...s, scenes: sc })) }
-    catch (err) { console.error('Failed to load scenes:', err) }
+    catch (err) {
+      console.error('Failed to load scenes:', err)
+      toast(`Scene list refresh failed: ${(err as Error).message}`, 'error')
+    }
   }, [])
 
   const refreshPersons = useCallback(async () => {
     try { const p = await api.getPersons(); setState(s => ({ ...s, persons: p })) }
-    catch (err) { console.error('Failed to load persons:', err) }
+    catch (err) {
+      console.error('Failed to load persons:', err)
+      toast(`Person list refresh failed: ${(err as Error).message}`, 'error')
+    }
   }, [])
 
   const refreshCollections = useCallback(async () => {
     try { const collections = await api.getCollections(); setState(s => ({ ...s, collections })) }
-    catch (err) { console.error('Failed to load collections:', err) }
+    catch (err) {
+      console.error('Failed to load collections:', err)
+      toast(`Collection refresh failed: ${(err as Error).message}`, 'error')
+    }
   }, [])
 
   const refreshTrash = useCallback(async () => {
     try {
       const { items } = await api.getTrash()
       setState(s => ({ ...s, trashItems: items }))
-    } catch (err) { console.error('Failed to load trash:', err) }
+    } catch (err) {
+      console.error('Failed to load trash:', err)
+      toast(`Trash refresh failed: ${(err as Error).message}`, 'error')
+    }
   }, [])
 
   const restoreFromTrash = useCallback(async (videoId: string) => {
@@ -248,7 +271,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           faceClusterId: result.clusters.some(c => c.id === s.filters.faceClusterId) ? s.filters.faceClusterId : null,
         },
       }))
-    } catch (err) { console.error('Failed to load faces:', err) }
+    } catch (err) {
+      console.error('Failed to load faces:', err)
+      toast(`Face data refresh failed: ${(err as Error).message}`, 'error')
+    }
   }, [])
 
   useEffect(() => {

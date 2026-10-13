@@ -62,6 +62,26 @@ const loadedThumbUrls = new Set<string>()
 // cached by the browser (server sends max-age=7d for /api/shots images).
 const shotsListCache = new Map<string, VideoShot[] | null>()
 
+// These module-level caches live for the whole tab session and would otherwise
+// grow with every video ever seen; both are capped by insertion order (Set/Map
+// iterate oldest-first, so dropping the first key evicts the earliest entry).
+// Eviction is harmless: a dropped thumbnail flag only re-flashes a spinner, a
+// dropped shots list is re-fetched on the next hover.
+const THUMB_CACHE_LIMIT = 2000
+const SHOTS_CACHE_LIMIT = 500
+
+function rememberThumbState(set: Set<string>, url: string) {
+  if (set.size >= THUMB_CACHE_LIMIT && !set.has(url)) set.delete(set.values().next().value!)
+  set.add(url)
+}
+
+function rememberShotsList(videoId: string, shots: VideoShot[] | null) {
+  if (shotsListCache.size >= SHOTS_CACHE_LIMIT && !shotsListCache.has(videoId)) {
+    shotsListCache.delete(shotsListCache.keys().next().value!)
+  }
+  shotsListCache.set(videoId, shots)
+}
+
 const PREVIEW_HOVER_DELAY_MS = 600
 const PREVIEW_STEP_MS = 500
 
@@ -109,7 +129,7 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
       } catch {
         shots = null
       }
-      shotsListCache.set(videoId, shots)
+      rememberShotsList(videoId, shots)
     }
     if (!shots || previewGen.current !== gen) return
     await preloadShot(shots[0].url)
@@ -186,8 +206,8 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
         src={thumbnailUrl}
         alt=""
         decoding="async"
-        onLoad={() => { loadedThumbUrls.add(thumbnailUrl); setLoaded(true) }}
-        onError={() => { failedThumbUrls.add(thumbnailUrl); setFailed(true) }}
+        onLoad={() => { rememberThumbState(loadedThumbUrls, thumbnailUrl); setLoaded(true) }}
+        onError={() => { rememberThumbState(failedThumbUrls, thumbnailUrl); setFailed(true) }}
         className={cn(
           // Only transform/opacity may transition here: a blanket `transition:
           // all` turns any incidental property change into a 0.25s animation,

@@ -27,7 +27,7 @@ const compiled = esbuild.buildSync({
   format: 'cjs',
   target: 'es2022',
   packages: 'external',
-  external: ['./api', '../api', './series', '../series'],
+  external: ['./api', '../api', './series', '../series', '../../components/ui/toast'],
   write: false,
   logLevel: 'silent',
 }).outputFiles[0].text
@@ -289,6 +289,7 @@ async function fixture(t, { videos = [video('a'), video('b'), video('c')], tags 
   const clock = createClock(() => hooks.flush())
   const backend = createApi(videos, clock, holdGets, tags)
   const errors = []
+  const toasts = []
   const exports = {}
   const sandboxModule = { exports }
   const sandbox = {
@@ -300,6 +301,7 @@ async function fixture(t, { videos = [video('a'), video('b'), video('c')], tags 
       if (name === './api' || name === '../api') return { api: backend.api, ApiError }
       if (name === './series' || name === '../series') return seriesSandbox.exports
       if (name === 'pinyin-pro') return require('pinyin-pro')
+      if (name === '../../components/ui/toast') return { toast: (message, type) => toasts.push({ message, type }) }
       throw new Error(`Unexpected runtime import: ${name}`)
     },
   }
@@ -327,6 +329,7 @@ async function fixture(t, { videos = [video('a'), video('b'), video('c')], tags 
     get app() { return hooks.value },
     get checks() { return backend.calls.filter(call => call.kind === 'check') },
     get scopes() { return backend.calls.filter(call => call.kind === 'scope') },
+    get toasts() { return toasts },
     flush: () => hooks.flush(),
     advance: milliseconds => clock.advance(milliseconds),
     preview(id) { hooks.value.registerVisibleDuplicateVideo(id)() },

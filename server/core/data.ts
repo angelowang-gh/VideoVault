@@ -106,6 +106,9 @@ CREATE TABLE IF NOT EXISTS play_events (
   seconds_watched REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS play_events_session_idx ON play_events (video_id, started_at);
+-- The stats view filters by started_at alone; the session index cannot serve
+-- that range because video_id is its leading column.
+CREATE INDEX IF NOT EXISTS play_events_started_at_idx ON play_events (started_at);
 CREATE TABLE IF NOT EXISTS collections (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -925,6 +928,15 @@ export function getState(): AppData { return data }
 export function reloadData(): void { data = loadAllData() }
 export function execSql(sql: string, ...params: unknown[]): unknown { return db.prepare(sql).run(...params) }
 export function selectSql<T>(sql: string, ...params: unknown[]): T[] { return db.prepare(sql).all(...params) as T[] }
+
+// Runs fn inside one transaction. Callers that loop over the per-row persist*
+// helpers (which each open their own transaction) wrap the loop here: nested
+// transactions degrade to savepoints, so the batch either lands whole or not
+// at all — a crash mid-loop can no longer leave half a batch in the database.
+export function withDbTransaction<T>(fn: () => T): T {
+  const run = db.transaction(fn)
+  return run()
+}
 // Scalar settings live in the same table as the list settings; domain modules
 // persist through here instead of touching the database handle directly.
 export function persistSettingScalar(key: string, value: unknown): void {
