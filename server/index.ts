@@ -17,6 +17,7 @@ import { planLiveTranscode } from './routes/stream'
 import { acquireFfmpegSlot, releaseFfmpegSlot, activeFfmpegCount, FFMPEG_MAX_CONCURRENT } from './core/media'
 import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
 import { startFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, reanalyzeFaces } from './core/face-pipeline'
+import { isUserNamedCluster, planClusterMerges } from './core/face-recluster'
 
 // Route modules register their handlers on import; the order mirrors the
 // original single-file registration order.
@@ -150,6 +151,8 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     // Face pipeline test hooks: swap the engine for a fake, reset queue state,
     // and drive the analysis data layer directly (no ffmpeg / no onnx).
     setFaceEngine: __setFaceEngineForTests,
+    // Pure average-linkage re-cluster planner: no data layer, no ffmpeg, no onnx.
+    reclusterTest: { planClusterMerges, isUserNamedCluster },
     faceTest: {
       resetQueue: __resetFaceQueueForTests,
       analyze: (videoId: string, faces: Parameters<typeof analyzeFrames>[2]) => analyzeFrames(getState(), videoId, faces),

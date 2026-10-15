@@ -10,6 +10,7 @@ import { getActiveVideoIds, scanDirectory, findVideo } from '../core/scan'
 import { streamFile } from '../core/media'
 import { getFacePipelineStatus, setFacePipelinePaused, reanalyzeFaces } from '../core/face-pipeline'
 import { FACE_ENGINE_ID, FACE_MERGE_SUGGESTION_SIMILARITY, cosineSimilarity, isValidFaceDescriptorForEngine } from '../core/face-engine'
+import { FACE_MERGE_EXCLUSIONS_KEY, reclusterFaceClusters } from '../core/face-recluster'
 
 // --- Face clustering helpers ---
 
@@ -207,9 +208,9 @@ function getFaceMergeSuggestions(data: AppData, offset = 0): { suggestions: Face
 }
 
 // Pairs the user dismissed as "not the same person" never come back as
-// suggestions; stored as sorted "idA|idB" keys in the settings table.
+// suggestions; stored as sorted "idA|idB" keys in the settings table. The key
+// lives in face-recluster.ts so the auto re-cluster respects the same list.
 const FACE_MERGE_SUGGESTION_PAGE = 20
-const FACE_MERGE_EXCLUSIONS_KEY = 'faceMergeExclusions'
 
 function mergePairKey(a: string, b: string): string {
   return compareStableIds(a, b) <= 0 ? `${a}|${b}` : `${b}|${a}`
@@ -1010,6 +1011,30 @@ app.post('/api/faces/engine/reanalyze', (req, res) => {
   }
   const queued = reanalyzeFaces(body.videoIds as string[] | undefined)
   res.json({ success: true, data: { queued } })
+})
+
+// Whole-library average-linkage re-cluster: folds the borderline near-duplicate
+// clusters the per-detection auto-join missed. User-named clusters anchor (they
+// absorb but never dissolve), dismissed merge pairs are never auto-merged.
+app.post('/api/faces/engine/recluster', (req, res) => {
+  const body = req.body === undefined ? {} : req.body
+  const threshold = body?.threshold
+  if (threshold !== undefined && (typeof threshold !== 'number' || !(threshold > 0.3) || !(threshold < 1))) {
+    res.status(400).json({ success: false, error: 'threshold must be a number between 0.3 and 1 when present' })
+    return
+  }
+  const data = loadData()
+  void reclusterFaceClusters(data, { threshold }).then(result => {
+    if (result.touchedFaceIds.size > 0 || result.touchedClusterIds.size > 0) {
+      persistFaces(result.touchedFaceIds, result.touchedClusterIds, [])
+    }
+    console.log(`[face-recluster] merged ${result.mergedCount} clusters`)
+  }).catch(err => {
+    console.error('[face-recluster] failed:', err)
+  })
+  // The merge itself may take a few seconds; acknowledge the kick-off and let
+  // the counts show up through the normal faces polling.
+  res.json({ success: true, data: { started: true } })
 })
 
 // --- Single-face management (split clusters, mark false positives) ---

@@ -7,6 +7,7 @@ import {
   FACE_ENGINE_ID, FACE_JOIN_SIMILARITY, FACE_VIDEO_DEDUPE_SIMILARITY, FACE_SUPPRESS_SIMILARITY,
   getFaceEngine, getFaceModelStatus, ensureFaceModels, hasFaceModels, type EngineDetection, type FaceEngine,
 } from './face-engine'
+import { FACE_RECLUSTER_SIMILARITY, reclusterAndPersist } from './face-recluster'
 import { FACES_DIR, FACE_FRAMES_DIR } from './paths'
 import { loadData, getSettingValue, persistFaces, persistSettingScalar } from './data'
 import { findVideo, getActiveVideoIds, isProductionListening } from './scan'
@@ -30,8 +31,10 @@ const FACE_SCENE_THRESHOLD = 0.3
 const FACE_SCENE_MIN_CUTS = 2
 // Detection passes only leave small margin above the engine's absolute floor;
 // this percentage floor reproduces the old "8% of the frame" rule against
-// tiny noisy detections at the new frame width.
-const MIN_FACE_FRAME_FRACTION = 0.03
+// tiny noisy detections at the new frame width. Tiny faces also produce
+// garbage recognition descriptors that fragment clustering, hence the floor
+// stays visibly above the detector's own minimum.
+const MIN_FACE_FRAME_FRACTION = 0.05
 
 function jpegCodec(): typeof import('jpeg-js') {
   return createRequire(typeof __filename === 'string' ? __filename : path.join(process.cwd(), 'package.json'))('jpeg-js')
@@ -295,6 +298,27 @@ let processing = false
 let currentVideoId: string | null = null
 let lastError: string | null = null
 const priorityQueue: string[] = []
+
+// Detection-time auto-join only merges a new face into a centroid at >= 0.45;
+// borderline fragments of one person keep founding separate clusters. A cheap
+// average-linkage pass every RECLUSTER_EVERY_VIDEOS processed videos folds
+// them back in, so the persons list converges instead of growing forever.
+const RECLUSTER_EVERY_VIDEOS = 25
+let videosSinceRecluster = 0
+let reclusterRunning = false
+
+async function runPeriodicRecluster(): Promise<void> {
+  if (reclusterRunning) return
+  reclusterRunning = true
+  try {
+    const result = await reclusterAndPersist(FACE_RECLUSTER_SIMILARITY)
+    if (result.mergedCount > 0) console.log('[face-pipeline] periodic recluster merged', result.mergedCount, 'clusters')
+  } catch (err) {
+    console.error('[face-pipeline] periodic recluster failed:', err)
+  } finally {
+    reclusterRunning = false
+  }
+}
 // Snapshot for the status endpoint, refreshed by the tick so polling the UI
 // never triggers a library scan of its own.
 let queueSnapshot = { pending: 0, processed: 0 }
@@ -313,6 +337,7 @@ export function __resetFaceQueueForTests(): void {
   processing = false
   currentVideoId = null
   lastError = null
+  videosSinceRecluster = 0
 }
 
 function isPaused(): boolean {
@@ -420,6 +445,10 @@ async function tick(): Promise<void> {
   try {
     await processVideo(video)
     lastError = null
+    if (++videosSinceRecluster >= RECLUSTER_EVERY_VIDEOS) {
+      videosSinceRecluster = 0
+      void runPeriodicRecluster()
+    }
   } catch (err) {
     lastError = err instanceof Error ? err.message : String(err)
     console.error('[face-pipeline]', nextId, lastError)
