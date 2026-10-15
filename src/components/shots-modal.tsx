@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api } from '@/lib/api'
 import { useApp } from '@/lib/store'
@@ -40,6 +40,13 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
   const [videoFaces, setVideoFaces] = useState<FaceCatalogEntry[] | null>(null)
   const [busyFaceId, setBusyFaceId] = useState<string | null>(null)
   const [reanalyzing, setReanalyzing] = useState(false)
+  // The library has thousands of persons; recommending the nine that appear in
+  // the most videos keeps the per-face dropdown usable (rarer targets are still
+  // reachable from the people page).
+  const frequentClusters = useMemo(
+    () => [...faceClusters].sort((a, b) => b.videoIds.length - a.videoIds.length).slice(0, 9),
+    [faceClusters]
+  )
 
   useEffect(() => {
     let cancelled = false
@@ -410,7 +417,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
                   >
                     <option value="">Move to…</option>
                     <option value="__new__">New person</option>
-                    {faceClusters.filter(c => c.id !== face.clusterId).map(cluster => (
+                    {frequentClusters.filter(c => c.id !== face.clusterId).map(cluster => (
                       <option key={cluster.id} value={cluster.id}>{cluster.name}</option>
                     ))}
                   </select>
