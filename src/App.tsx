@@ -1,18 +1,29 @@
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { BrowserRouter, Routes, Route } from 'react-router-dom'
 import { AppProvider, useApp } from '@/lib/store'
 import { Sidebar, TopBar, MainTabs, useSidebarNav, type MainTab } from '@/components/layout'
 import { VideoGrid } from '@/components/video-grid'
-import { PeoplePage } from '@/components/people-page'
-import { TagsPage } from '@/components/tags-page'
-import { CollectionsPage } from '@/components/collections-page'
-import { HistoryPage } from '@/components/history-page'
-import { TrashPage } from '@/components/trash-page'
-import { VideoPlayerPage } from '@/components/video-player'
-import { SettingsPanel } from '@/components/settings-modal'
 import { ConvertQueueIndicator } from '@/components/convert-queue-indicator'
 import { ToastContainer, toast } from '@/components/ui/toast'
 import { FilterUrlSync } from '@/components/filter-url-sync'
+
+// Route/tab-level code splitting: the landing grid stays eager, everything
+// else loads on demand so a single bad page can't block the whole bundle.
+const VideoPlayerPage = lazy(() => import('@/components/video-player').then(m => ({ default: m.VideoPlayerPage })))
+const PeoplePage = lazy(() => import('@/components/people-page').then(m => ({ default: m.PeoplePage })))
+const TagsPage = lazy(() => import('@/components/tags-page').then(m => ({ default: m.TagsPage })))
+const CollectionsPage = lazy(() => import('@/components/collections-page').then(m => ({ default: m.CollectionsPage })))
+const HistoryPage = lazy(() => import('@/components/history-page').then(m => ({ default: m.HistoryPage })))
+const TrashPage = lazy(() => import('@/components/trash-page').then(m => ({ default: m.TrashPage })))
+const SettingsPanel = lazy(() => import('@/components/settings-modal').then(m => ({ default: m.SettingsPanel })))
+
+function PageLoading() {
+  return (
+    <div className="flex flex-1 items-center justify-center min-h-0">
+      <div className="h-10 w-10 rounded-full gradient-primary animate-pulse" />
+    </div>
+  )
+}
 
 function MainPage() {
   const { showSettings, setShowSettings, setFilter, lastScanMigrations, trashItems } = useApp()
@@ -53,39 +64,41 @@ function MainPage() {
       <Sidebar nav={nav} />
       <main className="flex flex-1 min-h-0 min-w-0 flex-col">
         <MainTabs tab={tab} onChange={setTab} showSettings={showSettings} onCloseSettings={closeSettings} trashCount={trashItems.length} />
-        {tab === 'videos' ? (
-          <>
-            <TopBar nav={nav} />
-            <VideoGrid />
-          </>
-        ) : tab === 'people' ? (
-          <PeoplePage
-            onSelectCluster={id => {
-              setFilter('faceClusterId', id)
-              setTab('videos')
-            }}
-          />
-        ) : tab === 'tags' ? (
-          <TagsPage
-            onSelectTag={id => {
-              setFilter('selectedTagIds', [id])
-              setTab('videos')
-            }}
-          />
-        ) : tab === 'collections' ? (
-          <CollectionsPage
-            onSelectCollection={id => {
-              setFilter('collectionId', id)
-              setTab('videos')
-            }}
-          />
-        ) : tab === 'history' ? (
-          <HistoryPage />
-        ) : tab === 'trash' ? (
-          <TrashPage />
-        ) : (
-          <SettingsPanel />
-        )}
+        <Suspense fallback={<PageLoading />}>
+          {tab === 'videos' ? (
+            <>
+              <TopBar nav={nav} />
+              <VideoGrid />
+            </>
+          ) : tab === 'people' ? (
+            <PeoplePage
+              onSelectCluster={id => {
+                setFilter('faceClusterId', id)
+                setTab('videos')
+              }}
+            />
+          ) : tab === 'tags' ? (
+            <TagsPage
+              onSelectTag={id => {
+                setFilter('selectedTagIds', [id])
+                setTab('videos')
+              }}
+            />
+          ) : tab === 'collections' ? (
+            <CollectionsPage
+              onSelectCollection={id => {
+                setFilter('collectionId', id)
+                setTab('videos')
+              }}
+            />
+          ) : tab === 'history' ? (
+            <HistoryPage />
+          ) : tab === 'trash' ? (
+            <TrashPage />
+          ) : (
+            <SettingsPanel />
+          )}
+        </Suspense>
       </main>
       <ConvertQueueIndicator />
       <ToastContainer />
@@ -96,7 +109,9 @@ function MainPage() {
 function PlayerPage() {
   return (
     <>
-      <VideoPlayerPage />
+      <Suspense fallback={<PageLoading />}>
+        <VideoPlayerPage />
+      </Suspense>
       <ToastContainer />
     </>
   )

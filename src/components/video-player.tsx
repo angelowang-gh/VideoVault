@@ -475,6 +475,7 @@ export function VideoPlayerPage() {
             key={`${video.id}#${decodeRetry}#${hlsMode ? 'hls' : 'native'}`}
             controls
             autoPlay
+            playsInline
             x-webkit-airplay="allow"
             style={videoStyle}
             onClick={handleSurfaceClick}
