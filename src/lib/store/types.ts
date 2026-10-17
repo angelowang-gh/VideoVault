@@ -3,6 +3,7 @@ import type {
   VideoClassification, Resolution, Orientation, Rating, DurationCategory,
   SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation,
   PersonNameConfirmationResult, VideoDuplicatesResult, VideoMigration,
+  LibraryCounts,
 } from '../types'
 
 export type WatchFilter = 'continue' | 'recent'
@@ -31,6 +32,12 @@ export interface Filters {
 
 export interface AppState {
   videos: VideoFile[]
+  // False while cursor pages are still arriving: filters and non-default sorts
+  // only see the loaded window until the library finishes streaming in.
+  videosFullyLoaded: boolean
+  // Server-side aggregates over the whole library. Present from the first
+  // page on, so facet counts never describe the loaded window alone.
+  libraryCounts?: LibraryCounts | null
   tags: Tag[]
   collections: Collection[]
   trashItems: TrashItem[]
@@ -73,6 +80,9 @@ export interface AppContextType extends AppState {
   setSortDirection: (dir: SortDirection) => void
   setShowSettings: (show: boolean) => void
   refreshVideos: () => Promise<void>
+  // Cursor-paged library loading: the next page, or every remaining page.
+  loadMoreVideos: () => Promise<void>
+  ensureVideosLoaded: () => Promise<void>
   refreshTags: () => Promise<void>
   addTag: (name: string, color: string) => Promise<Tag>
   updateTag: (id: string, name: string, color: string) => Promise<void>
@@ -113,6 +123,9 @@ export interface AppContextType extends AppState {
   deleteFaceCluster: (id: string) => Promise<void>
   mergeFaceClusters: (sourceId: string, targetId: string) => Promise<void>
   filteredVideos: VideoFile[]
+  // Whole-library total, independent of how many cursor pages are loaded.
+  totalCount: number
+  monthCounts: Record<string, number>
   resolutionCounts: Record<string, number>
   orientationCounts: Record<string, number>
   ratingCounts: Record<number, number>

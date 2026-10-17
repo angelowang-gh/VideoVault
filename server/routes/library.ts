@@ -1,13 +1,13 @@
 import fs from 'fs'
 import path from 'path'
-import type { AppData, VideoInfo } from '../core/types'
+import type { AppData, Collection, VideoInfo } from '../core/types'
 import { spawn } from 'child_process'
 import express from 'express'
 import { app } from '../app'
 import {
   loadData, stashDeletedVideo, persistSetting, persistVideoMeta, deleteDeletedRow, deleteSnapshotRow, scrubVideoFromBackups,
   getRecentlyDeleted, setRecentlyDeleted, readLibrarySnapshotRows, saveLibrarySnapshot,
-  persistVideoMigration, defaultMeta, collectCacheStats, persistSettingScalar, withDbTransaction,
+  persistVideoMigration, defaultMeta, collectCacheStats, persistSettingScalar, withDbTransaction, purgeScanSnapshot,
 } from '../core/data'
 import {
   getLibraryVersion, noteLibraryChanged, syncLibraryWatchers, invalidateScanCache,
@@ -82,8 +82,123 @@ app.post('/api/videos/:videoId/reveal', async (req, res) => {
   }
 })
 
-// Get all scanned videos
-app.get('/api/videos', (_req, res) => {
+// Get all scanned videos. Without query parameters the full library is
+// returned (legacy clients and tests); `cursor` + `limit` page through the
+// same order — lastModified DESC, id ASC — so scrolling fetches one window at
+// a time and `nextCursor` points at the row after the page.
+const VIDEO_PAGE_MAX = 500
+const VIDEO_PAGE_DEFAULT = 500
+
+// Library-wide counters for the sidebar facets and the overview panel. They
+// are derived from the full scan result, not from the page the client happens
+// to hold: once the grid became cursor-paged, every count computed in the
+// browser described only the first 500 rows ("All Videos 500" out of 3,800).
+function monthKeyOf(timestamp: number): string {
+  const date = new Date(timestamp)
+  if (!timestamp || !Number.isFinite(timestamp) || Number.isNaN(date.getTime())) return 'unknown'
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`
+}
+
+function yearKeyOf(timestamp: number): string {
+  const year = new Date(timestamp).getFullYear()
+  return timestamp && Number.isFinite(year) ? String(year) : 'unknown'
+}
+
+function isWatchComplete(position: number, duration: number): boolean {
+  return position / duration >= 0.95 || duration - position <= 5
+}
+
+function buildLibraryCounts(videos: VideoInfo[], scanPaths: string[], collections: Collection[]) {
+  const resolutionCounts: Record<string, number> = {}
+  const orientationCounts: Record<string, number> = {}
+  const ratingCounts: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 }
+  const durationCounts: Record<string, number> = {}
+  const countryCounts: Record<string, number> = {}
+  const sceneCounts: Record<string, number> = {}
+  const personCounts: Record<string, number> = {}
+  const tagCounts: Record<string, number> = {}
+  const pathCounts: Record<string, number> = {}
+  const yearCounts: Record<string, number> = {}
+  const monthCounts: Record<string, number> = {}
+  const codecCounts: Record<string, number> = {}
+  let totalBytes = 0
+  let totalDuration = 0
+  let unknownDuration = 0
+  let watched = 0
+  let inProgress = 0
+  let continueCount = 0
+  let recentCount = 0
+  let favoriteCount = 0
+
+  for (const video of videos) {
+    const meta = video.meta
+    const watch = video.watch
+    totalBytes += video.size
+    if (meta.duration && meta.duration > 0) totalDuration += meta.duration
+    else unknownDuration++
+    const year = yearKeyOf(video.lastModified)
+    yearCounts[year] = (yearCounts[year] || 0) + 1
+    const month = monthKeyOf(video.lastModified)
+    monthCounts[month] = (monthCounts[month] || 0) + 1
+    if (meta.resolution) resolutionCounts[meta.resolution] = (resolutionCounts[meta.resolution] || 0) + 1
+    if (meta.orientation) orientationCounts[meta.orientation] = (orientationCounts[meta.orientation] || 0) + 1
+    ratingCounts[meta.rating] = (ratingCounts[meta.rating] || 0) + 1
+    if (meta.durationCategory) durationCounts[meta.durationCategory] = (durationCounts[meta.durationCategory] || 0) + 1
+    if (meta.country) countryCounts[meta.country] = (countryCounts[meta.country] || 0) + 1
+    if (meta.scene) sceneCounts[meta.scene] = (sceneCounts[meta.scene] || 0) + 1
+    if (meta.person) personCounts[meta.person] = (personCounts[meta.person] || 0) + 1
+    for (const tagId of video.tagIds) tagCounts[tagId] = (tagCounts[tagId] || 0) + 1
+    if (meta.codec) codecCounts[meta.codec] = (codecCounts[meta.codec] || 0) + 1
+    if (meta.favorite) favoriteCount++
+    for (const scanPath of scanPaths) {
+      if (video.path.startsWith(scanPath)) {
+        pathCounts[scanPath] = (pathCounts[scanPath] || 0) + 1
+        break
+      }
+    }
+    if (watch) {
+      recentCount++
+      if (watch.watched) {
+        watched++
+      } else {
+        if (watch.position > 0) inProgress++
+        const incomplete = !(watch.duration > 0)
+          || !isWatchComplete(watch.position, watch.duration)
+        if (watch.position >= 15 && incomplete) continueCount++
+      }
+    }
+  }
+
+  const collectionCounts: Record<string, number> = {}
+  for (const collection of collections) collectionCounts[collection.id] = collection.items.length
+
+  return {
+    total: videos.length,
+    totalBytes,
+    totalDuration,
+    unknownDuration,
+    watched,
+    inProgress,
+    continueCount,
+    recentCount,
+    favoriteCount,
+    resolutionCounts,
+    orientationCounts,
+    ratingCounts,
+    durationCounts,
+    countryCounts,
+    sceneCounts,
+    personCounts,
+    tagCounts,
+    pathCounts,
+    yearCounts,
+    monthCounts,
+    codecCounts,
+    collectionCounts,
+  }
+}
+
+app.get('/api/videos', (req, res) => {
   const data = loadData()
   // Restarts and imports change the folder list without touching the endpoints
   // above; the no-op key check keeps this free in the steady state.
@@ -125,17 +240,67 @@ app.get('/api/videos', (_req, res) => {
     }
   }
 
-  unique.sort((a, b) => b.lastModified - a.lastModified)
+  // The id tiebreak keeps the order total, so a cursor can never straddle a
+  // lastModified tie differently between two requests.
+  unique.sort((a, b) => b.lastModified - a.lastModified
+    || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+
   // The undecodable mark is derived from the in-memory decode-failure cache,
   // never stored: stamp it onto a copy of each marked video's meta so cards
   // can badge sources ffmpeg cannot read. Copying keeps the shared meta
   // object clean, so a later persist can never write the transient flag.
-  for (const video of unique) {
-    if (isDecodeFailureCached(video.id)) {
-      video.meta = { ...video.meta, undecodable: true }
+  const stampDecodeFailures = (videos: VideoInfo[]) => {
+    for (const video of videos) {
+      if (isDecodeFailureCached(video.id)) {
+        video.meta = { ...video.meta, undecodable: true }
+      }
     }
   }
-  res.json({ success: true, data: { videos: unique, total: unique.length, migrations } })
+
+  const cursorParam = req.query.cursor
+  const limitParam = req.query.limit
+  if (cursorParam === undefined && limitParam === undefined) {
+    stampDecodeFailures(unique)
+    res.json({ success: true, data: { videos: unique, total: unique.length, counts: buildLibraryCounts(unique, data.scanPaths, data.collections), migrations } })
+    return
+  }
+
+  let limit = VIDEO_PAGE_DEFAULT
+  if (limitParam !== undefined) {
+    const parsed = Number(limitParam)
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > VIDEO_PAGE_MAX) {
+      res.status(400).json({ success: false, error: `limit must be an integer between 1 and ${VIDEO_PAGE_MAX}` })
+      return
+    }
+    limit = parsed
+  }
+
+  let startIndex = 0
+  if (cursorParam !== undefined) {
+    if (typeof cursorParam !== 'string') {
+      res.status(400).json({ success: false, error: 'cursor must be "<lastModified>:<videoId>"' })
+      return
+    }
+    const sep = cursorParam.indexOf(':')
+    const cursorModified = sep > 0 ? Number(cursorParam.slice(0, sep)) : NaN
+    const cursorId = sep > 0 ? cursorParam.slice(sep + 1) : ''
+    if (!Number.isFinite(cursorModified) || !cursorId) {
+      res.status(400).json({ success: false, error: 'cursor must be "<lastModified>:<videoId>"' })
+      return
+    }
+    // After "<lm>:<id>" come the rows sorting later: older files, or files at
+    // the same moment with a larger id.
+    startIndex = unique.findIndex(v => v.lastModified < cursorModified
+      || (v.lastModified === cursorModified && v.id > cursorId))
+    if (startIndex < 0) startIndex = unique.length
+  }
+
+  const page = unique.slice(startIndex, startIndex + limit)
+  const last = page[page.length - 1]
+  const nextCursor = last && startIndex + page.length < unique.length
+    ? `${last.lastModified}:${last.id}` : null
+  stampDecodeFailures(page)
+  res.json({ success: true, data: { videos: page, nextCursor, total: unique.length, counts: buildLibraryCounts(unique, data.scanPaths, data.collections), migrations } })
 })
 
 // --- Scan paths ---
@@ -228,6 +393,7 @@ app.delete('/api/scan-paths', (req, res) => {
   pruneLibrarySnapshot(path.resolve(scanPath))
   // The removed folder must not keep serving cached entries.
   invalidateScanCache(path.resolve(scanPath))
+  purgeScanSnapshot(path.resolve(scanPath))
   syncDuplicatePaths(data.scanPaths)
   syncLibraryWatchers(data.scanPaths)
   res.json({ success: true, data: data.scanPaths })

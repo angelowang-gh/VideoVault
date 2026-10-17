@@ -139,6 +139,23 @@ CREATE TABLE IF NOT EXISTS library_snapshot (
   name TEXT NOT NULL,
   size INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS videos (
+  scan_path TEXT NOT NULL,
+  video_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  path TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  last_modified REAL NOT NULL,
+  extension TEXT NOT NULL,
+  PRIMARY KEY (scan_path, video_id)
+);
+CREATE INDEX IF NOT EXISTS videos_cursor_idx ON videos (last_modified DESC, video_id ASC);
+-- One row per scanned path: its existence distinguishes "snapshotted but
+-- empty folder" (serve []) from "never scanned" (fall back to a real walk).
+CREATE TABLE IF NOT EXISTS scan_path_state (
+  scan_path TEXT PRIMARY KEY,
+  scanned_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS duplicate_hashes (
   stat_key TEXT PRIMARY KEY,
   sample TEXT,
@@ -287,6 +304,60 @@ function loadAllData(): AppData {
     watchState,
     collections,
   })
+}
+
+// --- Scan snapshots ---
+// Persisted scan results let a restarted server answer the first library
+// request from the database instead of walking every folder synchronously;
+// the watcher plus the background revalidation still own freshness.
+export interface ScanSnapshotEntry {
+  id: string
+  name: string
+  path: string
+  size: number
+  extension: string
+  lastModified: number
+}
+
+export function persistScanSnapshot(scanPath: string, entries: ScanSnapshotEntry[]): void {
+  guardedPersist(() => {
+    db.transaction(() => {
+      db.prepare('DELETE FROM videos WHERE scan_path = ?').run(scanPath)
+      const insert = db.prepare('INSERT INTO videos (scan_path, video_id, name, path, size, last_modified, extension) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      for (const entry of entries) {
+        insert.run(scanPath, entry.id, entry.name, entry.path, entry.size, entry.lastModified, entry.extension)
+      }
+      db.prepare('INSERT INTO scan_path_state (scan_path, scanned_at) VALUES (?, ?) '
+        + 'ON CONFLICT(scan_path) DO UPDATE SET scanned_at = excluded.scanned_at').run(scanPath, Date.now())
+    })()
+  })
+}
+
+// null means the path was never snapshotted (first run): callers must fall
+// back to a real scan. A snapshotted empty folder returns [] and still counts.
+export function loadScanSnapshot(scanPath: string): ScanSnapshotEntry[] | null {
+  const state = db.prepare('SELECT 1 AS ok FROM scan_path_state WHERE scan_path = ?').get(scanPath)
+  if (!state) return null
+  const rows = db.prepare('SELECT video_id AS id, name, path, size, last_modified AS lastModified, extension FROM videos WHERE scan_path = ?').all(scanPath) as ScanSnapshotEntry[]
+  return rows
+}
+
+// Rows of removed scan paths would otherwise linger and resurrect on a later
+// add of a path whose name happened to match.
+export function purgeScanSnapshot(scanPath: string): void {
+  db.prepare('DELETE FROM videos WHERE scan_path = ?').run(scanPath)
+  db.prepare('DELETE FROM scan_path_state WHERE scan_path = ?').run(scanPath)
+}
+
+export function purgeScanSnapshotsExcept(scanPaths: string[]): void {
+  if (scanPaths.length === 0) {
+    db.prepare('DELETE FROM videos').run()
+    db.prepare('DELETE FROM scan_path_state').run()
+    return
+  }
+  const placeholders = scanPaths.map(() => '?').join(',')
+  db.prepare(`DELETE FROM videos WHERE scan_path NOT IN (${placeholders})`).run(...scanPaths)
+  db.prepare(`DELETE FROM scan_path_state WHERE scan_path NOT IN (${placeholders})`).run(...scanPaths)
 }
 
 // Backups copy the database file after a checkpoint so the snapshot is always
@@ -849,6 +920,9 @@ function openAndLoadDatabase(): void {
   data = loadAllData()
   loadRecentlyDeleted()
   lastBackupCheckAt = Date.now()
+  // Scan snapshots of paths no longer configured would resurrect as phantom
+  // entries on a later re-add; drop them while the authoritative list is known.
+  purgeScanSnapshotsExcept(data.scanPaths)
 }
 
 // Renames the database plus its WAL sidecars out of the way with a timestamp,

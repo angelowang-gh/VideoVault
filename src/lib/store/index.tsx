@@ -28,6 +28,7 @@ const AppContext = createContext<AppContextType | null>(null)
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AppState>({
     videos: [],
+    videosFullyLoaded: true,
     tags: [],
     collections: [],
     trashItems: [],
@@ -83,6 +84,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const faceRequestRevision = useRef(0)
   const refreshingLibrary = useRef(false)
 
+  // Cursor-paged library streaming: the first page paints the grid, scrolling
+  // pulls the rest one window at a time, and version bumps restart from the
+  // head instead of re-downloading everything at once.
+  const VIDEO_PAGE_SIZE = 500
+  const videosCursor = useRef<string | null>(null)
+  const loadingMoreVideos = useRef<Promise<void> | null>(null)
+
   const filtered = useMemo(() => filterVideos({
     videos: state.videos,
     filters,
@@ -118,11 +126,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setDuplicateResult(null)
     setDuplicateControlError(null)
     try {
-      const [result, scanPaths, faces] = await Promise.all([api.getVideos(), api.getScanPaths(), api.getFaces()])
+      // Page 1 of the cursor-paged library: the grid paints this window right
+      // away and the rest streams in as the user scrolls.
+      const [result, scanPaths, faces] = await Promise.all([
+        api.getVideos({ limit: VIDEO_PAGE_SIZE }),
+        api.getScanPaths(),
+        api.getFaces(),
+      ])
       if (revision !== libraryRevision.current) return
+      videosCursor.current = result.nextCursor ?? null
       setState(s => ({
         ...s,
         videos: result.videos,
+        videosFullyLoaded: result.nextCursor == null,
+        libraryCounts: result.counts ?? null,
         scanPaths,
         faceClusters: faces.clusters,
         faceProcessedIds: faces.processedVideoIds,
@@ -147,6 +164,54 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     }
   }, [])
+
+  const loadMoreVideos = useCallback(async () => {
+    const inFlight = loadingMoreVideos.current
+    // Sharing the in-flight task (instead of returning early) matters:
+    // ensureVideosLoaded loops on this call, and an early return would spin
+    // the microtask queue at 100% CPU, starving timers and rendering.
+    if (inFlight) return inFlight
+    const cursor = videosCursor.current
+    if (!cursor) return
+    const revision = libraryRevision.current
+    const task = (async () => {
+      try {
+        const result = await api.getVideos({ cursor, limit: VIDEO_PAGE_SIZE })
+        if (revision !== libraryRevision.current) return
+        videosCursor.current = result.nextCursor ?? null
+        setState(s => {
+          const seen = new Set(s.videos.map(v => v.id))
+          return {
+            ...s,
+            // Appends from the tail can race a head refresh that already
+            // included some of the same rows (revision bumps abort most, but
+            // a same-revision retry can slip through).
+            videos: [...s.videos, ...result.videos.filter(v => !seen.has(v.id))],
+            videosFullyLoaded: result.nextCursor == null,
+          }
+        })
+      } catch (err) {
+        console.error('Failed to load more videos:', err)
+        toast(`Could not load more videos: ${(err as Error).message}`, 'error')
+      } finally {
+        loadingMoreVideos.current = null
+      }
+    })()
+    loadingMoreVideos.current = task
+    return task
+  }, [])
+
+  // Filters and sorting run on the full library client-side, so they need
+  // every page before the view is trustworthy; pulls the rest in one loop.
+  const ensureVideosLoaded = useCallback(async () => {
+    const revision = libraryRevision.current
+    while (videosCursor.current) {
+      await loadMoreVideos()
+      // A revision bump mid-loop means refreshVideos will restart from page 1;
+      // stop here so we don't keep appending stale-ordered pages.
+      if (libraryRevision.current !== revision) return
+    }
+  }, [loadMoreVideos])
 
   const refreshTags = useCallback(async () => {
     try {
@@ -494,7 +559,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
       registerVisibleDuplicateVideo, checkAllDuplicates, ...view,
       setFilter, applyFilters, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
-      refreshVideos, refreshTags, addTag, updateTag, deleteTag,
+      refreshVideos, loadMoreVideos, ensureVideosLoaded, refreshTags, addTag, updateTag, deleteTag,
       refreshCollections, createCollection, renameCollection, deleteCollection,
       addToCollection, removeFromCollection, setCollectionOrder,
       updateVideoTags, updateVideoClassification, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { UIEvent } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { useApp } from '@/lib/store'
+import { defaultFilters } from '@/lib/store/types'
+import type { Filters } from '@/lib/store/types'
 import { SORT_OPTIONS } from '@/lib/types'
 import type { SortField, VideoFile } from '@/lib/types'
 import { VideoCard, VideoListItem } from './video-card'
@@ -33,6 +35,23 @@ function saveLibraryScroll(top: number) {
 const MIN_CARD_WIDTH = 320
 const GRID_GAP = 12
 const ROW_OVERSCAN = 5
+// Rows before the end of the loaded window at which the next page is fetched.
+const ROW_LOAD_AHEAD = 25
+
+// Deviating from defaults in any field means the view depends on the whole
+// library (filters and sorting run client-side), not just the loaded window.
+function filterValueEquals(a: unknown, b: unknown): boolean {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i])
+  }
+  return a === b
+}
+
+function hasActiveFilters(filters: Filters): boolean {
+  return (Object.keys(defaultFilters) as Array<keyof Filters>).some(
+    key => !filterValueEquals(defaultFilters[key], filters[key]),
+  )
+}
 
 interface MonthGroup {
   key: string
@@ -101,7 +120,7 @@ export function VideoGrid() {
     filteredVideos, viewMode, loading, filters, tags, setShowSettings, scanPaths,
     sortField, sortDirection, setSortField, setSortDirection,
     selectionMode, selectedVideoIds, setSelectedVideoIds,
-    addScanPath,
+    addScanPath, videosFullyLoaded, loadMoreVideos, ensureVideosLoaded, monthCounts,
   } = useApp()
   const [collapsedMonths, setCollapsedMonths] = useState<Set<string>>(new Set())
   const [listWidth, setListWidth] = useState(0)
@@ -166,6 +185,15 @@ export function VideoGrid() {
 
   // Display order: month groups newest-first; within a month the active sort applies.
   const fullGroups = useMemo(() => groupByMonth(filteredVideos), [filteredVideos])
+  // Filters and any explicit sort need the full library to be correct; don't
+  // wait for scroll boundaries in that case, pull every page up front.
+  const activeFilters = useMemo(() => hasActiveFilters(filters), [filters])
+  // Header totals describe the whole month, not the rows that happen to be
+  // loaded: the first page is 500 rows, so an unfiltered October would read
+  // "21 videos" while 400 more wait on the server. With a filter active the
+  // grid pulls every page anyway, so the local count is the right one there.
+  const groupTotal = useCallback((key: string, loaded: number) =>
+    activeFilters ? loaded : (monthCounts[key] ?? loaded), [activeFilters, monthCounts])
   const fullCountMap = useMemo(() => new Map(fullGroups.map(g => [g.key, g.videos.length])), [fullGroups])
   const displayVideos = useMemo(() => fullGroups.flatMap(g => g.videos), [fullGroups])
 
@@ -183,7 +211,7 @@ export function VideoGrid() {
         groupKey: group.key,
         label: group.label,
         collapsed,
-        total: fullCountMap.get(group.key) ?? group.videos.length,
+        total: groupTotal(group.key, fullCountMap.get(group.key) ?? group.videos.length),
       })
       if (collapsed) continue
       if (viewMode === 'list') {
@@ -197,7 +225,7 @@ export function VideoGrid() {
       }
     }
     return out
-  }, [fullGroups, fullCountMap, collapsedMonths, viewMode, cols])
+  }, [fullGroups, fullCountMap, groupTotal, collapsedMonths, viewMode, cols])
 
   // Measure the windowed content area (width drives the card column count).
   const attachList = useCallback((el: HTMLDivElement | null) => {
@@ -221,6 +249,26 @@ export function VideoGrid() {
     getItemKey: index => rows[index].key,
     overscan: ROW_OVERSCAN,
   })
+
+  // Windowed loading: approaching the end of the loaded rows with more pages
+  // on the server pulls the next window, so libraries larger than one page
+  // still start with a fast first screen.
+  const visibleRowItems = virtualizer.getVirtualItems()
+  const lastVisibleRowIndex = visibleRowItems.length > 0 ? visibleRowItems[visibleRowItems.length - 1].index : -1
+  useEffect(() => {
+    if (videosFullyLoaded) return
+    if (rows.length === 0) return
+    if (lastVisibleRowIndex < rows.length - ROW_LOAD_AHEAD) return
+    void loadMoreVideos()
+  }, [videosFullyLoaded, rows.length, lastVisibleRowIndex, loadMoreVideos])
+
+  // Filters and any explicit sort need the full library to be correct; don't
+  // wait for scroll boundaries in that case, pull every page up front.
+  useEffect(() => {
+    if (videosFullyLoaded) return
+    if (!activeFilters && sortField === 'default') return
+    void ensureVideosLoaded()
+  }, [videosFullyLoaded, activeFilters, sortField, ensureVideosLoaded])
 
   // A new filter result or view mode starts reading from the top — but not on
   // mount, where the saved scroll position takes precedence instead.

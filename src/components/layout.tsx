@@ -99,11 +99,11 @@ function StarRating({ value, size = 14 }: { value: number; size?: number }) {
 export function Sidebar({ nav }: { nav?: SidebarNav }) {
   const {
     filters, setFilter, clearFilters,
-    setShowSettings, videos, scanPaths, faceClusters, tags, tagCounts,
+    setShowSettings, scanPaths, faceClusters, tags, tagCounts,
     collections, collectionCounts, seriesGroups,
     resolutionCounts, orientationCounts, ratingCounts,
     durationCounts, countryCounts, sceneCounts, personCounts, pathCounts, yearCounts, yearDuplicateCounts,
-    continueCount, recentCount, codecCounts, favoriteCount,
+    continueCount, recentCount, codecCounts, favoriteCount, totalCount,
   } = useApp()
   const { mobileOpen, closeMobile } = nav ?? {}
 
@@ -159,7 +159,7 @@ export function Sidebar({ nav }: { nav?: SidebarNav }) {
         </div>
         <div>
           <h1 className="text-base font-bold text-foreground tracking-tight">VideoVault</h1>
-          <p className="text-xs text-muted-foreground">{videos.length} videos</p>
+          <p className="text-xs text-muted-foreground">{totalCount} videos</p>
         </div>
         <div className="ml-auto flex items-center gap-1">
           <button
@@ -201,7 +201,7 @@ export function Sidebar({ nav }: { nav?: SidebarNav }) {
             <FolderOpen className="h-4 w-4" />
             All Videos
           </span>
-          <span className="text-xs text-muted-foreground">{videos.length}</span>
+          <span className="text-xs text-muted-foreground">{totalCount}</span>
         </button>
         {continueCount > 0 && (
           <button

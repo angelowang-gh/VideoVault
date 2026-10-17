@@ -11,6 +11,22 @@ import { streamFile } from '../core/media'
 import { getFacePipelineStatus, setFacePipelinePaused, reanalyzeFaces } from '../core/face-pipeline'
 import { FACE_ENGINE_ID, FACE_MERGE_SUGGESTION_SIMILARITY, cosineSimilarity, isValidFaceDescriptorForEngine } from '../core/face-engine'
 import { FACE_MERGE_EXCLUSIONS_KEY, reclusterFaceClusters } from '../core/face-recluster'
+import { isTrustedWriteRequest } from '../core/access'
+
+// --- Shared write guard ---
+// Every route in this module mutates face or person state (or drives the
+// engine), so they all pass through the same check: host machine or a
+// same-origin client. Without it, any page open in a visitor's browser could
+// rename clusters, merge groups or trigger re-analysis on a LAN-shared instance.
+const PEOPLE_WRITE_DENIED = 'People changes are only available to the host machine or same-origin clients'
+
+function guardWrite(req: express.Request, res: express.Response): boolean {
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: PEOPLE_WRITE_DENIED })
+    return false
+  }
+  return true
+}
 
 // --- Face clustering helpers ---
 
@@ -393,6 +409,7 @@ function getNameSuggestions(data: AppData, video: VideoInfo, providedText?: stri
 }
 
 app.post('/api/videos/:videoId/name-suggestions', (req, res) => {
+  if (!guardWrite(req, res)) return
   const { videoId } = req.params
   const body = req.body === undefined ? {} : req.body
   if (!/^v_[a-z0-9]+$/.test(videoId) || !body || typeof body !== 'object' || Array.isArray(body)
@@ -414,6 +431,7 @@ app.post('/api/videos/:videoId/name-suggestions', (req, res) => {
 })
 
 app.put('/api/videos/:videoId/person-name', (req, res) => {
+  if (!guardWrite(req, res)) return
   const { videoId } = req.params
   const body = req.body
   if (!/^v_[a-z0-9]+$/.test(videoId) || !body || typeof body !== 'object' || Array.isArray(body)) {
@@ -480,6 +498,7 @@ app.put('/api/videos/:videoId/person-name', (req, res) => {
 const LEGACY_FACE_ENGINE = 'faceapi'
 
 app.post('/api/faces/batch', (req, res) => {
+  if (!guardWrite(req, res)) return
   const { videoId, faces } = req.body
   if (!videoId || typeof videoId !== 'string') {
     res.status(400).json({ success: false, error: 'videoId is required' })
@@ -552,6 +571,7 @@ app.post('/api/faces/batch', (req, res) => {
 // Match detected face descriptors against known clusters (recommendations only,
 // nothing is persisted) so the client can offer "join this person" choices.
 app.post('/api/faces/match', (req, res) => {
+  if (!guardWrite(req, res)) return
   const { descriptors } = req.body
   if (!Array.isArray(descriptors) || descriptors.length === 0) {
     res.status(400).json({ success: false, error: 'descriptors array required' })
@@ -591,6 +611,7 @@ app.post('/api/faces/match', (req, res) => {
 // Assign detected faces of a video to a chosen cluster; with no clusterId each
 // face seeds its own new cluster (same rule as /api/faces/batch).
 app.post('/api/videos/:videoId/face-assign', (req, res) => {
+  if (!guardWrite(req, res)) return
   const { videoId } = req.params
   const { clusterId, faces } = req.body
   if (!Array.isArray(faces) || faces.length === 0) {
@@ -699,6 +720,7 @@ app.get('/api/face-clusters/merge-suggestions', (req, res) => {
 // filtered out of every future suggestion list. Pairs whose clusters have
 // since been deleted or merged away are pruned on write.
 app.post('/api/face-clusters/merge-suggestions/exclude', (req, res) => {
+  if (!guardWrite(req, res)) return
   const { leftId, rightId } = req.body ?? {}
   if (typeof leftId !== 'string' || !leftId.trim()
     || typeof rightId !== 'string' || !rightId.trim() || leftId === rightId) {
@@ -868,6 +890,7 @@ app.get('/api/face-clusters/name-suggestions', (_req, res) => {
 // every loaded video whose faces belong to it, mirroring the per-video
 // person-name confirmation flow.
 app.put('/api/face-clusters/:id/apply-name', (req, res) => {
+  if (!guardWrite(req, res)) return
   const { id } = req.params
   const body = req.body ?? {}
   const name = normalizePersonName(body.name)
@@ -904,6 +927,7 @@ app.put('/api/face-clusters/:id/apply-name', (req, res) => {
 })
 
 app.put('/api/face-clusters/:id', (req, res) => {
+  if (!guardWrite(req, res)) return
   const { id } = req.params
   const { name } = req.body
   if (!name || typeof name !== 'string' || !name.trim()) {
@@ -919,6 +943,7 @@ app.put('/api/face-clusters/:id', (req, res) => {
 })
 
 app.delete('/api/face-clusters/:id', (req, res) => {
+  if (!guardWrite(req, res)) return
   const { id } = req.params
   const data = loadData()
   const cluster = data.faceClusters[id]
@@ -942,6 +967,7 @@ app.delete('/api/face-clusters/:id', (req, res) => {
 })
 
 app.post('/api/face-clusters/merge', (req, res) => {
+  if (!guardWrite(req, res)) return
   const { sourceId, targetId } = req.body ?? {}
   if (typeof sourceId !== 'string' || !sourceId.trim()
     || typeof targetId !== 'string' || !targetId.trim() || sourceId === targetId) {
@@ -990,6 +1016,7 @@ app.get('/api/faces/engine/status', (_req, res) => {
 })
 
 app.post('/api/faces/engine/pause', (req, res) => {
+  if (!guardWrite(req, res)) return
   const body = req.body ?? {}
   if (typeof body.paused !== 'boolean') {
     res.status(400).json({ success: false, error: 'A boolean `paused` is required' })
@@ -1002,6 +1029,7 @@ app.post('/api/faces/engine/pause', (req, res) => {
 // Re-run face analysis for specific videos or the whole library. Existing
 // analysis of each target is replaced; suppressed false positives stay gone.
 app.post('/api/faces/engine/reanalyze', (req, res) => {
+  if (!guardWrite(req, res)) return
   const body = req.body === undefined ? {} : req.body
   if (!body || typeof body !== 'object' || Array.isArray(body)
     || (body.videoIds !== undefined && (!Array.isArray(body.videoIds)
@@ -1017,6 +1045,7 @@ app.post('/api/faces/engine/reanalyze', (req, res) => {
 // clusters the per-detection auto-join missed. User-named clusters anchor (they
 // absorb but never dissolve), dismissed merge pairs are never auto-merged.
 app.post('/api/faces/engine/recluster', (req, res) => {
+  if (!guardWrite(req, res)) return
   const body = req.body === undefined ? {} : req.body
   const threshold = body?.threshold
   if (threshold !== undefined && (typeof threshold !== 'number' || !(threshold > 0.3) || !(threshold < 1))) {
@@ -1097,6 +1126,7 @@ app.get('/api/videos/:videoId/faces', (req, res) => {
 // Move faces between groups, or split them out into a new group. All selected
 // faces must share one engine: centroids are per vector space.
 app.post('/api/faces/move', (req, res) => {
+  if (!guardWrite(req, res)) return
   const body = req.body ?? {}
   const { faceIds, clusterId, newClusterName } = body ?? {}
   if (!Array.isArray(faceIds) || faceIds.length === 0 || !faceIds.every(id => typeof id === 'string')
@@ -1172,6 +1202,7 @@ app.post('/api/faces/move', (req, res) => {
 // the same wrong detection instead of re-adding it. `?suppress=0` deletes the
 // record without suppressing (the face may come back on re-analysis).
 app.delete('/api/faces/:faceId', (req, res) => {
+  if (!guardWrite(req, res)) return
   const { faceId } = req.params
   const suppress = req.query.suppress !== '0'
   const data = loadData()

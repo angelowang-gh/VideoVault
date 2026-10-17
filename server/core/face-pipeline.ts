@@ -30,11 +30,10 @@ const FACE_FRAME_WIDTH = 1152
 const FACE_SCENE_THRESHOLD = 0.3
 const FACE_SCENE_MIN_CUTS = 2
 // Detection passes only leave small margin above the engine's absolute floor;
-// this percentage floor reproduces the old "8% of the frame" rule against
-// tiny noisy detections at the new frame width. Tiny faces also produce
-// garbage recognition descriptors that fragment clustering, hence the floor
-// stays visibly above the detector's own minimum.
-const MIN_FACE_FRAME_FRACTION = 0.05
+// this floor against the frame's short edge keeps tiny faces out: they produce
+// garbage recognition descriptors that fragment clustering into single-face
+// groups, which is the dominant source of person-library bloat.
+const MIN_FACE_FRAME_FRACTION = 0.08
 
 function jpegCodec(): typeof import('jpeg-js') {
   return createRequire(typeof __filename === 'string' ? __filename : path.join(process.cwd(), 'package.json'))('jpeg-js')
@@ -299,11 +298,14 @@ let currentVideoId: string | null = null
 let lastError: string | null = null
 const priorityQueue: string[] = []
 
-// Detection-time auto-join only merges a new face into a centroid at >= 0.45;
+// Detection-time auto-join only merges a new face into a centroid at >= 0.4;
 // borderline fragments of one person keep founding separate clusters. A cheap
 // average-linkage pass every RECLUSTER_EVERY_VIDEOS processed videos folds
 // them back in, so the persons list converges instead of growing forever.
-const RECLUSTER_EVERY_VIDEOS = 25
+// The cadence is deliberately tight: at library scale each processed video
+// adds several clusters, and leaving fragments unmerged for long makes the
+// People page unusable.
+const RECLUSTER_EVERY_VIDEOS = 10
 let videosSinceRecluster = 0
 let reclusterRunning = false
 

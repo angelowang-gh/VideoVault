@@ -4,7 +4,7 @@ import path from 'path'
 import chokidar, { type FSWatcher } from 'chokidar'
 import type { AppData, VideoInfo, VideoMeta, WatchState } from './types'
 import { VIDEO_EXTENSIONS, SHOTS_DIR, THUMB_DIR, getThumbPath, getCoverPath, getFaceThumbPath, getRemuxPath, getAllHlsDirs } from './paths'
-import { defaultMeta, loadData, persistVideoPurge } from './data'
+import { defaultMeta, loadData, persistVideoPurge, persistScanSnapshot, loadScanSnapshot } from './data'
 
 // --- Helpers ---
 
@@ -187,6 +187,7 @@ function scheduleScanRevalidate(dirPath: string): void {
     const current = scanCache.get(dirPath)
     if (!current || current.rootSignature !== signature) {
       scanCache.set(dirPath, { entries, rootSignature: await computeRootSignatureAsync(dirPath) ?? signature })
+      try { persistScanSnapshot(dirPath, entries) } catch { /* the next scan persists again */ }
       // The tree moved without the watcher seeing it (depth > 16, network
       // drives): bump the version so clients still learn to refetch.
       noteLibraryChanged()
@@ -206,6 +207,18 @@ function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
     // invalidation plus the background revalidation.
     scheduleScanRevalidate(dirPath)
     return cached.entries
+  }
+  if (!cached && productionListening) {
+    // Cold start with a populated database: serve the last persisted snapshot
+    // and let the background revalidation prove it, instead of blocking the
+    // first request on a full recursive walk. A stale snapshot only costs one
+    // asynchronous rescan plus a version bump.
+    const snapshot = loadScanSnapshot(dirPath)
+    if (snapshot !== null) {
+      scanCache.set(dirPath, { entries: snapshot, rootSignature: '' })
+      scheduleScanRevalidate(dirPath)
+      return snapshot
+    }
   }
   if (cached) {
     // No watcher is running (the test harness never marks production
@@ -253,6 +266,7 @@ function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
     entries,
     rootSignature: computeRootSignature(dirPath) ?? '',
   })
+  try { persistScanSnapshot(dirPath, entries) } catch { /* the next scan persists again */ }
   return entries
 }
 

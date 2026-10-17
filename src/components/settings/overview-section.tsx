@@ -4,36 +4,46 @@ import { BarChart3 } from 'lucide-react'
 import { formatFileSize } from '@/lib/utils'
 
 export function StatsSection() {
-  const { videos } = useApp()
+  const { videos, libraryCounts, videosFullyLoaded } = useApp()
   const stats = useMemo(() => {
-    let totalDuration = 0
-    let unknownDuration = 0
-    let totalSize = 0
-    let watched = 0
-    let inProgress = 0
-    const ratings: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 }
-    for (const video of videos) {
-      totalSize += video.size
-      if (video.meta.duration && video.meta.duration > 0) totalDuration += video.meta.duration
-      else unknownDuration++
-      const watch = video.watch
-      if (watch?.watched) watched++
-      else if (watch && watch.position > 0) inProgress++
-      ratings[video.meta.rating] = (ratings[video.meta.rating] || 0) + 1
+    // The grid only holds the cursor window it has scrolled through. While
+    // pages are still arriving, the server's aggregates describe the whole
+    // library; once everything is loaded the local pass is exact and reacts
+    // to edits without waiting for a refresh.
+    const counts = videosFullyLoaded ? null : libraryCounts
+    let totalDuration = counts ? counts.totalDuration : 0
+    let unknownDuration = counts ? counts.unknownDuration : 0
+    let totalSize = counts ? counts.totalBytes : 0
+    let watched = counts ? counts.watched : 0
+    let inProgress = counts ? counts.inProgress : 0
+    const ratings: Record<number, number> = counts
+      ? { ...counts.ratingCounts }
+      : { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 }
+    if (!counts) {
+      for (const video of videos) {
+        totalSize += video.size
+        if (video.meta.duration && video.meta.duration > 0) totalDuration += video.meta.duration
+        else unknownDuration++
+        const watch = video.watch
+        if (watch?.watched) watched++
+        else if (watch && watch.position > 0) inProgress++
+        ratings[video.meta.rating] = (ratings[video.meta.rating] || 0) + 1
+      }
     }
+    const total = counts ? counts.total : videos.length
     const hours = Math.floor(totalDuration / 3600)
     const minutes = Math.round((totalDuration % 3600) / 60)
     return {
-      total: videos.length,
+      total,
       durationText: `${hours} h ${minutes} min`,
       unknownDuration,
       totalSize,
       watched,
-      watchedPct: videos.length ? Math.round((watched / videos.length) * 100) : 0,
+      watchedPct: total ? Math.round((watched / total) * 100) : 0,
       inProgress,
       ratings,
     }
-  }, [videos])
+  }, [videos, libraryCounts, videosFullyLoaded])
 
   return (
     <section>

@@ -51,7 +51,13 @@ export async function setAccessPassword(password: string): Promise<{ enabled: bo
 }
 
 export const api = {
-  getVideos: () => request<ScanResult>('/videos'),
+  getVideos: (page?: { cursor?: string; limit?: number }) => {
+    const params = new URLSearchParams()
+    if (page?.cursor) params.set('cursor', page.cursor)
+    if (page?.limit) params.set('limit', String(page.limit))
+    const query = params.toString()
+    return request<ScanResult>(`/videos${query ? `?${query}` : ''}`)
+  },
   getLibraryVersion: (signal?: AbortSignal) => request<{ version: number }>('/library-version', { signal }),
   getVideoDuplicates: (signal?: AbortSignal) => request<VideoDuplicatesResult>('/video-duplicates', { signal }),
   checkVideoDuplicates: (input: VideoDuplicatesCheckRequest, signal?: AbortSignal) => request<{ generation: string }>('/video-duplicates/check', {

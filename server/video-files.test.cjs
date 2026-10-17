@@ -349,3 +349,28 @@ test('moving into the same folder and empty targets are rejected without side ef
   }
   assert.deepEqual(f.readState(), before)
 })
+
+// A cursor page carries 500 rows, so every counter the sidebar renders used to
+// describe only that window ("500 videos" for a much larger library). The page
+// response now ships whole-library aggregates; this pins the contract.
+test('paged library responses carry whole-library counts, not just the page', async t => {
+  const f = await fixture(t)
+  const dirC = path.join(f.root, 'library-c')
+  fs.mkdirSync(dirC)
+  fs.writeFileSync(path.join(dirC, 'extra-one.mp4'), Buffer.alloc(1024, 3))
+  fs.writeFileSync(path.join(dirC, 'extra-two.mp4'), Buffer.alloc(512, 4))
+  await f.api('POST', '/api/scan-paths', { path: dirC })
+
+  const page = await f.api('GET', '/api/videos?limit=1')
+  assert.equal(page.videos.length, 1, 'the page itself stays limited to one row')
+  assert.ok(page.nextCursor, 'more rows remain')
+  assert.ok(page.counts, 'a paged response must include library counts')
+  assert.equal(page.counts.total, 3)
+  assert.equal(page.total, 3)
+  assert.equal(page.counts.pathCounts[f.dirA], 1)
+  assert.equal(page.counts.pathCounts[dirC], 2)
+  assert.equal(page.counts.totalBytes, 2048 + 1024 + 512)
+  assert.equal(page.counts.ratingCounts[0], 3, 'unrated videos still count')
+  assert.equal(Object.values(page.counts.monthCounts).reduce((sum, n) => sum + n, 0), 3)
+  assert.equal(Object.values(page.counts.yearCounts).reduce((sum, n) => sum + n, 0), 3)
+})

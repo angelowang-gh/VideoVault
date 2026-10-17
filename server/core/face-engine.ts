@@ -32,10 +32,11 @@ export const FACE_DESCRIPTOR_LENGTH = 512
 export const LEGACY_FACE_DESCRIPTOR_LENGTH = 128
 
 // Cosine similarity thresholds. Same-person scores for buffalo_l land mostly
-// above 0.5, different-person mostly below 0.35; the auto-join bar sits well
-// inside the gap because a wrong automatic merge is far worse than a missed
-// one (merge suggestions catch the borderline pairs).
-export const FACE_JOIN_SIMILARITY = 0.45
+// above 0.5, different-person mostly below 0.35. The auto-join bar sits just
+// above the different-person band: the library owner prefers an occasional
+// wrong merge (splittable in the Manage UI) over the flood of single-face
+// "Person N" fragments a stricter bar produced.
+export const FACE_JOIN_SIMILARITY = 0.4
 export const FACE_MERGE_SUGGESTION_SIMILARITY = 0.36
 // Duplicate faces of one person within a single video (many frames, same
 // head) are near-identical; this only needs to separate "same head" from

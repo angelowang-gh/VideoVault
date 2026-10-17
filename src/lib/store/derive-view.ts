@@ -2,6 +2,14 @@ import type { Filters, AppState } from './types'
 import { seededShuffle, yearOf, isInProgress, getPinyinKeys } from './utils'
 import type { VideoFile } from '../types'
 
+// Mirrors the grid's month grouping and the server's aggregate key format, so
+// a month header can be labelled with a library-wide count.
+function monthKeyOf(timestamp: number): string {
+  const date = new Date(timestamp)
+  if (!timestamp || !Number.isFinite(timestamp) || Number.isNaN(date.getTime())) return 'unknown'
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`
+}
+
 interface FilterInput {
   videos: VideoFile[]
   filters: Filters
@@ -135,38 +143,67 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
   const tagCounts: Record<string, number> = {}
   const pathCounts: Record<string, number> = {}
   const yearCounts: Record<string, number> = {}
+  const monthCounts: Record<string, number> = {}
   const codecCounts: Record<string, number> = {}
   let favoriteCount = 0
 
-  for (const v of state.videos) {
-    const year = yearOf(v.lastModified)
-    yearCounts[year] = (yearCounts[year] || 0) + 1
-    if (v.meta.resolution) resolutionCounts[v.meta.resolution] = (resolutionCounts[v.meta.resolution] || 0) + 1
-    if (v.meta.orientation) orientationCounts[v.meta.orientation] = (orientationCounts[v.meta.orientation] || 0) + 1
-    ratingCounts[v.meta.rating] = (ratingCounts[v.meta.rating] || 0) + 1
-    if (v.meta.durationCategory) durationCounts[v.meta.durationCategory] = (durationCounts[v.meta.durationCategory] || 0) + 1
-    if (v.meta.country) countryCounts[v.meta.country] = (countryCounts[v.meta.country] || 0) + 1
-    if (v.meta.scene) sceneCounts[v.meta.scene] = (sceneCounts[v.meta.scene] || 0) + 1
-    if (v.meta.person) personCounts[v.meta.person] = (personCounts[v.meta.person] || 0) + 1
-    for (const tid of v.tagIds) tagCounts[tid] = (tagCounts[tid] || 0) + 1
-    if (v.meta.codec) codecCounts[v.meta.codec] = (codecCounts[v.meta.codec] || 0) + 1
-    if (v.meta.favorite) favoriteCount++
-    for (const sp of state.scanPaths) {
-      if (v.path.startsWith(sp)) { pathCounts[sp] = (pathCounts[sp] || 0) + 1; break }
+  // The grid streams the library 500 rows at a time, so counting the rows in
+  // `state.videos` would label the sidebar with the first window ("500 videos"
+  // for a 3,800-item library). Until every page has arrived the server's
+  // aggregates describe the whole library; once it has, the local loop is both
+  // exact and reactive to edits that do not trigger a refresh.
+  const counts = state.videosFullyLoaded ? null : state.libraryCounts
+
+  if (counts) {
+    Object.assign(resolutionCounts, counts.resolutionCounts)
+    Object.assign(orientationCounts, counts.orientationCounts)
+    Object.assign(ratingCounts, counts.ratingCounts)
+    Object.assign(durationCounts, counts.durationCounts)
+    Object.assign(countryCounts, counts.countryCounts)
+    Object.assign(sceneCounts, counts.sceneCounts)
+    Object.assign(personCounts, counts.personCounts)
+    Object.assign(tagCounts, counts.tagCounts)
+    Object.assign(pathCounts, counts.pathCounts)
+    Object.assign(yearCounts, counts.yearCounts)
+    Object.assign(monthCounts, counts.monthCounts)
+    Object.assign(codecCounts, counts.codecCounts)
+    favoriteCount = counts.favoriteCount
+  } else {
+    for (const v of state.videos) {
+      const year = yearOf(v.lastModified)
+      yearCounts[year] = (yearCounts[year] || 0) + 1
+      const month = monthKeyOf(v.lastModified)
+      monthCounts[month] = (monthCounts[month] || 0) + 1
+      if (v.meta.resolution) resolutionCounts[v.meta.resolution] = (resolutionCounts[v.meta.resolution] || 0) + 1
+      if (v.meta.orientation) orientationCounts[v.meta.orientation] = (orientationCounts[v.meta.orientation] || 0) + 1
+      ratingCounts[v.meta.rating] = (ratingCounts[v.meta.rating] || 0) + 1
+      if (v.meta.durationCategory) durationCounts[v.meta.durationCategory] = (durationCounts[v.meta.durationCategory] || 0) + 1
+      if (v.meta.country) countryCounts[v.meta.country] = (countryCounts[v.meta.country] || 0) + 1
+      if (v.meta.scene) sceneCounts[v.meta.scene] = (sceneCounts[v.meta.scene] || 0) + 1
+      if (v.meta.person) personCounts[v.meta.person] = (personCounts[v.meta.person] || 0) + 1
+      for (const tid of v.tagIds) tagCounts[tid] = (tagCounts[tid] || 0) + 1
+      if (v.meta.codec) codecCounts[v.meta.codec] = (codecCounts[v.meta.codec] || 0) + 1
+      if (v.meta.favorite) favoriteCount++
+      for (const sp of state.scanPaths) {
+        if (v.path.startsWith(sp)) { pathCounts[sp] = (pathCounts[sp] || 0) + 1; break }
+      }
     }
   }
 
-  const continueCount = state.videos.filter(isInProgress).length
-  const recentCount = state.videos.filter(v => v.watch !== null).length
+  const totalCount = counts ? counts.total : state.videos.length
+  const continueCount = counts ? counts.continueCount : state.videos.filter(isInProgress).length
+  const recentCount = counts ? counts.recentCount : state.videos.filter(v => v.watch !== null).length
 
+  // Playlist length is membership, not "how many of my loaded rows are in it",
+  // so it reacts to add/remove immediately without a library refresh.
   const collectionCounts: Record<string, number> = {}
-  const libraryIds = new Set(state.videos.map(v => v.id))
   for (const collection of state.collections) {
-    collectionCounts[collection.id] = collection.items.reduce((sum, item) => sum + (libraryIds.has(item.videoId) ? 1 : 0), 0)
+    collectionCounts[collection.id] = collection.items.length
   }
 
   return {
     filteredVideos,
+    totalCount, monthCounts,
     resolutionCounts, orientationCounts, ratingCounts, durationCounts,
     countryCounts, sceneCounts, personCounts, tagCounts, pathCounts, yearCounts,
     yearDuplicateCounts,

@@ -241,7 +241,33 @@ function createApi(videos, clock, holdGets, tags) {
     return promise
   }
   const api = {
-    getVideos: async () => ({ videos }),
+    // Page-aware stand-in for the cursor endpoint: no argument keeps the
+    // legacy whole-library behavior; a page argument applies the same
+    // (lastModified desc, id asc) ordering and cursor slicing as the server.
+    getVideos: async page => {
+      backend.calls.push({ kind: 'getVideos', input: page ?? null, settled: true })
+      if (!page) return { videos }
+      const sorted = [...videos].sort((a, b) => b.lastModified - a.lastModified
+        || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      let start = 0
+      if (page.cursor) {
+        const sep = page.cursor.indexOf(':')
+        const cursorModified = Number(page.cursor.slice(0, sep))
+        const cursorId = page.cursor.slice(sep + 1)
+        start = sorted.findIndex(v => v.lastModified < cursorModified
+          || (v.lastModified === cursorModified && v.id > cursorId))
+        if (start === -1) start = sorted.length
+      }
+      const slice = sorted.slice(start, start + page.limit)
+      const last = slice[slice.length - 1]
+      return {
+        videos: slice,
+        total: sorted.length,
+        nextCursor: last && start + slice.length < sorted.length
+          ? `${last.lastModified}:${last.id}`
+          : null,
+      }
+    },
     getScanPaths: async () => ['/fixture'],
     getFaces: async () => ({ clusters: [], processedVideoIds: [] }),
     getLibraryVersion: async () => ({ version: 0 }),
@@ -577,7 +603,9 @@ test('year totals stay library-wide while duplicate counts count live member IDs
 
   f.app.setFilter('duplicateYear', 'unknown')
   await f.flush()
-  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['unknown-zero', 'unknown-invalid'])
+  // The paged endpoint orders by (lastModified desc, id asc); among the
+  // unknown-mtime rows the mtime tiebreak is unusable (0/NaN), so id asc wins.
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['unknown-invalid', 'unknown-zero'])
   assert.deepEqual(clone(f.app.yearDuplicateCounts), members, 'Selecting a result year must not narrow the counts')
   assert.deepEqual(clone(f.app.yearCounts), totals)
   assert.equal(f.app.duplicateScopeCount, 11)
@@ -800,7 +828,9 @@ test('duplicate-year display retains the selected sort field, direction, and def
   f.app.setFilter('duplicateYear', '2023')
   f.app.setSortField('default')
   await f.flush()
-  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['large', 'small', 'medium'])
+  // Default view order is the paged endpoint's (lastModified desc, id asc):
+  // the 2023 rows share one mtime, so they come out id-ascending.
+  assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['large', 'medium', 'small'])
   assert.deepEqual(clone(f.app.yearDuplicateCounts), { 2023: 3, 2024: 1 })
   assert.equal(f.app.duplicateScopeCount, 5)
 })
@@ -827,9 +857,11 @@ test('switching or clearing only duplicateYear never changes scan scope, resets 
     { year: '2023', ids: ['a', 'b'] },
     { year: '2024', ids: ['c'] },
     { year: '2099', ids: [] },
-    { year: null, ids: ['a', 'b', 'c', 'unique'] },
+    // duplicateYear null shows the whole library in paged-endpoint order:
+    // 2024 (newest) first, then the 2023 rows by id.
+    { year: null, ids: ['c', 'a', 'b', 'unique'] },
     { year: 'unknown', ids: [] },
-    { year: null, ids: ['a', 'b', 'c', 'unique'], clear: true },
+    { year: null, ids: ['c', 'a', 'b', 'unique'], clear: true },
   ]) {
     if (clear) f.app.clearFilters()
     else f.app.setFilter('duplicateYear', year)
@@ -1347,4 +1379,37 @@ test('classification rejection preserves state and counts, and retry accepts emp
   assert.equal(f.app.filters, filters)
   assert.equal(f.backend.tagGets, tagGets)
   assert.equal(classificationCalls(f).length, 2)
+})
+
+test('windowed library: refresh fetches one page, loadMore appends, ensure completes', async t => {
+  const ids = Array.from({ length: 1200 }, (_, index) => `v${String(index).padStart(4, '0')}`)
+  const f = await fixture(t, { videos: ids.map(id => video(id)) })
+  assert.equal(f.app.videos.length, 500, 'The first refresh must paint only one window')
+  assert.equal(f.app.videosFullyLoaded, false)
+  assert.equal(f.app.videos[0].id, 'v0000')
+  await f.app.loadMoreVideos()
+  await f.flush()
+  assert.equal(f.app.videos.length, 1000)
+  assert.equal(f.app.videosFullyLoaded, false)
+  await f.app.ensureVideosLoaded()
+  await f.flush()
+  assert.equal(f.app.videos.length, 1200, 'ensure must walk every remaining page')
+  assert.equal(f.app.videosFullyLoaded, true)
+  assert.equal(new Set(f.app.videos.map(v => v.id)).size, 1200, 'Appended pages must not duplicate rows')
+  const got = f.app.videos.map(v => v.id)
+  assert.deepEqual(clone(got), ids, 'Cursor order (id asc within equal mtime) must be exact')
+  await f.app.loadMoreVideos()
+  await f.flush()
+  assert.equal(f.app.videos.length, 1200, 'Loading past the end is a no-op')
+})
+
+test('concurrent loadMore and ensure callers share one in-flight page fetch', async t => {
+  const ids = Array.from({ length: 1200 }, (_, index) => `v${String(index).padStart(4, '0')}`)
+  const f = await fixture(t, { videos: ids.map(id => video(id)) })
+  const pageRequests = () => f.backend.calls.filter(call => call.kind === 'getVideos')
+  await Promise.all([f.app.loadMoreVideos(), f.app.ensureVideosLoaded()])
+  await f.flush()
+  assert.equal(f.app.videos.length, 1200)
+  assert.equal(f.app.videosFullyLoaded, true)
+  assert.ok(pageRequests().length <= 4, `Expected at most 4 getVideos calls, got ${pageRequests().length}`)
 })

@@ -278,9 +278,40 @@ export interface VideoMigration {
   name: string
 }
 
+// Library-wide aggregates returned with the first page of /api/videos. The
+// grid only holds one cursor window, so every counter the sidebar shows has
+// to come from the server instead of from the rows currently in memory.
+export interface LibraryCounts {
+  total: number
+  totalBytes: number
+  totalDuration: number
+  unknownDuration: number
+  watched: number
+  inProgress: number
+  continueCount: number
+  recentCount: number
+  favoriteCount: number
+  resolutionCounts: Record<string, number>
+  orientationCounts: Record<string, number>
+  ratingCounts: Record<number, number>
+  durationCounts: Record<string, number>
+  countryCounts: Record<string, number>
+  sceneCounts: Record<string, number>
+  personCounts: Record<string, number>
+  tagCounts: Record<string, number>
+  pathCounts: Record<string, number>
+  yearCounts: Record<string, number>
+  monthCounts: Record<string, number>
+  codecCounts: Record<string, number>
+  collectionCounts: Record<string, number>
+}
+
 export interface ScanResult {
   videos: VideoFile[]
   total: number
+  // Present only in cursor mode (a cursor/limit request): null = no more rows.
+  nextCursor?: string | null
+  counts?: LibraryCounts
   migrations?: VideoMigration[]
 }
 
