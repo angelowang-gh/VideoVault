@@ -299,6 +299,66 @@ function decodeScrfdOutputs(outputs: Record<string, { dims: readonly number[]; d
   return nms(faces)
 }
 
+// --- Face quality metrics (pose + sharpness) ---
+
+// Geometric proxies computed from the five SCRFD landmarks, normalized by the
+// interocular distance so they are resolution-independent.
+export interface FaceQuality {
+  // Horizontal nose offset from the eye midpoint / interocular distance.
+  // 0 = perfectly frontal; profile views push it toward and past 0.5.
+  yaw: number
+  // Eye-to-mouth vertical distance / interocular distance. A frontal face
+  // sits near 1.15 (the ArcFace reference geometry); pitching the head up or
+  // down foreshortens it toward and below 0.9.
+  pitchRatio: number
+  // Laplacian variance of the aligned grayscale crop: sharp faces score
+  // high, motion blur and defocus score low. The crop is always the fixed
+  // 112x112 alignment, so the value is comparable across detections.
+  sharpness: number
+}
+
+export function facePoseMetrics(kps: Array<[number, number]>): { yaw: number; pitchRatio: number } {
+  const [leftEye, rightEye, nose, leftMouth, rightMouth] = kps
+  const eyeMidX = (leftEye[0] + rightEye[0]) / 2
+  const eyeMidY = (leftEye[1] + rightEye[1]) / 2
+  const mouthMidY = (leftMouth[1] + rightMouth[1]) / 2
+  const interocular = Math.hypot(rightEye[0] - leftEye[0], rightEye[1] - leftEye[1]) || 1
+  return {
+    yaw: Math.abs(nose[0] - eyeMidX) / interocular,
+    pitchRatio: Math.abs(mouthMidY - eyeMidY) / interocular,
+  }
+}
+
+// Variance of the Laplacian over the aligned crop. The warp leaves the
+// out-of-source border at alpha 0; skipping kernels that touch it keeps the
+// hard synthetic face-to-black edge from inflating the score of a blurry
+// face near the frame edge.
+export function alignedSharpness(rgba: Uint8Array, size: number): number {
+  const gray = new Float32Array(size * size)
+  for (let i = 0; i < gray.length; i++) {
+    gray[i] = 0.299 * rgba[i * 4] + 0.587 * rgba[i * 4 + 1] + 0.114 * rgba[i * 4 + 2]
+  }
+  let sum = 0
+  let sumSq = 0
+  let count = 0
+  for (let y = 1; y < size - 1; y++) {
+    for (let x = 1; x < size - 1; x++) {
+      const index = y * size + x
+      if (rgba[index * 4 + 3] === 0 || rgba[(index - 1) * 4 + 3] === 0 || rgba[(index + 1) * 4 + 3] === 0
+        || rgba[(index - size) * 4 + 3] === 0 || rgba[(index + size) * 4 + 3] === 0) continue
+      const value = 4 * gray[index] - gray[index - 1] - gray[index + 1] - gray[index - size] - gray[index + size]
+      sum += value
+      sumSq += value * value
+      count++
+    }
+  }
+  // A crop that is almost entirely zero-padded (face mostly outside the
+  // frame) has too little real signal to judge sharpness on.
+  if (count < size * size / 8) return 0
+  const mean = sum / count
+  return Math.max(0, sumSq / count - mean * mean)
+}
+
 // --- Similarity transform (Umeyama, no reflection) for ArcFace alignment ---
 
 // The five standard landmark targets inside a 112x112 ArcFace crop.
@@ -429,6 +489,10 @@ export interface EngineDetection {
   bbox: [number, number, number, number]
   // 96x96 RGBA avatar crop for the stored thumbnail.
   thumbRgba: Uint8Array
+  // Pose + sharpness of this detection. Optional because fake engines in
+  // tests do not produce it; the pipeline treats a missing quality as
+  // "not measurable" and keeps the size floor as the only gate.
+  quality?: FaceQuality
 }
 
 export interface FaceEngine {
@@ -495,6 +559,10 @@ export function getFaceEngine(): FaceEngine | null {
           score: face.score,
           bbox: face.bbox,
           thumbRgba: cropFaceThumb(rgba, width, height, face.bbox).rgba,
+          quality: {
+            ...facePoseMetrics(face.kps),
+            sharpness: alignedSharpness(aligned.rgba, aligned.size),
+          },
         })
       }
       return results

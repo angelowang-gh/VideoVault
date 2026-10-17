@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
 import { Pencil, Check, X, Users, User, Film, Merge, RefreshCw, Sparkles, Wand2, UserX, LayoutGrid, ChevronDown, ChevronRight } from 'lucide-react'
@@ -28,18 +29,76 @@ function sortPeople(a: FaceClusterInfo, b: FaceClusterInfo): number {
   return a.name.localeCompare(b.name, undefined, { numeric: true })
 }
 
-// A group with a single face from a single video is not a "person" yet: it is
-// an unconfirmed detection that no cluster accepted. Folding these out of the
-// main grid (and the header count) is what keeps the People page browsable at
-// library scale; they stay one click away in the collapsed section.
-function splitPeople(clusters: FaceClusterInfo[]): { people: FaceClusterInfo[]; unconfirmed: FaceClusterInfo[] } {
-  const people: FaceClusterInfo[] = []
+// Three buckets keep the page browsable at library scale:
+// - identified: people the user actually named — their own collapsible card
+//   at the top, so the curated set never drowns in auto-generated names.
+// - unnamed: auto-named "Person N" groups with faces from several detections —
+//   the main grid, i.e. the pool still to review.
+// - unconfirmed: a single face from a single video is not a "person" yet; it
+//   stays one click away in the collapsed section.
+function splitPeople(clusters: FaceClusterInfo[]): { identified: FaceClusterInfo[]; unnamed: FaceClusterInfo[]; unconfirmed: FaceClusterInfo[] } {
+  const identified: FaceClusterInfo[] = []
+  const unnamed: FaceClusterInfo[] = []
   const unconfirmed: FaceClusterInfo[] = []
   for (const cluster of clusters) {
-    if (cluster.faceCount >= 2 || !isAutoName(cluster.name)) people.push(cluster)
+    if (!isAutoName(cluster.name)) identified.push(cluster)
+    else if (cluster.faceCount >= 2) unnamed.push(cluster)
     else unconfirmed.push(cluster)
   }
-  return { people, unconfirmed }
+  return { identified, unnamed, unconfirmed }
+}
+
+// A collapsible, page-rendered group of person cards. Rendering in pages of
+// 300 keeps thousands of thumbnails from freezing the page.
+function PersonSection({ title, hint, clusters, expanded, onToggle, renderCard }: {
+  title: string
+  hint: string
+  clusters: FaceClusterInfo[]
+  expanded: boolean
+  onToggle: () => void
+  renderCard: (cluster: FaceClusterInfo) => ReactNode
+}) {
+  const [shown, setShown] = useState(300)
+  if (clusters.length === 0) return null
+  const page = clusters.slice(0, shown)
+  return (
+    <section className="rounded-xl border border-border bg-card/50">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={onToggle}
+        className="flex w-full items-center gap-2 px-4 py-3 text-left"
+      >
+        {expanded
+          ? <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
+          : <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />}
+        <span className="text-sm font-medium text-foreground">{title}</span>
+        <span className="text-xs text-muted-foreground">{clusters.length}</span>
+        <span className="ml-2 truncate text-[11px] text-muted-foreground/70">{hint}</span>
+      </button>
+      {expanded && (
+        <div className="border-t border-border px-4 pb-4 pt-3">
+          <div
+            className="grid gap-3"
+            style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(132px, 1fr))' }}
+          >
+            {page.map(renderCard)}
+          </div>
+          {shown < clusters.length && (
+            <div className="mt-3 text-center">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setShown(v => v + 300)}
+              >
+                Show more ({clusters.length - shown} left)
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  )
 }
 
 export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) => void }) {
@@ -48,14 +107,23 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
   const [editingId, setEditingId] = useState<string | null>(null)
   const [showSuggestions, setShowSuggestions] = useState(false)
   const [showNameIdeas, setShowNameIdeas] = useState(false)
+  const [showIdentified, setShowIdentified] = useState(true)
   const [showUnconfirmed, setShowUnconfirmed] = useState(false)
-  const [unconfirmedShown, setUnconfirmedShown] = useState(300)
   const [managing, setManaging] = useState<FaceClusterInfo | null>(null)
-  const { people, unconfirmed } = splitPeople(faceClusters)
+  const { identified, unnamed, unconfirmed } = splitPeople(faceClusters)
 
-  // Mounting thousands of cards (each with a thumbnail) at once freezes the
-  // page, so the unconfirmed section renders in pages.
-  const unconfirmedPage = [...unconfirmed].sort(sortPeople).slice(0, unconfirmedShown)
+  const renderCard = (cluster: FaceClusterInfo) => (
+    <PersonCard
+      key={cluster.id}
+      cluster={cluster}
+      editMode={editMode}
+      editing={editingId === cluster.id}
+      onStartEdit={() => setEditingId(cluster.id)}
+      onStopEdit={() => setEditingId(null)}
+      onOpen={() => onSelectCluster(cluster.id)}
+      onManage={() => setManaging(cluster)}
+    />
+  )
 
   return (
     <div className="flex flex-1 min-h-0 flex-col">
@@ -63,7 +131,10 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
         <div className="flex items-center gap-2">
           <Users className="h-4 w-4 text-muted-foreground" />
           <h2 className="text-sm font-semibold text-foreground">People</h2>
-          <span className="text-xs text-muted-foreground">{people.length}</span>
+          <span className="text-xs text-muted-foreground">{identified.length + unnamed.length}</span>
+          {identified.length > 0 && (
+            <span className="text-[10px] text-muted-foreground/70">{identified.length} identified</span>
+          )}
           {unconfirmed.length > 0 && (
             <span className="text-[10px] text-muted-foreground/70">{unconfirmed.length} unconfirmed</span>
           )}
@@ -111,74 +182,28 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
           </div>
         ) : (
           <div className="space-y-6">
+            <PersonSection
+              title="Identified people"
+              hint="named people you confirmed — separate from the unnamed pool"
+              clusters={[...identified].sort(sortPeople)}
+              expanded={showIdentified}
+              onToggle={() => setShowIdentified(v => !v)}
+              renderCard={renderCard}
+            />
             <div
               className="grid gap-3"
               style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(132px, 1fr))' }}
             >
-              {[...people].sort(sortPeople).map(c => (
-                <PersonCard
-                  key={c.id}
-                  cluster={c}
-                  editMode={editMode}
-                  editing={editingId === c.id}
-                  onStartEdit={() => setEditingId(c.id)}
-                  onStopEdit={() => setEditingId(null)}
-                  onOpen={() => onSelectCluster(c.id)}
-                  onManage={() => setManaging(c)}
-                />
-              ))}
+              {[...unnamed].sort(sortPeople).map(renderCard)}
             </div>
-            {unconfirmed.length > 0 && (
-              <section className="rounded-xl border border-border bg-card/50">
-                <button
-                  type="button"
-                  aria-expanded={showUnconfirmed}
-                  onClick={() => setShowUnconfirmed(v => !v)}
-                  className="flex w-full items-center gap-2 px-4 py-3 text-left"
-                >
-                  {showUnconfirmed
-                    ? <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
-                    : <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />}
-                  <span className="text-sm font-medium text-foreground">Unconfirmed faces</span>
-                  <span className="text-xs text-muted-foreground">{unconfirmed.length}</span>
-                  <span className="ml-2 truncate text-[11px] text-muted-foreground/70">
-                    one detection in one video, not yet matched to anyone — they merge in as the library grows
-                  </span>
-                </button>
-                {showUnconfirmed && (
-                  <div className="border-t border-border px-4 pb-4 pt-3">
-                    <div
-                      className="grid gap-3"
-                      style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(132px, 1fr))' }}
-                    >
-                      {unconfirmedPage.map(c => (
-                        <PersonCard
-                          key={c.id}
-                          cluster={c}
-                          editMode={editMode}
-                          editing={editingId === c.id}
-                          onStartEdit={() => setEditingId(c.id)}
-                          onStopEdit={() => setEditingId(null)}
-                          onOpen={() => onSelectCluster(c.id)}
-                          onManage={() => setManaging(c)}
-                        />
-                      ))}
-                    </div>
-                    {unconfirmedShown < unconfirmed.length && (
-                      <div className="mt-3 text-center">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => setUnconfirmedShown(v => v + 300)}
-                        >
-                          Show more ({unconfirmed.length - unconfirmedShown} left)
-                        </Button>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </section>
-            )}
+            <PersonSection
+              title="Unconfirmed faces"
+              hint="one detection in one video, not yet matched to anyone — they merge in as the library grows"
+              clusters={[...unconfirmed].sort(sortPeople)}
+              expanded={showUnconfirmed}
+              onToggle={() => setShowUnconfirmed(v => !v)}
+              renderCard={renderCard}
+            />
           </div>
         )}
       </div>

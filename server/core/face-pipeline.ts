@@ -35,6 +35,32 @@ const FACE_SCENE_MIN_CUTS = 2
 // groups, which is the dominant source of person-library bloat.
 const MIN_FACE_FRAME_FRACTION = 0.08
 
+// --- Collection gate: only clear, frontal faces ---
+// The People library should reference people, not every head the detector
+// found. Thresholds were calibrated against the metric distributions of real
+// library frames: frontal faces measure yaw 0–0.3 and an eye-to-mouth ratio
+// near 1.15; profiles push yaw past 0.5, pitched heads push the ratio outside
+// 0.85–1.45, and motion blur / defocus keeps the Laplacian variance low.
+const MIN_FACE_DETECT_SCORE = 0.6
+const MAX_FACE_YAW = 0.35
+const MIN_FACE_PITCH_RATIO = 0.85
+const MAX_FACE_PITCH_RATIO = 1.45
+const MIN_FACE_SHARPNESS = 50
+
+export function isAcceptableFaceDetection(detection: EngineDetection, minFaceSize: number): boolean {
+  const faceSize = Math.max(detection.bbox[2] - detection.bbox[0], detection.bbox[3] - detection.bbox[1])
+  if (faceSize < minFaceSize) return false
+  const quality = detection.quality
+  // Detections without quality metrics (fake test engines) only face the
+  // size floor, which is the pre-gate behavior.
+  if (!quality) return true
+  return detection.score >= MIN_FACE_DETECT_SCORE
+    && quality.yaw <= MAX_FACE_YAW
+    && quality.pitchRatio >= MIN_FACE_PITCH_RATIO
+    && quality.pitchRatio <= MAX_FACE_PITCH_RATIO
+    && quality.sharpness >= MIN_FACE_SHARPNESS
+}
+
 function jpegCodec(): typeof import('jpeg-js') {
   return createRequire(typeof __filename === 'string' ? __filename : path.join(process.cwd(), 'package.json'))('jpeg-js')
 }
@@ -401,8 +427,7 @@ async function processVideo(video: VideoInfo): Promise<void> {
         continue
       }
       for (const detection of detections) {
-        const faceSize = Math.max(detection.bbox[2] - detection.bbox[0], detection.bbox[3] - detection.bbox[1])
-        if (faceSize < minFaceSize) continue
+        if (!isAcceptableFaceDetection(detection, minFaceSize)) continue
         analyzable.push({ descriptor: detection.descriptor, thumbRgba: detection.thumbRgba, thumbSize: 96 })
       }
     }
@@ -488,3 +513,4 @@ export function startFacePipeline(): void {
 }
 
 export { analyzeFrames, removeFacesOfVideo, computePending, isPaused as isFacePipelinePaused }
+export { facePoseMetrics, alignedSharpness } from './face-engine'

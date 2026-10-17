@@ -410,3 +410,72 @@ test('legacy face_processed rows migrate to the engine-keyed table and never blo
   check.close()
   assert.deepEqual(rows, [{ video_id: 'v_legacy', engine: 'faceapi' }])
 })
+
+// --- Collection gate: only clear frontal faces reach the person library ---
+
+// A detection-shaped object with full quality metrics; bbox 100px wide/tall
+// against a minFaceSize of 50 passes the size floor.
+function detection(quality, score = 0.8, size = 100) {
+  return { descriptor: descriptor(0), score, bbox: [0, 0, size, size], thumbRgba: fakeThumb(1), quality }
+}
+
+test('the collection gate keeps clear frontal faces and drops the rest', async t => {
+  const tempRoot = makeTempRoot()
+  const f = await startServer(tempRoot, { quietLogs: true })
+  t.after(async () => {
+    await f.stop()
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  })
+  const gate = f.state.faceTest.isAcceptable
+
+  // A clear frontal face: high det score, centered nose, neutral pitch, sharp.
+  assert.equal(gate(detection({ yaw: 0.1, pitchRatio: 1.1, sharpness: 200 }), 50), true)
+  // No quality metrics (fake engines): the size floor is the only gate.
+  assert.equal(gate({ descriptor: descriptor(0), score: 0.55, bbox: [0, 0, 100, 100], thumbRgba: fakeThumb(1) }, 50), true)
+
+  assert.equal(gate(detection({ yaw: 0.1, pitchRatio: 1.1, sharpness: 200 }), 200), false, 'below the size floor')
+  assert.equal(gate(detection({ yaw: 0.1, pitchRatio: 1.1, sharpness: 200 }, 0.5), 50), false, 'weak detector score')
+  assert.equal(gate(detection({ yaw: 0.6, pitchRatio: 1.1, sharpness: 200 }), 50), false, 'profile view')
+  assert.equal(gate(detection({ yaw: 0.1, pitchRatio: 0.7, sharpness: 200 }), 50), false, 'head pitched down')
+  assert.equal(gate(detection({ yaw: 0.1, pitchRatio: 1.6, sharpness: 200 }), 50), false, 'head pitched up')
+  assert.equal(gate(detection({ yaw: 0.1, pitchRatio: 1.1, sharpness: 20 }), 50), false, 'motion blur')
+})
+
+test('pose metrics measure frontal geometry, sharpness measures detail', async t => {
+  const tempRoot = makeTempRoot()
+  const f = await startServer(tempRoot, { quietLogs: true })
+  t.after(async () => {
+    await f.stop()
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  })
+  const { pose, sharpness } = f.state.faceTest
+
+  // ArcFace reference geometry: perfectly frontal landmarks.
+  const frontal = pose([
+    [38.29, 51.70], [73.53, 51.50], [56.03, 71.74], [41.55, 92.37], [70.73, 92.20],
+  ])
+  assert.ok(Math.abs(frontal.yaw) < 0.02, `frontal yaw ≈ 0, got ${frontal.yaw}`)
+  assert.ok(frontal.pitchRatio > 1.05 && frontal.pitchRatio < 1.25, `frontal pitch ratio ≈ 1.15, got ${frontal.pitchRatio}`)
+
+  // Nose pushed toward one eye: the yaw proxy must exceed the profile bar.
+  const turned = pose([
+    [38.29, 51.70], [73.53, 51.50], [72.0, 71.74], [41.55, 92.37], [70.73, 92.20],
+  ])
+  assert.ok(turned.yaw > 0.35, `turned yaw > 0.35, got ${turned.yaw}`)
+
+  // Sharpness: hard vertical stripes vs a flat patch, both 16x16 RGBA.
+  const size = 16
+  const flat = new Uint8Array(size * size * 4).fill(128)
+  for (let i = 3; i < flat.length; i += 4) flat[i] = 255
+  const striped = new Uint8Array(flat)
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const value = x % 2 === 0 ? 0 : 255
+      const index = (y * size + x) * 4
+      striped[index] = striped[index + 1] = striped[index + 2] = value
+    }
+  }
+  assert.ok(sharpness(striped, size) > sharpness(flat, size) * 10 + 100,
+    `striped ${sharpness(striped, size)} must dwarf flat ${sharpness(flat, size)}`)
+  assert.ok(sharpness(flat, size) < 1, `flat patch has ~zero variance, got ${sharpness(flat, size)}`)
+})

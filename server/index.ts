@@ -16,7 +16,8 @@ import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode } from './routes/stream'
 import { acquireFfmpegSlot, releaseFfmpegSlot, activeFfmpegCount, FFMPEG_MAX_CONCURRENT } from './core/media'
 import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
-import { startFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, reanalyzeFaces } from './core/face-pipeline'
+import { startFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, reanalyzeFaces, isAcceptableFaceDetection } from './core/face-pipeline'
+import { facePoseMetrics, alignedSharpness } from './core/face-engine'
 import { isUserNamedCluster, planClusterMerges } from './core/face-recluster'
 
 // Route modules register their handlers on import; the order mirrors the
@@ -160,6 +161,9 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
       status: getFacePipelineStatus,
       setPaused: setFacePipelinePaused,
       reanalyze: reanalyzeFaces,
+      isAcceptable: isAcceptableFaceDetection,
+      pose: facePoseMetrics,
+      sharpness: alignedSharpness,
     },
     DB_FILE,
     DATA_DIR,
