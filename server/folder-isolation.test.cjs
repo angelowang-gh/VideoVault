@@ -800,8 +800,10 @@ test('merge keeps target identity, all global historical faces, videos and image
   expected.faceClusters.target.faceIds.push(...expected.faceClusters.source.faceIds)
   for (const id of expected.faceClusters.source.faceIds) expected.faces[id].clusterId = 'target'
   expected.faceClusters.target.centroid = descriptor(3.775) // (9 + 0 + 6 + .1) / 4, including history.
+  // A manual merge vouches for the identity: the target becomes anchored.
+  expected.faceClusters.target.anchored = true
   delete expected.faceClusters.source
-  assert.deepEqual(f.readData(), expected, 'only cluster membership and the target centroid may change')
+  assert.deepEqual(f.readData(), expected, 'only cluster membership, the target centroid and anchoring may change')
   assert.deepEqual(f.diskState().thumbnails, before.thumbnails)
   for (const [file, bytes] of fileBytes) assert.deepEqual(fs.readFileSync(file), bytes)
   assert.deepEqual(await f.api('GET', '/api/videos'), videosBefore)

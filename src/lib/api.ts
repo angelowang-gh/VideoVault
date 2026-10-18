@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo } from './types'
 
 const BASE = '/api'
 
@@ -312,6 +312,20 @@ export const api = {
     }),
   mergeFaceClusters: (sourceId: string, targetId: string) =>
     request<void>('/face-clusters/merge', { method: 'POST', body: JSON.stringify({ sourceId, targetId }) }),
+  getSimilarClusters: (clusterId: string) =>
+    request<{ clusters: SimilarClusterInfo[] }>(`/face-clusters/${clusterId}/similar`),
+  getOrphanCleanup: () =>
+    request<OrphanCleanupReport>('/faces/orphan-cleanup'),
+  mergeOrphans: (pairs: Array<{ orphanId: string; targetId: string }>) =>
+    request<OrphanCleanupMergeResult>('/faces/orphan-cleanup/merge', {
+      method: 'POST',
+      body: JSON.stringify({ pairs }),
+    }),
+  purgeOrphans: (clusterIds: string[]) =>
+    request<OrphanCleanupPurgeResult>('/faces/orphan-cleanup/purge', {
+      method: 'POST',
+      body: JSON.stringify({ clusterIds }),
+    }),
 
   // --- Server-side face engine (detection never runs in the browser) ---
   getFaceEngineStatus: () => request<FaceEngineStatus>('/faces/engine/status'),

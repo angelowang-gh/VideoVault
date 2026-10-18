@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
-import { Pencil, Check, X, Users, User, Film, Merge, RefreshCw, Sparkles, Wand2, UserX, LayoutGrid, ChevronDown, ChevronRight } from 'lucide-react'
+import { Pencil, Check, X, Users, User, Film, Merge, RefreshCw, Sparkles, Wand2, UserX, LayoutGrid, ChevronDown, ChevronRight, Trash2 } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
@@ -10,7 +10,7 @@ import { cn } from '@/lib/utils'
 import { RenameMergeConfirmDialog, findSameNameClusters } from './person-rename-merge'
 import { FaceEnginePanel } from './face-engine-panel'
 import { FaceClusterManager } from './face-cluster-manager'
-import type { FaceClusterInfo, FaceMergePerson, FaceMergeSuggestion, FaceMergeSuggestionsResult, ClusterNameSuggestion, ClusterNameSuggestionsResult } from '@/lib/types'
+import type { FaceClusterInfo, FaceMergePerson, FaceMergeSuggestion, FaceMergeSuggestionsResult, ClusterNameSuggestion, ClusterNameSuggestionsResult, OrphanCleanupCandidate, OrphanCleanupReport } from '@/lib/types'
 
 const CONFIDENCE_LABELS: Record<ClusterNameSuggestion['confidence'], string> = {
   high: 'high confidence',
@@ -204,11 +204,217 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
               onToggle={() => setShowUnconfirmed(v => !v)}
               renderCard={renderCard}
             />
+            {unconfirmed.length > 0 && <OrphanCleanupPanel orphanCount={unconfirmed.length} />}
           </div>
         )}
       </div>
       {managing && <FaceClusterManager cluster={managing} onClose={() => setManaging(null)} />}
     </div>
+  )
+}
+
+// Triage for the single-face fragments above: each one is compared against
+// every established person once. High-confidence and filename-name-verified
+// pairs merge in bulk after one confirmation; the borderline band needs a
+// human per pair; whatever matches nobody can be deleted for good. Nothing
+// runs until this panel is opened, and every action asks first.
+function OrphanCleanupPanel({ orphanCount }: { orphanCount: number }) {
+  const { scanPaths, refreshFaces } = useApp()
+  const { confirm, dialog } = useConfirm()
+  const [expanded, setExpanded] = useState(false)
+  const [revision, setRevision] = useState(0)
+  const [result, setResult] = useState<{ paths: string[]; revision: number; data?: OrphanCleanupReport; error?: string } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState<string | null>(null)
+  const [reviewShown, setReviewShown] = useState(10)
+
+  useEffect(() => {
+    if (!expanded) return
+    let cancelled = false
+    const scope = { paths: scanPaths, revision }
+    api.getOrphanCleanup()
+      .then(data => { if (!cancelled) setResult({ ...scope, data }) })
+      .catch(err => { if (!cancelled) setResult({ ...scope, error: (err as Error).message }) })
+    return () => { cancelled = true }
+  }, [expanded, scanPaths, revision])
+
+  const current = result?.paths === scanPaths && result.revision === revision ? result : null
+  const report = current?.data
+  const review = report?.review ?? []
+
+  const mergeAll = async () => {
+    if (!report || busy) return
+    const pairs = report.merges.map(candidate => ({ orphanId: candidate.orphanId, targetId: candidate.targetId }))
+    if (pairs.length === 0) return
+    const ok = await confirm(
+      `Merge ${pairs.length} single-face fragment(s) into their closest established person?\nHigh-similarity and filename-name-verified pairs only; the server re-verifies every pair at apply time.`
+    )
+    if (!ok) return
+    setBusy(true)
+    setMessage(null)
+    try {
+      const outcome = await api.mergeOrphans(pairs)
+      await refreshFaces()
+      setMessage(`Merged ${outcome.merged} fragment(s); ${outcome.skipped.length} skipped (changed since the scan)`)
+      setReviewShown(10)
+      setRevision(value => value + 1)
+    } catch (err) {
+      toast(`Bulk merge failed: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const mergeOne = async (candidate: OrphanCleanupCandidate) => {
+    if (busy) return
+    setBusy(true)
+    try {
+      await api.mergeFaceClusters(candidate.orphanId, candidate.targetId)
+      await refreshFaces()
+      setMessage(`Merged a fragment into "${candidate.targetName}"`)
+      setRevision(value => value + 1)
+    } catch (err) {
+      toast(`Merge failed: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const excludePair = async (candidate: OrphanCleanupCandidate) => {
+    if (busy) return
+    const ok = await confirm(
+      `Mark this fragment and "${candidate.targetName}" as different people?\nThe pair is remembered and never suggested again.`
+    )
+    if (!ok) return
+    setBusy(true)
+    try {
+      await api.excludeMergeSuggestion(candidate.orphanId, candidate.targetId)
+      setRevision(value => value + 1)
+    } catch (err) {
+      toast(`Could not exclude the pair: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const purge = async () => {
+    if (!report || busy) return
+    const ids = report.unmatchedIds
+    if (ids.length === 0) return
+    const ok = await confirm(
+      `Delete ${report.totals.unmatched} unmatched fragment(s)?\nOnly single-face, auto-named groups that matched no established person are deleted; their videos stay analyzed (Re-analyze all can rebuild them). This cannot be undone.`
+    )
+    if (!ok) return
+    setBusy(true)
+    setMessage(null)
+    try {
+      const outcome = await api.purgeOrphans(ids)
+      await refreshFaces()
+      setMessage(`Deleted ${outcome.purged} fragment(s); ${outcome.skipped.length} skipped (changed since the scan)`)
+      setRevision(value => value + 1)
+    } catch (err) {
+      toast(`Delete failed: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section aria-label="Orphan cleanup" className="rounded-xl border border-border bg-card/50">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => { setExpanded(!expanded); setMessage(null) }}
+        className="flex w-full items-center gap-2 px-4 py-3 text-left"
+      >
+        {expanded
+          ? <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
+          : <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />}
+        <span className="text-sm font-medium text-foreground">Orphan cleanup</span>
+        <span className="text-xs text-muted-foreground">{orphanCount}</span>
+        <span className="ml-2 truncate text-[11px] text-muted-foreground/70">
+          attach or delete single-face fragments that never matched anyone — runs a one-off whole-library comparison
+        </span>
+      </button>
+      {expanded && (
+        <div className="border-t border-border px-4 pb-4 pt-3">
+          {message && <p role="status" className="mb-2 text-sm text-primary">{message}</p>}
+          {!current ? (
+            <p role="status" className="flex items-center gap-2 py-3 text-sm text-muted-foreground">
+              <span className="h-4 w-4 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />
+              Comparing {orphanCount} fragment(s) against every established person…
+            </p>
+          ) : current.error ? (
+            <div className="py-3">
+              <p role="alert" className="text-sm text-destructive">Could not analyze fragments: {current.error}</p>
+              <Button variant="outline" size="sm" className="mt-2" onClick={() => setRevision(value => value + 1)}>Retry</Button>
+            </div>
+          ) : report && (
+            <>
+              <p className="text-xs text-muted-foreground">
+                {report.totals.orphans} fragment(s): {report.totals.mergeHigh} high-confidence · {report.totals.mergeName} name-verified · {report.totals.review} to review · {report.totals.unmatched} unmatched
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                {report.merges.length > 0 && (
+                  <Button variant="outline" size="sm" disabled={busy} onClick={() => void mergeAll()}>
+                    <Merge className="mr-1 h-3.5 w-3.5" />
+                    {busy ? 'Merging…' : `Merge ${report.merges.length} suggested pair(s)`}
+                  </Button>
+                )}
+                {report.unmatchedIds.length > 0 && (
+                  <Button variant="ghost" size="sm" disabled={busy} onClick={() => void purge()}>
+                    <Trash2 className="mr-1 h-3.5 w-3.5" />
+                    Delete {report.totals.unmatched} unmatched
+                  </Button>
+                )}
+                <Button variant="ghost" size="sm" disabled={busy} onClick={() => { setMessage(null); setReviewShown(10); setRevision(value => value + 1) }}>
+                  <RefreshCw className={cn('mr-1 h-3.5 w-3.5', !current && 'animate-spin')} />
+                  Re-scan
+                </Button>
+              </div>
+              {review.length > 0 && (
+                <div className="mt-3 space-y-2">
+                  <p className="text-xs text-muted-foreground">
+                    Borderline matches — similarity alone does not decide these; check the faces before merging.
+                  </p>
+                  {review.slice(0, reviewShown).map(candidate => (
+                    <div key={candidate.orphanId} className="flex flex-wrap items-center gap-3 rounded-lg border border-border bg-background/50 p-2.5">
+                      <img src={candidate.faceUrl} alt="" loading="lazy" className="h-11 w-11 shrink-0 rounded-full border border-border object-cover" />
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-xs font-medium text-foreground" title={candidate.videoName}>
+                          {candidate.videoName || 'unknown video'}
+                        </p>
+                        <p className="mt-0.5 truncate text-[11px] text-muted-foreground" title={candidate.targetName}>
+                          → {candidate.targetName} · similarity {candidate.similarity.toFixed(3)} · {candidate.targetVideoCount} video(s)
+                        </p>
+                      </div>
+                      <img src={candidate.targetFaceUrl} alt="" loading="lazy" className="h-11 w-11 shrink-0 rounded-full border border-border object-cover" />
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Button variant="ghost" size="sm" disabled={busy} title="Never suggest merging these two" onClick={() => void excludePair(candidate)}>
+                          <UserX className="mr-1 h-3.5 w-3.5" />
+                          Not the same
+                        </Button>
+                        <Button variant="outline" size="sm" disabled={busy} onClick={() => void mergeOne(candidate)}>
+                          Merge
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                  {reviewShown < review.length && (
+                    <div className="text-center">
+                      <Button variant="outline" size="sm" onClick={() => setReviewShown(v => v + 10)}>
+                        Show more ({review.length - reviewShown} left)
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+      {dialog}
+    </section>
   )
 }
 

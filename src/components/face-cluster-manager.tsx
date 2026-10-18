@@ -6,8 +6,8 @@ import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
-import type { FaceCatalogEntry, FaceClusterInfo } from '@/lib/types'
-import { RefreshCw, UserMinus, X } from 'lucide-react'
+import type { FaceCatalogEntry, FaceClusterInfo, SimilarClusterInfo } from '@/lib/types'
+import { RefreshCw, UserMinus, UserX, X } from 'lucide-react'
 
 // Every face of one person group in a selectable grid: move faces to another
 // person (or split them into a new group) and mark false positives. This is
@@ -16,6 +16,7 @@ export function FaceClusterManager({ cluster, onClose }: { cluster: FaceClusterI
   const { faceClusters, refreshFaces } = useApp()
   const { confirm, dialog } = useConfirm()
   const [faces, setFaces] = useState<FaceCatalogEntry[] | null>(null)
+  const [similar, setSimilar] = useState<SimilarClusterInfo[] | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [busy, setBusy] = useState(false)
   const [engine, setEngine] = useState<string>('')
@@ -34,8 +35,15 @@ export function FaceClusterManager({ cluster, onClose }: { cluster: FaceClusterI
       })
   }
 
+  const loadSimilar = () => {
+    api.getSimilarClusters(cluster.id)
+      .then(data => setSimilar(data.clusters))
+      .catch(() => setSimilar([]))
+  }
+
   useEffect(() => {
     loadFaces()
+    loadSimilar()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cluster.id])
 
@@ -95,6 +103,44 @@ export function FaceClusterManager({ cluster, onClose }: { cluster: FaceClusterI
       loadFaces()
       setSelected(new Set())
       toast(`${removed} face(s) removed and marked as false positives`, 'success')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // Borderline merges the auto-join missed: absorbing a similar group folds
+  // its whole identity into this one. Each action here also anchors this
+  // group, so future detections claim it at the higher similarity bar.
+  const mergeIn = async (other: SimilarClusterInfo) => {
+    const ok = await confirm(
+      `Merge "${other.name}" into "${cluster.name}"?\nAll ${other.faceCount} face(s) (including unloaded folders) move here and "${cluster.name}" keeps its name.`
+    )
+    if (!ok) return
+    setBusy(true)
+    try {
+      await api.mergeFaceClusters(other.id, cluster.id)
+      await refreshFaces()
+      loadFaces()
+      loadSimilar()
+      toast(`Merged "${other.name}" into "${cluster.name}"`, 'success')
+    } catch (err) {
+      toast(`Merge failed: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const excludeSimilar = async (other: SimilarClusterInfo) => {
+    const ok = await confirm(
+      `Mark "${other.name}" and "${cluster.name}" as different people?\nThe pair is remembered and never suggested again.`
+    )
+    if (!ok) return
+    setBusy(true)
+    try {
+      await api.excludeMergeSuggestion(cluster.id, other.id)
+      setSimilar(previous => previous ? previous.filter(entry => entry.id !== other.id) : previous)
+    } catch (err) {
+      toast(`Could not exclude the pair: ${(err as Error).message}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -173,6 +219,34 @@ export function FaceClusterManager({ cluster, onClose }: { cluster: FaceClusterI
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto scrollbar-thin p-4">
+          {similar !== null && similar.length > 0 && (
+            <div className="mb-4 rounded-lg border border-primary/30 bg-background/50 p-3">
+              <p className="text-xs font-semibold text-foreground">Possibly the same person ({similar.length})</p>
+              <p className="mt-0.5 text-[10px] text-muted-foreground">
+                Closest groups by face similarity, above the suggestion floor — merge fixes a split; "not the same" never suggests it again.
+              </p>
+              <div className="mt-2 flex gap-2 overflow-x-auto pb-1">
+                {similar.map(other => (
+                  <div key={other.id} className="flex w-36 shrink-0 flex-col items-center gap-1.5 rounded-lg border border-border p-2">
+                    <img src={other.faceUrl} alt="" loading="lazy" className="h-12 w-12 rounded-full border border-border object-cover" />
+                    <span className="w-full truncate text-center text-[11px] font-medium text-foreground" title={other.name}>{other.name}</span>
+                    <span className="text-[10px] text-muted-foreground">
+                      similarity {other.similarity.toFixed(3)} · {other.videoCount} video(s)
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <Button variant="ghost" size="sm" className="h-6 px-1.5 text-[10px]" disabled={busy} title="Never suggest merging these two" onClick={() => void excludeSimilar(other)}>
+                        <UserX className="h-3 w-3" />
+                        Not same
+                      </Button>
+                      <Button variant="outline" size="sm" className="h-6 px-1.5 text-[10px]" disabled={busy} onClick={() => void mergeIn(other)}>
+                        Merge in
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
           {faces === null ? (
             <p className="flex items-center justify-center gap-2 py-10 text-sm text-muted-foreground">
               <span className="h-4 w-4 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />

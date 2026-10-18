@@ -53,6 +53,11 @@ export interface FaceCluster {
   faceIds: string[]
   createdAt: number
   engine?: string
+  // True once any user action confirmed this cluster's identity (a rename, a
+  // name application, a merge target, a face moved into it). Anchored clusters
+  // claim new detections at a higher similarity bar but win over the plain
+  // best match, because the user vouched for the identity.
+  anchored?: boolean
 }
 
 // A face the user explicitly marked as a false positive. Its descriptor is

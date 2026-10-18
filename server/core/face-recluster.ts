@@ -36,6 +36,9 @@ export interface ClusterInput {
   name: string
   centroid: number[]
   weight: number
+  // An anchored cluster (user-confirmed identity) is as protected as a named
+  // one: it absorbs fragments but never dissolves into another cluster.
+  anchored?: boolean
 }
 
 export interface ClusterMerge {
@@ -51,7 +54,6 @@ interface Node {
   version: number
   live: boolean
 }
-
 // Max-heap over candidate pairs, ordered by similarity.
 interface PairEntry { sim: number; a: Node; b: Node; va: number; vb: number }
 
@@ -123,7 +125,7 @@ export async function planClusterMerges(
     if (!(item.weight > 0)) continue
     nodes.set(item.id, {
       id: item.id,
-      named: isUserNamedCluster(item.name),
+      named: isUserNamedCluster(item.name) || item.anchored === true,
       centroid: Float32Array.from(item.centroid),
       weight: item.weight,
       version: 0,
@@ -235,7 +237,7 @@ export async function reclusterFaceClusters(
       if (face && Array.isArray(face.descriptor) && face.descriptor.length === 512) weight++
     }
     if (weight === 0) continue
-    items.push({ id: cluster.id, name: cluster.name, centroid: cluster.centroid, weight })
+    items.push({ id: cluster.id, name: cluster.name, centroid: cluster.centroid, weight, anchored: cluster.anchored === true })
   }
 
   const merges = await planClusterMerges(items, { threshold, excludedPairs, signal: options.signal })

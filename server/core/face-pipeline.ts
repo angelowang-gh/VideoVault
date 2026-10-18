@@ -7,7 +7,7 @@ import {
   FACE_ENGINE_ID, FACE_JOIN_SIMILARITY, FACE_VIDEO_DEDUPE_SIMILARITY, FACE_SUPPRESS_SIMILARITY,
   getFaceEngine, getFaceModelStatus, ensureFaceModels, hasFaceModels, type EngineDetection, type FaceEngine,
 } from './face-engine'
-import { FACE_RECLUSTER_SIMILARITY, reclusterAndPersist } from './face-recluster'
+import { FACE_RECLUSTER_SIMILARITY, reclusterAndPersist, isUserNamedCluster } from './face-recluster'
 import { FACES_DIR, FACE_FRAMES_DIR } from './paths'
 import { loadData, getSettingValue, persistFaces, persistSettingScalar } from './data'
 import { findVideo, getActiveVideoIds, isProductionListening } from './scan'
@@ -46,6 +46,12 @@ const MAX_FACE_YAW = 0.35
 const MIN_FACE_PITCH_RATIO = 0.85
 const MAX_FACE_PITCH_RATIO = 1.45
 const MIN_FACE_SHARPNESS = 50
+
+// Anchored (user-confirmed) clusters claim new detections at this bar. It sits
+// above the generic auto-join floor on purpose: the claim is only interesting
+// when it overrides a wrong best match, and below this bar the borderline
+// review workflows (merge suggestions, orphan cleanup) are the right venue.
+export const ANCHOR_JOIN_SIMILARITY = 0.45
 
 export function isAcceptableFaceDetection(detection: EngineDetection, minFaceSize: number): boolean {
   const faceSize = Math.max(detection.bbox[2] - detection.bbox[0], detection.bbox[3] - detection.bbox[1])
@@ -152,6 +158,8 @@ function analyzeFrames(data: AppData, videoId: string, faces: AnalyzableFace[]):
   for (const face of kept) {
     let bestCluster: FaceCluster | null = null
     let bestSimilarity = -Infinity
+    let bestAnchoredCluster: FaceCluster | null = null
+    let bestAnchoredSimilarity = -Infinity
     for (const cluster of activeClusters()) {
       if (cluster.centroid.length !== 512) continue
       const similarity = cosine(face.descriptor, cluster.centroid)
@@ -159,25 +167,36 @@ function analyzeFrames(data: AppData, videoId: string, faces: AnalyzableFace[]):
         bestSimilarity = similarity
         bestCluster = cluster
       }
+      if ((cluster.anchored === true || isUserNamedCluster(cluster.name)) && similarity > bestAnchoredSimilarity) {
+        bestAnchoredSimilarity = similarity
+        bestAnchoredCluster = cluster
+      }
     }
 
     const thumb = jpegCodec().encode({ data: Buffer.from(face.thumbRgba), width: face.thumbSize, height: face.thumbSize }, 80)
     const thumbDataUrl = `data:image/jpeg;base64,${thumb.data.toString('base64')}`
 
+    // An anchored cluster claims the face at a higher bar than the generic
+    // auto-join and overrides the plain best match: a user-vouched identity
+    // beats an unconfirmed cluster that happens to score slightly higher.
+    const claimed = bestAnchoredCluster && bestAnchoredSimilarity >= ANCHOR_JOIN_SIMILARITY
+      ? bestAnchoredCluster
+      : bestCluster && bestSimilarity >= FACE_JOIN_SIMILARITY ? bestCluster : null
+
     const faceId = uuidv4()
-    if (bestCluster && bestSimilarity >= FACE_JOIN_SIMILARITY) {
+    if (claimed) {
       // One face per person per video: when this video already has a face in
       // the matched cluster, the new detection is that same person again —
       // drop it instead of stacking a second record (same rule as the old
       // client pipeline's cluster skip).
-      if (existingClusterIds.has(bestCluster.id)) continue
-      const n = bestCluster.faceIds.length
-      bestCluster.centroid = bestCluster.centroid.map((value, i) => (value * n + face.descriptor[i]) / (n + 1))
-      bestCluster.faceIds.push(faceId)
-      data.faces[faceId] = { id: faceId, videoId, clusterId: bestCluster.id, descriptor: face.descriptor, createdAt: Date.now(), engine: FACE_ENGINE_ID }
-      existingClusterIds.add(bestCluster.id)
+      if (existingClusterIds.has(claimed.id)) continue
+      const n = claimed.faceIds.length
+      claimed.centroid = claimed.centroid.map((value, i) => (value * n + face.descriptor[i]) / (n + 1))
+      claimed.faceIds.push(faceId)
+      data.faces[faceId] = { id: faceId, videoId, clusterId: claimed.id, descriptor: face.descriptor, createdAt: Date.now(), engine: FACE_ENGINE_ID }
+      existingClusterIds.add(claimed.id)
       touchedFaces.add(faceId)
-      touchedClusters.add(bestCluster.id)
+      touchedClusters.add(claimed.id)
       saveThumb(faceId, thumbDataUrl)
       created++
     } else {

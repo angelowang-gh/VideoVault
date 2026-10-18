@@ -8,7 +8,7 @@ import { defaultMeta, getSettingValue, loadData, persistFaces, persistSetting, p
 import { FACES_DIR, getFaceThumbPath, saveFaceThumb } from '../core/paths'
 import { getActiveVideoIds, scanDirectory, findVideo } from '../core/scan'
 import { streamFile } from '../core/media'
-import { getFacePipelineStatus, setFacePipelinePaused, reanalyzeFaces } from '../core/face-pipeline'
+import { ANCHOR_JOIN_SIMILARITY, getFacePipelineStatus, setFacePipelinePaused, reanalyzeFaces } from '../core/face-pipeline'
 import { FACE_ENGINE_ID, FACE_MERGE_SUGGESTION_SIMILARITY, cosineSimilarity, isValidFaceDescriptorForEngine } from '../core/face-engine'
 import { FACE_MERGE_EXCLUSIONS_KEY, reclusterFaceClusters } from '../core/face-recluster'
 import { isTrustedWriteRequest } from '../core/access'
@@ -676,6 +676,7 @@ app.get('/api/faces', (_req, res) => {
         videoIds,
         repFaceUrl: c.faceIds.length > 0 ? `/api/face-thumbs/${c.faceIds[0]}` : '',
         engine: faceClusterEngine(data, c),
+        anchored: c.anchored === true,
       }
     })
     .sort((a, b) => b.videoIds.length - a.videoIds.length)
@@ -886,6 +887,393 @@ app.get('/api/face-clusters/name-suggestions', (_req, res) => {
   res.json({ success: true, data: getClusterNameSuggestions(data) })
 })
 
+// --- Orphan cleanup ---
+// Single-face auto-named clusters that no established person claimed are the
+// residue of pre-threshold analyses and borderline detections. They never
+// disappear on their own: the auto-join bar applies to the *incoming*
+// detection, not the stored one, so an old fragment sits forever. This
+// workflow triages every orphan against the established clusters (user-named,
+// anchored, or multi-face) in three bands:
+//   high   — similarity >= the anchored-claim bar: safe to merge in bulk
+//   name   — weaker similarity, but the orphan video's filename carries the
+//            target person's name: independent evidence, also bulk-safe
+//   review — the merge-suggestion band without name evidence: a human decides
+// Fragment-to-fragment pairs are deliberately out of scope: the periodic
+// average-linkage re-cluster already folds those into each other.
+
+const ORPHAN_NAME_SIMILARITY = 0.3
+const ORPHAN_MERGE_PAGE = 500
+const ORPHAN_REVIEW_PAGE = 200
+
+export interface OrphanCleanupCandidate {
+  orphanId: string
+  orphanName: string
+  faceUrl: string
+  videoName: string
+  targetId: string
+  targetName: string
+  targetFaceUrl: string
+  targetFaceCount: number
+  targetVideoCount: number
+  similarity: number
+  band: 'high' | 'name' | 'review'
+}
+
+export interface OrphanCleanupReport {
+  totals: { orphans: number; mergeHigh: number; mergeName: number; review: number; unmatched: number }
+  merges: OrphanCleanupCandidate[]
+  review: OrphanCleanupCandidate[]
+  // Cluster ids behind `totals.unmatched`, capped at the purge batch size —
+  // deleting them is an explicit, reviewable action.
+  unmatchedIds: string[]
+}
+
+// The live cluster->members index: cluster.faceIds can lag behind the faces
+// table after historical migrations, so membership is read from the records.
+function facesByClusterIndex(data: AppData): Map<string, FaceRecord[]> {
+  const index = new Map<string, FaceRecord[]>()
+  for (const face of Object.values(data.faces)) {
+    if (!face) continue
+    const members = index.get(face.clusterId)
+    if (members) members.push(face)
+    else index.set(face.clusterId, [face])
+  }
+  return index
+}
+
+interface OrphanEntry { cluster: FaceCluster; face: FaceRecord }
+interface AnchorEntry {
+  cluster: FaceCluster
+  centroid: number[]
+  repFaceId: string
+  activeFaceCount: number
+  activeVideoCount: number
+}
+
+// Server-engine clusters only: the legacy browser-engine clusters are frozen
+// history being replaced by the pipeline, and their raw euclidean numbers do
+// not share a scale with these cosine thresholds.
+function classifyFaceClusters(data: AppData, activeIds: Set<string>, facesByCluster: Map<string, FaceRecord[]>): { orphans: OrphanEntry[]; anchors: AnchorEntry[] } {
+  const orphans: OrphanEntry[] = []
+  const anchors: AnchorEntry[] = []
+  for (const cluster of Object.values(data.faceClusters)) {
+    if (!cluster || faceClusterEngine(data, cluster) !== FACE_ENGINE_ID) continue
+    const members = (facesByCluster.get(cluster.id) ?? [])
+      .filter(face => activeIds.has(face.videoId)
+        && isValidFaceDescriptorForEngine(face.descriptor, FACE_ENGINE_ID))
+    if (members.length === 0) continue
+    const established = !AUTO_CLUSTER_NAME_RE.test(cluster.name) || cluster.anchored === true || members.length >= 2
+    if (established) {
+      anchors.push({
+        cluster,
+        centroid: computeFaceCentroid(members.map(face => face.descriptor)),
+        repFaceId: members[0].id,
+        activeFaceCount: members.length,
+        activeVideoCount: new Set(members.map(face => face.videoId)).size,
+      })
+    } else {
+      orphans.push({ cluster, face: members[0] })
+    }
+  }
+  return { orphans, anchors }
+}
+
+// Independent evidence beyond similarity: the performer's name appears in the
+// orphan video's filename. Same tokenizer as the name suggestions, so
+// "Alice_Smith" and "AliceSmith" both validate; auto-generated target names
+// ("Person 123") can never match because the tokenizer rejects digits.
+function filenameCarriesName(videoName: string, targetName: string): boolean {
+  const stem = path.basename(videoName, path.extname(videoName))
+  const key = personNameKey(targetName)
+  if (!key) return false
+  return tokenizeNameCandidates(stem).some(token => personNameKey(token) === key)
+}
+
+async function buildOrphanCleanupReport(data: AppData): Promise<OrphanCleanupReport> {
+  const activeIds = getActiveVideoIds(data)
+  const videoNameById = new Map<string, string>()
+  for (const scanPath of data.scanPaths) {
+    for (const video of scanDirectory(scanPath, data.videoTags, data.videoMeta)) {
+      videoNameById.set(video.id, video.name)
+    }
+  }
+  const { orphans, anchors } = classifyFaceClusters(data, activeIds, facesByClusterIndex(data))
+  const excludedPairs = getExcludedMergePairs()
+
+  const merges: OrphanCleanupCandidate[] = []
+  const review: OrphanCleanupCandidate[] = []
+  const unmatchedIds: string[] = []
+  let unmatched = 0
+  let mergeHigh = 0
+  let mergeName = 0
+
+  for (let index = 0; index < orphans.length; index++) {
+    // Thousands of orphans against thousands of anchors is tens of millions
+    // of 512-d dot products; yielding between batches keeps the server alive.
+    if (index > 0 && index % 25 === 0) {
+      await new Promise<void>(resolve => setImmediate(resolve))
+    }
+    const orphan = orphans[index]
+    const videoName = videoNameById.get(orphan.face.videoId) ?? ''
+    // Anchors the user dismissed as "not the same person" are skipped before
+    // the best match is chosen, so the second-best surfaces instead.
+    let best: { anchor: AnchorEntry; similarity: number } | null = null
+    for (const anchor of anchors) {
+      const similarity = cosineSimilarity(orphan.face.descriptor, anchor.centroid)
+      if (similarity < ORPHAN_NAME_SIMILARITY) continue
+      if (excludedPairs.has(mergePairKey(orphan.cluster.id, anchor.cluster.id))) continue
+      if (!best || similarity > best.similarity) best = { anchor, similarity }
+    }
+    if (!best) {
+      unmatched++
+      if (unmatchedIds.length < 2000) unmatchedIds.push(orphan.cluster.id)
+      continue
+    }
+    const band: OrphanCleanupCandidate['band'] | null =
+      best.similarity >= ANCHOR_JOIN_SIMILARITY ? 'high'
+        : filenameCarriesName(videoName, best.anchor.cluster.name) ? 'name'
+        : best.similarity >= FACE_MERGE_SUGGESTION_SIMILARITY ? 'review'
+        : null
+    if (!band) {
+      unmatched++
+      if (unmatchedIds.length < 2000) unmatchedIds.push(orphan.cluster.id)
+      continue
+    }
+    const candidate: OrphanCleanupCandidate = {
+      orphanId: orphan.cluster.id,
+      orphanName: orphan.cluster.name,
+      faceUrl: `/api/face-thumbs/${orphan.face.id}`,
+      videoName,
+      targetId: best.anchor.cluster.id,
+      targetName: best.anchor.cluster.name,
+      targetFaceUrl: `/api/face-thumbs/${best.anchor.repFaceId}`,
+      targetFaceCount: best.anchor.activeFaceCount,
+      targetVideoCount: best.anchor.activeVideoCount,
+      similarity: Math.round(best.similarity * 1000) / 1000,
+      band,
+    }
+    if (band === 'review') review.push(candidate)
+    else {
+      merges.push(candidate)
+      if (band === 'high') mergeHigh++; else mergeName++
+    }
+  }
+
+  const bySimilarity = (a: OrphanCleanupCandidate, b: OrphanCleanupCandidate) =>
+    b.similarity - a.similarity || compareStableIds(a.orphanId, b.orphanId)
+  merges.sort(bySimilarity)
+  review.sort(bySimilarity)
+  return {
+    totals: { orphans: orphans.length, mergeHigh, mergeName, review: review.length, unmatched },
+    merges: merges.slice(0, ORPHAN_MERGE_PAGE),
+    review: review.slice(0, ORPHAN_REVIEW_PAGE),
+    unmatchedIds,
+  }
+}
+
+app.get('/api/faces/orphan-cleanup', async (_req, res) => {
+  // Even a first request with no data file must not create records or directories.
+  const data = loadData(true)
+  try {
+    res.json({ success: true, data: await buildOrphanCleanupReport(data) })
+  } catch (err) {
+    console.error('[orphan-cleanup] failed:', err)
+    res.status(500).json({ success: false, error: 'Orphan cleanup analysis failed' })
+  }
+})
+
+// Bulk-applies the high/name merge bands. Every pair is re-verified against
+// the live library at apply time — the report may be minutes old and the
+// pipeline keeps mutating clusters underneath it.
+app.post('/api/faces/orphan-cleanup/merge', async (req, res) => {
+  if (!guardWrite(req, res)) return
+  const { pairs } = req.body ?? {}
+  if (!Array.isArray(pairs) || pairs.length === 0 || pairs.length > 1000
+    || !pairs.every((pair: unknown) => !!pair && typeof pair === 'object' && !Array.isArray(pair)
+      && typeof (pair as { orphanId?: unknown }).orphanId === 'string'
+      && typeof (pair as { targetId?: unknown }).targetId === 'string')) {
+    res.status(400).json({ success: false, error: 'pairs must be a non-empty array of { orphanId, targetId } objects (max 1000)' })
+    return
+  }
+  const data = loadData()
+  const activeIds = getActiveVideoIds(data)
+  const facesByCluster = facesByClusterIndex(data)
+  const videoNameById = new Map<string, string>()
+  for (const scanPath of data.scanPaths) {
+    for (const video of scanDirectory(scanPath, data.videoTags, data.videoMeta)) {
+      videoNameById.set(video.id, video.name)
+    }
+  }
+  const { orphans, anchors } = classifyFaceClusters(data, activeIds, facesByCluster)
+  const orphanById = new Map(orphans.map(entry => [entry.cluster.id, entry]))
+  const anchorById = new Map(anchors.map(entry => [entry.cluster.id, entry]))
+  const excludedPairs = getExcludedMergePairs()
+
+  const movedFaceIds = new Set<string>()
+  const touchedClusterIds = new Set<string>()
+  const skipped: Array<{ orphanId: string; reason: string }> = []
+  let merged = 0
+  for (const pair of pairs as Array<{ orphanId: string; targetId: string }>) {
+    const orphan = orphanById.get(pair.orphanId)
+    const anchor = anchorById.get(pair.targetId)
+    // Null checks also cover a repeated orphanId: an earlier iteration already
+    // deleted that cluster from the live library.
+    const source = orphan ? data.faceClusters[pair.orphanId] : undefined
+    const target = anchor ? data.faceClusters[pair.targetId] : undefined
+    if (!orphan || !anchor || !source || !target) {
+      skipped.push({ orphanId: pair.orphanId, reason: 'not-an-orphan' })
+      continue
+    }
+    if (excludedPairs.has(mergePairKey(pair.orphanId, pair.targetId))) {
+      skipped.push({ orphanId: pair.orphanId, reason: 'excluded' })
+      continue
+    }
+    const similarity = cosineSimilarity(orphan.face.descriptor, anchor.centroid)
+    const qualifies = similarity >= ANCHOR_JOIN_SIMILARITY
+      || (similarity >= ORPHAN_NAME_SIMILARITY
+        && filenameCarriesName(videoNameById.get(orphan.face.videoId) ?? '', anchor.cluster.name))
+    if (!qualifies) {
+      skipped.push({ orphanId: pair.orphanId, reason: 'below-threshold' })
+      continue
+    }
+    // The whole identity moves, including faces from folders that are not
+    // loaded right now — same rule as the explicit merge endpoint.
+    for (const face of facesByCluster.get(pair.orphanId) ?? []) {
+      face.clusterId = pair.targetId
+      movedFaceIds.add(face.id)
+    }
+    target.faceIds = [...new Set([...target.faceIds, ...(facesByCluster.get(pair.orphanId) ?? []).map(face => face.id)])]
+    delete data.faceClusters[pair.orphanId]
+    touchedClusterIds.add(pair.targetId)
+    touchedClusterIds.add(pair.orphanId)
+    merged++
+  }
+  for (const clusterId of touchedClusterIds) {
+    const cluster = data.faceClusters[clusterId]
+    if (!cluster) continue
+    const descriptors = cluster.faceIds
+      .map(faceId => data.faces[faceId]?.descriptor)
+      .filter((descriptor): descriptor is number[] => isValidFaceDescriptorForEngine(descriptor, FACE_ENGINE_ID))
+    cluster.centroid = descriptors.length > 0 ? computeFaceCentroid(descriptors) : []
+  }
+  if (merged > 0) {
+    // Each surviving target absorbed a fragment on the user's say-so: it is
+    // now a confirmed identity and anchors future auto-joins.
+    for (const clusterId of touchedClusterIds) {
+      const cluster = data.faceClusters[clusterId]
+      if (cluster) cluster.anchored = true
+    }
+    persistFaces(movedFaceIds, touchedClusterIds, [])
+  }
+  res.json({ success: true, data: { merged, skipped } })
+})
+
+// Deletes reviewed junk: unmatched orphans the user chose to remove. Every
+// listed cluster is re-checked to still be a single-active-face auto-named
+// orphan at apply time. Unlike cluster deletion this does NOT clear
+// faceProcessed — the video stays analyzed, so the same fragment is not
+// immediately re-detected; "Re-analyze all" remains the way back.
+app.post('/api/faces/orphan-cleanup/purge', (req, res) => {
+  if (!guardWrite(req, res)) return
+  const { clusterIds } = req.body ?? {}
+  if (!Array.isArray(clusterIds) || clusterIds.length === 0 || clusterIds.length > 2000
+    || !clusterIds.every((id: unknown) => typeof id === 'string')) {
+    res.status(400).json({ success: false, error: 'clusterIds must be a non-empty array of cluster ids (max 2000)' })
+    return
+  }
+  const data = loadData()
+  const activeIds = getActiveVideoIds(data)
+  const facesByCluster = facesByClusterIndex(data)
+  const removedFaceIds: string[] = []
+  const removedClusterIds: string[] = []
+  const skipped: Array<{ clusterId: string; reason: string }> = []
+  for (const clusterId of [...new Set(clusterIds as string[])]) {
+    const cluster = data.faceClusters[clusterId]
+    const activeMembers = (facesByCluster.get(clusterId) ?? [])
+      .filter(face => activeIds.has(face.videoId)
+        && isValidFaceDescriptorForEngine(face.descriptor, FACE_ENGINE_ID))
+    if (!cluster || !AUTO_CLUSTER_NAME_RE.test(cluster.name) || cluster.anchored === true
+      || activeMembers.length >= 2) {
+      skipped.push({ clusterId, reason: 'not-an-orphan' })
+      continue
+    }
+    for (const face of facesByCluster.get(clusterId) ?? []) {
+      delete data.faces[face.id]
+      removedFaceIds.push(face.id)
+      const thumb = getFaceThumbPath(face.id)
+      if (fs.existsSync(thumb)) fs.unlinkSync(thumb)
+    }
+    delete data.faceClusters[clusterId]
+    removedClusterIds.push(clusterId)
+  }
+  if (removedClusterIds.length > 0) persistFaces(removedFaceIds, removedClusterIds, [])
+  res.json({ success: true, data: { purged: removedClusterIds.length, skipped } })
+})
+
+// --- Per-cluster "possibly the same person" ---
+// The Manage UI's working list for split people: every other active cluster of
+// the server engine whose centroid clears the merge-suggestion floor, closest
+// first, with the similarity shown so the user can judge the borderline.
+// Legacy-engine clusters return an empty list — they are frozen history being
+// replaced by the pipeline, and their distances share no scale with these
+// thresholds.
+const SIMILAR_CLUSTERS_PAGE = 12
+
+export interface SimilarClusterInfo {
+  id: string
+  name: string
+  faceUrl: string
+  faceCount: number
+  videoCount: number
+  similarity: number
+  anchored: boolean
+}
+
+app.get('/api/face-clusters/:id/similar', (req, res) => {
+  const { id } = req.params
+  const data = loadData(true)
+  const cluster = data.faceClusters[id]
+  if (!cluster) { res.status(404).json({ success: false, error: 'Cluster not found' }); return }
+  if (faceClusterEngine(data, cluster) !== FACE_ENGINE_ID) {
+    res.json({ success: true, data: { clusters: [] } })
+    return
+  }
+  const activeIds = getActiveVideoIds(data)
+  const facesByCluster = facesByClusterIndex(data)
+  const activeMembers = (facesByCluster.get(id) ?? [])
+    .filter(face => activeIds.has(face.videoId)
+      && isValidFaceDescriptorForEngine(face.descriptor, FACE_ENGINE_ID))
+  if (activeMembers.length === 0) {
+    res.status(404).json({ success: false, error: 'Cluster not found in loaded folders' })
+    return
+  }
+  const centroid = computeFaceCentroid(activeMembers.map(face => face.descriptor))
+  const excludedPairs = getExcludedMergePairs()
+  const similar: SimilarClusterInfo[] = []
+  for (const other of Object.values(data.faceClusters)) {
+    if (!other || other.id === cluster.id) continue
+    if (faceClusterEngine(data, other) !== FACE_ENGINE_ID) continue
+    const otherMembers = (facesByCluster.get(other.id) ?? [])
+      .filter(face => activeIds.has(face.videoId)
+        && isValidFaceDescriptorForEngine(face.descriptor, FACE_ENGINE_ID))
+    if (otherMembers.length === 0) continue
+    if (excludedPairs.has(mergePairKey(cluster.id, other.id))) continue
+    const similarity = cosineSimilarity(centroid, computeFaceCentroid(otherMembers.map(face => face.descriptor)))
+    if (similarity < FACE_MERGE_SUGGESTION_SIMILARITY) continue
+    similar.push({
+      id: other.id,
+      name: other.name,
+      faceUrl: `/api/face-thumbs/${otherMembers[0].id}`,
+      faceCount: otherMembers.length,
+      videoCount: new Set(otherMembers.map(face => face.videoId)).size,
+      similarity: Math.round(similarity * 1000) / 1000,
+      anchored: other.anchored === true || !AUTO_CLUSTER_NAME_RE.test(other.name),
+    })
+  }
+  similar.sort((a, b) => b.similarity - a.similarity || compareStableIds(a.id, b.id))
+  res.json({ success: true, data: { clusters: similar.slice(0, SIMILAR_CLUSTERS_PAGE) } })
+})
+
 // Confirm a suggested name: renames the cluster and stamps meta.person on
 // every loaded video whose faces belong to it, mirroring the per-video
 // person-name confirmation flow.
@@ -914,6 +1302,7 @@ app.put('/api/face-clusters/:id/apply-name', (req, res) => {
     return
   }
   cluster.name = name
+  cluster.anchored = true
   if (!data.persons.some(person => typeof person === 'string' && personNameKey(person) === personNameKey(name))) {
     data.persons = [...(Array.isArray(data.persons) ? data.persons : []), name]
   }
@@ -938,6 +1327,7 @@ app.put('/api/face-clusters/:id', (req, res) => {
   const cluster = data.faceClusters[id]
   if (!cluster) { res.status(404).json({ success: false, error: 'Cluster not found' }); return }
   cluster.name = name.trim()
+  cluster.anchored = true
   persistFaces([], [cluster.id], [])
   res.json({ success: true, data: cluster })
 })
@@ -1000,10 +1390,15 @@ app.post('/api/face-clusters/merge', (req, res) => {
     movedFaceIds.add(face.id)
   }
   target.faceIds = [...targetFaceIds]
+  target.anchored = true
   // Recompute from valid global members, not just the loaded-video projection.
+  // The validity check must match the target's engine: the 128-d-only legacy
+  // guard silently emptied centroids of merged server-engine clusters, and a
+  // cluster with no 512-d centroid never claims a face again.
+  const targetEngine = faceClusterEngine(data, target)
   target.centroid = computeFaceCentroid(target.faceIds
     .map(fid => data.faces[fid]?.descriptor)
-    .filter(isValidFaceDescriptor))
+    .filter((descriptor): descriptor is number[] => isValidFaceDescriptorForEngine(descriptor, targetEngine)))
   delete data.faceClusters[sourceId]
   persistFaces(movedFaceIds, [targetId, sourceId], [])
   res.json({ success: true, data: target })
@@ -1158,6 +1553,9 @@ app.post('/api/faces/move', (req, res) => {
       res.status(400).json({ success: false, error: 'Target group was not found in the same engine' })
       return
     }
+    // Moving a face into an existing group is the user vouching for that
+    // group's identity: it becomes an anchor for future auto-joins.
+    target.anchored = true
   } else {
     const name = typeof newClusterName === 'string' && newClusterName.trim()
       ? newClusterName.trim()

@@ -324,6 +324,10 @@ export interface FaceClusterInfo {
   // Which engine's vector space this group lives in: 'faceapi' for legacy
   // browser-era groups, the server engine id for everything new.
   engine?: string
+  // True once any user action confirmed this group's identity (rename, name
+  // application, merge target, faces moved in): anchored groups claim new
+  // detections at a higher similarity bar and win over the plain best match.
+  anchored?: boolean
 }
 
 export interface FacesResult {
@@ -414,6 +418,55 @@ export interface ClusterNameSuggestion {
 export interface ClusterNameSuggestionsResult {
   suggestions: ClusterNameSuggestion[]
   total: number
+}
+
+// --- Orphan cleanup (single-face auto-named fragments) ---
+// One orphan cluster matched to its best established target. `high` pairs
+// clear the anchored-claim similarity bar; `name` pairs are weaker but the
+// orphan video's filename carries the target's name; `review` pairs sit in
+// the suggestion band and need a human decision.
+export interface OrphanCleanupCandidate {
+  orphanId: string
+  orphanName: string
+  faceUrl: string
+  videoName: string
+  targetId: string
+  targetName: string
+  targetFaceUrl: string
+  targetFaceCount: number
+  targetVideoCount: number
+  similarity: number
+  band: 'high' | 'name' | 'review'
+}
+
+export interface OrphanCleanupReport {
+  totals: { orphans: number; mergeHigh: number; mergeName: number; review: number; unmatched: number }
+  merges: OrphanCleanupCandidate[]
+  review: OrphanCleanupCandidate[]
+  // Cluster ids behind `totals.unmatched`, capped at 2000 — the purge batch size.
+  unmatchedIds: string[]
+}
+
+export interface OrphanCleanupMergeResult {
+  merged: number
+  skipped: Array<{ orphanId: string; reason: string }>
+}
+
+export interface OrphanCleanupPurgeResult {
+  purged: number
+  skipped: Array<{ clusterId: string; reason: string }>
+}
+
+// The Manage UI's "possibly the same person" list for one cluster: other
+// active groups of the server engine above the suggestion floor, closest first.
+export interface SimilarClusterInfo {
+  id: string
+  name: string
+  faceUrl: string
+  faceCount: number
+  videoCount: number
+  similarity: number
+  anchored: boolean
 }
 
 export interface ApiResponse<T> {
