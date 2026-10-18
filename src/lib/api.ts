@@ -306,7 +306,7 @@ export const api = {
     }),
   getClusterNameSuggestions: () => request<ClusterNameSuggestionsResult>('/face-clusters/name-suggestions'),
   applyClusterName: (clusterId: string, name: string, expectedClusterName: string) =>
-    request<{ cluster: { id: string; name: string }; videos: number }>(`/face-clusters/${clusterId}/apply-name`, {
+    request<{ cluster: { id: string; name: string }; videos: number; merged?: boolean }>(`/face-clusters/${clusterId}/apply-name`, {
       method: 'PUT',
       body: JSON.stringify({ name, expectedClusterName }),
     }),

@@ -587,9 +587,11 @@ function NameSuggestionsPanel() {
     setApplyingId(suggestion.clusterId)
     setMessage(null)
     try {
-      await api.applyClusterName(suggestion.clusterId, name, suggestion.clusterName)
+      const result = await api.applyClusterName(suggestion.clusterId, name, suggestion.clusterName)
       await Promise.all([refreshFaces(), refreshVideos()])
-      setMessage(`Renamed "${suggestion.clusterName}" to "${name}"; the person label on its ${suggestion.videoCount} video(s) was updated`)
+      setMessage(result.merged
+        ? `Merged "${suggestion.clusterName}" into "${result.cluster.name}" — the name matched an identified person, so both halves became one`
+        : `Renamed "${suggestion.clusterName}" to "${name}"; the person label on its ${suggestion.videoCount} video(s) was updated`)
       setRevision(value => value + 1)
     } catch (err) {
       setMessage(`Apply failed: ${(err as Error).message}`)
@@ -605,16 +607,18 @@ function NameSuggestionsPanel() {
     setBulk({ done: 0, total: targets.length })
     setMessage(null)
     let applied = 0
+    let mergedCount = 0
     for (const target of targets) {
       try {
-        await api.applyClusterName(target.clusterId, target.candidates[0].name, target.clusterName)
+        const result = await api.applyClusterName(target.clusterId, target.candidates[0].name, target.clusterName)
         applied++
+        if (result.merged) mergedCount++
       } catch { /* keep going; the row stays for a manual retry */ }
       setBulk(previous => previous ? { ...previous, done: previous.done + 1 } : previous)
     }
     await Promise.all([refreshFaces(), refreshVideos()])
     setBulk(null)
-    setMessage(`Bulk-named ${applied}/${targets.length} people`)
+    setMessage(`Bulk-named ${applied}/${targets.length} people${mergedCount > 0 ? `; ${mergedCount} merged into people already identified under that name` : ''}`)
     setRevision(value => value + 1)
   }
 

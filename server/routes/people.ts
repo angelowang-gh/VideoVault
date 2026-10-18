@@ -1301,18 +1301,63 @@ app.put('/api/face-clusters/:id/apply-name', (req, res) => {
     res.status(404).json({ success: false, error: 'Cluster not found in loaded folders' })
     return
   }
-  cluster.name = name
-  cluster.anchored = true
-  if (!data.persons.some(person => typeof person === 'string' && personNameKey(person) === personNameKey(name))) {
-    data.persons = [...(Array.isArray(data.persons) ? data.persons : []), name]
+  // A confirmed name that matches an existing identified person is the
+  // strongest merge signal there is: the user just vouched that this group IS
+  // that person. Fold the whole identity into the existing cluster instead of
+  // leaving two clusters with one name. Same engine only — mixing vector
+  // spaces is meaningless. Prefer a cluster with active members, then the
+  // oldest identity, so a split merges back into its senior half.
+  const sourceEngine = faceClusterEngine(data, cluster)
+  const hasActiveMembers = (candidate: FaceCluster) => candidate.faceIds.some(faceId => {
+    const face = data.faces[faceId]
+    return !!face && activeIds.has(face.videoId)
+  })
+  const mergeTarget = Object.values(data.faceClusters)
+    .filter((other): other is FaceCluster => !!other && other.id !== cluster.id
+      && personNameKey(other.name) === personNameKey(name)
+      && faceClusterEngine(data, other) === sourceEngine)
+    .sort((a, b) => (hasActiveMembers(a) ? 0 : 1) - (hasActiveMembers(b) ? 0 : 1)
+      || a.createdAt - b.createdAt
+      || (a.id < b.id ? -1 : 1))[0] ?? null
+
+  let survivingId = cluster.id
+  let survivingName = name
+  let merged = false
+  const movedFaceIds = new Set<string>()
+  if (mergeTarget) {
+    const targetFaceIds = new Set(mergeTarget.faceIds)
+    for (const face of Object.values(data.faces)) {
+      if (face.clusterId !== cluster.id) continue
+      face.clusterId = mergeTarget.id
+      targetFaceIds.add(face.id)
+      movedFaceIds.add(face.id)
+    }
+    mergeTarget.faceIds = [...targetFaceIds]
+    mergeTarget.anchored = true
+    // Recompute from valid global members with the target's engine guard: a
+    // legacy-only validator would silently empty a server-engine centroid.
+    const targetEngine = faceClusterEngine(data, mergeTarget)
+    mergeTarget.centroid = computeFaceCentroid(mergeTarget.faceIds
+      .map(faceId => data.faces[faceId]?.descriptor)
+      .filter((descriptor): descriptor is number[] => isValidFaceDescriptorForEngine(descriptor, targetEngine)))
+    delete data.faceClusters[cluster.id]
+    survivingId = mergeTarget.id
+    survivingName = mergeTarget.name
+    merged = true
+  } else {
+    cluster.name = name
+    cluster.anchored = true
+  }
+  if (!data.persons.some(person => typeof person === 'string' && personNameKey(person) === personNameKey(survivingName))) {
+    data.persons = [...(Array.isArray(data.persons) ? data.persons : []), survivingName]
   }
   for (const videoId of memberVideos) {
-    data.videoMeta[videoId] = { ...(data.videoMeta[videoId] || { ...defaultMeta }), person: name }
+    data.videoMeta[videoId] = { ...(data.videoMeta[videoId] || { ...defaultMeta }), person: survivingName }
     persistVideoMeta(videoId)
   }
   persistSetting('persons')
-  persistFaces([], [cluster.id], [])
-  res.json({ success: true, data: { cluster: { id: cluster.id, name: cluster.name }, videos: memberVideos.length } })
+  persistFaces(movedFaceIds, merged ? [survivingId, cluster.id] : [survivingId], [])
+  res.json({ success: true, data: { cluster: { id: survivingId, name: survivingName }, videos: memberVideos.length, merged } })
 })
 
 app.put('/api/face-clusters/:id', (req, res) => {

@@ -443,3 +443,122 @@ test('merging two server-engine clusters keeps a 512-d centroid (regression)', a
   assert.equal(merged.centroid.length, 128)
   assert.equal(merged.centroid[0], 1.5)
 })
+
+// --- Name evidence as a merge signal: applying a confirmed name that matches
+// an identified person folds the whole identity into that person ---
+
+test('applying a name that matches an identified person merges the whole identity into it', async t => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vv-apply-name-merge-'))
+  const f = await startServer(tempRoot)
+  t.after(async () => {
+    await f.stop()
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  })
+  const names = ['Alice_Smith.1080p.mp4', 'Alice_Smith.Beach.mp4', 'scene.mp4']
+  const { library, byName } = await seedVideos(f, tempRoot, names)
+
+  const faces = {}
+  const clusters = {}
+  faces['alice-a'] = { id: 'alice-a', videoId: byName['scene.mp4'], clusterId: 'alice', descriptor: vectorAtAngle(0), createdAt: 1, engine: ENGINE }
+  faces['alice-b'] = { id: 'alice-b', videoId: byName['scene.mp4'], clusterId: 'alice', descriptor: vectorAtAngle(4), createdAt: 1, engine: ENGINE }
+  clusters.alice = { id: 'alice', name: 'Alice Smith', centroid: vectorAtAngle(2), faceIds: ['alice-a', 'alice-b'], createdAt: 1, engine: ENGINE }
+
+  // The split half sits far below every similarity band (cos(118°) to Alice):
+  // only the confirmed name can bridge the two.
+  faces['split-a'] = { id: 'split-a', videoId: byName['Alice_Smith.1080p.mp4'], clusterId: 'split', descriptor: vectorAtAngle(120), createdAt: 1, engine: ENGINE }
+  faces['split-b'] = { id: 'split-b', videoId: byName['Alice_Smith.Beach.mp4'], clusterId: 'split', descriptor: vectorAtAngle(120), createdAt: 1, engine: ENGINE }
+  faces['split-inactive'] = { id: 'split-inactive', videoId: 'v_not_loaded', clusterId: 'split', descriptor: vectorAtAngle(120), createdAt: 1, engine: ENGINE }
+  clusters.split = { id: 'split', name: 'Person 42', centroid: vectorAtAngle(120), faceIds: ['split-a', 'split-b', 'split-inactive'], createdAt: 5, engine: ENGINE }
+
+  f.state.setState({
+    tags: [], videoTags: {}, videoMeta: {}, countries: [], scenes: [], persons: ['Alice Smith'],
+    scanPaths: [library], faceProcessed: {}, faces, faceClusters: clusters,
+    faceSuppressed: {}, watchState: {}, collections: [],
+  })
+
+  // The suggestion engine leads with the established name for the split half.
+  const suggestions = (await f.request('GET', '/api/face-clusters/name-suggestions')).body.data
+  const splitSuggestion = suggestions.suggestions.find(s => s.clusterId === 'split')
+  assert.ok(splitSuggestion, 'the split half gets a name suggestion')
+  assert.equal(splitSuggestion.candidates[0].name, 'Alice Smith')
+
+  const api = async (method, route, body) => {
+    const response = await f.request(method, route, body)
+    assert.equal(response.status, 200, `${method} ${route}: ${JSON.stringify(response.body)}`)
+    return response.body.data
+  }
+  const result = await api('PUT', '/api/face-clusters/split/apply-name', {
+    name: 'Alice Smith', expectedClusterName: 'Person 42',
+  })
+  assert.equal(result.merged, true)
+  assert.equal(result.cluster.id, 'alice')
+  assert.equal(result.cluster.name, 'Alice Smith')
+  assert.equal(result.videos, 2)
+
+  const data = JSON.parse(JSON.stringify(f.state.getState()))
+  assert.equal(data.faceClusters.split, undefined, 'the split half is gone')
+  const alice = data.faceClusters.alice
+  assert.deepEqual([...alice.faceIds].sort(), ['alice-a', 'alice-b', 'split-a', 'split-b', 'split-inactive'])
+  assert.equal(alice.anchored, true, 'the vouched identity is anchored')
+  assert.equal(data.faces['split-inactive'].clusterId, 'alice', 'the whole identity moves, including unloaded history')
+  assert.equal(alice.centroid.length, 512)
+  assert.ok(alice.centroid.every(Number.isFinite))
+  assert.equal(data.videoMeta[byName['Alice_Smith.1080p.mp4']].person, 'Alice Smith')
+  assert.equal(data.videoMeta[byName['Alice_Smith.Beach.mp4']].person, 'Alice Smith')
+
+  // Replay is refused: the split cluster no longer exists.
+  const replay = await f.request('PUT', '/api/face-clusters/split/apply-name', {
+    name: 'Alice Smith', expectedClusterName: 'Person 42',
+  })
+  assert.equal(replay.status, 404)
+})
+
+test('applying a fresh name renames without merging, and a legacy-engine namesake never absorbs', async t => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vv-apply-name-control-'))
+  const f = await startServer(tempRoot)
+  t.after(async () => {
+    await f.stop()
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  })
+  const names = ['Alice_Smith.1080p.mp4', 'Alice_Smith.Beach.mp4']
+  const { library, byName } = await seedVideos(f, tempRoot, names)
+
+  const faces = {}
+  const clusters = {}
+  // A frozen legacy cluster happens to carry the same name; mixing its 128-d
+  // space with the server engine is meaningless, so it must never absorb.
+  faces['legacy-a'] = { id: 'legacy-a', videoId: byName['Alice_Smith.1080p.mp4'], clusterId: 'legacy', descriptor: legacyDescriptor(1), createdAt: 1, engine: 'faceapi' }
+  clusters.legacy = { id: 'legacy', name: 'Alice Smith', centroid: legacyDescriptor(1), faceIds: ['legacy-a'], createdAt: 1, engine: 'faceapi' }
+
+  faces['frag-a'] = { id: 'frag-a', videoId: byName['Alice_Smith.1080p.mp4'], clusterId: 'frag', descriptor: vectorAtAngle(120), createdAt: 1, engine: ENGINE }
+  clusters.frag = { id: 'frag', name: 'Person 7', centroid: vectorAtAngle(120), faceIds: ['frag-a'], createdAt: 5, engine: ENGINE }
+
+  f.state.setState({
+    tags: [], videoTags: {}, videoMeta: {}, countries: [], scenes: [], persons: [],
+    scanPaths: [library], faceProcessed: {}, faces, faceClusters: clusters,
+    faceSuppressed: {}, watchState: {}, collections: [],
+  })
+
+  const applied = (await f.request('PUT', '/api/face-clusters/frag/apply-name', {
+    name: 'Alice Smith', expectedClusterName: 'Person 7',
+  })).body.data
+  assert.equal(applied.merged, false, 'an engine-mismatched namesake is not a merge signal')
+  assert.equal(applied.cluster.id, 'frag')
+
+  let data = JSON.parse(JSON.stringify(f.state.getState()))
+  assert.equal(data.faceClusters.frag.name, 'Alice Smith')
+  assert.equal(data.faceClusters.frag.anchored, true)
+  assert.equal(data.faceClusters.legacy.faceIds.length, 1, 'the legacy cluster is untouched')
+  assert.equal(data.faces['frag-a'].clusterId, 'frag')
+
+  // A name nobody carries yet is a plain rename.
+  const renamed = (await f.request('PUT', '/api/face-clusters/frag/apply-name', {
+    name: 'Bob Jones', expectedClusterName: 'Alice Smith',
+  })).body.data
+  assert.equal(renamed.merged, false)
+  assert.equal(renamed.cluster.name, 'Bob Jones')
+  data = JSON.parse(JSON.stringify(f.state.getState()))
+  assert.equal(data.faceClusters.frag.name, 'Bob Jones')
+  assert.equal(data.persons.includes('Bob Jones'), true)
+  assert.equal(data.videoMeta[byName['Alice_Smith.1080p.mp4']].person, 'Bob Jones')
+})
