@@ -1,5 +1,6 @@
 import type { Filters, AppState } from './types'
 import { seededShuffle, yearOf, isInProgress, getPinyinKeys } from './utils'
+import { parseSearchQuery, ratingMatches } from '../search-query'
 import type { VideoFile } from '../types'
 
 // Mirrors the grid's month grouping and the server's aggregate key format, so
@@ -23,28 +24,42 @@ interface FilterInput {
 // The pure filter half of the view: what matches the current filters, in
 // library order. Sorting, watch views and shuffle happen in computeView.
 export function filterVideos({ videos, filters, faceClusters, tagNamesById, seriesInfoByVideoId, collectionIndexes }: FilterInput): VideoFile[] {
-  const query = filters.searchQuery.trim().toLowerCase()
+  const query = filters.searchQuery.trim()
+  const predicates = parseSearchQuery(query)
+  const freeTerms = predicates.freeText
   const collectionOrder = filters.collectionId ? collectionIndexes.get(filters.collectionId) : undefined
   return videos.filter(v => {
-    if (query) {
-      const haystack = [
-        v.name,
-        v.meta.title,
-        v.meta.year ? String(v.meta.year) : '',
-        ...v.tagIds.map(tid => tagNamesById[tid]),
-        v.meta.person, v.meta.country, v.meta.scene, v.meta.device,
-      ].filter(Boolean).join('\n').toLowerCase()
-      if (!haystack.includes(query)) {
-        // Miss on the raw text: try pinyin (full and initials) for the
-        // fields users actually type: filename, description and person.
-        const nameKeys = getPinyinKeys(v.name)
-        const personKeys = v.meta.person ? getPinyinKeys(v.meta.person) : null
-        const titleKeys = v.meta.title ? getPinyinKeys(v.meta.title) : null
-        const pinyinHit = nameKeys.full.includes(query) || nameKeys.initials.includes(query)
-          || (!!personKeys && (personKeys.full.includes(query) || personKeys.initials.includes(query)))
-          || (!!titleKeys && (titleKeys.full.includes(query) || titleKeys.initials.includes(query)))
-        if (!pinyinHit) return false
+    if (freeTerms.length > 0 || predicates.resolutions.length > 0 || predicates.durations.length > 0
+      || predicates.ratings.length > 0 || predicates.years.length > 0 || predicates.countries.length > 0
+      || predicates.scenes.length > 0 || predicates.persons.length > 0 || predicates.tagNames.length > 0) {
+      if (freeTerms.length > 0) {
+        const haystack = [
+          v.name,
+          v.meta.title ?? '',
+          v.meta.year ? String(v.meta.year) : '',
+          ...v.tagIds.map(tid => tagNamesById[tid]),
+          v.meta.person, v.meta.country, v.meta.scene, v.meta.device,
+        ].filter(Boolean).join('\n').toLowerCase()
+        const textHit = (term: string) => haystack.includes(term)
+        const pinyinHit = (term: string) => {
+          const nameKeys = getPinyinKeys(v.name)
+          const personKeys = v.meta.person ? getPinyinKeys(v.meta.person) : null
+          const titleKeys = v.meta.title ? getPinyinKeys(v.meta.title) : null
+          return nameKeys.full.includes(term) || nameKeys.initials.includes(term)
+            || (!!personKeys && (personKeys.full.includes(term) || personKeys.initials.includes(term)))
+            || (!!titleKeys && (titleKeys.full.includes(term) || titleKeys.initials.includes(term)))
+        }
+        if (!freeTerms.every(term => textHit(term) || pinyinHit(term))) return false
       }
+      if (predicates.resolutions.length > 0 && !predicates.resolutions.includes(v.meta.resolution ?? '')) return false
+      if (predicates.durations.length > 0 && !predicates.durations.includes(v.meta.durationCategory ?? '')) return false
+      if (predicates.ratings.length > 0 && !predicates.ratings.some(rating => ratingMatches(v, rating))) return false
+      if (predicates.years.length > 0 && !predicates.years.includes(v.meta.year ?? -1)) return false
+      if (predicates.countries.length > 0 && !predicates.countries.some(country => (v.meta.country || '').toLowerCase().includes(country))) return false
+      if (predicates.scenes.length > 0 && !predicates.scenes.some(scene => (v.meta.scene || '').toLowerCase().includes(scene))) return false
+      if (predicates.persons.length > 0 && !predicates.persons.some(person => (v.meta.person || '').toLowerCase().includes(person))) return false
+      if (predicates.tagNames.length > 0 && !predicates.tagNames.every(tagName =>
+        v.tagIds.some(tid => (tagNamesById[tid] || '').toLowerCase().includes(tagName)))) return false
     }
     if (filters.selectedTagIds.length > 0) {
       const has = (tid: string) => v.tagIds.includes(tid)

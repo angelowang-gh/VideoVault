@@ -834,7 +834,13 @@ export function TopBar({ nav }: { nav?: SidebarNav }) {
         <input
           ref={inputRef}
           type="text"
-          placeholder="Search videos...  Ctrl+K"
+          placeholder="Search — words, res:1080p, dur:>10min, rating:>=4, year:2012, #tag, @person"
+          title={'Query syntax: bare words match filename/description/tags/person (pinyin works).\n'
+            + 'res:4k|2k|1080p|720p|480p — resolution\n'
+            + 'dur:10-30min or dur:>10min — duration bucket\n'
+            + 'rating:4 or rating:>=3 — rating\n'
+            + 'year:2012 — release year\n'
+            + 'country:Japan, scene:Beach, person:smith, #tagname — partial matches'}
           value={filters.searchQuery}
           onChange={e => setFilter('searchQuery', e.target.value)}
           className="h-9 w-full rounded-lg border border-border bg-surface pl-10 pr-4 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
