@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo } from './types'
 
 const BASE = '/api'
 
@@ -281,6 +281,18 @@ export const api = {
     request<string[]>('/scan-paths', { method: 'POST', body: JSON.stringify({ path }) }),
   removeScanPath: (path: string) =>
     request<string[]>('/scan-paths', { method: 'DELETE', body: JSON.stringify({ path }) }),
+  getScanPathDefaults: () =>
+    request<Record<string, ScanPathDefault>>('/scan-paths/defaults'),
+  updateScanPathDefaults: (path: string, defaults: ScanPathDefault | null) =>
+    request<{ path: string; defaults: ScanPathDefault | null }>('/scan-paths/defaults', {
+      method: 'PUT',
+      body: JSON.stringify({ path, defaults }),
+    }),
+  applyScanPathDefaults: (path: string) =>
+    request<ScanPathDefaultsResult>('/scan-paths/apply-defaults', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
 
   getCountries: () => request<string[]>('/countries'),
   updateCountries: (countries: string[]) =>

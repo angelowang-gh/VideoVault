@@ -1,7 +1,7 @@
 import fs from 'fs'
 import path from 'path'
 import Database from 'better-sqlite3'
-import type { AppData, PlayStats, SuppressedFace, VideoInfo, VideoMeta, WatchState } from './types'
+import type { AppData, PlayStats, ScanPathDefault, SuppressedFace, VideoInfo, VideoMeta, WatchState } from './types'
 import { v4 as uuidv4 } from 'uuid'
 import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, ensureDataDir } from './paths'
 import { FACE_ENGINE_ID } from './face-engine'
@@ -19,6 +19,7 @@ function applyDataMigrations(data: AppData): AppData {
   if (!data.faceSuppressed) data.faceSuppressed = {}
   if (!data.watchState) data.watchState = {}
   if (!data.collections) data.collections = []
+  if (!data.scanPathDefaults) data.scanPathDefaults = {}
   if (typeof data.cacheLimitBytes !== 'number') data.cacheLimitBytes = DEFAULT_CACHE_LIMIT_BYTES
   if (typeof data.dlnaEnabled !== 'boolean') data.dlnaEnabled = true
   return data
@@ -293,6 +294,7 @@ function loadAllData(): AppData {
     scenes: readSettingsList('scenes', DEFAULT_SCENES),
     persons: readSettingsList('persons', DEFAULT_PERSONS),
     scanPaths: readSettingsList('scanPaths', []),
+    scanPathDefaults: readSettingScalar<Record<string, ScanPathDefault>>('scanPathDefaults', {}),
     convertEncoder: readSettingScalar('convertEncoder', 'auto'),
     convertQuality: readSettingScalar('convertQuality', 19),
     cacheLimitBytes: readSettingScalar('cacheLimitBytes', DEFAULT_CACHE_LIMIT_BYTES),
@@ -450,7 +452,7 @@ const upsertFaceRow = () => db.prepare('INSERT INTO faces (id, video_id, cluster
 const upsertFaceClusterRow = () => db.prepare('INSERT INTO face_clusters (id, name, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, data = excluded.data')
 const upsertSuppressedFaceRow = () => db.prepare('INSERT INTO face_suppressed (id, video_id, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET video_id = excluded.video_id, data = excluded.data')
 
-function persistSetting(key: 'scanPaths' | 'countries' | 'scenes' | 'persons'): void {
+function persistSetting(key: 'scanPaths' | 'countries' | 'scenes' | 'persons' | 'scanPathDefaults'): void {
   guardedPersist(() => {
     db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
       .run(key, JSON.stringify(data[key]))
@@ -508,6 +510,20 @@ function persistVideoMeta(videoId: string): void {
     if (meta) upsertMetaRow().run(videoId, JSON.stringify(meta))
     else db.prepare('DELETE FROM video_meta WHERE video_id = ?').run(videoId)
   })
+}
+
+// One transaction for a whole folder's default-metadata application: thousands
+// of single upserts would each pay their own write, and a failure mid-way would
+// leave the folder half-filled.
+export function persistVideoMetas(videoIds: string[]): void {
+  const write = db.transaction(() => {
+    for (const videoId of videoIds) {
+      const meta = data.videoMeta[videoId]
+      if (meta) upsertMetaRow().run(videoId, JSON.stringify(meta))
+      else db.prepare('DELETE FROM video_meta WHERE video_id = ?').run(videoId)
+    }
+  })
+  guardedPersist(write)
 }
 
 function persistWatch(videoId: string): void {
@@ -751,6 +767,7 @@ function persistAllData(next: AppData): void {
     insertSetting.run('countries', JSON.stringify(next.countries))
     insertSetting.run('scenes', JSON.stringify(next.scenes))
     insertSetting.run('persons', JSON.stringify(next.persons))
+    insertSetting.run('scanPathDefaults', JSON.stringify(next.scanPathDefaults ?? {}))
     insertSetting.run('convertEncoder', JSON.stringify(next.convertEncoder ?? 'auto'))
     insertSetting.run('convertQuality', JSON.stringify(next.convertQuality ?? 19))
     insertSetting.run('cacheLimitBytes', JSON.stringify(next.cacheLimitBytes ?? DEFAULT_CACHE_LIMIT_BYTES))

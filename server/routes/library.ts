@@ -1,6 +1,6 @@
 import fs from 'fs'
 import path from 'path'
-import type { AppData, Collection, VideoInfo } from '../core/types'
+import type { AppData, Collection, ScanPathDefault, VideoInfo } from '../core/types'
 import { spawn } from 'child_process'
 import express from 'express'
 import { app } from '../app'
@@ -13,6 +13,7 @@ import {
   getLibraryVersion, noteLibraryChanged, syncLibraryWatchers, invalidateScanCache,
   scanDirectoryRaw, scanDirectory, purgeVideoData, moveVideoFile, hlsHook,
   classifyDuration, findVideo, generateVideoId, scanPathsHealth, isScanComplete,
+  seedScanPathDefaults, applyScanPathDefaults,
 } from '../core/scan'
 import type { ScanPathHealth } from '../core/scan'
 import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs } from '../core/paths'
@@ -209,6 +210,9 @@ app.get('/api/videos', (req, res) => {
 
   for (const { path: scanPath, status } of health) {
     if (status === 'online') {
+      // New videos pick up the folder's default country/scene/year/rating (and
+      // a filename year) here, before the projection below reads their meta.
+      seedScanPathDefaults(data, scanPath)
       const videos = scanDirectory(scanPath, data.videoTags, data.videoMeta, data.watchState)
       allVideos.push(...videos)
     }
@@ -307,6 +311,97 @@ app.get('/api/videos', (req, res) => {
 app.get('/api/scan-paths', (_req, res) => {
   const data = loadData()
   res.json({ success: true, data: data.scanPaths })
+})
+
+// Folder-level default metadata (country/scene/year/rating), keyed by scan
+// path. Editing the template is a host decision like adding the folder itself;
+// writes must be JSON so a form post cannot smuggle one through.
+function validateScanPathDefault(value: unknown): ScanPathDefault | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const accepted: ScanPathDefault = {}
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (key === 'country' || key === 'scene') {
+      if (typeof entry !== 'string' || entry.length > 60) return null
+      if (entry) accepted[key] = entry
+    } else if (key === 'year') {
+      if (entry === null || entry === undefined || entry === '') continue
+      if (typeof entry !== 'number' || !Number.isInteger(entry) || entry < 1900 || entry > 2100) return null
+      accepted.year = entry
+    } else if (key === 'rating') {
+      if (entry === null || entry === undefined || entry === '') continue
+      if (typeof entry !== 'number' || !Number.isInteger(entry) || entry < 0 || entry > 5) return null
+      if (entry > 0) accepted.rating = entry
+    } else {
+      return null
+    }
+  }
+  return accepted
+}
+
+app.get('/api/scan-paths/defaults', (_req, res) => {
+  const data = loadData()
+  res.json({ success: true, data: data.scanPathDefaults ?? {} })
+})
+
+app.put('/api/scan-paths/defaults', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Scan path changes are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { path: scanPath, defaults } = req.body ?? {}
+  if (!scanPath || typeof scanPath !== 'string') {
+    res.status(400).json({ success: false, error: 'Path is required' })
+    return
+  }
+  const data = loadData()
+  if (!data.scanPaths.includes(scanPath)) {
+    res.status(404).json({ success: false, error: 'Path is not a loaded scan path' })
+    return
+  }
+  // null clears the template; an object replaces it wholesale.
+  let next: ScanPathDefault | null = null
+  if (defaults !== null && defaults !== undefined) {
+    next = validateScanPathDefault(defaults)
+    if (!next) {
+      res.status(400).json({ success: false, error: 'defaults must be an object of country/scene/year/rating' })
+      return
+    }
+  }
+  if (next && Object.keys(next).length > 0) {
+    data.scanPathDefaults = { ...(data.scanPathDefaults ?? {}), [scanPath]: next }
+  } else {
+    const rest = { ...(data.scanPathDefaults ?? {}) }
+    delete rest[scanPath]
+    data.scanPathDefaults = rest
+  }
+  persistSetting('scanPathDefaults')
+  res.json({ success: true, data: { path: scanPath, defaults: data.scanPathDefaults[scanPath] ?? null } })
+})
+
+// Backfill the template (plus filename years) onto every video under a scan
+// path, filling blanks only. Works with no template at all, in which case it
+// is a pure filename-year backfill.
+app.post('/api/scan-paths/apply-defaults', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Scan path changes are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { path: scanPath } = req.body ?? {}
+  const data = loadData()
+  if (!scanPath || typeof scanPath !== 'string' || !data.scanPaths.includes(scanPath)) {
+    res.status(404).json({ success: false, error: 'Path is not a loaded scan path' })
+    return
+  }
+  const result = applyScanPathDefaults(data, scanPath)
+  res.json({ success: true, data: result })
 })
 
 // Directory listing for the folder picker: Windows drives at the root,

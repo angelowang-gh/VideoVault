@@ -4,7 +4,7 @@ import { useApp } from '@/lib/store'
 import { formatFileSize, formatDuration } from '@/lib/utils'
 import type { VideoFile, VideoClassification, VideoMeta, VideoShot } from '@/lib/types'
 import { RESOLUTION_OPTIONS, ORIENTATION_OPTIONS, DURATION_OPTIONS, ORIENTATION_LABELS, DURATION_LABELS, isLegacyCodec } from '@/lib/types'
-import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, Pencil, Plus, X, Loader2, CircleCheck, Trash2, AlertTriangle , Heart } from 'lucide-react'
+import { Play, Tag, Clock, HardDrive, FileVideo, Star, Monitor, Smartphone, Timer, Images, Copy, FolderOpen, FolderSync, Pencil, Plus, X, Loader2, CircleCheck, Trash2, AlertTriangle , Heart } from 'lucide-react'
 import { TagBadge, ColorPicker, getTagColorStyle } from './tag-badge'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
@@ -797,7 +797,8 @@ export function VideoListItem({ video }: VideoCardProps) {
 }
 
 function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => void }) {
-  const { tags, countries, scenes, persons, faceClusters, duplicatesByVideoId, addTag, updateTag, updateVideoClassification, updateVideoMeta } = useApp()
+  const { tags, countries, scenes, persons, faceClusters, duplicatesByVideoId, addTag, updateTag, updateVideoClassification, updateVideoMeta, batchUpdateMeta, batchUpdateTags } = useApp()
+  const { confirm, dialog: confirmDialog } = useConfirm()
   const titleId = useId()
   const nameId = useId()
   const dialogRef = useRef<HTMLDialogElement>(null)
@@ -809,6 +810,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
   const [tagQuery, setTagQuery] = useState('')
   const [editor, setEditor] = useState<{ id: string | null; name: string; color: string } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [folderBusy, setFolderBusy] = useState(false)
   const [error, setError] = useState('')
   const metaPatch = Object.fromEntries(Object.entries(metaDraft).filter(([key, value]) => value !== video.meta[key as keyof VideoClassification])) as Partial<VideoClassification>
   const nextTitle = titleDraft.trim()
@@ -846,7 +848,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
   }, [])
 
   const close = () => {
-    if (!submitting.current) onClose()
+    if (!submitting.current && !folderBusy) onClose()
   }
 
   const saveTag = async () => {
@@ -871,20 +873,76 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
     }
   }
 
+  const persistCurrent = async () => {
+    await updateVideoClassification(video.id, selectedIds, metaPatch)
+    if (Object.keys(titleYearPatch).length > 0) await updateVideoMeta(video.id, titleYearPatch as Partial<VideoMeta>)
+  }
+
   const saveSelection = async () => {
     if (submitting.current || editor || !changed) return
     submitting.current = true
     setBusy(true)
     setError('')
     try {
-      await updateVideoClassification(video.id, selectedIds, metaPatch)
-      if (Object.keys(titleYearPatch).length > 0) await updateVideoMeta(video.id, titleYearPatch as Partial<VideoMeta>)
+      await persistCurrent()
       onClose()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save video details. Please try again.')
     } finally {
       submitting.current = false
       setBusy(false)
+    }
+  }
+
+  // Applies this video's edits to every sibling in the same folder. Only the
+  // fields the user actually changed travel; tags are added on top of each
+  // sibling's own tags, never replaced. Clearing a description/year (null)
+  // stays local to this video on purpose.
+  const applyToFolder = async () => {
+    if (submitting.current || folderBusy || editor || !changed) return
+    const folderPatch: Partial<VideoMeta> = { ...metaPatch }
+    if (typeof titleYearPatch.title === 'string') folderPatch.title = titleYearPatch.title
+    if (typeof titleYearPatch.year === 'number') folderPatch.year = titleYearPatch.year
+    const addedTagIds = selectedIds.filter(id => !video.tagIds.includes(id))
+    if (Object.keys(folderPatch).length === 0 && addedTagIds.length === 0) {
+      toast('No changes to apply yet — edit the fields or tags first', 'info')
+      return
+    }
+    setFolderBusy(true)
+    setError('')
+    try {
+      const folder = video.path.replace(/[\\/][^\\/]*$/, '')
+      const { videos: all } = await api.getVideos()
+      const siblings = all.filter(item => item.id !== video.id
+        && item.path.replace(/[\\/][^\\/]*$/, '') === folder)
+      if (siblings.length === 0) {
+        toast('No other videos in this folder', 'info')
+        return
+      }
+      const summary = [
+        ...Object.keys(folderPatch).map(key => key === 'title' ? 'description' : key),
+        addedTagIds.length > 0 ? `${addedTagIds.length} tag(s)` : null,
+      ].filter(Boolean).join(', ')
+      const ok = await confirm(`Apply ${summary}\nto the ${siblings.length} other video(s) in this folder?\nEach field is set to this video's value; tags are added on top, never replaced.`)
+      if (!ok) return
+      submitting.current = true
+      await persistCurrent()
+      const siblingIds = siblings.map(item => item.id)
+      if (Object.keys(folderPatch).length > 0) {
+        for (let index = 0; index < siblingIds.length; index += 5000) {
+          const updates: Record<string, Partial<VideoMeta>> = {}
+          for (const id of siblingIds.slice(index, index + 5000)) updates[id] = folderPatch
+          await batchUpdateMeta(updates)
+        }
+      }
+      if (addedTagIds.length > 0) await batchUpdateTags(siblingIds, 'add', addedTagIds)
+      toast(`Applied to this video and ${siblings.length} other(s) in the folder`, 'success')
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to apply to the folder. Please try again.')
+    } finally {
+      submitting.current = false
+      setFolderBusy(false)
     }
   }
 
@@ -911,7 +969,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
         </div>
 
         <div className="min-h-0 space-y-3 overflow-y-auto p-3 sm:p-4 scrollbar-thin">
-          <fieldset disabled={busy || editor !== null} className="min-w-0">
+          <fieldset disabled={busy || folderBusy || editor !== null} className="min-w-0">
             <legend className="mb-2 text-xs font-medium">Description (search only; never changes the displayed filename)</legend>
             <div className="grid grid-cols-[1fr_120px] gap-2">
               <label className="min-w-0 space-y-1">
@@ -935,7 +993,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
               </label>
             </div>
           </fieldset>
-          <fieldset disabled={busy || editor !== null} className="min-w-0">
+          <fieldset disabled={busy || folderBusy || editor !== null} className="min-w-0">
             <legend className="mb-2 text-xs font-medium">Video categories</legend>
             <div className="grid grid-cols-2 gap-x-3 gap-y-2 sm:grid-cols-3">
               {fields.map(field => {
@@ -990,7 +1048,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
 
           {editor && (
             <form onSubmit={event => { event.preventDefault(); void saveTag() }} className="rounded-md border border-primary/30 bg-surface p-2.5">
-              <fieldset disabled={busy} className="min-w-0 space-y-2">
+              <fieldset disabled={busy || folderBusy} className="min-w-0 space-y-2">
                 <legend className="mb-2 text-xs font-medium">{editor.id === null ? 'Create a custom tag' : 'Edit tag'}</legend>
                 <div>
                   <label htmlFor={nameId} className="mb-1 block text-xs text-muted-foreground">Tag name</label>
@@ -1022,7 +1080,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
             </form>
           )}
 
-          <fieldset disabled={busy || editor !== null} className="grid min-w-0 grid-cols-[repeat(auto-fill,minmax(min(100%,130px),1fr))] gap-1.5 sm:grid-cols-[repeat(auto-fill,minmax(150px,1fr))]">
+          <fieldset disabled={busy || folderBusy || editor !== null} className="grid min-w-0 grid-cols-[repeat(auto-fill,minmax(min(100%,130px),1fr))] gap-1.5 sm:grid-cols-[repeat(auto-fill,minmax(150px,1fr))]">
             <legend className="sr-only">Tags for this video</legend>
             {filteredTags.map(tag => (
               <div key={tag.id} className={cn('flex min-w-0 items-center rounded-md border px-1', selectedIds.includes(tag.id) ? 'border-primary/40 bg-primary/5' : 'border-border bg-surface')}>
@@ -1051,14 +1109,26 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[11px] text-muted-foreground" aria-live="polite">{selectedIds.length} selected</span>
             <div className="flex gap-2">
-              <Button variant="ghost" size="sm" className="h-8 px-3 text-xs" disabled={busy} onClick={close}>Cancel</Button>
-              <Button size="sm" className="h-8 px-3 text-xs" disabled={busy || editor !== null || !changed} onClick={() => void saveSelection()}>
+              <Button variant="ghost" size="sm" className="h-8 px-3 text-xs" disabled={busy || folderBusy} onClick={close}>Cancel</Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 px-3 text-xs"
+                disabled={busy || folderBusy || editor !== null || !changed}
+                title="Save these changes and apply them to every other video in the same folder"
+                onClick={() => void applyToFolder()}
+              >
+                {(busy || folderBusy) && !editor ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <FolderSync className="mr-1 h-3.5 w-3.5" />}
+                Apply to folder…
+              </Button>
+              <Button size="sm" className="h-8 px-3 text-xs" disabled={busy || folderBusy || editor !== null || !changed} onClick={() => void saveSelection()}>
                 {busy && !editor && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}Save changes
               </Button>
             </div>
           </div>
         </div>
       </div>
+      {confirmDialog}
     </dialog>
   )
 }

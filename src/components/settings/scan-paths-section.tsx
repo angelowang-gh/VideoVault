@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react'
-import { FolderPlus, FolderOpen, Trash2 } from 'lucide-react'
+import { FolderPlus, FolderOpen, SlidersHorizontal, Trash2, Loader2, Wand2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { Button } from '../ui/button'
 import { FolderPicker } from '../folder-picker'
 import { toast } from '../ui/toast'
-import type { ScanPathHealth, ScanPathStatus } from '@/lib/types'
+import type { ScanPathHealth, ScanPathStatus, ScanPathDefault } from '@/lib/types'
 
 const STATUS_DOT: Record<ScanPathStatus, string> = {
   online: 'bg-green-500',
@@ -17,12 +17,193 @@ const STATUS_LABEL: Record<ScanPathStatus, string> = {
   failed: 'unreadable',
 }
 
+interface DefaultsDraft {
+  country: string
+  scene: string
+  year: string
+  rating: string
+}
+
+function draftFromDefaults(defaults: ScanPathDefault | undefined): DefaultsDraft {
+  return {
+    country: defaults?.country ?? '',
+    scene: defaults?.scene ?? '',
+    year: defaults?.year !== undefined && defaults?.year !== null ? String(defaults.year) : '',
+    rating: defaults?.rating !== undefined && defaults?.rating !== null ? String(defaults.rating) : '',
+  }
+}
+
+// One folder's baseline metadata: new videos pick it up at scan time, and the
+// apply button backfills it onto existing videos (blanks only, never
+// overwriting a set value).
+function DefaultsDialog({
+  scanPath,
+  countries,
+  scenes,
+  initial,
+  onClose,
+  onChanged,
+}: {
+  scanPath: string
+  countries: string[]
+  scenes: string[]
+  initial: DefaultsDraft
+  onClose: () => void
+  onChanged: (defaults: Record<string, ScanPathDefault | null>) => void
+}) {
+  const [draft, setDraft] = useState<DefaultsDraft>(initial)
+  const [busy, setBusy] = useState<'save' | 'apply' | 'clear' | null>(null)
+  const yearNum = Number(draft.year)
+  const yearValid = draft.year === '' || (Number.isInteger(yearNum) && yearNum >= 1900 && yearNum <= 2100)
+  const valid = yearValid
+
+  const buildDefaults = (): ScanPathDefault | null => {
+    const defaults: ScanPathDefault = {}
+    if (draft.country) defaults.country = draft.country
+    if (draft.scene) defaults.scene = draft.scene
+    if (draft.year !== '') defaults.year = yearNum
+    if (draft.rating !== '') defaults.rating = Number(draft.rating)
+    return Object.keys(defaults).length > 0 ? defaults : null
+  }
+
+  const save = async (thenApply: boolean) => {
+    if (busy || !valid) return
+    setBusy(thenApply ? 'apply' : 'save')
+    try {
+      const { defaults } = await api.updateScanPathDefaults(scanPath, buildDefaults())
+      onChanged({ [scanPath]: defaults ?? null })
+      if (!thenApply) {
+        toast('Default metadata saved — new videos pick it up automatically', 'success')
+        onClose()
+        return
+      }
+      const result = await api.applyScanPathDefaults(scanPath)
+      const parts = [
+        result.fields.country ? `${result.fields.country} countries` : null,
+        result.fields.scene ? `${result.fields.scene} scenes` : null,
+        result.fields.year ? `${result.fields.year} years` : null,
+        result.fields.rating ? `${result.fields.rating} ratings` : null,
+      ].filter(Boolean)
+      toast(result.updated > 0
+        ? `Filled blanks on ${result.updated} video(s)${parts.length ? ` (${parts.join(', ')})` : ''}`
+        : 'Nothing to fill — every video in this folder already has these values set', 'info')
+      onClose()
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Failed to save default metadata', 'error')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const clear = async () => {
+    if (busy) return
+    setBusy('clear')
+    try {
+      await api.updateScanPathDefaults(scanPath, null)
+      onChanged({ [scanPath]: null })
+      toast('Default metadata cleared', 'info')
+      onClose()
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Failed to clear default metadata', 'error')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <dialog
+      open
+      aria-labelledby="scan-path-defaults-title"
+      onCancel={e => { e.preventDefault(); if (!busy) onClose() }}
+      onClick={e => { if (e.target === e.currentTarget && !busy) onClose() }}
+      className="m-auto w-[calc(100%-2rem)] max-w-md overflow-hidden rounded-xl border border-border bg-card p-0 text-foreground shadow-card-hover backdrop:bg-black/70"
+    >
+      <div className="p-4" onClick={e => e.stopPropagation()}>
+        <h3 id="scan-path-defaults-title" className="flex items-center gap-2 text-sm font-semibold">
+          <SlidersHorizontal className="h-4 w-4 text-primary" />
+          Default metadata for new videos
+        </h3>
+        <p className="mt-1 break-all text-[11px] text-muted-foreground" title={scanPath}>{scanPath}</p>
+        <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+          Videos added under this folder start with these values (filename years, like <span className="font-mono">…-2024-…</span>, still win).
+          Apply to existing videos fills blanks only — a set country, scene, year or rating is never overwritten.
+        </p>
+        <div className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2">
+          <label className="min-w-0 space-y-1">
+            <span className="block text-[11px] text-muted-foreground">Country</span>
+            <select
+              value={draft.country}
+              onChange={e => setDraft({ ...draft, country: e.target.value })}
+              className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+            >
+              <option value="">Not set</option>
+              {countries.map(country => <option key={country} value={country}>{country}</option>)}
+            </select>
+          </label>
+          <label className="min-w-0 space-y-1">
+            <span className="block text-[11px] text-muted-foreground">Scene</span>
+            <select
+              value={draft.scene}
+              onChange={e => setDraft({ ...draft, scene: e.target.value })}
+              className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+            >
+              <option value="">Not set</option>
+              {scenes.map(scene => <option key={scene} value={scene}>{scene}</option>)}
+            </select>
+          </label>
+          <label className="min-w-0 space-y-1">
+            <span className="block text-[11px] text-muted-foreground">Year</span>
+            <input
+              type="text"
+              inputMode="numeric"
+              value={draft.year}
+              placeholder="e.g. 2024"
+              onChange={e => setDraft({ ...draft, year: e.target.value.replace(/[^\d]/g, '') })}
+              className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+            />
+          </label>
+          <label className="min-w-0 space-y-1">
+            <span className="block text-[11px] text-muted-foreground">Rating</span>
+            <select
+              value={draft.rating}
+              onChange={e => setDraft({ ...draft, rating: e.target.value })}
+              className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+            >
+              <option value="">Not set</option>
+              {[1, 2, 3, 4, 5].map(rating => <option key={rating} value={String(rating)}>{rating} star{rating > 1 ? 's' : ''}</option>)}
+            </select>
+          </label>
+        </div>
+        {!yearValid && <p role="alert" className="mt-2 text-xs text-destructive">Year must be between 1900 and 2100</p>}
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+          <Button variant="ghost" size="sm" className="h-8 px-3 text-xs" disabled={busy !== null} onClick={() => void clear()}>
+            Clear
+          </Button>
+          <div className="flex gap-2">
+            <Button variant="outline" size="sm" className="h-8 px-3 text-xs" disabled={busy !== null || !valid} onClick={() => void save(false)}>
+              {busy === 'save' && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}Save
+            </Button>
+            <Button size="sm" className="h-8 px-3 text-xs" disabled={busy !== null || !valid} onClick={() => void save(true)}>
+              {busy === 'apply' ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Wand2 className="mr-1 h-3.5 w-3.5" />}
+              Save &amp; apply to existing
+            </Button>
+          </div>
+        </div>
+      </div>
+    </dialog>
+  )
+}
+
 export function ScanPathsSection({
   scanPaths,
+  countries,
+  scenes,
   onAdd,
   onRemove,
 }: {
   scanPaths: string[]
+  countries: string[]
+  scenes: string[]
   onAdd: (path: string) => Promise<void>
   onRemove: (path: string) => Promise<void>
 }) {
@@ -30,15 +211,21 @@ export function ScanPathsSection({
   const [isAdding, setIsAdding] = useState(false)
   const [picking, setPicking] = useState(false)
   const [health, setHealth] = useState<ScanPathHealth[]>([])
+  const [defaultsMap, setDefaultsMap] = useState<Record<string, ScanPathDefault | null>>({})
+  const [editing, setEditing] = useState<string | null>(null)
 
   // Reachability per folder, refetched whenever the folder list changes — an
   // unplugged external drive must be visible here, not just silently missing
-  // from the library.
+  // from the library. The defaults map rides along so the edit dialog opens
+  // with what is stored, not with empty fields.
   useEffect(() => {
     let cancelled = false
     api.getScanHealth()
       .then(({ paths }) => { if (!cancelled) setHealth(paths) })
       .catch(() => { /* badges are informational */ })
+    api.getScanPathDefaults()
+      .then(map => { if (!cancelled) setDefaultsMap(map) })
+      .catch(() => { /* the defaults dialog falls back to empty */ })
     return () => { cancelled = true }
   }, [scanPaths])
 
@@ -97,6 +284,8 @@ export function ScanPathsSection({
       <div className="space-y-2">
         {scanPaths.map(p => {
           const status = healthByPath.get(p)
+          const defaults = defaultsMap[p]
+          const hasDefaults = !!defaults && Object.keys(defaults).length > 0
           return (
             <div key={p} className="flex items-center justify-between rounded-lg border border-border bg-surface px-4 py-2.5">
               <div className="flex items-center gap-2 min-w-0">
@@ -109,12 +298,21 @@ export function ScanPathsSection({
                   </span>
                 )}
               </div>
-              <button
-                onClick={() => { onRemove(p); toast('Folder removed', 'info') }}
-                className="ml-2 rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth"
-              >
-                <Trash2 className="h-4 w-4" />
-              </button>
+              <div className="ml-2 flex shrink-0 items-center gap-1">
+                <button
+                  onClick={() => setEditing(p)}
+                  title={hasDefaults ? `Default metadata: ${Object.entries(defaults).map(([key, value]) => `${key} ${value}`).join(', ')}` : 'Set default metadata for new videos in this folder'}
+                  className={`rounded-md p-1.5 transition-smooth ${hasDefaults ? 'text-primary hover:bg-primary/10' : 'text-muted-foreground hover:bg-surface-foreground/5 hover:text-foreground'}`}
+                >
+                  <SlidersHorizontal className="h-4 w-4" />
+                </button>
+                <button
+                  onClick={() => { onRemove(p); toast('Folder removed', 'info') }}
+                  className="rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth"
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              </div>
             </div>
           )
         })}
@@ -126,6 +324,17 @@ export function ScanPathsSection({
           </div>
         )}
       </div>
+
+      {editing && (
+        <DefaultsDialog
+          scanPath={editing}
+          countries={countries}
+          scenes={scenes}
+          initial={draftFromDefaults(defaultsMap[editing] ?? undefined)}
+          onClose={() => setEditing(null)}
+          onChanged={patch => setDefaultsMap(previous => ({ ...previous, ...patch }))}
+        />
+      )}
     </section>
   )
 }

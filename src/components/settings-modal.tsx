@@ -62,6 +62,8 @@ export function SettingsPanel() {
           <NavSection id="folders">
             <ScanPathsSection
               scanPaths={scanPaths}
+              countries={countries}
+              scenes={scenes}
               onAdd={addScanPath}
               onRemove={removeScanPath}
             />

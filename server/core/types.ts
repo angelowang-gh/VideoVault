@@ -27,11 +27,27 @@ export interface VideoMeta {
   studio?: string
   synopsis?: string
   favorite?: boolean
+  // Free-text description parsed from or typed over the filename; search-only,
+  // never shown in place of the file's name. null means "cleared".
+  title?: string | null
+  // Release year parsed from the filename or set via the folder template.
+  year?: number | null
   rating: number
   country: string
   scene: string
   person: string
   cover?: { version: number; shotIndex: number; shotVersion: number }
+}
+
+// Per-scan-path defaults a user configures once so a whole folder shares a
+// country / scene / year / rating baseline. New videos pick them up at scan
+// time; existing ones only through the explicit apply action, which fills
+// blanks but never overwrites a value.
+export interface ScanPathDefault {
+  country?: string
+  scene?: string
+  year?: number
+  rating?: number
 }
 
 export interface FaceRecord {
@@ -93,6 +109,8 @@ export interface AppData {
   scenes: string[]
   persons: string[]
   scanPaths: string[]
+  // Folder-level metadata templates keyed by scan path (see ScanPathDefault).
+  scanPathDefaults?: Record<string, ScanPathDefault>
   // Convert queue tuning: 'auto' | 'libx264' | a probed hardware encoder id.
   convertEncoder?: string
   // libx264 CRF / hardware quality-equivalent; lower is better quality.

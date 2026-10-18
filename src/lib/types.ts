@@ -38,9 +38,9 @@ export interface VideoMeta {
   // damaged beyond playback in any player. Drives the red CORRUPT badge.
   undecodable?: boolean
   // Parsed from the filename (smart recognition) or typed by hand; the filename stays
-  // the fallback display everywhere.
-  title?: string
-  year?: number
+  // the fallback display everywhere. null means the value was cleared.
+  title?: string | null
+  year?: number | null
   // Extended library metadata, edited on the player page.
   cast?: string[]
   studio?: string
@@ -83,6 +83,20 @@ export type ScanPathStatus = 'online' | 'offline' | 'failed'
 export interface ScanPathHealth {
   path: string
   status: ScanPathStatus
+}
+
+// Folder-level default metadata a user configures per scan path: new videos
+// pick it up at scan time, existing ones through the explicit apply action.
+export interface ScanPathDefault {
+  country?: string
+  scene?: string
+  year?: number
+  rating?: number
+}
+
+export interface ScanPathDefaultsResult {
+  updated: number
+  fields: { country: number; scene: number; year: number; rating: number }
 }
 
 // Live state of the background transcode queue.

@@ -40,6 +40,7 @@ const isVideoId = (id: unknown): boolean => typeof id === 'string' && VIDEO_ID_R
 const WRITABLE_META_KEYS = [
   'rating', 'country', 'scene', 'person',
   'cast', 'studio', 'synopsis', 'favorite', 'cover',
+  'title', 'year', 'resolution', 'orientation', 'durationCategory',
 ] as const satisfies readonly (keyof VideoMeta)[]
 
 const META_ENUMS: Record<string, readonly string[]> = {
@@ -68,6 +69,20 @@ function pickWritableMeta(input: unknown): Partial<VideoMeta> | null {
       case 'studio':
       case 'synopsis':
         if (typeof value !== 'string' || value.length > 500) return null
+        break
+      case 'title':
+        // null clears the stored description; an empty string never reaches
+        // the switch because the editor sends null for "cleared".
+        if (value !== null && (typeof value !== 'string' || value.length > 500)) return null
+        break
+      case 'year':
+        // null clears the stored year.
+        if (value !== null && (typeof value !== 'number' || !Number.isInteger(value) || value < 1900 || value > 2100)) return null
+        break
+      case 'resolution':
+      case 'orientation':
+      case 'durationCategory':
+        if (typeof value !== 'string' || !META_ENUMS[key].includes(value)) return null
         break
       case 'favorite':
         if (typeof value !== 'boolean') return null

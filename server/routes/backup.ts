@@ -38,6 +38,9 @@ function validateImportedAppData(raw: unknown): { data: AppData } | { error: str
     scenes: Array.isArray(value.scenes) ? (value.scenes as string[]) : DEFAULT_SCENES,
     persons: Array.isArray(value.persons) ? (value.persons as string[]) : DEFAULT_PERSONS,
     scanPaths: value.scanPaths as string[],
+    // Folder metadata templates: optional like every settings section; older
+    // payloads predate the feature and import with no templates.
+    scanPathDefaults: isRecord(value.scanPathDefaults) ? (value.scanPathDefaults as AppData['scanPathDefaults']) : {},
     // Convert settings ride along with exports; older payloads get defaults.
     convertEncoder: typeof value.convertEncoder === 'string' ? value.convertEncoder : 'auto',
     convertQuality: Number.isInteger(value.convertQuality) ? (value.convertQuality as number) : 19,
