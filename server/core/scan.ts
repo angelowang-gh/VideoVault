@@ -389,6 +389,16 @@ function noteLibraryChanged(): void {
 // with persistent handles they would otherwise keep those runners alive).
 let productionListening = false
 
+// Browser and download-client partial files grow for as long as the download
+// runs; every write would bump the library version and make every open client
+// restart its paged library load. The watcher never tracks them — the rename
+// to the final extension still arrives as a normal add.
+const DOWNLOAD_TEMP_EXTENSIONS = ['.opdownload', '.crdownload', '.part', '.!ut', '.tmp']
+function isDownloadTempPath(p: string): boolean {
+  const lower = p.toLowerCase()
+  return DOWNLOAD_TEMP_EXTENSIONS.some(ext => lower.endsWith(ext))
+}
+
 function syncLibraryWatchers(scanPaths: string[]): void {
   if (!productionListening) return
   const key = JSON.stringify(scanPaths)
@@ -405,6 +415,7 @@ function syncLibraryWatchers(scanPaths: string[]): void {
     // keep it alive; persistent handles would otherwise pin test runners.
     persistent: false,
     awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 100 },
+    ignored: isDownloadTempPath,
   })
   const relevant = new Set(['add', 'change', 'unlink', 'addDir', 'unlinkDir'])
   watcher.on('all', (event: string) => {

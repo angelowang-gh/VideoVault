@@ -25,6 +25,14 @@ export { isInProgress } from './utils'
 
 const AppContext = createContext<AppContextType | null>(null)
 
+// Watcher-driven auto refreshes restart the paged library load from page 1,
+// which blanks filtered views until every page streams back in. A burst of
+// file events (a download in progress, a bulk move) must not do that over and
+// over, so version-triggered refreshes are spaced at least this far apart; a
+// skipped bump keeps its stale baseline and lands once the window passes.
+// Manual refreshes are never throttled.
+const AUTO_REFRESH_MIN_INTERVAL_MS = 3000_000
+
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AppState>({
     videos: [],
@@ -358,14 +366,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     let disposed = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let baseline: number | null = null
+    let lastAutoRefreshAt = 0
     const tick = async () => {
       try {
         const { version } = await api.getLibraryVersion()
         if (disposed) return
         if (baseline !== null && version !== baseline && !refreshingLibrary.current && !document.hidden) {
-          baseline = version
-          await refreshVideos()
-          if (disposed) return
+          // Throttled: leave the baseline behind so the change re-triggers
+          // once the window passes, and keep polling on schedule.
+          if (Date.now() - lastAutoRefreshAt >= AUTO_REFRESH_MIN_INTERVAL_MS) {
+            lastAutoRefreshAt = Date.now()
+            baseline = version
+            await refreshVideos()
+            if (disposed) return
+          }
         } else {
           baseline = version
         }
