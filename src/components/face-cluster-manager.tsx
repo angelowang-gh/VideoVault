@@ -146,6 +146,36 @@ export function FaceClusterManager({ cluster, onClose }: { cluster: FaceClusterI
     }
   }
 
+  // Absorb the whole group into a target the user picks: unlike moving the
+  // selected faces one batch at a time, this carries the entire identity
+  // (including faces from unloaded folders) in one step and the target keeps
+  // its name.
+  const mergeInto = async (targetId: string) => {
+    const target = faceClusters.find(candidate => candidate.id === targetId)
+    if (!target || busy) return
+    const ok = await confirm(
+      `Merge "${cluster.name}" into "${target.name}"?\nAll faces (including unloaded folders) move there and "${target.name}" keeps its name.`
+    )
+    if (!ok) return
+    setBusy(true)
+    try {
+      await api.mergeFaceClusters(cluster.id, targetId)
+      await refreshFaces()
+      toast(`Merged "${cluster.name}" into "${target.name}"`, 'success')
+      onClose()
+    } catch (err) {
+      toast(`Merge failed: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const selectAll = () => {
+    setSelected(previous => new Set(faces?.map(face => face.id) ?? [...previous]))
+  }
+
+  const clearSelection = () => setSelected(new Set())
+
   // The split target picker offers every other group plus "new group"; named
   // people first so real names are easy to find.
   const isUnnamed = (name: string) => /^Person\s+\d+$/i.test(name)
@@ -191,6 +221,22 @@ export function FaceClusterManager({ cluster, onClose }: { cluster: FaceClusterI
 
         <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-4 py-2">
           <select
+            aria-label="Merge this person into another person"
+            value=""
+            disabled={busy || others.length === 0}
+            onChange={event => {
+              const value = event.target.value
+              if (!value) return
+              void mergeInto(value)
+            }}
+            className="h-8 rounded-md border border-border bg-surface px-2 text-xs disabled:opacity-50"
+          >
+            <option value="">Merge this person into…</option>
+            {others.map(candidate => (
+              <option key={candidate.id} value={candidate.id}>{candidate.name}</option>
+            ))}
+          </select>
+          <select
             aria-label="Move selected faces to another person"
             value=""
             disabled={selected.size === 0 || busy}
@@ -208,6 +254,19 @@ export function FaceClusterManager({ cluster, onClose }: { cluster: FaceClusterI
               <option key={candidate.id} value={candidate.id}>{candidate.name}</option>
             ))}
           </select>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={busy || !faces || faces.length === 0 || selected.size === faces.length}
+            onClick={selectAll}
+          >
+            Select all
+          </Button>
+          {selected.size > 0 && (
+            <Button variant="ghost" size="sm" disabled={busy} onClick={clearSelection}>
+              Clear ({selected.size})
+            </Button>
+          )}
           <Button variant="outline" size="sm" disabled={selected.size === 0 || busy} onClick={() => void markFalsePositive()}>
             <UserMinus className="mr-1 h-3.5 w-3.5" />
             Mark false positive{selected.size > 0 ? ` (${selected.size})` : ''}
