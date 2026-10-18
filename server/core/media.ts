@@ -4,7 +4,8 @@ import ffmpegPath from 'ffmpeg-static'
 import type express from 'express'
 import { defaultMeta, persistVideoMeta } from './data'
 import type { VideoMeta } from './types'
-import { noteLibraryChanged, classifyResolution, classifyOrientation, classifyDuration } from './scan'
+import { classifyResolution, classifyOrientation, classifyDuration } from './scan'
+import { noteVideoMetaChanged } from './library-version'
 import { loadData } from './data'
 
 // --- Safe file streaming ---
@@ -263,11 +264,11 @@ function recordDecodeFailure(videoId: string): void {
   decodeFailures.set(videoId, Date.now())
   // The card badge (meta.undecodable) is derived from this cache, so clients
   // must refresh to pick the new state up.
-  noteLibraryChanged()
+  noteVideoMetaChanged(videoId)
 }
 
 function clearDecodeFailure(videoId: string): void {
-  if (decodeFailures.delete(videoId)) noteLibraryChanged()
+  if (decodeFailures.delete(videoId)) noteVideoMetaChanged(videoId)
 }
 
 function probeVideoInfoCached(videoId: string, videoPath: string): Promise<ProbeInfo> {
@@ -327,7 +328,7 @@ function captureProbeMeta(videoId: string, videoPath: string): Promise<void> {
     if (!changed) return
     fresh.videoMeta[videoId] = meta
     persistVideoMeta(videoId)
-    noteLibraryChanged()
+    noteVideoMetaChanged(videoId)
   }, () => { /* probe failed; retried on a later thumbnail request */ })
 }
 

@@ -25,13 +25,14 @@ export { isInProgress } from './utils'
 
 const AppContext = createContext<AppContextType | null>(null)
 
-// Watcher-driven auto refreshes restart the paged library load from page 1,
-// which blanks filtered views until every page streams back in. A burst of
-// file events (a download in progress, a bulk move) must not do that over and
-// over, so version-triggered refreshes are spaced at least this far apart; a
-// skipped bump keeps its stale baseline and lands once the window passes.
-// Manual refreshes are never throttled.
-const AUTO_REFRESH_MIN_INTERVAL_MS = 3000_000
+// Watcher-driven structure refreshes (file add/remove/move) restart the paged
+// library load from page 1, which blanks filtered views until every page
+// streams back in. The server debounces a burst of file events into one bump,
+// and this spacing is a final fuse against refresh loops. Metadata edits and
+// probe write-backs never land here: they merge in place through
+// /api/videos/meta-delta without touching pagination.
+const STRUCTURE_REFRESH_MIN_INTERVAL_MS = 5000
+const LIBRARY_POLL_INTERVAL_MS = 5000
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AppState>({
@@ -359,39 +360,75 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     init()
   }, [refreshVideos, refreshTags, refreshCollections, refreshTrash, refreshCountries, refreshScenes, refreshPersons])
 
+  // Merges per-video metadata changes (edits from another client, probe
+  // write-backs) into the loaded pages without resetting pagination or the
+  // duplicate queue. Sidebar counts stay stale until the next full refresh.
+  const patchVideoMetaInPlace = useCallback((entries: Array<{ id: string; meta: VideoMeta }>) => {
+    if (entries.length === 0) return
+    setState(s => {
+      const metaById = new Map(entries.map(entry => [entry.id, entry.meta]))
+      let touched = false
+      const videos = s.videos.map(video => {
+        const meta = metaById.get(video.id)
+        if (!meta) return video
+        touched = true
+        return { ...video, meta }
+      })
+      return touched ? { ...s, videos } : s
+    })
+  }, [])
+
   // Follow server-side library changes (folder watching, deletes, moves): poll
-  // a cheap version counter and refresh only when it moved. The first poll
-  // establishes the baseline instead of refreshing.
+  // a cheap version pair and react only to what moved. structureVersion pays
+  // for a full refresh; metaVersion merges in place. The first poll
+  // establishes the baselines instead of refreshing. While the tab is hidden
+  // the baselines are frozen, so returning to the foreground catches up on the
+  // next tick instead of silently adopting the new version as "seen".
   useEffect(() => {
     let disposed = false
     let timer: ReturnType<typeof setTimeout> | undefined
-    let baseline: number | null = null
-    let lastAutoRefreshAt = 0
+    let structureBaseline: number | null = null
+    let metaBaseline: number | null = null
+    let lastStructureRefreshAt = 0
     const tick = async () => {
       try {
-        const { version } = await api.getLibraryVersion()
+        const versions = await api.getLibraryVersion()
         if (disposed) return
-        if (baseline !== null && version !== baseline && !refreshingLibrary.current && !document.hidden) {
-          // Throttled: leave the baseline behind so the change re-triggers
-          // once the window passes, and keep polling on schedule.
-          if (Date.now() - lastAutoRefreshAt >= AUTO_REFRESH_MIN_INTERVAL_MS) {
-            lastAutoRefreshAt = Date.now()
-            baseline = version
-            await refreshVideos()
+        if (structureBaseline === null || metaBaseline === null) {
+          structureBaseline = versions.structureVersion
+          metaBaseline = versions.metaVersion
+        } else if (!document.hidden && !refreshingLibrary.current) {
+          if (versions.structureVersion !== structureBaseline) {
+            // Throttled: leave the baseline behind so the change re-triggers
+            // once the window passes, and keep polling on schedule.
+            if (Date.now() - lastStructureRefreshAt >= STRUCTURE_REFRESH_MIN_INTERVAL_MS) {
+              lastStructureRefreshAt = Date.now()
+              structureBaseline = versions.structureVersion
+              metaBaseline = versions.metaVersion
+              await refreshVideos()
+              if (disposed) return
+            }
+          } else if (versions.metaVersion !== metaBaseline) {
+            const since = metaBaseline
+            const delta = await api.getVideoMetaDelta(since)
+            if (disposed) return
+            // reset means the log no longer covers `since` (server restart or
+            // overflow) — only a full refresh can catch up.
+            if (delta.reset) await refreshVideos()
+            else patchVideoMetaInPlace(delta.videos)
+            metaBaseline = delta.metaVersion
             if (disposed) return
           }
-        } else {
-          baseline = version
         }
       } catch { /* server briefly unreachable; retry on the next tick */ }
-      if (!disposed) timer = setTimeout(() => { void tick() }, 5000)
+      if (!disposed) timer = setTimeout(() => { void tick() }, LIBRARY_POLL_INTERVAL_MS)
     }
     void tick()
     return () => {
       disposed = true
       clearTimeout(timer)
     }
-  }, [refreshVideos])
+  }, [refreshVideos, patchVideoMetaInPlace])
 
   const setFilter = useCallback(<K extends keyof Filters>(key: K, value: Filters[K]) => {
     setState(s => ({ ...s, filters: { ...s.filters, [key]: value } }))

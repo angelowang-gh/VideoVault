@@ -1,0 +1,41 @@
+// Meta-change tracking, kept apart from the scan module so the persistence
+// layer can notify without an import cycle. Where a structure change (file
+// add/delete/move) forces clients to restart their paged library load, a meta
+// change (probe results, user edits, covers, person-name applies, decode
+// marks) merges in place through /api/videos/meta-delta.
+
+let metaVersion = 0
+
+// Ring log of per-video meta changes: clients ask for everything past their
+// baseline and patch their already-loaded pages. The floor tracks evicted
+// versions so an overflowed client is told to reload instead of silently
+// missing entries.
+const META_CHANGE_LOG_LIMIT = 2000
+const metaChangeLog: Array<{ version: number; videoId: string }> = []
+let metaChangeLogFloor = 0
+
+export function noteVideoMetaChanged(videoId: string): void {
+  metaVersion++
+  metaChangeLog.push({ version: metaVersion, videoId })
+  if (metaChangeLog.length > META_CHANGE_LOG_LIMIT) {
+    const evicted = metaChangeLog.splice(0, metaChangeLog.length - META_CHANGE_LOG_LIMIT)
+    metaChangeLogFloor = evicted[evicted.length - 1].version
+  }
+}
+
+export function getMetaVersion(): number { return metaVersion }
+
+// since is a metaVersion the client already merged. In-memory counters reset
+// on restart, so a since ahead of the current version (or behind the evicted
+// floor) can only be reconciled by a full reload.
+export function getVideoMetaDeltaSince(since: number): { reset: boolean; currentVersion: number; videoIds: string[] } {
+  if (!Number.isInteger(since) || since < 0 || since > metaVersion || since < metaChangeLogFloor) {
+    return { reset: true, currentVersion: metaVersion, videoIds: [] }
+  }
+  const changed = new Set<string>()
+  for (const entry of metaChangeLog) {
+    if (entry.version <= since) continue
+    changed.add(entry.videoId)
+  }
+  return { reset: false, currentVersion: metaVersion, videoIds: [...changed] }
+}

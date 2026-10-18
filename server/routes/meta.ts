@@ -3,7 +3,7 @@ import { v4 as uuidv4 } from 'uuid'
 import type { Tag, VideoMeta } from '../core/types'
 import { app } from '../app'
 import { defaultMeta, loadData, persistSetting, persistTags, persistDeletedTag, persistVideoTags, persistVideoMeta } from '../core/data'
-import { findVideo, noteLibraryChanged } from '../core/scan'
+import { findVideo } from '../core/scan'
 import { isTrustedWriteRequest } from '../core/access'
 
 // --- Shared write guards ---

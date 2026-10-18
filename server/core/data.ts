@@ -5,6 +5,7 @@ import type { AppData, PlayStats, ScanPathDefault, SuppressedFace, VideoInfo, Vi
 import { v4 as uuidv4 } from 'uuid'
 import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, ensureDataDir } from './paths'
 import { FACE_ENGINE_ID } from './face-engine'
+import { noteVideoMetaChanged } from './library-version'
 
 
 function applyDataMigrations(data: AppData): AppData {
@@ -510,6 +511,9 @@ function persistVideoMeta(videoId: string): void {
     if (meta) upsertMetaRow().run(videoId, JSON.stringify(meta))
     else db.prepare('DELETE FROM video_meta WHERE video_id = ?').run(videoId)
   })
+  // Every meta writer (user edits, probe results, covers, person-name applies)
+  // funnels through here, so the delta log hook catches them all.
+  noteVideoMetaChanged(videoId)
 }
 
 // One transaction for a whole folder's default-metadata application: thousands
@@ -524,6 +528,7 @@ export function persistVideoMetas(videoIds: string[]): void {
     }
   })
   guardedPersist(write)
+  for (const videoId of videoIds) noteVideoMetaChanged(videoId)
 }
 
 function persistWatch(videoId: string): void {

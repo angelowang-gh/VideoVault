@@ -58,7 +58,9 @@ export const api = {
     const query = params.toString()
     return request<ScanResult>(`/videos${query ? `?${query}` : ''}`)
   },
-  getLibraryVersion: (signal?: AbortSignal) => request<{ version: number }>('/library-version', { signal }),
+  getLibraryVersion: (signal?: AbortSignal) => request<{ structureVersion: number; metaVersion: number }>('/library-version', { signal }),
+  getVideoMetaDelta: (since: number, signal?: AbortSignal) =>
+    request<{ reset: boolean; metaVersion: number; videos: Array<{ id: string; meta: VideoMeta }> }>(`/videos/meta-delta?since=${since}`, { signal }),
   getVideoDuplicates: (signal?: AbortSignal) => request<VideoDuplicatesResult>('/video-duplicates', { signal }),
   checkVideoDuplicates: (input: VideoDuplicatesCheckRequest, signal?: AbortSignal) => request<{ generation: string }>('/video-duplicates/check', {
     method: 'POST',

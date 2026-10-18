@@ -5,6 +5,7 @@ import chokidar, { type FSWatcher } from 'chokidar'
 import type { AppData, ScanPathDefault, VideoInfo, VideoMeta, WatchState } from './types'
 import { VIDEO_EXTENSIONS, SHOTS_DIR, THUMB_DIR, getThumbPath, getCoverPath, getFaceThumbPath, getRemuxPath, getAllHlsDirs } from './paths'
 import { defaultMeta, loadData, persistVideoPurge, persistScanSnapshot, loadScanSnapshot, persistVideoMetas } from './data'
+import { getMetaVersion } from './library-version'
 
 // --- Helpers ---
 
@@ -275,7 +276,7 @@ function scheduleScanRevalidate(dirPath: string): void {
       try { persistScanSnapshot(dirPath, entries) } catch { /* the next scan persists again */ }
       // The tree moved without the watcher seeing it (depth > 16, network
       // drives): bump the version so clients still learn to refetch.
-      noteLibraryChanged()
+      noteLibraryStructureChanged()
     }
   })()
   const tracked = work.catch(() => { /* best effort; the next request revalidates again */ })
@@ -363,21 +364,22 @@ function invalidateScanCache(dirPath?: string): void {
 }
 // --- Library watching ---
 // The scan signature already catches tree changes lazily, but clients only
-// refetch when told to. Watching the scan paths turns every add/delete/move
-// into a version bump that the client polls and follows with a refresh.
-let libraryVersion = 0
+// refetch when told to. Structure bumps (add/delete/move) restart the client's
+// paged library load; meta bumps live in core/library-version.ts and merge in
+// place through /api/videos/meta-delta.
+let structureVersion = 0
 let libraryWatchedKey = ''
 let libraryWatcher: FSWatcher | null = null
 let libraryChangeTimer: NodeJS.Timeout | null = null
 
 // Bursts (a move, a batch delete, a download finishing) settle before the
 // version bumps, so one change window costs a single client refresh.
-function noteLibraryChanged(): void {
+function noteLibraryStructureChanged(): void {
   if (libraryChangeTimer) return
   const timer = setTimeout(() => {
     libraryChangeTimer = null
     invalidateScanCache()
-    libraryVersion++
+    structureVersion++
   }, 800)
   // The bump must never delay shutdown or test exit by itself.
   timer.unref?.()
@@ -419,7 +421,7 @@ function syncLibraryWatchers(scanPaths: string[]): void {
   })
   const relevant = new Set(['add', 'change', 'unlink', 'addDir', 'unlinkDir'])
   watcher.on('all', (event: string) => {
-    if (relevant.has(event)) noteLibraryChanged()
+    if (relevant.has(event)) noteLibraryStructureChanged()
   })
   watcher.on('error', (err: unknown) => console.error('[watch]', err instanceof Error ? err.message : err))
   libraryWatcher = watcher
@@ -609,11 +611,13 @@ export function markProductionListening(): void { productionListening = true }
 // would otherwise see every tick scan folders, fork ffmpeg or start network
 // downloads — stays completely idle.
 export function isProductionListening(): boolean { return productionListening }
-export function getLibraryVersion(): number { return libraryVersion }
+export function getLibraryVersion(): { structureVersion: number; metaVersion: number } {
+  return { structureVersion, metaVersion: getMetaVersion() }
+}
 
 export {
   generateVideoId, classifyDuration, classifyResolution, classifyOrientation, scanDirectoryRaw, invalidateScanCache, scanDirectory,
-  getActiveVideoIds, noteLibraryChanged, syncLibraryWatchers, purgeVideoData, moveVideoFile,
+  getActiveVideoIds, noteLibraryStructureChanged, syncLibraryWatchers, purgeVideoData, moveVideoFile,
   lookupVideoRaw, findVideo, scanPathStatus, scanPathsHealth, isScanComplete,
   inferVideoYear, seedScanPathDefaults, applyScanPathDefaults,
 }

@@ -3,7 +3,6 @@ import { v4 as uuidv4 } from 'uuid'
 import type { AppData, Collection, CollectionItem } from '../core/types'
 import { app } from '../app'
 import { loadData, persistCollections } from '../core/data'
-import { noteLibraryChanged } from '../core/scan'
 import { isTrustedWriteRequest } from '../core/access'
 
 // --- Collections (ordered manual lists) ---

@@ -9,7 +9,7 @@ import { app } from '../app'
 import { defaultMeta, loadData, persistVideoMeta, persistSettingScalar, resetCacheStatsMemo } from '../core/data'
 import { DATA_DIR, REMUX_DIR, HLS_DIR, SHOTS_DIR, THUMB_DIR, ensureDataDir, getThumbPath, getCoverPath, getRemuxPath, getHlsTierDir } from '../core/paths'
 import {
-  lookupVideoRaw, findVideo, moveVideoFile, noteLibraryChanged, invalidateScanCache, hlsHook,
+  lookupVideoRaw, findVideo, moveVideoFile, noteLibraryStructureChanged, invalidateScanCache, hlsHook,
 } from '../core/scan'
 import {
   streamFile, parseRangeHeader, THUMB_WIDTH, runFfmpeg, runFfmpegCollect, captureProbeMeta, probeVideoInfoCached,
@@ -1337,7 +1337,7 @@ function pumpConvertQueue(): void {
         // the same month group as the original instead of "today".
         const srcStat = fs.statSync(item.srcPath)
         fs.utimesSync(item.outPath, srcStat.atime, srcStat.mtime)
-        noteLibraryChanged()
+        noteLibraryStructureChanged()
       } else {
         try { if (fs.existsSync(item.tmpPath)) fs.unlinkSync(item.tmpPath) } catch { /* best effort */ }
         const reason = status?.error ?? 'Conversion failed'

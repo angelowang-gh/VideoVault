@@ -6,7 +6,7 @@ import type { AppData } from '../core/types'
 import { app } from '../app'
 import type { DeletedVideoRecord } from '../core/data'
 import { loadData, getRecentlyDeleted, setRecentlyDeleted, deleteDeletedRow, scrubVideoFromBackups, persistCollections, persistVideoMeta, persistVideoTags, persistWatch } from '../core/data'
-import { purgeVideoData, noteLibraryChanged, invalidateScanCache } from '../core/scan'
+import { purgeVideoData, invalidateScanCache } from '../core/scan'
 import { isLocalControlRequest } from '../core/access'
 
 // Permanently destroys a recycled file: locates the $I/$R metadata pair that

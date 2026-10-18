@@ -1,6 +1,6 @@
 import fs from 'fs'
 import path from 'path'
-import type { AppData, Collection, ScanPathDefault, VideoInfo } from '../core/types'
+import type { AppData, Collection, ScanPathDefault, VideoInfo, VideoMeta } from '../core/types'
 import { spawn } from 'child_process'
 import express from 'express'
 import { app } from '../app'
@@ -10,7 +10,7 @@ import {
   persistVideoMigration, defaultMeta, collectCacheStats, persistSettingScalar, withDbTransaction, purgeScanSnapshot,
 } from '../core/data'
 import {
-  getLibraryVersion, noteLibraryChanged, syncLibraryWatchers, invalidateScanCache,
+  getLibraryVersion, noteLibraryStructureChanged, syncLibraryWatchers, invalidateScanCache,
   scanDirectoryRaw, scanDirectory, purgeVideoData, moveVideoFile, hlsHook,
   classifyDuration, findVideo, generateVideoId, scanPathsHealth, isScanComplete,
   seedScanPathDefaults, applyScanPathDefaults,
@@ -18,6 +18,7 @@ import {
 import type { ScanPathHealth } from '../core/scan'
 import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs } from '../core/paths'
 import { captureProbeMeta, probeVideoInfoCached, isDecodeFailureCached } from '../core/media'
+import { getVideoMetaDeltaSince } from '../core/library-version'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { hasPassword } from '../core/auth'
 import { ensureThumbnail, ensureShots, enforceDerivedCacheLimit } from './stream'
@@ -26,7 +27,33 @@ import { syncDuplicatePaths, isInsideVideoRoot, videoStatKey, scanPathsKey, vali
 
 app.get('/api/library-version', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store')
-  res.json({ success: true, data: { version: getLibraryVersion() } })
+  res.json({ success: true, data: getLibraryVersion() })
+})
+// Registered before /api/videos/:videoId/* so "meta-delta" cannot be captured
+// as an id parameter.
+app.get('/api/videos/meta-delta', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store')
+  const sinceParam = req.query.since
+  if (typeof sinceParam !== 'string' || !/^\d+$/.test(sinceParam)) {
+    res.status(400).json({ success: false, error: 'since must be a non-negative integer metaVersion' })
+    return
+  }
+  const delta = getVideoMetaDeltaSince(Number(sinceParam))
+  if (delta.reset) {
+    // The client's position fell outside the retained log (server restart or
+    // overflow); it must fall back to a full refresh.
+    res.json({ success: true, data: { reset: true, metaVersion: delta.currentVersion, videos: [] } })
+    return
+  }
+  const data = loadData()
+  const videos: Array<{ id: string; meta: VideoMeta }> = []
+  for (const videoId of delta.videoIds) {
+    const meta = data.videoMeta[videoId]
+    if (!meta) continue
+    // Same transient CORRUPT badge stamping as /api/videos.
+    videos.push({ id: videoId, meta: isDecodeFailureCached(videoId) ? { ...meta, undecodable: true } : meta })
+  }
+  res.json({ success: true, data: { reset: false, metaVersion: delta.currentVersion, videos } })
 })
 app.post('/api/videos/:videoId/reveal', async (req, res) => {
   // CORS alone does not prevent a foreign page from launching a local application.
@@ -795,7 +822,7 @@ app.post('/api/library/orphans/cleanup', (req, res) => {
     cleaned.push(id)
   }
   const backupsScrubbed = cleaned.length > 0 ? scrubVideoFromBackups(cleaned) : 0
-  if (cleaned.length > 0) noteLibraryChanged()
+  if (cleaned.length > 0) noteLibraryStructureChanged()
   res.json({ success: true, data: { cleaned: cleaned.length, backupsScrubbed } })
 })
 // --- Library snapshot: tracks the last scan so moves and renames can be detected ---
