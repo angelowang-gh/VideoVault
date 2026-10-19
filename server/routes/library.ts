@@ -10,12 +10,13 @@ import {
   persistVideoMigration, defaultMeta, collectCacheStats, persistSettingScalar, withDbTransaction, purgeScanSnapshot,
 } from '../core/data'
 import {
-  getLibraryVersion, noteLibraryStructureChanged, syncLibraryWatchers, invalidateScanCache,
-  scanDirectoryRaw, scanDirectory, purgeVideoData, moveVideoFile, hlsHook,
+  getLibraryVersion, getScanFreshnessStamp, noteLibraryStructureChanged, syncLibraryWatchers, invalidateScanCache,
+  scanDirectoryRaw, scanDirectory, scheduleScanRevalidate, isProductionListening,
+  purgeVideoData, moveVideoFile, hlsHook,
   classifyDuration, findVideo, generateVideoId, scanPathsHealth, isScanComplete,
   seedScanPathDefaults, applyScanPathDefaults,
 } from '../core/scan'
-import type { ScanPathHealth } from '../core/scan'
+import type { RawVideoEntry, ScanPathHealth } from '../core/scan'
 import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs } from '../core/paths'
 import { captureProbeMeta, probeVideoInfoCached, isDecodeFailureCached } from '../core/media'
 import { getVideoMetaDeltaSince } from '../core/library-version'
@@ -136,7 +137,7 @@ function isWatchComplete(position: number, duration: number): boolean {
   return position / duration >= 0.95 || duration - position <= 5
 }
 
-function buildLibraryCounts(videos: VideoInfo[], scanPaths: string[], collections: Collection[]) {
+function buildLibraryCounts(rows: RawVideoEntry[], data: AppData, scanPaths: string[], collections: Collection[]) {
   const resolutionCounts: Record<string, number> = {}
   const orientationCounts: Record<string, number> = {}
   const ratingCounts: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 }
@@ -158,15 +159,15 @@ function buildLibraryCounts(videos: VideoInfo[], scanPaths: string[], collection
   let recentCount = 0
   let favoriteCount = 0
 
-  for (const video of videos) {
-    const meta = video.meta
-    const watch = video.watch
-    totalBytes += video.size
+  for (const entry of rows) {
+    const meta = data.videoMeta[entry.id] || defaultMeta
+    const watch = data.watchState[entry.id] ?? null
+    totalBytes += entry.size
     if (meta.duration && meta.duration > 0) totalDuration += meta.duration
     else unknownDuration++
-    const year = yearKeyOf(video.lastModified)
+    const year = yearKeyOf(entry.lastModified)
     yearCounts[year] = (yearCounts[year] || 0) + 1
-    const month = monthKeyOf(video.lastModified)
+    const month = monthKeyOf(entry.lastModified)
     monthCounts[month] = (monthCounts[month] || 0) + 1
     if (meta.resolution) resolutionCounts[meta.resolution] = (resolutionCounts[meta.resolution] || 0) + 1
     if (meta.orientation) orientationCounts[meta.orientation] = (orientationCounts[meta.orientation] || 0) + 1
@@ -175,11 +176,11 @@ function buildLibraryCounts(videos: VideoInfo[], scanPaths: string[], collection
     if (meta.country) countryCounts[meta.country] = (countryCounts[meta.country] || 0) + 1
     if (meta.scene) sceneCounts[meta.scene] = (sceneCounts[meta.scene] || 0) + 1
     if (meta.person) personCounts[meta.person] = (personCounts[meta.person] || 0) + 1
-    for (const tagId of video.tagIds) tagCounts[tagId] = (tagCounts[tagId] || 0) + 1
+    for (const tagId of data.videoTags[entry.id] || []) tagCounts[tagId] = (tagCounts[tagId] || 0) + 1
     if (meta.codec) codecCounts[meta.codec] = (codecCounts[meta.codec] || 0) + 1
     if (meta.favorite) favoriteCount++
     for (const scanPath of scanPaths) {
-      if (video.path.startsWith(scanPath)) {
+      if (entry.path.startsWith(scanPath)) {
         pathCounts[scanPath] = (pathCounts[scanPath] || 0) + 1
         break
       }
@@ -201,7 +202,7 @@ function buildLibraryCounts(videos: VideoInfo[], scanPaths: string[], collection
   for (const collection of collections) collectionCounts[collection.id] = collection.items.length
 
   return {
-    total: videos.length,
+    total: rows.length,
     totalBytes,
     totalDuration,
     unknownDuration,
@@ -226,29 +227,43 @@ function buildLibraryCounts(videos: VideoInfo[], scanPaths: string[], collection
   }
 }
 
-app.get('/api/videos', (req, res) => {
-  const data = loadData()
-  // Restarts and imports change the folder list without touching the endpoints
-  // above; the no-op key check keeps this free in the steady state.
-  syncLibraryWatchers(data.scanPaths)
-  const health = scanPathsHealth(data.scanPaths)
-  const scanComplete = isScanComplete(health)
-  const allVideos: VideoInfo[] = []
+// Only raw rows are cached; mutable metadata and whole-library counts stay live.
+interface LibraryRowsMemo {
+  key: string
+  sourceData: AppData
+  rows: RawVideoEntry[]
+  migrations: Array<{ videoId: string; oldId: string; name: string }>
+}
+let libraryRowsMemo: LibraryRowsMemo | null = null
 
+function projectRawVideo(entry: RawVideoEntry, data: AppData): VideoInfo {
+  return {
+    id: entry.id,
+    name: entry.name,
+    path: entry.path,
+    size: entry.size,
+    extension: entry.extension,
+    lastModified: entry.lastModified,
+    tagIds: data.videoTags[entry.id] || [],
+    meta: data.videoMeta[entry.id] || { ...defaultMeta },
+    watch: data.watchState[entry.id] ?? null,
+  }
+}
+
+function buildLibraryRowsMemo(data: AppData, health: ScanPathHealth[], scanComplete: boolean): LibraryRowsMemo {
+  const all: RawVideoEntry[] = []
   for (const { path: scanPath, status } of health) {
-    if (status === 'online') {
-      // New videos pick up the folder's default country/scene/year/rating (and
-      // a filename year) here, before the projection below reads their meta.
-      seedScanPathDefaults(data, scanPath)
-      const videos = scanDirectory(scanPath, data.videoTags, data.videoMeta, data.watchState)
-      allVideos.push(...videos)
-    }
+    if (status !== 'online') continue
+    // New videos pick up the folder's default country/scene/year/rating (and
+    // a filename year) here, before the per-request projection reads meta.
+    seedScanPathDefaults(data, scanPath)
+    all.push(...scanDirectoryRaw(scanPath))
   }
 
   const seen = new Set<string>()
-  const unique = allVideos.filter(v => {
-    if (seen.has(v.id)) return false
-    seen.add(v.id)
+  const rows = all.filter(entry => {
+    if (seen.has(entry.id)) return false
+    seen.add(entry.id)
     return true
   })
 
@@ -258,23 +273,44 @@ app.get('/api/videos', (req, res) => {
   const offlinePaths = scanComplete
     ? undefined
     : health.filter(entry => entry.status !== 'online').map(entry => path.resolve(entry.path))
-  const migrations = reconcileLibrary(data, unique, offlinePaths)
-  if (migrations.length) {
-    // The scan projected each video before the migration moved tags, meta and
-    // watch state onto the new ids; re-project the affected entries.
-    const migratedIds = new Set(migrations.map(m => m.videoId))
-    for (const video of unique) {
-      if (!migratedIds.has(video.id)) continue
-      video.tagIds = data.videoTags[video.id] || []
-      video.meta = data.videoMeta[video.id] || { ...defaultMeta }
-      video.watch = data.watchState[video.id] ?? null
-    }
-  }
+  const migrations = reconcileLibrary(data, rows, offlinePaths)
 
   // The id tiebreak keeps the order total, so a cursor can never straddle a
   // lastModified tie differently between two requests.
-  unique.sort((a, b) => b.lastModified - a.lastModified
+  rows.sort((a, b) => b.lastModified - a.lastModified
     || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  return { key: '', sourceData: data, rows, migrations }
+}
+
+app.get('/api/videos', (req, res) => {
+  const data = loadData()
+  // Restarts and imports change the folder list without touching the endpoints
+  // above; the no-op key check keeps this free in the steady state.
+  syncLibraryWatchers(data.scanPaths)
+  const health = scanPathsHealth(data.scanPaths)
+  const scanComplete = isScanComplete(health)
+  const keyOf = () => JSON.stringify([
+    getScanFreshnessStamp(data.scanPaths),
+    health.map(entry => [entry.path, entry.status]),
+    data.scanPathDefaults,
+  ])
+  let memo = libraryRowsMemo
+  if (!memo || memo.sourceData !== data || memo.key !== keyOf()) {
+    memo = buildLibraryRowsMemo(data, health, scanComplete)
+    // Cold fills change the generation, so retain the post-build stamp.
+    memo.key = keyOf()
+    libraryRowsMemo = memo
+  }
+  const rows = memo.rows
+  // Consume migration notifications once, even when later pages reuse the rows.
+  const migrations = memo.migrations
+  memo.migrations = []
+  // Memo hits must still revalidate paths beyond the watcher's reach.
+  if (isProductionListening()) {
+    for (const entry of health) {
+      if (entry.status === 'online') scheduleScanRevalidate(entry.path)
+    }
+  }
 
   // The undecodable mark is derived from the in-memory decode-failure cache,
   // never stored: stamp it onto a copy of each marked video's meta so cards
@@ -291,8 +327,9 @@ app.get('/api/videos', (req, res) => {
   const cursorParam = req.query.cursor
   const limitParam = req.query.limit
   if (cursorParam === undefined && limitParam === undefined) {
-    stampDecodeFailures(unique)
-    res.json({ success: true, data: { videos: unique, total: unique.length, counts: buildLibraryCounts(unique, data.scanPaths, data.collections), migrations } })
+    const videos = rows.map(entry => projectRawVideo(entry, data))
+    stampDecodeFailures(videos)
+    res.json({ success: true, data: { videos, total: rows.length, counts: buildLibraryCounts(rows, data, data.scanPaths, data.collections), migrations } })
     return
   }
 
@@ -321,17 +358,18 @@ app.get('/api/videos', (req, res) => {
     }
     // After "<lm>:<id>" come the rows sorting later: older files, or files at
     // the same moment with a larger id.
-    startIndex = unique.findIndex(v => v.lastModified < cursorModified
+    startIndex = rows.findIndex(v => v.lastModified < cursorModified
       || (v.lastModified === cursorModified && v.id > cursorId))
-    if (startIndex < 0) startIndex = unique.length
+    if (startIndex < 0) startIndex = rows.length
   }
 
-  const page = unique.slice(startIndex, startIndex + limit)
-  const last = page[page.length - 1]
-  const nextCursor = last && startIndex + page.length < unique.length
+  const pageRows = rows.slice(startIndex, startIndex + limit)
+  const last = pageRows[pageRows.length - 1]
+  const nextCursor = last && startIndex + pageRows.length < rows.length
     ? `${last.lastModified}:${last.id}` : null
+  const page = pageRows.map(entry => projectRawVideo(entry, data))
   stampDecodeFailures(page)
-  res.json({ success: true, data: { videos: page, nextCursor, total: unique.length, counts: buildLibraryCounts(unique, data.scanPaths, data.collections), migrations } })
+  res.json({ success: true, data: { videos: page, nextCursor, total: rows.length, counts: buildLibraryCounts(rows, data, data.scanPaths, data.collections), migrations } })
 })
 
 // --- Scan paths ---
@@ -915,7 +953,7 @@ function migrateVideoData(data: AppData, oldId: string, newId: string) {
 // would pose as "disappeared" and a same-size newcomer could steal its
 // identity — and snapshot entries under those paths are carried forward so
 // detection still works once the folder returns.
-function reconcileLibrary(data: AppData, current: VideoInfo[], offlinePaths?: string[]): Array<{ videoId: string; oldId: string; name: string }> {
+function reconcileLibrary(data: AppData, current: RawVideoEntry[], offlinePaths?: string[]): Array<{ videoId: string; oldId: string; name: string }> {
   const snapshot = loadLibrarySnapshot()
   const currentIds = new Set(current.map(v => v.id))
   const disappeared = Object.keys(snapshot).filter(id => !currentIds.has(id))
@@ -936,7 +974,7 @@ function reconcileLibrary(data: AppData, current: VideoInfo[], offlinePaths?: st
         if (!sameName && similarity < 0.5) continue
         let score = sameName ? 2 : similarity
         const oldDuration = data.videoMeta[oldId]?.duration
-        const newDuration = addedVideo.meta.duration
+        const newDuration = data.videoMeta[addedVideo.id]?.duration
         if (oldDuration && newDuration && Math.abs(oldDuration - newDuration) < 2) score += 1
         const list = candidates.get(addedVideo.id) ?? []
         list.push({ oldId, score, sameName })

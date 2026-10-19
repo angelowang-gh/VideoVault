@@ -153,6 +153,11 @@ export interface ScanCacheEntry {
 
 const scanCache = new Map<string, ScanCacheEntry>()
 
+let scanCacheGeneration = 0
+const scanCacheInvalidatedPaths = new Set<string>()
+// Global invalidation disables cold-start snapshots for the rest of this process.
+let scanSnapshotsAllowed = true
+
 // Signature of the whole tree below a scan path: one readdir per directory plus
 // a stat per directory, but no per-file stats, so it stays far cheaper than the
 // full scan it guards. Directory mtimes change whenever a direct child is
@@ -254,30 +259,30 @@ const scanRevalidateStartedAt = new Map<string, number>()
 const SCAN_REVALIDATE_MIN_INTERVAL_MS = 2000
 
 function scheduleScanRevalidate(dirPath: string): void {
-  if (scanRevalidateInFlight.has(dirPath)) return
+  const cached = scanCache.get(dirPath)
+  if (!cached || scanRevalidateInFlight.has(dirPath)) return
   const now = Date.now()
   if (now - (scanRevalidateStartedAt.get(dirPath) ?? 0) < SCAN_REVALIDATE_MIN_INTERVAL_MS) return
   scanRevalidateStartedAt.set(dirPath, now)
   const work = (async () => {
     const signature = await computeRootSignatureAsync(dirPath)
-    // An unreadable path counts as gone, exactly like the old synchronous check.
+    if (scanCache.get(dirPath) !== cached) return
     if (signature === null) {
-      scanCache.delete(dirPath)
+      invalidateScanCache(dirPath)
+      structureVersion++
       return
     }
-    const cached = scanCache.get(dirPath)
-    if (cached && cached.rootSignature === signature) return
+    if (cached.rootSignature === signature) return
     const entries = await scanDirectoryRawAsync(dirPath)
-    // Only a still-present, still-stale entry is replaced; an invalidation
-    // that landed meanwhile already scheduled its own synchronous rescan.
-    const current = scanCache.get(dirPath)
-    if (!current || current.rootSignature !== signature) {
-      scanCache.set(dirPath, { entries, rootSignature: await computeRootSignatureAsync(dirPath) ?? signature })
-      try { persistScanSnapshot(dirPath, entries) } catch { /* the next scan persists again */ }
-      // The tree moved without the watcher seeing it (depth > 16, network
-      // drives): bump the version so clients still learn to refetch.
-      noteLibraryStructureChanged()
-    }
+    const afterSignature = await computeRootSignatureAsync(dirPath)
+    // Never overwrite a newer scan or accept a tree that changed mid-walk.
+    if (scanCache.get(dirPath) !== cached || afterSignature !== signature) return
+    scanCache.set(dirPath, { entries, rootSignature: signature })
+    scanCacheGeneration++
+    videoRawIndex = null
+    try { persistScanSnapshot(dirPath, entries) } catch { /* the next scan persists again */ }
+    // Notify without invalidating the fresh cache and forcing a second scan.
+    structureVersion++
   })()
   const tracked = work.catch(() => { /* best effort; the next request revalidates again */ })
     .finally(() => { scanRevalidateInFlight.delete(dirPath) })
@@ -294,7 +299,8 @@ function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
     scheduleScanRevalidate(dirPath)
     return cached.entries
   }
-  if (!cached && productionListening) {
+  // Invalidated paths must not reload the same stale snapshot.
+  if (!cached && scanSnapshotsAllowed && !scanCacheInvalidatedPaths.has(dirPath) && productionListening) {
     // Cold start with a populated database: serve the last persisted snapshot
     // and let the background revalidation prove it, instead of blocking the
     // first request on a full recursive walk. A stale snapshot only costs one
@@ -302,10 +308,12 @@ function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
     const snapshot = loadScanSnapshot(dirPath)
     if (snapshot !== null) {
       scanCache.set(dirPath, { entries: snapshot, rootSignature: '' })
+      scanCacheGeneration++
       scheduleScanRevalidate(dirPath)
       return snapshot
     }
   }
+  scanCacheInvalidatedPaths.delete(dirPath)
   if (cached) {
     // No watcher is running (the test harness never marks production
     // listening), so this synchronous signature check is the only change
@@ -313,6 +321,7 @@ function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
     const signature = computeRootSignature(dirPath)
     if (signature === null || signature !== cached.rootSignature) {
       scanCache.delete(dirPath)
+      scanCacheGeneration++
     } else {
       return cached.entries
     }
@@ -352,14 +361,22 @@ function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
     entries,
     rootSignature: computeRootSignature(dirPath) ?? '',
   })
+  scanCacheGeneration++
   try { persistScanSnapshot(dirPath, entries) } catch { /* the next scan persists again */ }
   return entries
 }
 
 // Drop cached entries for one scan path (or all of them when omitted).
 function invalidateScanCache(dirPath?: string): void {
-  if (dirPath) scanCache.delete(dirPath)
-  else scanCache.clear()
+  if (dirPath) {
+    scanCache.delete(dirPath)
+    scanCacheInvalidatedPaths.add(dirPath)
+  } else {
+    scanCache.clear()
+    scanCacheInvalidatedPaths.clear()
+    scanSnapshotsAllowed = false
+  }
+  scanCacheGeneration++
   videoRawIndex = null
 }
 // --- Library watching ---
@@ -615,9 +632,15 @@ export function getLibraryVersion(): { structureVersion: number; metaVersion: nu
   return { structureVersion, metaVersion: getMetaVersion() }
 }
 
+// Without a watcher, synchronous tree signatures remain the freshness authority.
+export function getScanFreshnessStamp(scanPaths: string[]): string {
+  if (productionListening) return `v${structureVersion}:g${scanCacheGeneration}`
+  return JSON.stringify([scanCacheGeneration, scanPaths.map(computeRootSignature)])
+}
+
 export {
   generateVideoId, classifyDuration, classifyResolution, classifyOrientation, scanDirectoryRaw, invalidateScanCache, scanDirectory,
   getActiveVideoIds, noteLibraryStructureChanged, syncLibraryWatchers, purgeVideoData, moveVideoFile,
-  lookupVideoRaw, findVideo, scanPathStatus, scanPathsHealth, isScanComplete,
+  lookupVideoRaw, findVideo, scanPathStatus, scanPathsHealth, isScanComplete, scheduleScanRevalidate,
   inferVideoYear, seedScanPathDefaults, applyScanPathDefaults,
 }

@@ -23,6 +23,7 @@ const { startServer } = (() => {
 
   async function startServer(tempRoot, behavior) {
     let capturedApp
+    const timers = new Set()
     const remotes = new Map()
     let requestNumber = 0
     const wrappedExpress = Object.assign(function (...args) {
@@ -33,9 +34,20 @@ const { startServer } = (() => {
     }, express)
     const isolatedProcess = Object.create(process, { cwd: { value: () => tempRoot } })
     const module = { exports: {} }
-    vm.runInNewContext(compiledServer, {
+    const instrumentation = `
+      module.exports.__pagination = {
+        enableProduction: markProductionListening,
+        invalidate: invalidateScanCache,
+        raw: scanDirectoryRaw,
+        memo: () => libraryRowsMemo,
+        revalidate: path => { scanRevalidateStartedAt.delete(path); scheduleScanRevalidate(path) },
+        settle: () => Promise.all([...scanRevalidateInFlight.values()]),
+      }
+    `
+    vm.runInNewContext(compiledServer + instrumentation, {
       require: id => {
         if (id === 'express') return wrappedExpress
+        if (id === 'chokidar') return { watch: () => ({ on() { return this }, async close() {} }) }
         if (id === 'child_process' || id === 'node:child_process') {
           return { ...projectRequire('child_process'), spawn: () => { throw new Error('no spawn in pagination tests') } }
         }
@@ -50,10 +62,14 @@ const { startServer } = (() => {
       TextDecoder,
       TextEncoder,
       console,
-      setTimeout,
+      setTimeout: (callback, delay, ...args) => {
+        const timer = setTimeout(callback, delay, ...args)
+        timers.add(timer)
+        return timer
+      },
       clearTimeout,
-      setInterval,
-      clearInterval,
+      setInterval: () => ({ unref() {} }),
+      clearInterval: () => {},
       setImmediate,
       clearImmediate,
     }, { filename: sourcePath, timeout: 10000 })
@@ -74,7 +90,10 @@ const { startServer } = (() => {
     })
     return {
       state: module.exports.__test,
+      scan: module.exports.__pagination,
       async stop() {
+        await module.exports.__pagination.settle()
+        for (const timer of timers) clearTimeout(timer)
         if (typeof closeDatabase === 'function') closeDatabase()
         if (!server.listening) return
         await new Promise((resolve, reject) => {
@@ -227,6 +246,120 @@ test('invalid limit and cursor are rejected with 400', async t => {
   // Full listing stays available and untouched.
   const data = await f.api('GET', '/api/videos')
   assert.equal(data.videos.length, VIDEO_COUNT)
+})
+
+test('memoized cursor pages project live metadata, tags and watch state with full-library counts', async t => {
+  const f = await fixture(t)
+  const before = await f.api('GET', '/api/videos')
+  const memo = f.server.scan.memo()
+  const target = before.videos[5]
+  const tag = await f.api('POST', '/api/tags', { name: 'Review', color: 'red' })
+  await f.api('PUT', `/api/videos/${target.id}/meta`, { rating: 4, favorite: true })
+  await f.api('PUT', `/api/videos/${target.id}/tags`, { tagIds: [tag.id] })
+  await f.api('PUT', `/api/videos/${target.id}/progress`, { position: 60, duration: 600 })
+
+  const first = await f.api('GET', '/api/videos?limit=5')
+  assert.ok(!first.videos.some(v => v.id === target.id))
+  assert.equal(first.counts.ratingCounts[4], 1)
+  assert.equal(first.counts.tagCounts[tag.id], 1)
+  assert.equal(first.counts.favoriteCount, 1)
+  assert.equal(first.counts.continueCount, 1)
+  const next = await f.api('GET', `/api/videos?limit=5&cursor=${encodeURIComponent(first.nextCursor)}`)
+  assert.equal(next.videos[0].id, target.id)
+  assert.equal(next.videos[0].meta.rating, 4)
+  assert.deepEqual(next.videos[0].tagIds, [tag.id])
+  assert.equal(next.videos[0].watch.position, 60)
+  assert.equal(f.server.scan.memo(), memo, 'metadata edits and cursor pages reuse the structural pipeline')
+})
+
+test('folder defaults and imported state rebuild the memo without a file change', async t => {
+  const f = await fixture(t)
+  await f.api('GET', '/api/videos')
+  const before = f.server.scan.memo()
+  await f.api('PUT', '/api/scan-paths/defaults', { path: f.library, defaults: { country: 'Japan' } })
+  const seeded = await f.api('GET', '/api/videos?limit=5')
+  assert.ok(seeded.videos.every(v => v.meta.country === 'Japan'))
+  assert.equal(seeded.counts.countryCounts.Japan, VIDEO_COUNT)
+  const afterDefaults = f.server.scan.memo()
+  assert.notEqual(afterDefaults, before)
+
+  const imported = JSON.parse(JSON.stringify(f.server.state.getState()))
+  imported.videoMeta = {}
+  imported.scanPathDefaults = { [f.library]: { country: 'Japan' } }
+  f.server.state.setState(imported)
+  const restored = await f.api('GET', '/api/videos?limit=5')
+  assert.equal(restored.counts.countryCounts.Japan, VIDEO_COUNT)
+  assert.notEqual(f.server.scan.memo(), afterDefaults)
+})
+
+test('production global invalidation rescans every path, including unloaded snapshots', async t => {
+  const f = await fixture(t)
+  const other = path.join(f.root, 'other')
+  fs.mkdirSync(other)
+  fs.writeFileSync(path.join(other, 'old.mp4'), Buffer.alloc(500))
+  await f.api('POST', '/api/scan-paths', { path: other })
+  await f.api('GET', '/api/videos')
+  await f.restart()
+  f.server.scan.enableProduction()
+  fs.writeFileSync(path.join(f.library, 'new-first.mp4'), Buffer.alloc(501))
+  fs.writeFileSync(path.join(other, 'new-second.mp4'), Buffer.alloc(502))
+  fs.unlinkSync(path.join(other, 'old.mp4'))
+  f.server.scan.invalidate()
+
+  const fresh = await f.api('GET', '/api/videos')
+  assert.equal(fresh.total, VIDEO_COUNT + 2)
+  assert.ok(fresh.videos.some(v => v.name === 'new-first.mp4'))
+  assert.ok(fresh.videos.some(v => v.name === 'new-second.mp4'))
+  assert.ok(!fresh.videos.some(v => v.name === 'old.mp4'))
+  await f.server.scan.settle()
+  const memo = f.server.scan.memo()
+  await f.api('GET', '/api/videos?limit=5')
+  assert.equal(f.server.scan.memo(), memo, 'the next page reuses the rebuilt rows')
+})
+
+test('production path invalidation and background revalidation refresh cached rows', async t => {
+  const f = await fixture(t)
+  await f.api('GET', '/api/videos')
+  f.server.scan.enableProduction()
+  fs.writeFileSync(path.join(f.library, 'explicit.mp4'), Buffer.alloc(501))
+  f.server.scan.invalidate(f.library)
+  const explicit = await f.api('GET', '/api/videos')
+  assert.equal(explicit.total, VIDEO_COUNT + 1)
+  await f.server.scan.settle()
+  const before = f.server.scan.memo()
+
+  fs.writeFileSync(path.join(f.library, 'background.mp4'), Buffer.alloc(502))
+  f.server.scan.revalidate(f.library)
+  await f.server.scan.settle()
+  const raw = f.server.scan.raw(f.library)
+  assert.ok(raw.some(v => v.name === 'background.mp4'))
+  const refreshed = await f.api('GET', '/api/videos')
+  assert.equal(refreshed.total, VIDEO_COUNT + 2)
+  assert.notEqual(f.server.scan.memo(), before)
+  assert.equal(f.server.scan.raw(f.library), raw, 'notifying clients must retain the fresh scan')
+})
+
+test('a stale background job cannot overwrite a newer synchronous scan', async t => {
+  const f = await fixture(t)
+  await f.api('GET', '/api/videos')
+  f.server.scan.enableProduction()
+  fs.writeFileSync(path.join(f.library, 'racing.mp4'), Buffer.alloc(501))
+  f.server.scan.revalidate(f.library)
+  f.server.scan.invalidate(f.library)
+  const newer = f.server.scan.raw(f.library)
+  await f.server.scan.settle()
+  assert.equal(f.server.scan.raw(f.library), newer)
+  assert.ok(newer.some(v => v.name === 'racing.mp4'))
+})
+
+test('a file added after the first listing appears on the next request', async t => {
+  const f = await fixture(t)
+  await f.api('GET', '/api/videos')
+  fs.writeFileSync(path.join(f.library, 'added-later.mp4'), Buffer.alloc(512))
+  const data = await f.api('GET', '/api/videos')
+  assert.equal(data.total, VIDEO_COUNT + 1)
+  assert.ok(data.videos.some(v => v.name === 'added-later.mp4'),
+    'the memo must rebuild when the directory tree changes')
 })
 
 test('scan snapshots persist to the database and purge with the scan path', async t => {
