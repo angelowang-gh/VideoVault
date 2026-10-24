@@ -17,6 +17,7 @@ import { planLiveTranscode } from './routes/stream'
 import { acquireFfmpegSlot, releaseFfmpegSlot, activeFfmpegCount, FFMPEG_MAX_CONCURRENT } from './core/media'
 import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
 import { startFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, reanalyzeFaces, isAcceptableFaceDetection } from './core/face-pipeline'
+import { startMetaBackfill, getMetaBackfillStatus, __drainMetaBackfillForTests, __resetMetaBackfillForTests } from './core/meta-backfill'
 import { facePoseMetrics, alignedSharpness } from './core/face-engine'
 import { isUserNamedCluster, planClusterMerges } from './core/face-recluster'
 
@@ -64,6 +65,9 @@ try { enforceDerivedCacheLimit() } catch (err) { console.error('[cache-evict]', 
 // The face pipeline is server-owned: it keeps draining (and pauses only when
 // explicitly asked) regardless of any browser tab.
 startFacePipeline()
+// Same for the metadata backfill: duration/resolution/codec coverage reaches
+// 100% without any user action and stays there as files come and go.
+startMetaBackfill()
 
 // ffmpeg children must not outlive the server — a still-running transcode
 // would keep writing into a directory the next startup wipes as stale.
@@ -164,6 +168,13 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
       isAcceptable: isAcceptableFaceDetection,
       pose: facePoseMetrics,
       sharpness: alignedSharpness,
+    },
+    // Metadata backfill test hooks: drive one drain and read/reset status
+    // without the production-listening gate.
+    metaBackfillTest: {
+      drainOnce: __drainMetaBackfillForTests,
+      reset: __resetMetaBackfillForTests,
+      status: getMetaBackfillStatus,
     },
     DB_FILE,
     DATA_DIR,

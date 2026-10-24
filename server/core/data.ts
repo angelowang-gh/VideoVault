@@ -45,7 +45,8 @@ function looksLikeAppData(data: unknown): data is AppData {
 // never touch disk. Mutations go through the persist* helpers below, which
 // write exactly the affected rows inside a transaction, so a 5-second progress
 // report costs one upsert instead of rewriting the whole library.
-const DB_BACKUP_KEEP = 5
+const DB_BACKUP_KEEP = 3
+const DB_BACKUP_WEEKLY_TIER_MS = 7 * 24 * 60 * 60 * 1000
 const DB_BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000
 const DB_BACKUP_CHECK_INTERVAL_MS = 10 * 60 * 1000
 
@@ -382,13 +383,38 @@ function backupDatabaseFile(): string | null {
     // A missing manifest must not fail the backup itself.
     console.error('[backup] manifest write failed:', err)
   }
-  const backups = listDbBackups()
-  while (backups.length > DB_BACKUP_KEEP) {
-    const dropped = backups.shift()!
-    try { fs.unlinkSync(path.join(DATA_DIR, dropped)) } catch { /* already gone */ }
-    try { fs.unlinkSync(path.join(DATA_DIR, `${dropped}.manifest.json`)) } catch { /* already gone */ }
-  }
+  pruneDbBackups()
   return backupPath
+}
+
+function backupStampMs(name: string): number {
+  const stamp = name.slice('videovault.db.bak-'.length)
+  const [y, mo, d, h, mi, s] = stamp.split('-').map(Number)
+  // The stamp is UTC but parses as local time; the few hours of skew do not
+  // matter to a 24h cadence or a 7-day retention tier.
+  return new Date(y, mo - 1, d, h, mi, s).getTime()
+}
+
+// Retention: the newest DB_BACKUP_KEEP dailies always stay, plus the newest
+// backup at least a week old as the weekly tier — damage discovered days
+// later (a bad import, an accidental bulk edit) still has an older copy to
+// restore from. Everything older goes, manifest included.
+function pruneDbBackups(): void {
+  const backups = listDbBackups() // ascending by name = ascending by time
+  const now = Date.now()
+  const keep = new Set<string>()
+  let weeklyKept = false
+  for (let i = backups.length - 1; i >= 0; i--) {
+    const name = backups[i]
+    if (keep.size < DB_BACKUP_KEEP) { keep.add(name); continue }
+    if (!weeklyKept && now - backupStampMs(name) >= DB_BACKUP_WEEKLY_TIER_MS) {
+      keep.add(name)
+      weeklyKept = true
+      continue
+    }
+    try { fs.unlinkSync(path.join(DATA_DIR, name)) } catch { /* already gone */ }
+    try { fs.unlinkSync(path.join(DATA_DIR, `${name}.manifest.json`)) } catch { /* already gone */ }
+  }
 }
 
 function maybeAutoBackupDatabase(): void {
@@ -397,12 +423,7 @@ function maybeAutoBackupDatabase(): void {
   lastBackupCheckAt = now
   const backups = listDbBackups()
   if (backups.length) {
-    const stamp = backups[backups.length - 1].slice('videovault.db.bak-'.length)
-    const [y, mo, d, h, mi, s] = stamp.split('-').map(Number)
-    // The stamp is UTC but parses as local time; the few hours of skew do not
-    // matter to a 24h cadence.
-    const age = now - new Date(y, mo - 1, d, h, mi, s).getTime()
-    if (age < DB_BACKUP_INTERVAL_MS) return
+    if (now - backupStampMs(backups[backups.length - 1]) < DB_BACKUP_INTERVAL_MS) return
   }
   try {
     backupDatabaseFile()
@@ -942,9 +963,42 @@ function openAndLoadDatabase(): void {
   data = loadAllData()
   loadRecentlyDeleted()
   lastBackupCheckAt = Date.now()
+  migrateRatingProvenance()
   // Scan snapshots of paths no longer configured would resurrect as phantom
   // entries on a later re-add; drop them while the authoritative list is known.
   purgeScanSnapshotsExcept(data.scanPaths)
+}
+
+// One-time migration for the rating provenance split. Before ratingSource
+// existed, the folder-default backfill wrote its template rating (3) into the
+// same field as hand-set stars, so the library showed thousands of "user"
+// 3-star ratings nobody ever gave. Every legacy unmarked 3 falls back to
+// "unrated"; values with a known source and other legacy values (which could
+// only come from a human) are kept. Gated on a settings marker so it runs at
+// most once per database.
+function migrateRatingProvenance(): void {
+  if (getSettingValue<boolean>('ratingProvenanceMigrated', false)) return
+  const touched: string[] = []
+  for (const [videoId, meta] of Object.entries(data.videoMeta)) {
+    if (!meta || meta.rating !== 3 || meta.ratingSource !== undefined) continue
+    meta.rating = 0
+    touched.push(videoId)
+  }
+  if (touched.length) persistVideoMetas(touched)
+  // Recycle-bin stashes carry the same legacy ambiguity; normalize them too so
+  // a restored video cannot resurrect a phantom 3-star.
+  let stashedReset = 0
+  for (const record of recentlyDeleted) {
+    if (record.meta && record.meta.rating === 3 && record.meta.ratingSource === undefined) {
+      record.meta.rating = 0
+      stashedReset++
+      persistDeletedRecord(record)
+    }
+  }
+  persistSettingScalar('ratingProvenanceMigrated', { reset: touched.length, stashedReset })
+  if (touched.length || stashedReset) {
+    console.log(`[data] rating provenance migration: ${touched.length} legacy 3-star rating(s) and ${stashedReset} stashed one(s) reset to unrated`)
+  }
 }
 
 // Renames the database plus its WAL sidecars out of the way with a timestamp,

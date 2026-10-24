@@ -268,10 +268,13 @@ function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number 
   return job
 }
 // --- Derived-cache access tracking + capacity eviction ---
-// data/hls and data/remuxed only ever grow on their own: a finished transcode
-// is a full VOD worth GBs. Every playback touch (manifest, segment, remux
-// serve) bumps the entry's mtime, so the filesystem itself carries the
-// last-access record the LRU eviction needs.
+// data/hls, data/remuxed, data/shots and data/thumbnails only ever grow on
+// their own: a finished transcode is a full VOD worth GBs, and every browsed
+// video accumulates 36 shots plus a thumbnail. Every access (manifest,
+// segment, remux serve, shot view, thumbnail view) bumps the entry's mtime,
+// so the filesystem itself carries the last-access record the LRU eviction
+// needs. Face crops are deliberately NOT managed here: their bytes come from
+// the face pipeline's detection thumbs and have no cheap re-derivation path.
 
 // Serves count as cache access; a vanished entry is harmless.
 function bumpCacheAccess(target: string): void {
@@ -288,13 +291,17 @@ function enforceCacheLimitQuietly(): void {
   try { enforceDerivedCacheLimit() } catch (err) { console.error('[cache-evict]', err) }
 }
 
-// Evicts least-recently-used hls tier dirs and remux twins until the derived
-// caches fit the configured byte limit. Entries for videos with a running
-// live transcode are never touched. 0 disables the limit.
+// Evicts least-recently-used cache entries — hls tier dirs, remux twins, shot
+// dirs and auto thumbnails — until the derived caches fit the configured byte
+// limit. User-chosen covers (.cover.jpg) are never touched, and entries for
+// videos with a running live transcode or in-flight generation are skipped.
+// 0 disables the limit.
 export function enforceDerivedCacheLimit(): CacheEvictionResult {
   const limit = loadData().cacheLimitBytes ?? 0
   if (!(limit > 0)) return { freedBytes: 0, evicted: [] }
   const protectedVideos = new Set([...hlsJobs.values()].map(job => job.videoId))
+  const isBusy = (videoId: string): boolean => protectedVideos.has(videoId)
+    || shotJobs.has(videoId) || thumbJobs.has(videoId)
 
   const dirSize = (dir: string): number => {
     let bytes = 0
@@ -326,6 +333,24 @@ export function enforceDerivedCacheLimit(): CacheEvictionResult {
       candidates.push({ path: p, bytes: stat.size, mtime: stat.mtimeMs, videoId: entry.name.replace(/\.mp4$/, ''), hls: false })
     }
   } catch { /* no remux dir yet */ }
+  try {
+    for (const entry of fs.readdirSync(SHOTS_DIR, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !/^v_[a-z0-9]{1,16}$/.test(entry.name)) continue
+      const dir = path.join(SHOTS_DIR, entry.name)
+      candidates.push({ path: dir, bytes: dirSize(dir), mtime: fs.statSync(dir).mtimeMs, videoId: entry.name, hls: false })
+    }
+  } catch { /* no shots dir yet */ }
+  try {
+    for (const entry of fs.readdirSync(THUMB_DIR, { withFileTypes: true })) {
+      // Only the auto thumbnail is evictable — it regenerates on demand. A
+      // user-chosen .cover.jpg has no re-derivation path once the shot it was
+      // copied from is gone, so it always stays.
+      if (!entry.isFile() || !/^v_[a-z0-9]{1,16}\.jpg$/.test(entry.name)) continue
+      const p = path.join(THUMB_DIR, entry.name)
+      const stat = fs.statSync(p)
+      candidates.push({ path: p, bytes: stat.size, mtime: stat.mtimeMs, videoId: entry.name.replace(/\.jpg$/, ''), hls: false })
+    }
+  } catch { /* no thumbnail dir yet */ }
 
   let total = candidates.reduce((sum, c) => sum + c.bytes, 0)
   const evicted: string[] = []
@@ -333,7 +358,7 @@ export function enforceDerivedCacheLimit(): CacheEvictionResult {
   candidates.sort((a, b) => a.mtime - b.mtime)
   for (const candidate of candidates) {
     if (total <= limit) break
-    if (protectedVideos.has(candidate.videoId)) continue
+    if (isBusy(candidate.videoId)) continue
     try {
       fs.rmSync(candidate.path, { recursive: true, force: true })
     } catch { /* in use or gone — leave it for the next pass */ continue }
@@ -1077,6 +1102,9 @@ app.get('/api/thumbnails/:videoId', async (req, res) => {
   // A cover selected while automatic generation was awaiting must still win.
   const imagePath = fs.existsSync(coverPath) ? coverPath : thumbPath
   if (fs.existsSync(imagePath)) {
+    // Serving deliberately leaves the file untouched: cover/thumbnail mtimes
+    // are part of the observable cache state, and an evicted plain thumbnail
+    // simply regenerates on the next request.
     res.setHeader('Content-Type', 'image/jpeg')
     res.setHeader('Cache-Control', 'public, max-age=604800')
     streamFile(imagePath, res)
@@ -1632,6 +1660,9 @@ app.get('/api/shots/:videoId/:index', (req, res) => {
     res.status(404).json({ success: false, error: 'Screenshot not found' })
     return
   }
+  // Serving counts as cache access for the whole shot directory, like an HLS
+  // segment does for its tier dir.
+  bumpCacheAccess(path.join(SHOTS_DIR, videoId))
   res.setHeader('Content-Type', 'image/jpeg')
   res.setHeader('Cache-Control', 'public, max-age=604800')
   streamFile(shotPath, res)

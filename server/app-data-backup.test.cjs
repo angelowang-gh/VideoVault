@@ -407,23 +407,33 @@ test('every backup carries a manifest of the derived caches, pruned alongside it
   }
 })
 
-test('backup rotation keeps only the newest five backups', async t => {
+test('backup rotation keeps the newest three dailies plus one weekly snapshot', async t => {
   const f = await fixture(t)
-  for (let i = 1; i <= 7; i++) {
-    fs.writeFileSync(path.join(f.dataDir, `videovault.db.bak-2020-01-0${i}-00-00-00`), 'planted')
+  const hours = n => n * 3600_000
+  const days = n => n * 24 * 3600_000
+  const stampName = ageMs => `videovault.db.bak-${new Date(Date.now() - ageMs).toISOString().slice(0, 19).replace(/[:T]/g, '-')}`
+  // Three recent dailies, then three weekly-tier candidates (≥7 days old).
+  for (const age of [hours(2), hours(26), hours(50), days(8), days(9), days(10)]) {
+    fs.writeFileSync(path.join(f.dataDir, stampName(age)), 'planted')
   }
 
   await f.api('POST', '/api/app-data/import', minimalPayload())
 
   const backups = backupFiles(f.dataDir)
-  assert.equal(backups.length, 5, 'rotation must prune down to DB_BACKUP_KEEP')
-  assert.equal(backups[4].startsWith('videovault.db.bak-2'), true, 'the fresh backup is the newest and survives')
-  assert.deepEqual(backups.slice(0, 4), [
-    'videovault.db.bak-2020-01-04-00-00-00',
-    'videovault.db.bak-2020-01-05-00-00-00',
-    'videovault.db.bak-2020-01-06-00-00-00',
-    'videovault.db.bak-2020-01-07-00-00-00',
-  ], 'the oldest planted backups are pruned first')
+  const kept = [
+    stampName(hours(2)), stampName(hours(26)), stampName(days(8)),
+  ]
+  for (const name of kept) {
+    assert.ok(backups.includes(name), `${name} survives rotation`)
+  }
+  // The fresh backup written by the import is the fourth survivor.
+  assert.equal(backups.length, 4, 'three dailies + one weekly + the fresh backup')
+  // The 50h-old daily misses the newest-3 cut and is too young for the weekly
+  // tier; the older-than-weekly snapshots lose to the 8-day one.
+  for (const gone of [stampName(hours(50)), stampName(days(9)), stampName(days(10))]) {
+    assert.ok(!backups.includes(gone), `${gone} is pruned`)
+    assert.ok(!fs.existsSync(path.join(f.dataDir, `${gone}.manifest.json`)), 'pruned manifests go too')
+  }
 })
 
 test('the first persist after the backup interval snapshots the database', async t => {

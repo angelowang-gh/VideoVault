@@ -238,6 +238,7 @@ app.put('/api/videos/:id/classification', (req, res) => {
   }
   const tagIds = [...new Set<string>(body.tagIds)]
   const merged = { ...(data.videoMeta[id] || defaultMeta), ...body.meta }
+  stampRatingSource(merged, body.meta as Partial<VideoMeta>)
   data.videoTags[id] = tagIds
   data.videoMeta[id] = merged
   persistVideoTags(id)
@@ -246,6 +247,15 @@ app.put('/api/videos/:id/classification', (req, res) => {
 })
 
 // --- Video meta (resolution, rating, country, scene) ---
+// A rating that arrives through an API write is by definition hand-set: stamp
+// the provenance so folder defaults and user ratings stay distinguishable.
+// Clearing to 0 clears the mark too (unrated has no source).
+function stampRatingSource(meta: VideoMeta, patch: Partial<VideoMeta>): void {
+  if (!('rating' in patch)) return
+  if (patch.rating && patch.rating > 0) meta.ratingSource = 'user'
+  else delete meta.ratingSource
+}
+
 app.put('/api/videos/:id/meta', (req, res) => {
   if (!guardWrite(req, res)) return
   const { id } = req.params
@@ -259,7 +269,9 @@ app.put('/api/videos/:id/meta', (req, res) => {
     return
   }
   const data = loadData()
-  data.videoMeta[id] = { ...(data.videoMeta[id] || { ...defaultMeta }), ...patch }
+  const merged = { ...(data.videoMeta[id] || { ...defaultMeta }), ...patch }
+  stampRatingSource(merged, patch)
+  data.videoMeta[id] = merged
   persistVideoMeta(id)
   res.json({ success: true, data: data.videoMeta[id] })
 })
@@ -297,7 +309,9 @@ app.post('/api/videos/batch-meta', (req, res) => {
   }
   const data = loadData()
   for (const [videoId, patch] of accepted) {
-    data.videoMeta[videoId] = { ...(data.videoMeta[videoId] || { ...defaultMeta }), ...patch }
+    const merged = { ...(data.videoMeta[videoId] || { ...defaultMeta }), ...patch }
+    stampRatingSource(merged, patch)
+    data.videoMeta[videoId] = merged
     persistVideoMeta(videoId)
   }
   res.json({ success: true })

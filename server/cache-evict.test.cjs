@@ -242,3 +242,51 @@ test('the cache census is memoized briefly and refreshed by eviction', async t =
   assert.ok(!fs.existsSync(planted.hlsDir), 'the oversized hls cache is evicted')
   assert.equal(f.server.state.collectCacheStats().hls.files, 0, 'a census after eviction must not serve the stale memo')
 })
+
+test('shots directories and auto thumbnails join the LRU budget; chosen covers stay', async t => {
+  const f = await fixture(t)
+  const shotsDir = path.join(f.dataDir, 'shots', f.id)
+  fs.mkdirSync(shotsDir, { recursive: true })
+  fs.writeFileSync(path.join(shotsDir, '1.jpg'), Buffer.alloc(256 * 1024, 1))
+  fs.writeFileSync(path.join(shotsDir, 'meta.json'), '{"times":[1],"width":1280,"mode":"random"}')
+  const thumbs = path.join(f.dataDir, 'thumbnails')
+  fs.mkdirSync(thumbs, { recursive: true })
+  fs.writeFileSync(path.join(thumbs, `${f.id}.jpg`), Buffer.alloc(64 * 1024, 2))
+  fs.writeFileSync(path.join(thumbs, `${f.id}.cover.jpg`), Buffer.alloc(32 * 1024, 3))
+  const old = new Date(Date.now() - 2 * 60 * 60 * 1000)
+  fs.utimesSync(shotsDir, old, old)
+  fs.utimesSync(path.join(thumbs, `${f.id}.jpg`), old, old)
+  fs.utimesSync(path.join(thumbs, `${f.id}.cover.jpg`), old, old)
+
+  // Cap = the cover's size: everything else managed must go, the cover stays.
+  const put = await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: 32 * 1024 })
+  assert.equal(put.status, 200, put.text)
+  const evict = JSON.parse((await f.server.request('POST', '/api/library/cache-evict', {})).text).data
+  assert.ok(!fs.existsSync(shotsDir), 'the old shots directory is evicted')
+  assert.ok(!fs.existsSync(path.join(thumbs, `${f.id}.jpg`)), 'the old auto thumbnail is evicted')
+  assert.ok(fs.existsSync(path.join(thumbs, `${f.id}.cover.jpg`)), 'the user-chosen cover always stays')
+  assert.ok(evict.freedBytes >= 256 * 1024 + 64 * 1024, 'both managed entries counted toward the freed bytes')
+})
+
+test('serving a shot refreshes the directory access stamp; thumbnails stay untouched', async t => {
+  const f = await fixture(t)
+  const shotsDir = path.join(f.dataDir, 'shots', f.id)
+  fs.mkdirSync(shotsDir, { recursive: true })
+  fs.writeFileSync(path.join(shotsDir, '1.jpg'), Buffer.alloc(16, 1))
+  const thumbs = path.join(f.dataDir, 'thumbnails')
+  fs.mkdirSync(thumbs, { recursive: true })
+  fs.writeFileSync(path.join(thumbs, `${f.id}.jpg`), Buffer.alloc(16, 2))
+  const old = new Date(Date.now() - 2 * 60 * 60 * 1000)
+  fs.utimesSync(shotsDir, old, old)
+  fs.utimesSync(path.join(thumbs, `${f.id}.jpg`), old, old)
+
+  const shot = await f.server.request('GET', `/api/shots/${f.id}/1`)
+  assert.equal(shot.status, 200, shot.text)
+  assert.ok(fs.statSync(shotsDir).mtimeMs > Date.now() - 60_000, 'serving a shot refreshes the directory stamp')
+
+  // Serving a thumbnail is read-only: file mtimes are the observable cache
+  // state (and an evicted thumbnail just regenerates).
+  const thumb = await f.server.request('GET', `/api/thumbnails/${f.id}`)
+  assert.equal(thumb.status, 200, thumb.text)
+  assert.ok(fs.statSync(path.join(thumbs, `${f.id}.jpg`)).mtimeMs < Date.now() - 60_000, 'serving a thumbnail never rewrites it')
+})

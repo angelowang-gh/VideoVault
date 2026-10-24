@@ -33,6 +33,11 @@ export interface VideoMeta {
   // Release year parsed from the filename or set via the folder template.
   year?: number | null
   rating: number
+  // Where a non-zero rating came from: 'user' is a hand-set star, 'folder' was
+  // filled from the scan path's default template. Absent means legacy data
+  // written before the split — its 3-star values were reset to unrated by the
+  // one-time provenance migration.
+  ratingSource?: 'user' | 'folder'
   country: string
   scene: string
   person: string
@@ -115,8 +120,8 @@ export interface AppData {
   convertEncoder?: string
   // libx264 CRF / hardware quality-equivalent; lower is better quality.
   convertQuality?: number
-  // Capacity cap for the hls + remuxed derived caches in bytes; 0 disables
-  // eviction. Least-recently-used entries go first.
+  // Capacity cap for the derived caches (hls, remuxed, shots, thumbnails) in
+  // bytes; 0 disables eviction. Least-recently-used entries go first.
   cacheLimitBytes?: number
   // LAN DLNA announcements + MediaServer browsing (default on). Off stops the
   // SSDP heartbeat and answers the DLNA HTTP surface with 404.

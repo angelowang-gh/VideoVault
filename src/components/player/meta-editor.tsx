@@ -90,7 +90,7 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
           {/* Star Rating */}
           <div className="flex items-center gap-2">
             <span className="text-xs text-muted-foreground">Rating:</span>
-            <div className="flex items-center gap-0.5">
+            <div className="flex items-center gap-0.5" title={video.meta.ratingSource === 'folder' ? 'Inherited from the folder default — click a star to make it your own rating' : undefined}>
               {[1, 2, 3, 4, 5].map(i => (
                 <button
                   key={i}
@@ -101,7 +101,11 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
                     className={cn(
                       'h-4 w-4 transition-smooth',
                       i <= video.meta.rating
-                        ? 'fill-yellow-400 text-yellow-400'
+                        // Folder-default stars render dimmed until someone
+                        // hand-sets a rating over them.
+                        ? video.meta.ratingSource === 'folder'
+                          ? 'fill-yellow-400/40 text-yellow-400/60'
+                          : 'fill-yellow-400 text-yellow-400'
                         : 'text-muted-foreground/40 hover:text-yellow-400/60',
                     )}
                   />

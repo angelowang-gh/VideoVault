@@ -464,11 +464,15 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 36
   })
 
   await t.test('automatic thumbnails still generate and reuse their cache without a manual cover', async () => {
+    // Only user-owned keys: width/height/duration/device are probed fields the
+    // writable-key whitelist correctly rejects.
     await f.api('PUT', `/api/videos/${landscape.id}/meta`, {
       rating: 4, country: 'Japan', scene: 'Travel', person: 'Other',
-      width: landscape.width, height: landscape.height, duration, device: 'Fixture camera',
     })
     await f.api('PUT', `/api/videos/${portrait.id}/meta`, { rating: 2, country: 'France', scene: 'Nature' })
+    // The thumbnail path seeks by meta.duration; fill it through the real
+    // probe route (the meta whitelist keeps probed fields user-unwritable).
+    await f.api('GET', `/api/videos/${landscape.id}/device`)
     const tag = await f.api('POST', '/api/tags', { name: 'Cover regression', color: 'blue' })
     await f.api('PUT', `/api/videos/${landscape.id}/tags`, { tagIds: [tag.id] })
     const before = fileTree(f.tempRoot, [landscape.thumbPath])

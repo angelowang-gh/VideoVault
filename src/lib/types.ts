@@ -48,6 +48,10 @@ export interface VideoMeta {
   // Real favorite flag (independent of any user-created tag).
   favorite?: boolean
   rating: Rating
+  // Where a non-zero rating came from: 'user' = hand-set star, 'folder' =
+  // filled from the folder's default template (shown dimmed). Absent on
+  // legacy rows written before the split.
+  ratingSource?: 'user' | 'folder'
   country: string
   scene: string
   person: string
@@ -142,6 +146,19 @@ export interface CacheRebuildProgress {
   failed: number
   startedAt: number
   finishedAt: number | null
+}
+
+// Live state of the background metadata prober that fills duration/
+// resolution/codec for every video the lazy paths never touched.
+export interface MetaBackfillStatus {
+  running: boolean
+  paused: boolean
+  pending: number
+  undecodable: number
+  processed: number
+  startedAt: number
+  finishedAt: number | null
+  lastError: string | null
 }
 
 // Live state of the on-the-fly HLS transcode ("transcode while playing") that
@@ -300,6 +317,9 @@ export interface LibraryCounts {
   totalBytes: number
   totalDuration: number
   unknownDuration: number
+  // Probe coverage per fact (rows whose meta carries duration/resolution/
+  // codec); total minus these is what the aggregates cannot speak about yet.
+  probed: { duration: number; resolution: number; codec: number }
   watched: number
   inProgress: number
   continueCount: number

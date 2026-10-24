@@ -886,12 +886,21 @@ async function classificationFixture(t) {
       width: 1920, height: 1080, duration: 123.5, device: 'Fixture camera',
       cover: { version: 7, shotIndex: 2, shotVersion: 4 },
       resolution: '1080p', orientation: 'landscape', durationCategory: '1-5min',
-      rating: 3, country: 'Japan', scene: 'Travel', person: `Original ${key}`,
+      rating: 3, ratingSource: 'folder', country: 'Japan', scene: 'Travel', person: `Original ${key}`,
     }
   }
   f.state.setState(data)
   await f.restart()
   return f
+}
+
+// Mirrors the server's provenance stamping so expected metas stay exact: a
+// hand-set rating is marked 'user', clearing to 0 removes the mark.
+function withRatingSource(meta, patch) {
+  if (!('rating' in patch)) return meta
+  if (patch.rating > 0) meta.ratingSource = 'user'
+  else delete meta.ratingSource
+  return meta
 }
 
 function assertClassificationSaved(f, before, id, tagIds, meta, writesBefore) {
@@ -920,7 +929,7 @@ test('classification saves deduplicated tags and sparse metadata together and re
   const data = JSON.parse(before.json)
   const tagIds = [data.tags[2].id, data.tags[1].id]
   const patch = { resolution: '4K', rating: 5, scene: 'New custom scene' }
-  const meta = { ...data.videoMeta[f.ids.current], ...patch }
+  const meta = withRatingSource({ ...data.videoMeta[f.ids.current], ...patch }, patch)
   const mediaBefore = Object.values(f.files).filter(file => fs.existsSync(file))
     .map(file => [file, fs.readFileSync(file)])
   const writesBefore = f.dataWrites().length
@@ -946,7 +955,7 @@ test('classification clears labels, rating and tags while retaining technical me
   const f = await classificationFixture(t)
   const before = f.diskState()
   const patch = { country: '', scene: '', person: '', rating: 0 }
-  const meta = { ...JSON.parse(before.json).videoMeta[f.ids.current], ...patch }
+  const meta = withRatingSource({ ...JSON.parse(before.json).videoMeta[f.ids.current], ...patch }, patch)
   const writesBefore = f.dataWrites().length
   assert.deepEqual(await f.api('PUT', `/api/videos/${f.ids.current}/classification`, { tagIds: [], meta: patch }), {
     id: f.ids.current, tagIds: [], meta,
@@ -1057,7 +1066,7 @@ test('classification accepts every documented enum and integer rating plus custo
       durationCategory: durations[rating], rating,
       country: 'Custom country', scene: 'Custom scene', person: 'Custom person',
     }
-    const meta = { ...JSON.parse(before.json).videoMeta[f.ids.current], ...patch }
+    const meta = withRatingSource({ ...JSON.parse(before.json).videoMeta[f.ids.current], ...patch }, patch)
     const writesBefore = f.dataWrites().length
     assert.deepEqual(await f.api('PUT', `/api/videos/${f.ids.current}/classification`, { tagIds: [], meta: patch }), {
       id: f.ids.current, tagIds: [], meta,
@@ -1116,7 +1125,7 @@ test('classification requires JSON and rejects foreign or malformed origins whil
   await rejectClassification(f, undefined, { status: 415 })
   for (const origin of ['http://localhost:5173', 'https://127.0.0.1:8080', 'http://[::1]:5173']) {
     const before = f.diskState()
-    const meta = { ...JSON.parse(before.json).videoMeta[f.ids.current], ...body.meta }
+    const meta = withRatingSource({ ...JSON.parse(before.json).videoMeta[f.ids.current], ...body.meta }, body.meta)
     const writesBefore = f.dataWrites().length
     const result = await f.request('PUT', `/api/videos/${f.ids.current}/classification`, body, {
       headers: { Origin: origin, 'Content-Type': 'application/json; charset=utf-8' },

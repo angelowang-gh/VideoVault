@@ -221,6 +221,7 @@ test('new videos inherit the folder template; filename years win over the templa
   assert.equal(seeded.country, 'Japan')
   assert.equal(seeded.scene, 'Beach')
   assert.equal(seeded.rating, 3)
+  assert.equal(seeded.ratingSource, 'folder', 'a template-filled rating is marked as folder-sourced')
   assert.equal(seeded.year, 2024, 'the filename year beats the template year')
 
   // Videos that already have a metadata row (edited or probed) are never
@@ -284,7 +285,10 @@ test('apply-defaults fills blanks only and never overwrites set values', async t
   assert.equal(meta['filled.mp4'].country, 'Italy')
   assert.equal(meta['filled.mp4'].year, 2001)
   assert.equal(meta['filled.mp4'].scene, 'Beach')
+  assert.equal(meta['filled.mp4'].rating, 3)
+  assert.equal(meta['filled.mp4'].ratingSource, 'folder', 'the applied template rating is folder-sourced')
   assert.equal(meta['rated.mp4'].rating, 5)
+  assert.equal(meta['rated.mp4'].ratingSource, 'user', 'a hand-set rating keeps its user source through the apply')
   assert.equal(meta['rated.mp4'].country, 'Japan')
 
   // Applying again is a no-op: every blank is filled now.
@@ -310,4 +314,111 @@ test('apply-defaults without a template is a pure filename-year backfill', async
   const videos = (await f.request('GET', '/api/videos')).body.data.videos
   assert.equal(videos.find(v => v.name === 'old-1999.mp4').meta.year, 1999)
   assert.equal(videos.find(v => v.name === 'noplue.mp4').meta.year, undefined)
+})
+
+// --- Rating provenance: user ratings, folder defaults and the legacy split ---
+
+test('every rating write path stamps its source; clearing removes the mark', async t => {
+  const { f, byName } = await withLibrary(t, 'vv-rating-source-', ['one.mp4', 'two.mp4', 'three.mp4'])
+
+  // Single meta write.
+  const saved = await api(f, 'PUT', `/api/videos/${byName['one.mp4'].id}/meta`, { rating: 4 })
+  assert.equal(saved.ratingSource, 'user')
+
+  // Classification write (the card details dialog).
+  await api(f, 'PUT', `/api/videos/${byName['two.mp4'].id}/classification`, {
+    tagIds: [], meta: { rating: 2 },
+  })
+
+  // Batch write (the batch bar / apply-to-folder).
+  await api(f, 'POST', '/api/videos/batch-meta', {
+    updates: { [byName['three.mp4'].id]: { rating: 5 } },
+  })
+
+  const data = JSON.parse(JSON.stringify(f.state.getState()))
+  assert.equal(data.videoMeta[byName['one.mp4'].id].ratingSource, 'user')
+  assert.equal(data.videoMeta[byName['two.mp4'].id].ratingSource, 'user')
+  assert.equal(data.videoMeta[byName['three.mp4'].id].ratingSource, 'user')
+
+  // Clearing to 0 (clicking the active star) drops the mark: unrated has no
+  // source.
+  const cleared = await api(f, 'PUT', `/api/videos/${byName['one.mp4'].id}/meta`, { rating: 0 })
+  assert.equal(cleared.rating, 0)
+  assert.equal(cleared.ratingSource, undefined)
+})
+
+test('the one-time migration resets legacy unmarked 3-stars and keeps marked values', async t => {
+  // Owns its fixture (like the restart test above): restarted servers are
+  // stopped inline so the single teardown hook only ever sees closed handles.
+  const tempRoot = makeTempRoot('vv-rating-migrate-')
+  const library = path.join(tempRoot, 'lib')
+  fs.mkdirSync(library, { recursive: true })
+  for (const name of ['legacy3.mp4', 'folder3.mp4', 'user4.mp4']) {
+    fs.writeFileSync(path.join(library, name), 'not a video')
+  }
+  const f = await startServer(tempRoot)
+  t.after(async () => {
+    await f.stop()
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  })
+  f.state.setState({
+    tags: [], videoTags: {}, videoMeta: {}, countries: [], scenes: [], persons: [],
+    scanPaths: [library], faceProcessed: {}, faces: {}, faceClusters: {}, faceSuppressed: {},
+    watchState: {}, collections: [],
+  })
+  const listing = (await f.request('GET', '/api/videos')).body.data
+  const byName = Object.fromEntries(listing.videos.map(video => [video.name, video]))
+  assert.equal(listing.videos.length, 3, 'the three fixtures are scanned')
+
+  // Plant the pre-split shapes directly: seedState persists raw rows without
+  // the write-path stamping.
+  const legacy = byName['legacy3.mp4'].id
+  const folder = byName['folder3.mp4'].id
+  const user = byName['user4.mp4'].id
+  f.state.setState({
+    tags: [], videoTags: {},
+    videoMeta: {
+      [legacy]: { rating: 3, country: '', scene: '', person: '' },
+      [folder]: { rating: 3, ratingSource: 'folder', country: '', scene: '', person: '' },
+      [user]: { rating: 4, ratingSource: 'user', country: '', scene: '', person: '' },
+    },
+    countries: [], scenes: [], persons: [], scanPaths: [library],
+    faceProcessed: {}, faces: {}, faceClusters: {}, faceSuppressed: {},
+    watchState: {}, collections: [],
+  })
+
+  // `current` always tracks the live server so a failed assertion still
+  // closes the last open database before the teardown removes the temp dir.
+  let current = f
+  try {
+    const restart = async () => {
+      await current.stop()
+      current = await startServer(tempRoot)
+      return current
+    }
+
+    const f2 = await restart()
+    let data = JSON.parse(JSON.stringify(f2.state.getState()))
+    assert.equal(data.videoMeta[legacy].rating, 0, 'a legacy unmarked 3-star falls back to unrated')
+    assert.equal(data.videoMeta[legacy].ratingSource, undefined)
+    assert.equal(data.videoMeta[folder].rating, 3, 'a folder-marked 3-star keeps its value')
+    assert.equal(data.videoMeta[folder].ratingSource, 'folder')
+    assert.equal(data.videoMeta[user].rating, 4, 'a user 4-star keeps its value')
+
+    // The settings marker proves the migration will not run again.
+    const marker = f2.state.select('SELECT value FROM settings WHERE key = ?', 'ratingProvenanceMigrated')
+    assert.equal(marker.length, 1)
+
+    // A second restart leaves everything where the first pass put it.
+    const f3 = await restart()
+    data = JSON.parse(JSON.stringify(f3.state.getState()))
+    assert.equal(data.videoMeta[legacy].rating, 0)
+    assert.equal(data.videoMeta[folder].rating, 3)
+    assert.equal(data.videoMeta[user].rating, 4)
+    await f3.stop()
+  } finally {
+    // Every stop() is idempotent; this only really acts for the server that
+    // was live when an assertion threw.
+    await current.stop()
+  }
 })

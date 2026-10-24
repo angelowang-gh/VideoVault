@@ -48,7 +48,7 @@ export function BackupSection() {
         <h3 className="text-sm font-semibold text-foreground">Backup & Restore</h3>
       </div>
       <p className="text-xs leading-relaxed text-muted-foreground mb-3">
-        Exports a JSON file with all data (tags, ratings, face clusters, watch history, scan paths). Importing replaces the current data with the chosen file; a backup is written into data/ first and the last 5 are kept. Thumbnail, screenshot and face image caches are unaffected.
+        Exports a JSON file with all data (tags, ratings, face clusters, watch history, scan paths). Importing replaces the current data with the chosen file; a full database backup is written into data/ first. Daily backups keep the most recent 3 copies plus one weekly (7+ days old) snapshot. Thumbnail, screenshot and face image caches are unaffected.
       </p>
       <div className="flex flex-wrap gap-2">
         <Button variant="outline" size="sm" disabled={busy !== null} onClick={handleExport}>

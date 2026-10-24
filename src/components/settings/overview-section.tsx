@@ -1,10 +1,27 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useApp } from '@/lib/store'
-import { BarChart3 } from 'lucide-react'
+import { api } from '@/lib/api'
+import { BarChart3, Loader2, Pause, Play } from 'lucide-react'
 import { formatFileSize } from '@/lib/utils'
+import { Button } from '../ui/button'
+import { toast } from '../ui/toast'
+import type { MetaBackfillStatus } from '@/lib/types'
 
 export function StatsSection() {
   const { videos, libraryCounts, videosFullyLoaded } = useApp()
+  const [backfill, setBackfill] = useState<MetaBackfillStatus | null>(null)
+  const [toggling, setToggling] = useState(false)
+
+  // The backfill strip is only interesting while coverage is below 100% or a
+  // drain is running; a slow poll keeps it fresh without any load.
+  useEffect(() => {
+    let stopped = false
+    const load = () => api.getMetaBackfillStatus().then(data => { if (!stopped) setBackfill(data) }).catch(() => {})
+    void load()
+    const timer = setInterval(load, 5000)
+    return () => { stopped = true; clearInterval(timer) }
+  }, [])
+
   const stats = useMemo(() => {
     // The grid only holds the cursor window it has scrolled through. While
     // pages are still arriving, the server's aggregates describe the whole
@@ -19,11 +36,16 @@ export function StatsSection() {
     const ratings: Record<number, number> = counts
       ? { ...counts.ratingCounts }
       : { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 }
+    let probedDuration = counts ? counts.probed.duration : 0
+    let probedResolution = counts ? counts.probed.resolution : 0
+    let probedCodec = counts ? counts.probed.codec : 0
     if (!counts) {
       for (const video of videos) {
         totalSize += video.size
-        if (video.meta.duration && video.meta.duration > 0) totalDuration += video.meta.duration
+        if (video.meta.duration && video.meta.duration > 0) { totalDuration += video.meta.duration; probedDuration++ }
         else unknownDuration++
+        if (video.meta.resolution) probedResolution++
+        if (video.meta.codec) probedCodec++
         const watch = video.watch
         if (watch?.watched) watched++
         else if (watch && watch.position > 0) inProgress++
@@ -33,6 +55,7 @@ export function StatsSection() {
     const total = counts ? counts.total : videos.length
     const hours = Math.floor(totalDuration / 3600)
     const minutes = Math.round((totalDuration % 3600) / 60)
+    const pct = (n: number) => total ? Math.round(n / total * 100) : 0
     return {
       total,
       durationText: `${hours} h ${minutes} min`,
@@ -42,8 +65,28 @@ export function StatsSection() {
       watchedPct: total ? Math.round((watched / total) * 100) : 0,
       inProgress,
       ratings,
+      coverage: {
+        duration: { known: probedDuration, pct: pct(probedDuration) },
+        resolution: { known: probedResolution, pct: pct(probedResolution) },
+        codec: { known: probedCodec, pct: pct(probedCodec) },
+      },
     }
   }, [videos, libraryCounts, videosFullyLoaded])
+
+  const toggleBackfill = async () => {
+    if (!backfill) return
+    setToggling(true)
+    try {
+      const next = await api.setMetaBackfillPaused(!backfill.paused)
+      setBackfill(next)
+    } catch (err) {
+      toast(`Failed to update the background prober: ${(err as Error).message}`, 'error')
+    } finally {
+      setToggling(false)
+    }
+  }
+
+  const coverageDone = stats.coverage.duration.pct === 100 && stats.coverage.codec.pct === 100
 
   return (
     <section>
@@ -64,6 +107,51 @@ export function StatsSection() {
           value={String(stats.watched)}
           sub={`${stats.watchedPct}% · ${stats.inProgress} in progress`}
         />
+      </div>
+      <div className="mt-3 rounded-lg border border-border p-3">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-muted-foreground">Metadata coverage</p>
+          {backfill && (
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] tabular-nums text-muted-foreground">
+                {backfill.paused
+                  ? 'Background prober paused'
+                  : backfill.running
+                    ? `Probing… ${backfill.processed} done · ${backfill.pending} left${backfill.undecodable > 0 ? ` · ${backfill.undecodable} unreadable` : ''}`
+                    : coverageDone && backfill.pending === 0
+                      ? 'Background prober idle — everything covered'
+                      : `Background prober waiting · ${backfill.pending} pending`}
+              </span>
+              {!coverageDone || backfill.paused ? (
+                <Button variant="outline" size="sm" disabled={toggling} onClick={() => void toggleBackfill()}>
+                  {toggling ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : backfill?.paused
+                    ? <Play className="mr-1 h-3.5 w-3.5" />
+                    : <Pause className="mr-1 h-3.5 w-3.5" />}
+                  {backfill?.paused ? 'Resume probing' : 'Pause'}
+                </Button>
+              ) : null}
+            </div>
+          )}
+        </div>
+        <div className="space-y-1.5">
+          {(['duration', 'resolution', 'codec'] as const).map(fact => {
+            const entry = stats.coverage[fact]
+            return (
+              <div key={fact} className="flex items-center gap-2 text-xs">
+                <span className="w-14 shrink-0 capitalize text-muted-foreground">{fact}</span>
+                <div className="h-2 flex-1 overflow-hidden rounded-full bg-surface">
+                  <div
+                    className="h-full rounded-full bg-primary/70 transition-smooth"
+                    style={{ width: `${entry.pct}%` }}
+                  />
+                </div>
+                <span className="w-20 shrink-0 text-right tabular-nums text-muted-foreground">
+                  {entry.known}/{stats.total} · {entry.pct}%
+                </span>
+              </div>
+            )
+          })}
+        </div>
       </div>
       <div className="mt-3 rounded-lg border border-border p-3">
         <p className="mb-2 text-xs text-muted-foreground">Rating distribution</p>

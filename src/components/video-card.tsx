@@ -238,16 +238,22 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
   )
 }
 
-function MiniStars({ rating }: { rating: number }) {
+function MiniStars({ rating, inherited }: { rating: number; inherited?: boolean }) {
   if (rating === 0) return null
   return (
-    <div className="flex items-center gap-px">
+    <div className="flex items-center gap-px" title={inherited ? 'Rating inherited from the folder default' : undefined}>
       {[1, 2, 3, 4, 5].map(i => (
         <Star
           key={i}
           className={cn(
             "h-3 w-3",
-            i <= rating ? "fill-yellow-400 text-yellow-400" : "text-muted-foreground/30"
+            // Folder-default stars render dimmed until someone rates the
+            // video by hand.
+            i <= rating
+              ? inherited
+                ? "fill-yellow-400/40 text-yellow-400/60"
+                : "fill-yellow-400 text-yellow-400"
+              : "text-muted-foreground/30"
           )}
         />
       ))}
@@ -626,7 +632,7 @@ export function VideoCard({ video }: VideoCardProps) {
         {/* Star rating */}
         {video.meta.rating > 0 && (
           <div className="mt-1">
-            <MiniStars rating={video.meta.rating} />
+            <MiniStars rating={video.meta.rating} inherited={video.meta.ratingSource === 'folder'} />
           </div>
         )}
 
@@ -761,7 +767,7 @@ export function VideoListItem({ video }: VideoCardProps) {
           </button>
         </div>
         <div className="mt-1 flex items-center gap-2">
-          <MiniStars rating={video.meta.rating} />
+          <MiniStars rating={video.meta.rating} inherited={video.meta.ratingSource === 'folder'} />
           {videoTags.length > 0 && (
             <div className="flex flex-wrap gap-1">
               {videoTags.map(tag => (

@@ -20,6 +20,7 @@ import type { RawVideoEntry, ScanPathHealth } from '../core/scan'
 import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs } from '../core/paths'
 import { captureProbeMeta, probeVideoInfoCached, isDecodeFailureCached } from '../core/media'
 import { getVideoMetaDeltaSince } from '../core/library-version'
+import { getMetaBackfillStatus, setMetaBackfillPaused } from '../core/meta-backfill'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { hasPassword } from '../core/auth'
 import { ensureThumbnail, ensureShots, enforceDerivedCacheLimit } from './stream'
@@ -153,6 +154,8 @@ function buildLibraryCounts(rows: RawVideoEntry[], data: AppData, scanPaths: str
   let totalBytes = 0
   let totalDuration = 0
   let unknownDuration = 0
+  let probedResolution = 0
+  let probedCodec = 0
   let watched = 0
   let inProgress = 0
   let continueCount = 0
@@ -169,7 +172,7 @@ function buildLibraryCounts(rows: RawVideoEntry[], data: AppData, scanPaths: str
     yearCounts[year] = (yearCounts[year] || 0) + 1
     const month = monthKeyOf(entry.lastModified)
     monthCounts[month] = (monthCounts[month] || 0) + 1
-    if (meta.resolution) resolutionCounts[meta.resolution] = (resolutionCounts[meta.resolution] || 0) + 1
+    if (meta.resolution) { resolutionCounts[meta.resolution] = (resolutionCounts[meta.resolution] || 0) + 1; probedResolution++ }
     if (meta.orientation) orientationCounts[meta.orientation] = (orientationCounts[meta.orientation] || 0) + 1
     ratingCounts[meta.rating] = (ratingCounts[meta.rating] || 0) + 1
     if (meta.durationCategory) durationCounts[meta.durationCategory] = (durationCounts[meta.durationCategory] || 0) + 1
@@ -177,7 +180,7 @@ function buildLibraryCounts(rows: RawVideoEntry[], data: AppData, scanPaths: str
     if (meta.scene) sceneCounts[meta.scene] = (sceneCounts[meta.scene] || 0) + 1
     if (meta.person) personCounts[meta.person] = (personCounts[meta.person] || 0) + 1
     for (const tagId of data.videoTags[entry.id] || []) tagCounts[tagId] = (tagCounts[tagId] || 0) + 1
-    if (meta.codec) codecCounts[meta.codec] = (codecCounts[meta.codec] || 0) + 1
+    if (meta.codec) { codecCounts[meta.codec] = (codecCounts[meta.codec] || 0) + 1; probedCodec++ }
     if (meta.favorite) favoriteCount++
     for (const scanPath of scanPaths) {
       if (entry.path.startsWith(scanPath)) {
@@ -206,6 +209,13 @@ function buildLibraryCounts(rows: RawVideoEntry[], data: AppData, scanPaths: str
     totalBytes,
     totalDuration,
     unknownDuration,
+    // Probe coverage per fact: rows.length minus these is how many videos the
+    // overview aggregates cannot speak about yet.
+    probed: {
+      duration: rows.length - unknownDuration,
+      resolution: probedResolution,
+      codec: probedCodec,
+    },
     watched,
     inProgress,
     continueCount,
@@ -1113,6 +1123,30 @@ app.post('/api/library/cache-evict', (req, res) => {
     return
   }
   res.json({ success: true, data: enforceDerivedCacheLimit() })
+})
+
+// --- Background metadata backfill (duration/resolution/codec coverage) ---
+app.get('/api/library/meta-backfill', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store')
+  res.json({ success: true, data: getMetaBackfillStatus() })
+})
+
+app.post('/api/library/meta-backfill/pause', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Backfill control is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { paused } = req.body ?? {}
+  if (typeof paused !== 'boolean') {
+    res.status(400).json({ success: false, error: 'paused boolean is required' })
+    return
+  }
+  setMetaBackfillPaused(paused)
+  res.json({ success: true, data: getMetaBackfillStatus() })
 })
 
 // LAN DLNA sharing switch. Takes effect immediately: on starts the SSDP

@@ -70,8 +70,13 @@ function fillMetaDefaults(meta: VideoMeta, fileName: string, defaults?: ScanPath
     if (defaults.country && !meta.country) { meta.country = defaults.country; changed = true }
     if (defaults.scene && !meta.scene) { meta.scene = defaults.scene; changed = true }
     // rating 0 means "unrated", so a template rating only ever fills that
-    // blank — a video someone actually rated keeps its stars.
-    if (defaults.rating && defaults.rating > 0 && meta.rating === 0) { meta.rating = defaults.rating; changed = true }
+    // blank — a video someone actually rated keeps its stars. The source mark
+    // keeps folder defaults distinguishable from hand-set ratings.
+    if (defaults.rating && defaults.rating > 0 && meta.rating === 0) {
+      meta.rating = defaults.rating
+      meta.ratingSource = 'folder'
+      changed = true
+    }
   }
   return changed
 }

@@ -55,7 +55,7 @@ export function CacheSection() {
       setStats(prev => prev ? { ...prev, cacheLimitBytes: limitBytes } : prev)
       toast(limitBytes === 0
         ? 'Cache limit removed — nothing is evicted automatically'
-        : 'Cache limit updated — the oldest transcode caches evict automatically beyond it', 'success')
+        : 'Cache limit updated — the oldest derived caches (HLS, remuxed, screenshots, thumbnails) evict automatically beyond it', 'success')
     } catch (err) {
       toast(`Failed to update the limit: ${(err as Error).message}`, 'error')
     }
@@ -78,8 +78,13 @@ export function CacheSection() {
 
   const entries = stats ? Object.entries(stats.caches) : []
   const pct = progress && progress.total > 0 ? Math.round(progress.done / progress.total * 100) : 0
-  const transcodeBytes = stats ? (stats.caches.hls?.bytes ?? 0) + (stats.caches.remuxed?.bytes ?? 0) : 0
-  const overLimit = !!stats && stats.cacheLimitBytes > 0 && transcodeBytes > stats.cacheLimitBytes
+  // Everything the LRU eviction actually manages; face crops stay out (they
+  // have no cheap re-derivation path).
+  const evictableBytes = stats
+    ? (stats.caches.hls?.bytes ?? 0) + (stats.caches.remuxed?.bytes ?? 0)
+      + (stats.caches.shots?.bytes ?? 0) + (stats.caches.thumbnails?.bytes ?? 0)
+    : 0
+  const overLimit = !!stats && stats.cacheLimitBytes > 0 && evictableBytes > stats.cacheLimitBytes
 
   return (
     <section>
@@ -103,7 +108,7 @@ export function CacheSection() {
       {stats && (
         <div className="mb-3 rounded-lg border border-border p-3">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-muted-foreground">Transcode cache limit (HLS + remuxed, least-recently-used goes first)</span>
+            <span className="text-xs text-muted-foreground">Derived cache limit (HLS, remuxed, screenshots, thumbnails — least-recently-used goes first)</span>
             <select
               value={String(stats.cacheLimitBytes)}
               onChange={e => void setLimit(Number(e.target.value))}
@@ -119,7 +124,7 @@ export function CacheSection() {
             </Button>
           </div>
           <p className={`mt-1.5 text-[11px] tabular-nums ${overLimit ? 'text-destructive' : 'text-muted-foreground'}`}>
-            Transcode caches currently use {formatFileSize(transcodeBytes)}
+            Managed caches currently use {formatFileSize(evictableBytes)}
             {stats.cacheLimitBytes > 0
               ? ` of ${formatFileSize(stats.cacheLimitBytes)}`
               : ' (no limit)'}
