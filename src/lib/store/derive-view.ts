@@ -1,5 +1,6 @@
 import type { Filters, AppState } from './types'
-import { seededShuffle, yearOf, isInProgress, getPinyinKeys } from './utils'
+import { seededShuffle, yearOf, isInProgress } from './utils'
+import { getPinyinKeys } from '../pinyin'
 import { parseSearchQuery, ratingMatches } from '../search-query'
 import type { VideoFile } from '../types'
 

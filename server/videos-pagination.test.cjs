@@ -272,8 +272,29 @@ test('memoized cursor pages project live metadata, tags and watch state with ful
   assert.equal(f.server.scan.memo(), memo, 'metadata edits and cursor pages reuse the structural pipeline')
 })
 
-test('folder defaults and imported state rebuild the memo without a file change', async t => {
+test('the facet census memoizes per version: repeats are free, watch edits recompute once', async t => {
   const f = await fixture(t)
+  await f.api('GET', '/api/videos')
+  const computations = () => f.server.state.countsComputations()
+  const afterFirst = computations()
+
+  // Same structure/meta/facet versions: the census is served from the memo.
+  await f.api('GET', '/api/videos?limit=5')
+  await f.api('GET', '/api/videos')
+  assert.equal(computations(), afterFirst, 'repeat requests must not recompute the census')
+
+  // A watch edit bumps the facet version: exactly one recompute, then the
+  // memo serves again.
+  const target = (await f.api('GET', '/api/videos?limit=1')).videos[0]
+  await f.api('PUT', `/api/videos/${target.id}/progress`, { position: 60, duration: 600 })
+  const updated = await f.api('GET', '/api/videos')
+  assert.equal(computations(), afterFirst + 1, 'the facet edit costs exactly one recompute')
+  assert.equal(updated.counts.continueCount, 1, 'the recomputed census reflects the watch edit')
+  await f.api('GET', '/api/videos?limit=5')
+  assert.equal(computations(), afterFirst + 1, 'the post-edit memo serves the next request')
+})
+
+test('folder defaults and imported state rebuild the memo without a file change', async t => {  const f = await fixture(t)
   await f.api('GET', '/api/videos')
   const before = f.server.scan.memo()
   await f.api('PUT', '/api/scan-paths/defaults', { path: f.library, defaults: { country: 'Japan' } })

@@ -24,6 +24,7 @@ import { isUserNamedCluster, planClusterMerges } from './core/face-recluster'
 // Route modules register their handlers on import; the order mirrors the
 // original single-file registration order.
 import './routes/library'
+import { __countsComputationsForTests } from './routes/library'
 import './routes/duplicates'
 import './routes/meta'
 import './routes/collections'
@@ -194,6 +195,10 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     // The census memoizes for a few seconds; tests reset or read it directly.
     collectCacheStats,
     resetCacheStatsMemo,
+    // Observes how many times the whole-library facet census actually
+    // recomputed — the memo behind buildLibraryCountsCached is transparent
+    // over HTTP by design.
+    countsComputations: __countsComputationsForTests,
     // The ffmpeg pool is module-private, but the concurrency cap is an
     // invariant worth asserting directly: a job that releases its slot twice
     // used to drive the counter to zero and lift the limit entirely. The

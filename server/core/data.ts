@@ -5,7 +5,7 @@ import type { AppData, PlayStats, ScanPathDefault, SuppressedFace, VideoInfo, Vi
 import { v4 as uuidv4 } from 'uuid'
 import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, ensureDataDir } from './paths'
 import { FACE_ENGINE_ID } from './face-engine'
-import { noteVideoMetaChanged } from './library-version'
+import { noteVideoMetaChanged, noteFacetsChanged } from './library-version'
 
 
 function applyDataMigrations(data: AppData): AppData {
@@ -506,6 +506,7 @@ function persistTags(): void {
 }
 
 function persistVideoTags(videoId: string): void {
+  noteFacetsChanged()
   // The row exists whenever the key does, even for an empty tag list, so an
   // explicit "no tags" survives reloads exactly like the legacy JSON shape.
   guardedPersist(() => {
@@ -566,6 +567,7 @@ export function persistVideoMetas(videoIds: string[]): void {
 }
 
 function persistWatch(videoId: string): void {
+  noteFacetsChanged()
   guardedPersist(() => {
     const watch = data.watchState[videoId]
     if (watch) {
@@ -580,6 +582,7 @@ function persistWatch(videoId: string): void {
 }
 
 function clearWatchRows(): void {
+  noteFacetsChanged()
   guardedPersist(() => {
     db.prepare('DELETE FROM watch_state').run()
     db.prepare('DELETE FROM play_events').run()
@@ -675,6 +678,7 @@ function readLibrarySnapshotRows(): Record<string, { path: string; name: string;
 }
 
 function persistCollections(): void {
+  noteFacetsChanged()
   const write = db.transaction(() => {
     db.prepare('DELETE FROM collections').run()
     db.prepare('DELETE FROM collection_items').run()

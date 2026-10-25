@@ -1,4 +1,3 @@
-import { pinyin } from 'pinyin-pro'
 import type { VideoFile } from '../types'
 
 // Deterministic Fisher-Yates: the same seed keeps one shuffle stable across
@@ -30,27 +29,7 @@ function isWatchIncomplete(position: number, duration: number): boolean {
   return position / duration < 0.95 && duration - position > 5
 }
 
-// --- Pinyin search ---
-// Chinese filenames become searchable by full pinyin ("nihao") and by initials
-// ("nh"). Conversion runs once per distinct text and is cached for the session;
-// non-Chinese text passes through unchanged, so the extra haystack never hurts.
-const pinyinCache = new Map<string, { full: string; initials: string }>()
-
-function getPinyinKeys(text: string): { full: string; initials: string } {
-  const cached = pinyinCache.get(text)
-  if (cached) return cached
-  const options = { toneType: 'none', type: 'array', nonZh: 'consecutive' } as const
-  const entry = {
-    full: pinyin(text, options).join('').toLowerCase(),
-    initials: pinyin(text, { ...options, pattern: 'first' }).join('').toLowerCase(),
-  }
-  pinyinCache.set(text, entry)
-  return entry
-}
-
 export function isInProgress(video: VideoFile): boolean {
   const w = video.watch
   return !!w && !w.watched && w.position >= 15 && isWatchIncomplete(w.position, w.duration)
 }
-
-export { getPinyinKeys }

@@ -39,3 +39,12 @@ export function getVideoMetaDeltaSince(since: number): { reset: boolean; current
   }
   return { reset: false, currentVersion: metaVersion, videoIds: [...changed] }
 }
+
+// Sidebar counts also read watch state, collection membership and tag
+// membership — none of which is a per-video meta edit. Watch saves in
+// particular fire every few seconds during playback, so logging each as a
+// meta change would flood the delta ring for no client benefit. Those writes
+// bump this counter instead; the whole-library counts memoization keys on it.
+let facetVersion = 0
+export function noteFacetsChanged(): void { facetVersion++ }
+export function getFacetVersion(): number { return facetVersion }
