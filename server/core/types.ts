@@ -120,9 +120,12 @@ export interface AppData {
   convertEncoder?: string
   // libx264 CRF / hardware quality-equivalent; lower is better quality.
   convertQuality?: number
-  // Capacity cap for the derived caches (hls, remuxed, shots, thumbnails) in
-  // bytes; 0 disables eviction. Least-recently-used entries go first.
+  // Capacity cap for the transcode caches (hls + remuxed) in bytes;
+  // 0 disables eviction. Least-recently-used entries go first.
   cacheLimitBytes?: number
+  // Capacity cap for the chapter-shot caches in bytes; 0 disables eviction.
+  // Independent from cacheLimitBytes so transcode growth cannot eat shots.
+  shotsCacheLimitBytes?: number
   // LAN DLNA announcements + MediaServer browsing (default on). Off stops the
   // SSDP heartbeat and answers the DLNA HTTP surface with 404.
   dlnaEnabled?: boolean

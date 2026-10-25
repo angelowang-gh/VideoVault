@@ -130,8 +130,10 @@ export interface ConvertSettings {
 export interface CacheStats {
   caches: Record<string, { files: number; bytes: number }>
   videos: number
-  // Capacity cap for the hls + remuxed caches in bytes; 0 = unlimited.
+  // Capacity cap for the transcode caches (hls + remuxed) in bytes; 0 = unlimited.
   cacheLimitBytes: number
+  // Capacity cap for the chapter-shot caches in bytes; 0 = unlimited.
+  shotsCacheLimitBytes: number
 }
 
 export interface CacheEvictionResult {

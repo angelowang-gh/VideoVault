@@ -268,13 +268,16 @@ function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number 
   return job
 }
 // --- Derived-cache access tracking + capacity eviction ---
-// data/hls, data/remuxed, data/shots and data/thumbnails only ever grow on
-// their own: a finished transcode is a full VOD worth GBs, and every browsed
-// video accumulates 36 shots plus a thumbnail. Every access (manifest,
-// segment, remux serve, shot view, thumbnail view) bumps the entry's mtime,
-// so the filesystem itself carries the last-access record the LRU eviction
-// needs. Face crops are deliberately NOT managed here: their bytes come from
-// the face pipeline's detection thumbs and have no cheap re-derivation path.
+// data/hls, data/remuxed and data/shots only ever grow on their own: a
+// finished transcode is a full VOD worth GBs, and every browsed video
+// accumulates 36 shots plus a thumbnail. Every access to an eviction-managed
+// entry (manifest, segment, remux serve, shot view) bumps its mtime, so the
+// filesystem itself carries the last-access record the LRU eviction needs.
+// Auto thumbnails used to share the budget, but at ~20 KB apiece they are
+// only ~170 MB library-wide while each regeneration is an ffmpeg pass per
+// browsed card — they are census-only now, never evicted. Face crops are
+// likewise NOT managed here: their bytes come from the face pipeline's
+// detection thumbs and have no cheap re-derivation path.
 
 // Serves count as cache access; a vanished entry is harmless.
 function bumpCacheAccess(target: string): void {
@@ -291,17 +294,18 @@ function enforceCacheLimitQuietly(): void {
   try { enforceDerivedCacheLimit() } catch (err) { console.error('[cache-evict]', err) }
 }
 
-// Evicts least-recently-used cache entries — hls tier dirs, remux twins, shot
-// dirs and auto thumbnails — until the derived caches fit the configured byte
-// limit. User-chosen covers (.cover.jpg) are never touched, and entries for
-// videos with a running live transcode or in-flight generation are skipped.
-// 0 disables the limit.
+// Evicts least-recently-used cache entries per tier until each tier fits its
+// own byte limit: hls tier dirs + remux twins under cacheLimitBytes, chapter
+// shot dirs under shotsCacheLimitBytes. The split is the point — sharing one
+// budget let a growing transcode cache evict nearly every shot while it
+// hunted for bytes. User-chosen covers (.cover.jpg) are never touched, and
+// entries for videos with a running live transcode or in-flight generation
+// are skipped. 0 on a tier disables that tier's limit.
 export function enforceDerivedCacheLimit(): CacheEvictionResult {
-  const limit = loadData().cacheLimitBytes ?? 0
-  if (!(limit > 0)) return { freedBytes: 0, evicted: [] }
+  const data = loadData()
   const protectedVideos = new Set([...hlsJobs.values()].map(job => job.videoId))
   const isBusy = (videoId: string): boolean => protectedVideos.has(videoId)
-    || shotJobs.has(videoId) || thumbJobs.has(videoId)
+    || shotJobs.has(videoId)
 
   const dirSize = (dir: string): number => {
     let bytes = 0
@@ -316,13 +320,13 @@ export function enforceDerivedCacheLimit(): CacheEvictionResult {
     return bytes
   }
   interface Candidate { path: string; bytes: number; mtime: number; videoId: string; hls: boolean }
-  const candidates: Candidate[] = []
+  const transcodeCandidates: Candidate[] = []
   try {
     for (const entry of fs.readdirSync(HLS_DIR, { withFileTypes: true })) {
       const tier = entry.isDirectory() ? hlsDirTier(entry.name) : null
       if (!tier) continue
       const dir = path.join(HLS_DIR, entry.name)
-      candidates.push({ path: dir, bytes: dirSize(dir), mtime: fs.statSync(dir).mtimeMs, videoId: tier.videoId, hls: true })
+      transcodeCandidates.push({ path: dir, bytes: dirSize(dir), mtime: fs.statSync(dir).mtimeMs, videoId: tier.videoId, hls: true })
     }
   } catch { /* no hls dir yet */ }
   try {
@@ -330,49 +334,47 @@ export function enforceDerivedCacheLimit(): CacheEvictionResult {
       if (!entry.isFile() || !entry.name.endsWith('.mp4')) continue
       const p = path.join(REMUX_DIR, entry.name)
       const stat = fs.statSync(p)
-      candidates.push({ path: p, bytes: stat.size, mtime: stat.mtimeMs, videoId: entry.name.replace(/\.mp4$/, ''), hls: false })
+      transcodeCandidates.push({ path: p, bytes: stat.size, mtime: stat.mtimeMs, videoId: entry.name.replace(/\.mp4$/, ''), hls: false })
     }
   } catch { /* no remux dir yet */ }
+  const shotCandidates: Candidate[] = []
   try {
     for (const entry of fs.readdirSync(SHOTS_DIR, { withFileTypes: true })) {
       if (!entry.isDirectory() || !/^v_[a-z0-9]{1,16}$/.test(entry.name)) continue
       const dir = path.join(SHOTS_DIR, entry.name)
-      candidates.push({ path: dir, bytes: dirSize(dir), mtime: fs.statSync(dir).mtimeMs, videoId: entry.name, hls: false })
+      shotCandidates.push({ path: dir, bytes: dirSize(dir), mtime: fs.statSync(dir).mtimeMs, videoId: entry.name, hls: false })
     }
   } catch { /* no shots dir yet */ }
-  try {
-    for (const entry of fs.readdirSync(THUMB_DIR, { withFileTypes: true })) {
-      // Only the auto thumbnail is evictable — it regenerates on demand. A
-      // user-chosen .cover.jpg has no re-derivation path once the shot it was
-      // copied from is gone, so it always stays.
-      if (!entry.isFile() || !/^v_[a-z0-9]{1,16}\.jpg$/.test(entry.name)) continue
-      const p = path.join(THUMB_DIR, entry.name)
-      const stat = fs.statSync(p)
-      candidates.push({ path: p, bytes: stat.size, mtime: stat.mtimeMs, videoId: entry.name.replace(/\.jpg$/, ''), hls: false })
-    }
-  } catch { /* no thumbnail dir yet */ }
 
-  let total = candidates.reduce((sum, c) => sum + c.bytes, 0)
-  const evicted: string[] = []
-  let freedBytes = 0
-  candidates.sort((a, b) => a.mtime - b.mtime)
-  for (const candidate of candidates) {
-    if (total <= limit) break
-    if (isBusy(candidate.videoId)) continue
-    try {
-      fs.rmSync(candidate.path, { recursive: true, force: true })
-    } catch { /* in use or gone — leave it for the next pass */ continue }
-    total -= candidate.bytes
-    freedBytes += candidate.bytes
-    evicted.push(path.basename(candidate.path))
-    if (candidate.hls) {
-      for (const key of [...hlsProgress.keys()]) {
-        if (key.startsWith(`${candidate.videoId}:`)) hlsProgress.delete(key)
+  const evictTier = (candidates: Candidate[], limit: number): { freedBytes: number; evicted: string[] } => {
+    const evicted: string[] = []
+    let freedBytes = 0
+    if (!(limit > 0)) return { freedBytes, evicted }
+    let total = candidates.reduce((sum, c) => sum + c.bytes, 0)
+    candidates.sort((a, b) => a.mtime - b.mtime)
+    for (const candidate of candidates) {
+      if (total <= limit) break
+      if (isBusy(candidate.videoId)) continue
+      try {
+        fs.rmSync(candidate.path, { recursive: true, force: true })
+      } catch { /* in use or gone — leave it for the next pass */ continue }
+      total -= candidate.bytes
+      freedBytes += candidate.bytes
+      evicted.push(path.basename(candidate.path))
+      if (candidate.hls) {
+        for (const key of [...hlsProgress.keys()]) {
+          if (key.startsWith(`${candidate.videoId}:`)) hlsProgress.delete(key)
+        }
       }
     }
+    return { freedBytes, evicted }
   }
+
+  const transcode = evictTier(transcodeCandidates, data.cacheLimitBytes ?? 0)
+  const shots = evictTier(shotCandidates, data.shotsCacheLimitBytes ?? 0)
+  const freedBytes = transcode.freedBytes + shots.freedBytes
   if (freedBytes > 0) resetCacheStatsMemo()
-  return { freedBytes, evicted }
+  return { freedBytes, evicted: [...transcode.evicted, ...shots.evicted] }
 }
 
 // --- On-the-fly HLS transcoding ("transcode while playing") ---

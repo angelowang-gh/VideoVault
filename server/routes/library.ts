@@ -1088,10 +1088,12 @@ let cacheRebuild: CacheRebuildState | null = null
 
 app.get('/api/library/cache-stats', (_req, res) => {
   const caches = collectCacheStats()
-  res.json({ success: true, data: { caches, videos: Object.keys(readLibrarySnapshotRows()).length, cacheLimitBytes: loadData().cacheLimitBytes ?? 0 } })
+  const data = loadData()
+  res.json({ success: true, data: { caches, videos: Object.keys(readLibrarySnapshotRows()).length, cacheLimitBytes: data.cacheLimitBytes ?? 0, shotsCacheLimitBytes: data.shotsCacheLimitBytes ?? 0 } })
 })
 
-// Capacity cap for the hls + remuxed derived caches; 0 disables eviction.
+// Capacity caps per derived-cache tier; 0 on a tier disables its eviction.
+// Omitted fields keep their current value.
 app.put('/api/library/cache-limit', (req, res) => {
   if (!isLocalControlRequest(req)) {
     res.status(403).json({ success: false, error: 'Cache settings are only available to local clients' })
@@ -1101,15 +1103,32 @@ app.put('/api/library/cache-limit', (req, res) => {
     res.status(415).json({ success: false, error: 'A JSON request is required' })
     return
   }
-  const limit = (req.body ?? {}).limitBytes
-  if (!Number.isInteger(limit) || (limit as number) < 0 || (limit as number) > 4 * 1024 * 1024 * 1024 * 1024) {
+  const body = req.body ?? {}
+  const validLimit = (value: unknown): value is number =>
+    Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 4 * 1024 * 1024 * 1024 * 1024
+  const { limitBytes, shotsLimitBytes } = body as { limitBytes?: unknown; shotsLimitBytes?: unknown }
+  if (limitBytes !== undefined && !validLimit(limitBytes)) {
     res.status(400).json({ success: false, error: 'limitBytes must be an integer between 0 and 4 TiB (0 = unlimited)' })
     return
   }
+  if (shotsLimitBytes !== undefined && !validLimit(shotsLimitBytes)) {
+    res.status(400).json({ success: false, error: 'shotsLimitBytes must be an integer between 0 and 4 TiB (0 = unlimited)' })
+    return
+  }
+  if (limitBytes === undefined && shotsLimitBytes === undefined) {
+    res.status(400).json({ success: false, error: 'At least one of limitBytes or shotsLimitBytes is required' })
+    return
+  }
   const data = loadData()
-  data.cacheLimitBytes = limit
-  persistSettingScalar('cacheLimitBytes', limit)
-  res.json({ success: true, data: { limitBytes: limit } })
+  if (limitBytes !== undefined) {
+    data.cacheLimitBytes = limitBytes as number
+    persistSettingScalar('cacheLimitBytes', limitBytes as number)
+  }
+  if (shotsLimitBytes !== undefined) {
+    data.shotsCacheLimitBytes = shotsLimitBytes as number
+    persistSettingScalar('shotsCacheLimitBytes', shotsLimitBytes as number)
+  }
+  res.json({ success: true, data: { limitBytes: data.cacheLimitBytes ?? 0, shotsLimitBytes: data.shotsCacheLimitBytes ?? 0 } })
 })
 
 // Runs one LRU eviction pass right now and reports what it freed.

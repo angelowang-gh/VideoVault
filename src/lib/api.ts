@@ -99,8 +99,8 @@ export const api = {
       body: JSON.stringify(settings),
     }),
   getCacheStats: () => request<CacheStats>('/library/cache-stats'),
-  updateCacheLimit: (limitBytes: number) =>
-    request<{ limitBytes: number }>('/library/cache-limit', { method: 'PUT', body: JSON.stringify({ limitBytes }) }),
+  updateCacheLimit: (limits: { limitBytes?: number; shotsLimitBytes?: number }) =>
+    request<{ limitBytes: number; shotsLimitBytes: number }>('/library/cache-limit', { method: 'PUT', body: JSON.stringify(limits) }),
   evictCaches: () =>
     request<CacheEvictionResult>('/library/cache-evict', { method: 'POST', body: JSON.stringify({}) }),
   startCacheRebuild: () => request<{ started: boolean }>('/library/cache-rebuild', { method: 'POST', body: JSON.stringify({}) }),

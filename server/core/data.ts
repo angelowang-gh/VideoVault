@@ -22,13 +22,25 @@ function applyDataMigrations(data: AppData): AppData {
   if (!data.collections) data.collections = []
   if (!data.scanPathDefaults) data.scanPathDefaults = {}
   if (typeof data.cacheLimitBytes !== 'number') data.cacheLimitBytes = DEFAULT_CACHE_LIMIT_BYTES
+  if (typeof data.shotsCacheLimitBytes !== 'number') data.shotsCacheLimitBytes = DEFAULT_SHOTS_CACHE_LIMIT_BYTES
   if (typeof data.dlnaEnabled !== 'boolean') data.dlnaEnabled = true
   return data
 }
 
 // Transcode caches (hls + remuxed) may grow to several GB per movie; this cap
-// with LRU eviction keeps them bounded. 0 means unlimited.
+// with LRU eviction keeps them bounded. 0 means unlimited. Chapter shots are
+// capped by their own DEFAULT_SHOTS_CACHE_LIMIT_BYTES so a growing transcode
+// cache can never evict them.
 export const DEFAULT_CACHE_LIMIT_BYTES = 20 * 1024 * 1024 * 1024
+
+// Chapter shots are ~1.7 MB per video at full quality (≈14.7 GB for the whole
+// library), so they still need a bound — but an independent one: sharing the
+// transcode budget evicted 97% of them while hls/remux barely noticed. The
+// default headroom covers a fully-shotted mid-size library; 0 means unlimited.
+export const DEFAULT_SHOTS_CACHE_LIMIT_BYTES = 4 * 1024 * 1024 * 1024
+
+// Auto thumbnails are ~20 KB per video (≈170 MB for the whole library) and are
+// never evicted: a thumbnail gone means an ffmpeg pass on every card browse.
 
 // A truncated file can still parse as JSON (e.g. `null`), so require a known
 // top-level section before trusting a parsed payload.
@@ -300,6 +312,7 @@ function loadAllData(): AppData {
     convertEncoder: readSettingScalar('convertEncoder', 'auto'),
     convertQuality: readSettingScalar('convertQuality', 19),
     cacheLimitBytes: readSettingScalar('cacheLimitBytes', DEFAULT_CACHE_LIMIT_BYTES),
+    shotsCacheLimitBytes: readSettingScalar('shotsCacheLimitBytes', DEFAULT_SHOTS_CACHE_LIMIT_BYTES),
     dlnaEnabled: readSettingScalar('dlnaEnabled', true),
     faceProcessed,
     faces,
@@ -797,6 +810,7 @@ function persistAllData(next: AppData): void {
     insertSetting.run('convertEncoder', JSON.stringify(next.convertEncoder ?? 'auto'))
     insertSetting.run('convertQuality', JSON.stringify(next.convertQuality ?? 19))
     insertSetting.run('cacheLimitBytes', JSON.stringify(next.cacheLimitBytes ?? DEFAULT_CACHE_LIMIT_BYTES))
+    insertSetting.run('shotsCacheLimitBytes', JSON.stringify(next.shotsCacheLimitBytes ?? DEFAULT_SHOTS_CACHE_LIMIT_BYTES))
     insertSetting.run('dlnaEnabled', JSON.stringify(next.dlnaEnabled ?? true))
     const insertTag = db.prepare('INSERT INTO tags (id, name, color) VALUES (?, ?, ?)')
     for (const tag of next.tags) insertTag.run(tag.id, tag.name, tag.color)

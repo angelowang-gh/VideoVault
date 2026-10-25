@@ -1,7 +1,8 @@
 'use strict'
 
-// Tests for the derived-cache capacity limit: the byte cap persisted through
-// the settings endpoints, LRU eviction across the hls and remuxed caches, and
+// Tests for the derived-cache capacity limits: the per-tier byte caps persisted
+// through the settings endpoints, LRU eviction across the transcode tier
+// (hls + remuxed) and the shots tier — auto thumbnails are never evicted — and
 // the access stamps that make playback count as recency.
 
 const assert = require('node:assert/strict')
@@ -156,17 +157,22 @@ async function fixture(t) {
   return f
 }
 
-test('the limit persists through the settings endpoints and shows in cache stats', async t => {
+test('both tier limits persist through the settings endpoints and show in cache stats', async t => {
   const f = await fixture(t)
-  const put = await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: 5 * 1024 * 1024 })
+  const put = await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: 5 * 1024 * 1024, shotsLimitBytes: 1024 * 1024 })
   assert.equal(put.status, 200, put.text)
   const stats = JSON.parse((await f.server.request('GET', '/api/library/cache-stats')).text).data
   assert.equal(stats.cacheLimitBytes, 5 * 1024 * 1024)
+  assert.equal(stats.shotsCacheLimitBytes, 1024 * 1024)
 
   const invalid = await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: -1 })
   assert.equal(invalid.status, 400)
   const invalid2 = await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: 'big' })
   assert.equal(invalid2.status, 400)
+  const invalid3 = await f.server.request('PUT', '/api/library/cache-limit', { shotsLimitBytes: -1 })
+  assert.equal(invalid3.status, 400)
+  const invalid4 = await f.server.request('PUT', '/api/library/cache-limit', {})
+  assert.equal(invalid4.status, 400)
 })
 
 test('LRU eviction drops the oldest cache first and spares the newer one', async t => {
@@ -207,13 +213,14 @@ test('a zero limit disables eviction entirely', async t => {
   assert.ok(fs.existsSync(hlsDir) && fs.existsSync(remuxFile), 'unlimited caches are never touched')
 })
 
-test('the limit and eviction survive a restart (persisted setting)', async t => {
+test('the limits and eviction survive a restart (persisted settings)', async t => {
   const f = await fixture(t)
-  await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: 12345 })
+  await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: 12345, shotsLimitBytes: 6789 })
   const { hlsDir } = f.plantCaches()
   await f.restart()
   const stats = JSON.parse((await f.server.request('GET', '/api/library/cache-stats')).text).data
   assert.equal(stats.cacheLimitBytes, 12345)
+  assert.equal(stats.shotsCacheLimitBytes, 6789)
   const evict = JSON.parse((await f.server.request('POST', '/api/library/cache-evict', {})).text).data
   assert.ok(!fs.existsSync(hlsDir), 'the planted cache is over the persisted limit and evicted')
 })
@@ -243,8 +250,11 @@ test('the cache census is memoized briefly and refreshed by eviction', async t =
   assert.equal(f.server.state.collectCacheStats().hls.files, 0, 'a census after eviction must not serve the stale memo')
 })
 
-test('shots directories and auto thumbnails join the LRU budget; chosen covers stay', async t => {
+test('transcode pressure cannot eat shots or thumbnails: the shots tier has its own quota', async t => {
   const f = await fixture(t)
+  const { hlsDir, remuxFile } = f.plantCaches()
+  // The shots dir is stamped OLDER than the hls cache — under the old shared
+  // budget it was the first thing eviction ate. It must survive on its own.
   const shotsDir = path.join(f.dataDir, 'shots', f.id)
   fs.mkdirSync(shotsDir, { recursive: true })
   fs.writeFileSync(path.join(shotsDir, '1.jpg'), Buffer.alloc(256 * 1024, 1))
@@ -252,20 +262,49 @@ test('shots directories and auto thumbnails join the LRU budget; chosen covers s
   const thumbs = path.join(f.dataDir, 'thumbnails')
   fs.mkdirSync(thumbs, { recursive: true })
   fs.writeFileSync(path.join(thumbs, `${f.id}.jpg`), Buffer.alloc(64 * 1024, 2))
-  fs.writeFileSync(path.join(thumbs, `${f.id}.cover.jpg`), Buffer.alloc(32 * 1024, 3))
-  const old = new Date(Date.now() - 2 * 60 * 60 * 1000)
-  fs.utimesSync(shotsDir, old, old)
-  fs.utimesSync(path.join(thumbs, `${f.id}.jpg`), old, old)
-  fs.utimesSync(path.join(thumbs, `${f.id}.cover.jpg`), old, old)
+  const older = new Date(Date.now() - 2 * 60 * 60 * 1000)
+  fs.utimesSync(shotsDir, older, older)
+  fs.utimesSync(path.join(thumbs, `${f.id}.jpg`), older, older)
 
-  // Cap = the cover's size: everything else managed must go, the cover stays.
-  const put = await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: 32 * 1024 })
+  // 1 MiB hls + 64 KiB remux vs a 512 KiB transcode cap: the hls dir goes,
+  // the shot dir and thumbnail are outside this tier entirely.
+  const put = await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: 512 * 1024 })
   assert.equal(put.status, 200, put.text)
   const evict = JSON.parse((await f.server.request('POST', '/api/library/cache-evict', {})).text).data
-  assert.ok(!fs.existsSync(shotsDir), 'the old shots directory is evicted')
-  assert.ok(!fs.existsSync(path.join(thumbs, `${f.id}.jpg`)), 'the old auto thumbnail is evicted')
+  assert.ok(!fs.existsSync(hlsDir), 'the oldest transcode cache is evicted')
+  assert.ok(fs.existsSync(remuxFile), 'the newer remux twin survives')
+  assert.ok(fs.existsSync(shotsDir), 'the shots tier must not share the transcode budget')
+  assert.ok(fs.existsSync(path.join(thumbs, `${f.id}.jpg`)), 'thumbnails are never evicted')
+  assert.ok(evict.freedBytes >= 1024 * 1024, `expected only the hls cache freed, got ${evict.freedBytes}`)
+})
+
+test('shots evict LRU-first within their own quota; auto thumbnails and chosen covers stay', async t => {
+  const f = await fixture(t)
+  const shotsDir = path.join(f.dataDir, 'shots', f.id)
+  fs.mkdirSync(shotsDir, { recursive: true })
+  fs.writeFileSync(path.join(shotsDir, '1.jpg'), Buffer.alloc(256 * 1024, 1))
+  fs.writeFileSync(path.join(shotsDir, 'meta.json'), '{"times":[1],"width":1280,"mode":"random"}')
+  const sentinelDir = path.join(f.dataDir, 'shots', 'v_lrusentinel')
+  fs.mkdirSync(sentinelDir, { recursive: true })
+  fs.writeFileSync(path.join(sentinelDir, '1.jpg'), Buffer.alloc(128 * 1024, 4))
+  const thumbs = path.join(f.dataDir, 'thumbnails')
+  fs.mkdirSync(thumbs, { recursive: true })
+  fs.writeFileSync(path.join(thumbs, `${f.id}.jpg`), Buffer.alloc(64 * 1024, 2))
+  fs.writeFileSync(path.join(thumbs, `${f.id}.cover.jpg`), Buffer.alloc(32 * 1024, 3))
+  const older = new Date(Date.now() - 2 * 60 * 60 * 1000)
+  const newer = new Date(Date.now() - 30 * 60 * 1000)
+  fs.utimesSync(shotsDir, older, older)
+  fs.utimesSync(sentinelDir, newer, newer)
+
+  // ~384 KiB of shots vs a ~320 KiB shots cap: only the older dir goes.
+  const put = await f.server.request('PUT', '/api/library/cache-limit', { shotsLimitBytes: 320 * 1024 })
+  assert.equal(put.status, 200, put.text)
+  const evict = JSON.parse((await f.server.request('POST', '/api/library/cache-evict', {})).text).data
+  assert.ok(!fs.existsSync(shotsDir), 'the least-recently-used shots directory is evicted')
+  assert.ok(fs.existsSync(sentinelDir), 'the newer shots directory survives')
+  assert.ok(fs.existsSync(path.join(thumbs, `${f.id}.jpg`)), 'the auto thumbnail is never evicted')
   assert.ok(fs.existsSync(path.join(thumbs, `${f.id}.cover.jpg`)), 'the user-chosen cover always stays')
-  assert.ok(evict.freedBytes >= 256 * 1024 + 64 * 1024, 'both managed entries counted toward the freed bytes')
+  assert.ok(evict.freedBytes >= 256 * 1024, 'the evicted shots counted toward the freed bytes')
 })
 
 test('serving a shot refreshes the directory access stamp; thumbnails stay untouched', async t => {

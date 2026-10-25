@@ -3,7 +3,7 @@ import path from 'path'
 import express from 'express'
 import type { AppData } from '../core/types'
 import { app } from '../app'
-import { loadData, persistAllData, replaceState, backupDatabaseFile, getState, DEFAULT_CACHE_LIMIT_BYTES } from '../core/data'
+import { loadData, persistAllData, replaceState, backupDatabaseFile, getState, DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_SHOTS_CACHE_LIMIT_BYTES } from '../core/data'
 import { DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS } from '../core/paths'
 import { isLocalControlRequest } from '../core/access'
 
@@ -45,6 +45,9 @@ function validateImportedAppData(raw: unknown): { data: AppData } | { error: str
     convertEncoder: typeof value.convertEncoder === 'string' ? value.convertEncoder : 'auto',
     convertQuality: Number.isInteger(value.convertQuality) ? (value.convertQuality as number) : 19,
     cacheLimitBytes: Number.isInteger(value.cacheLimitBytes) ? (value.cacheLimitBytes as number) : DEFAULT_CACHE_LIMIT_BYTES,
+    shotsCacheLimitBytes: Number.isInteger(value.shotsCacheLimitBytes)
+      ? (value.shotsCacheLimitBytes as number)
+      : DEFAULT_SHOTS_CACHE_LIMIT_BYTES,
     dlnaEnabled: typeof value.dlnaEnabled === 'boolean' ? value.dlnaEnabled : true,
     faceProcessed: isRecord(value.faceProcessed) ? (value.faceProcessed as AppData['faceProcessed']) : {},
     faces: isRecord(value.faces) ? (value.faces as AppData['faces']) : {},

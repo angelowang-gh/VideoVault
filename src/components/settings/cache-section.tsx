@@ -6,8 +6,9 @@ import { formatFileSize } from '@/lib/utils'
 import { toast } from '../ui/toast'
 import type { CacheRebuildProgress } from '@/lib/types'
 
-// Derived-cache census + capacity limit for the transcode caches (LRU
-// eviction) + one-click rebuild of missing thumbnails and shots.
+// Derived-cache census + per-tier capacity limits (LRU eviction) + one-click
+// rebuild of missing thumbnails and shots. Thumbnails are census-only: they
+// are never evicted (tiny to keep, an ffmpeg pass each to rebuild).
 const CACHE_LIMIT_OPTIONS: Array<{ value: number; label: string }> = [
   { value: 5 * 1024 ** 3, label: '5 GB' },
   { value: 10 * 1024 ** 3, label: '10 GB' },
@@ -16,6 +17,22 @@ const CACHE_LIMIT_OPTIONS: Array<{ value: number; label: string }> = [
   { value: 100 * 1024 ** 3, label: '100 GB' },
   { value: 0, label: 'Unlimited' },
 ]
+
+const SHOTS_LIMIT_OPTIONS: Array<{ value: number; label: string }> = [
+  { value: 1 * 1024 ** 3, label: '1 GB' },
+  { value: 2 * 1024 ** 3, label: '2 GB' },
+  { value: 4 * 1024 ** 3, label: '4 GB' },
+  { value: 10 * 1024 ** 3, label: '10 GB' },
+  { value: 0, label: 'Unlimited' },
+]
+
+// A limit set outside these lists (API, older default) must still show up.
+function withCurrentOption(options: Array<{ value: number; label: string }>, current: number) {
+  if (options.some(option => option.value === current)) return options
+  const regular = options.filter(option => option.value !== 0)
+  const unlimited = options.find(option => option.value === 0)!
+  return [...regular, { value: current, label: `${formatFileSize(current)} (current)` }, unlimited]
+}
 
 export function CacheSection() {
   const [stats, setStats] = useState<Awaited<ReturnType<typeof api.getCacheStats>> | null>(null)
@@ -49,13 +66,15 @@ export function CacheSection() {
     }
   }
 
-  const setLimit = async (limitBytes: number) => {
+  const setLimits = async (limits: { limitBytes?: number; shotsLimitBytes?: number }) => {
     try {
-      await api.updateCacheLimit(limitBytes)
-      setStats(prev => prev ? { ...prev, cacheLimitBytes: limitBytes } : prev)
-      toast(limitBytes === 0
-        ? 'Cache limit removed — nothing is evicted automatically'
-        : 'Cache limit updated — the oldest derived caches (HLS, remuxed, screenshots, thumbnails) evict automatically beyond it', 'success')
+      const next = await api.updateCacheLimit(limits)
+      setStats(prev => prev ? { ...prev, cacheLimitBytes: next.limitBytes, shotsCacheLimitBytes: next.shotsLimitBytes } : prev)
+      const tier = limits.limitBytes !== undefined ? 'Transcode cache' : 'Screenshot cache'
+      const value = limits.limitBytes !== undefined ? next.limitBytes : next.shotsLimitBytes
+      toast(value === 0
+        ? `${tier} limit removed — nothing is evicted automatically`
+        : `${tier} limit updated — its least-recently-used entries evict automatically beyond it`, 'success')
     } catch (err) {
       toast(`Failed to update the limit: ${(err as Error).message}`, 'error')
     }
@@ -78,13 +97,14 @@ export function CacheSection() {
 
   const entries = stats ? Object.entries(stats.caches) : []
   const pct = progress && progress.total > 0 ? Math.round(progress.done / progress.total * 100) : 0
-  // Everything the LRU eviction actually manages; face crops stay out (they
-  // have no cheap re-derivation path).
-  const evictableBytes = stats
+  // Each quota governs its own tier only; face crops and thumbnails stay out
+  // (they have no cheap re-derivation path / are tiny to keep).
+  const transcodeBytes = stats
     ? (stats.caches.hls?.bytes ?? 0) + (stats.caches.remuxed?.bytes ?? 0)
-      + (stats.caches.shots?.bytes ?? 0) + (stats.caches.thumbnails?.bytes ?? 0)
     : 0
-  const overLimit = !!stats && stats.cacheLimitBytes > 0 && evictableBytes > stats.cacheLimitBytes
+  const shotsBytes = stats ? (stats.caches.shots?.bytes ?? 0) : 0
+  const overTranscode = !!stats && stats.cacheLimitBytes > 0 && transcodeBytes > stats.cacheLimitBytes
+  const overShots = !!stats && stats.shotsCacheLimitBytes > 0 && shotsBytes > stats.shotsCacheLimitBytes
 
   return (
     <section>
@@ -108,28 +128,49 @@ export function CacheSection() {
       {stats && (
         <div className="mb-3 rounded-lg border border-border p-3">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-muted-foreground">Derived cache limit (HLS, remuxed, screenshots, thumbnails — least-recently-used goes first)</span>
+            <span className="text-xs text-muted-foreground">Transcode cache limit (HLS runs + remuxed twins — least-recently-used goes first)</span>
             <select
               value={String(stats.cacheLimitBytes)}
-              onChange={e => void setLimit(Number(e.target.value))}
+              onChange={e => void setLimits({ limitBytes: Number(e.target.value) })}
               className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus:border-primary focus:outline-none"
             >
-              {CACHE_LIMIT_OPTIONS.map(option => (
+              {withCurrentOption(CACHE_LIMIT_OPTIONS, stats.cacheLimitBytes).map(option => (
                 <option key={option.value} value={String(option.value)}>{option.label}</option>
               ))}
             </select>
+          </div>
+          <p className={`mt-1.5 text-[11px] tabular-nums ${overTranscode ? 'text-destructive' : 'text-muted-foreground'}`}>
+            HLS + remuxed currently use {formatFileSize(transcodeBytes)}
+            {stats.cacheLimitBytes > 0
+              ? ` of ${formatFileSize(stats.cacheLimitBytes)}`
+              : ' (no limit)'}
+            {overTranscode ? ' — over the limit, the oldest entries go on the next playback or cleanup pass' : ''}
+          </p>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <span className="text-xs text-muted-foreground">Screenshot cache limit (chapter shots only — thumbnails are never evicted)</span>
+            <select
+              value={String(stats.shotsCacheLimitBytes)}
+              onChange={e => void setLimits({ shotsLimitBytes: Number(e.target.value) })}
+              className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus:border-primary focus:outline-none"
+            >
+              {withCurrentOption(SHOTS_LIMIT_OPTIONS, stats.shotsCacheLimitBytes).map(option => (
+                <option key={option.value} value={String(option.value)}>{option.label}</option>
+              ))}
+            </select>
+          </div>
+          <p className={`mt-1.5 text-[11px] tabular-nums ${overShots ? 'text-destructive' : 'text-muted-foreground'}`}>
+            Screenshots currently use {formatFileSize(shotsBytes)}
+            {stats.shotsCacheLimitBytes > 0
+              ? ` of ${formatFileSize(stats.shotsCacheLimitBytes)}`
+              : ' (no limit)'}
+            {overShots ? ' — over the limit, the least-recently-browsed shots regenerate on demand when evicted' : ''}
+          </p>
+          <div className="mt-3">
             <Button variant="outline" size="sm" disabled={evicting} onClick={() => void evictNow()}>
               {evicting ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1 h-3.5 w-3.5" />}
               Clean now
             </Button>
           </div>
-          <p className={`mt-1.5 text-[11px] tabular-nums ${overLimit ? 'text-destructive' : 'text-muted-foreground'}`}>
-            Managed caches currently use {formatFileSize(evictableBytes)}
-            {stats.cacheLimitBytes > 0
-              ? ` of ${formatFileSize(stats.cacheLimitBytes)}`
-              : ' (no limit)'}
-            {overLimit ? ' — over the limit, the oldest entries go on the next playback or cleanup pass' : ''}
-          </p>
         </div>
       )}
       <div className="flex flex-wrap items-center gap-3">
