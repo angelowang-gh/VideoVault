@@ -1238,8 +1238,9 @@ async function runCacheRebuild(): Promise<void> {
       if (!cacheRebuild.running) break
       try {
         // Both helpers are no-ops when their cache already exists and intact.
-        if (!fs.existsSync(getThumbPath(video.id))) await ensureThumbnail(video)
-        await ensureShots(video)
+        // Background priority: a bulk rebuild holds at most half the pool.
+        if (!fs.existsSync(getThumbPath(video.id))) await ensureThumbnail(video, 'background')
+        await ensureShots(video, 'background')
       } catch {
         cacheRebuild.failed++
       }

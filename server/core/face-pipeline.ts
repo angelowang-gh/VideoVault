@@ -267,7 +267,7 @@ async function detectFaceSceneCuts(videoPath: string): Promise<number[] | null> 
     '-vf', `scale=320:-2,select='gt(scene,${FACE_SCENE_THRESHOLD})',showinfo`,
     '-f', 'null', '-',
   ]
-  return runFfmpegCollect(args, 120000).then(output => {
+  return runFfmpegCollect(args, 120000, 'background').then(output => {
     const times: number[] = []
     const pattern = /pts_time:([0-9]+(?:\.[0-9]+)?)/g
     let match: RegExpExecArray | null
@@ -287,7 +287,7 @@ async function detectFaceSceneCuts(videoPath: string): Promise<number[] | null> 
 async function captureFaceFrame(videoPath: string, seekPos: number, outPath: string): Promise<boolean> {
   const tmpPath = outPath.replace(/\.jpg$/, '.tmp.jpg')
   try {
-    const ok = await runFfmpeg(['-ss', seekPos.toFixed(1), '-i', videoPath, '-frames:v', '1', '-vf', `scale=${FACE_FRAME_WIDTH}:-2`, '-q:v', '4', tmpPath])
+    const ok = await runFfmpeg(['-ss', seekPos.toFixed(1), '-i', videoPath, '-frames:v', '1', '-vf', `scale=${FACE_FRAME_WIDTH}:-2`, '-q:v', '4', tmpPath], undefined, 'background')
     if (ok && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
       fs.renameSync(tmpPath, outPath)
       return true
@@ -303,7 +303,7 @@ async function captureFaceFrame(videoPath: string, seekPos: number, outPath: str
 async function extractFaceFrames(video: VideoInfo): Promise<string[] | null> {
   let duration = video.meta.duration
   if (!duration || !Number.isFinite(duration) || duration <= 0) {
-    duration = (await probeVideoInfoCached(video.id, video.path)).duration
+    duration = (await probeVideoInfoCached(video.id, video.path, 'background')).duration
   }
   if (!duration || !Number.isFinite(duration) || duration <= 0) {
     recordDecodeFailure(video.id)

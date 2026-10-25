@@ -15,6 +15,7 @@ import {
   streamFile, parseRangeHeader, THUMB_WIDTH, runFfmpeg, runFfmpegCollect, captureProbeMeta, probeVideoInfoCached,
   isDecodeFailureCached, recordDecodeFailure, clearDecodeFailure,
   acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch,
+  type FfmpegPriority,
 } from '../core/media'
 import { isLocalControlRequest } from '../core/access'
 
@@ -723,17 +724,17 @@ async function requestHlsManifest(res: express.Response, videoId: string, qualit
   }
   res.status(503).json({ success: false, error: 'The live transcode is still starting' })
 }
-async function writeThumbnailFrame(videoPath: string, seekPos: number | null, outPath: string, width = THUMB_WIDTH): Promise<boolean> {
+async function writeThumbnailFrame(videoPath: string, seekPos: number | null, outPath: string, width = THUMB_WIDTH, priority: FfmpegPriority = 'foreground'): Promise<boolean> {
   const args = seekPos !== null ? ['-ss', seekPos.toFixed(1)] : []
   args.push('-i', videoPath, '-frames:v', '1', '-vf', `scale=${width}:-2`, '-q:v', '4', outPath)
-  const ok = await runFfmpeg(args)
+  const ok = await runFfmpeg(args, 60000, priority)
   return ok && fs.existsSync(outPath) && fs.statSync(outPath).size > 0
 }
 
 // The decode-failure cache lives in core/media.ts (shared with the probe
 // path) — see isDecodeFailureCached there.
 
-export function ensureThumbnail(video: VideoInfo): Promise<boolean> {
+export function ensureThumbnail(video: VideoInfo, priority: FfmpegPriority = 'foreground'): Promise<boolean> {
   const thumbPath = getThumbPath(video.id)
   if (fs.existsSync(thumbPath)) return Promise.resolve(true)
   if (isDecodeFailureCached(video.id)) return Promise.resolve(false)
@@ -752,7 +753,7 @@ export function ensureThumbnail(video: VideoInfo): Promise<boolean> {
       // Keep a .jpg extension: ffmpeg infers the output format from it
       const tmpPath = `${thumbPath.slice(0, -4)}.tmp.jpg`
       try {
-        if (await writeThumbnailFrame(video.path, pos, tmpPath)) {
+        if (await writeThumbnailFrame(video.path, pos, tmpPath, THUMB_WIDTH, priority)) {
           fs.renameSync(tmpPath, thumbPath)
           clearDecodeFailure(video.id)
           return true
@@ -802,7 +803,7 @@ const SCENE_THRESHOLD = 0.4
 // makes no chapter, so anything below two cuts falls back to random shots.
 const SCENE_MIN_CUTS = 2
 
-async function detectSceneCutTimes(videoPath: string): Promise<number[] | null> {
+async function detectSceneCutTimes(videoPath: string, priority: FfmpegPriority = 'foreground'): Promise<number[] | null> {
   // skip_frame nokey decodes keyframes only: an order of magnitude less work
   // than a full decode. Cut granularity then follows the GOP spacing, which is
   // fine for chapter marks.
@@ -828,16 +829,16 @@ async function detectSceneCutTimes(videoPath: string): Promise<number[] | null> 
     }
     return collapsed
   }
-  return runFfmpegCollect(args, 120000).then(output => {
+  return runFfmpegCollect(args, 120000, priority).then(output => {
     const cuts = parseCuts(output)
     return cuts.length >= SCENE_MIN_CUTS ? cuts : null
   }, () => null)
 }
 
-async function generateShots(video: VideoInfo, options: { scene: boolean }): Promise<ShotGeneration> {
+async function generateShots(video: VideoInfo, options: { scene: boolean }, priority: FfmpegPriority = 'foreground'): Promise<ShotGeneration> {
   let duration = video.meta.duration
   if (!duration || !isFinite(duration) || duration <= 0) {
-    const info = await probeVideoInfoCached(video.id, video.path)
+    const info = await probeVideoInfoCached(video.id, video.path, priority)
     duration = info.duration
   }
   if (!duration || !isFinite(duration) || duration <= 0) {
@@ -850,7 +851,7 @@ async function generateShots(video: VideoInfo, options: { scene: boolean }): Pro
   fs.mkdirSync(dir, { recursive: true })
   // Scene detection decodes the file; it only runs when explicitly requested
   // or from the serialized background upgrader — never on the browse path.
-  const detected = options.scene ? await detectSceneCutTimes(video.path) : null
+  const detected = options.scene ? await detectSceneCutTimes(video.path, priority) : null
   const scene = !!detected
   const times = scene ? capShotTimes(detected!) : randomShotTimes(duration)
   // Fail fast on sources ffmpeg cannot decode: probe a few spread positions
@@ -858,14 +859,14 @@ async function generateShots(video: VideoInfo, options: { scene: boolean }): Pro
   // too, and each is a pooled ffmpeg process.
   const shotPath = (i: number) => path.join(dir, `${i + 1}.jpg`)
   const probeIndexes = [0, Math.floor((times.length - 1) / 2), times.length - 1]
-  const probeOk = await Promise.all(probeIndexes.map(i => captureShot(video.path, times[i], shotPath(i))))
+  const probeOk = await Promise.all(probeIndexes.map(i => captureShot(video.path, times[i], shotPath(i), priority)))
   if (probeOk.every(ok => !ok)) {
     fs.rmSync(dir, { recursive: true, force: true })
     recordDecodeFailure(video.id)
     return null
   }
   await Promise.all(times.map((t, i) => (
-    probeIndexes.includes(i) || fs.existsSync(shotPath(i)) ? null : captureShot(video.path, t, shotPath(i))
+    probeIndexes.includes(i) || fs.existsSync(shotPath(i)) ? null : captureShot(video.path, t, shotPath(i), priority)
   )))
   if (!times.some((_, i) => fs.existsSync(path.join(dir, `${i + 1}.jpg`)))) {
     recordDecodeFailure(video.id)
@@ -887,10 +888,10 @@ function capShotTimes(times: number[]): number[] {
   return [...new Set(picked)]
 }
 
-async function captureShot(videoPath: string, seekPos: number, outPath: string): Promise<boolean> {
+async function captureShot(videoPath: string, seekPos: number, outPath: string, priority: FfmpegPriority = 'foreground'): Promise<boolean> {
   const tmpPath = outPath.replace(/\.jpg$/, '.tmp.jpg')
   try {
-    if (await writeThumbnailFrame(videoPath, seekPos, tmpPath, SHOT_WIDTH)) {
+    if (await writeThumbnailFrame(videoPath, seekPos, tmpPath, SHOT_WIDTH, priority)) {
       fs.renameSync(tmpPath, outPath)
       return true
     }
@@ -902,7 +903,7 @@ async function captureShot(videoPath: string, seekPos: number, outPath: string):
 
 
 
-export function ensureShots(video: VideoInfo): Promise<ShotGeneration> {
+export function ensureShots(video: VideoInfo, priority: FfmpegPriority = 'foreground'): Promise<ShotGeneration> {
   const metaPath = getShotMetaPath(video.id)
   if (fs.existsSync(metaPath)) {
     try {
@@ -926,7 +927,7 @@ export function ensureShots(video: VideoInfo): Promise<ShotGeneration> {
   if (isDecodeFailureCached(video.id)) return Promise.resolve(null)
   // The browse path must stay fast: generate the quick random set now and let
   // the background upgrader replace it with scene chapters later.
-  const job = generateShots(video, { scene: false })
+  const job = generateShots(video, { scene: false }, priority)
   shotJobs.set(video.id, job)
   job.finally(() => shotJobs.delete(video.id))
   enqueueSceneUpgrade(video.id)
@@ -991,7 +992,7 @@ function runSceneUpgrades(): void {
           ? JSON.parse(fs.readFileSync(metaPath, 'utf-8'))
           : null
         if (!current || current.mode !== 'scene') {
-          await generateShots(video, { scene: true })
+          await generateShots(video, { scene: true }, 'background')
         }
       }
     } catch { /* skip this video; the cache stays as-is */ }
@@ -1438,8 +1439,10 @@ async function buildConvertItem(data: AppData, videoId: string): Promise<Convert
 function runTranscode(videoId: string, srcPath: string, outPath: string, durationSeconds: number | undefined, audioCodec?: string): Promise<void> {
   return new Promise(resolve => {
     const launch = () => {
-      if (!acquireFfmpegSlot()) {
-        deferFfmpegLaunch(launch)
+      // The convert queue is batch work: it yields its slot demand to the
+      // two-slot background budget instead of competing with playback.
+      if (!acquireFfmpegSlot('background')) {
+        deferFfmpegLaunch(launch, 'background')
         return
       }
       if (!ffmpegPath) {

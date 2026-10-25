@@ -14,7 +14,7 @@ import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs
 import { startDlna, stopDlna } from './routes/dlna'
 import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode } from './routes/stream'
-import { acquireFfmpegSlot, releaseFfmpegSlot, activeFfmpegCount, FFMPEG_MAX_CONCURRENT } from './core/media'
+import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, activeFfmpegCount, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT } from './core/media'
 import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
 import { startFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, reanalyzeFaces, isAcceptableFaceDetection } from './core/face-pipeline'
 import { startMetaBackfill, getMetaBackfillStatus, __drainMetaBackfillForTests, __resetMetaBackfillForTests } from './core/meta-backfill'
@@ -196,9 +196,13 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     resetCacheStatsMemo,
     // The ffmpeg pool is module-private, but the concurrency cap is an
     // invariant worth asserting directly: a job that releases its slot twice
-    // used to drive the counter to zero and lift the limit entirely.
+    // used to drive the counter to zero and lift the limit entirely. The
+    // priority handout (background yields two reserved slots to the
+    // foreground, foreground waiters jump queued background ones) is what the
+    // yield tests exercise through the same surface.
     FFMPEG_MAX_CONCURRENT,
-    ffmpegPool: { acquire: acquireFfmpegSlot, release: releaseFfmpegSlot },
+    FFMPEG_BACKGROUND_LIMIT,
+    ffmpegPool: { acquire: acquireFfmpegSlot, release: releaseFfmpegSlot, defer: deferFfmpegLaunch },
     // Lets a test assert every slot came back after a job ended, which is the
     // invariant the ffmpeg timeout exists to protect.
     ffmpegActive: activeFfmpegCount,

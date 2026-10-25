@@ -85,7 +85,9 @@ async function drainOnce(): Promise<void> {
     const chunk = pending.slice(0, CHUNK)
     await Promise.all(chunk.map(entry => {
       attempts.set(entry.id, (attempts.get(entry.id) ?? 0) + 1)
-      return captureProbeMeta(entry.id, entry.path)
+      // Background priority: the probes hold at most half the ffmpeg pool,
+      // so a first browse right after startup never queues behind them.
+      return captureProbeMeta(entry.id, entry.path, 'background')
     }))
     processedThisRun += chunk.length
     if (isPaused() || process.env.VIDEOVAULT_META_BACKFILL === '0') return

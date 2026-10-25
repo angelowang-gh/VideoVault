@@ -69,7 +69,8 @@ const THUMB_WIDTH = 320
 const FFMPEG_MAX_CONCURRENT = 4
 // Run a pooled ffmpeg process and collect stderr for parsing (scene
 // detection, probing). The pool bounds concurrency with thumbnail generation.
-function runFfmpegCollect(args: string[], timeoutMs = 60000): Promise<string> {
+function runFfmpegCollect(args: string[], timeoutMs = 60000, priority: FfmpegPriority = 'foreground'): Promise<string> {
+  const background = priority === 'background'
   return new Promise((resolve, reject) => {
     let settled = false
     const finish = (fn: () => void) => {
@@ -77,14 +78,13 @@ function runFfmpegCollect(args: string[], timeoutMs = 60000): Promise<string> {
       settled = true
       clearTimeout(timer)
       activeFfmpeg--
-      const next = ffmpegWaiters.shift()
-      if (next) next()
+      wakeNextWaiter()
       fn()
     }
     let timer: NodeJS.Timeout | undefined
     const launch = () => {
-      if (activeFfmpeg >= FFMPEG_MAX_CONCURRENT) {
-        ffmpegWaiters.push(launch)
+      if (!canHoldSlot(background)) {
+        ffmpegWaiters.push({ run: launch, background })
         return
       }
       if (!ffmpegPath) { finish(() => reject(new Error('ffmpeg is unavailable'))); return }
@@ -109,7 +109,8 @@ function runFfmpegCollect(args: string[], timeoutMs = 60000): Promise<string> {
 // leave ffmpeg hanging forever. Without a kill, four such jobs hold all four
 // slots for the life of the process and thumbnails, shots, probes and
 // transcodes all stop together.
-function runFfmpeg(args: string[], timeoutMs = 60000): Promise<boolean> {
+function runFfmpeg(args: string[], timeoutMs = 60000, priority: FfmpegPriority = 'foreground'): Promise<boolean> {
+  const background = priority === 'background'
   return new Promise(resolve => {
     let settled = false
     let timer: NodeJS.Timeout | undefined
@@ -122,13 +123,12 @@ function runFfmpeg(args: string[], timeoutMs = 60000): Promise<boolean> {
       settled = true
       clearTimeout(timer)
       activeFfmpeg--
-      const next = ffmpegWaiters.shift()
-      if (next) next()
+      wakeNextWaiter()
       resolve(ok)
     }
     const launch = () => {
-      if (activeFfmpeg >= FFMPEG_MAX_CONCURRENT) {
-        ffmpegWaiters.push(launch)
+      if (!canHoldSlot(background)) {
+        ffmpegWaiters.push({ run: launch, background })
         return
       }
       if (!ffmpegPath) { resolve(false); return }
@@ -206,12 +206,13 @@ function parseProbeOutput(stderr: string): ProbeInfo {
   return result
 }
 
-function probeVideoInfo(videoPath: string): Promise<ProbeInfo> {
+function probeVideoInfo(videoPath: string, priority: FfmpegPriority = 'foreground'): Promise<ProbeInfo> {
+  const background = priority === 'background'
   return new Promise(resolve => {
     let settled = false
     const launch = () => {
-      if (activeFfmpeg >= FFMPEG_MAX_CONCURRENT) {
-        ffmpegWaiters.push(launch)
+      if (!canHoldSlot(background)) {
+        ffmpegWaiters.push({ run: launch, background })
         return
       }
       if (!ffmpegPath) { resolve({}); return }
@@ -221,8 +222,7 @@ function probeVideoInfo(videoPath: string): Promise<ProbeInfo> {
         settled = true
         clearTimeout(timer)
         activeFfmpeg--
-        const next = ffmpegWaiters.shift()
-        if (next) next()
+        wakeNextWaiter()
         resolve(info)
       }
       const proc = spawn(ffmpegPath, ['-hide_banner', '-i', videoPath], { windowsHide: true })
@@ -271,13 +271,13 @@ function clearDecodeFailure(videoId: string): void {
   if (decodeFailures.delete(videoId)) noteVideoMetaChanged(videoId)
 }
 
-function probeVideoInfoCached(videoId: string, videoPath: string): Promise<ProbeInfo> {
+function probeVideoInfoCached(videoId: string, videoPath: string, priority: FfmpegPriority = 'foreground'): Promise<ProbeInfo> {
   // A remembered failure answers instantly instead of respawning the probe;
   // regeneration clears the mark before retrying for real.
   if (isDecodeFailureCached(videoId)) return Promise.resolve({})
   const pending = probeJobs.get(videoId)
   if (pending) return pending
-  const job = probeVideoInfo(videoPath)
+  const job = probeVideoInfo(videoPath, priority)
   probeJobs.set(videoId, job)
   job.finally(() => probeJobs.delete(videoId))
   // A probe that found nothing means ffmpeg could not read the source: cache
@@ -299,12 +299,12 @@ function probeVideoInfoCached(videoId: string, videoPath: string): Promise<Probe
 // cards can badge legacy codecs and show metadata without any browser-side
 // decoding. Fire-and-forget from the thumbnail and list paths; the write bumps
 // the library version so clients pick the changes up on their next refresh.
-function captureProbeMeta(videoId: string, videoPath: string): Promise<void> {
+function captureProbeMeta(videoId: string, videoPath: string, priority: FfmpegPriority = 'foreground'): Promise<void> {
   const existing = loadData().videoMeta[videoId]
   const known = typeof existing?.codec === 'string' && typeof existing?.width === 'number'
     && typeof existing?.duration === 'number'
   if (known) return Promise.resolve()
-  return probeVideoInfoCached(videoId, videoPath).then(info => {
+  return probeVideoInfoCached(videoId, videoPath, priority).then(info => {
     if (!info.codec && !info.width && !info.duration) return
     const fresh = loadData()
     const meta = { ...(fresh.videoMeta[videoId] || { ...defaultMeta }) }
@@ -333,13 +333,42 @@ function captureProbeMeta(videoId: string, videoPath: string): Promise<void> {
 }
 
 let activeFfmpeg = 0
-const ffmpegWaiters: Array<() => void> = []
+// Interactive requests never queue behind the background workers: background
+// acquisitions (probe backfill, face pipeline, scene upgrades, the convert
+// queue, cache rebuild) stop at two of the four slots, so the first browse
+// right after startup always has two slots free even while every background
+// driver saturates. The cost is idle-time throughput — background work never
+// exceeds half the pool, but its jobs are cheap or serialized anyway.
+const FFMPEG_BACKGROUND_LIMIT = FFMPEG_MAX_CONCURRENT - 2
+
+export type FfmpegPriority = 'foreground' | 'background'
+interface FfmpegWaiter { run: () => void; background: boolean }
+const ffmpegWaiters: FfmpegWaiter[] = []
+
+const canHoldSlot = (background: boolean): boolean =>
+  activeFfmpeg < (background ? FFMPEG_BACKGROUND_LIMIT : FFMPEG_MAX_CONCURRENT)
+
+// Wakes the earliest waiter the freed slot may actually serve: a background
+// waiter parked ahead of a foreground one stays put while the background
+// budget is spent, and the foreground one jumps past it. That inversion is
+// the whole yield mechanism — without it a queued probe would make playback
+// wait for its slot behind 100ms of ffmpeg startup.
+function wakeNextWaiter(): void {
+  for (let i = 0; i < ffmpegWaiters.length; i++) {
+    if (canHoldSlot(ffmpegWaiters[i].background)) {
+      const [waiter] = ffmpegWaiters.splice(i, 1)
+      waiter.run()
+      return
+    }
+  }
+}
 
 // The pool handout: domain modules that drive their own long-running ffmpeg
 // jobs (remux, HLS, convert) borrow a slot through these instead of touching
 // the counters directly.
-export function acquireFfmpegSlot(): boolean {
-  if (activeFfmpeg >= FFMPEG_MAX_CONCURRENT) return false
+export function acquireFfmpegSlot(priority: FfmpegPriority = 'foreground'): boolean {
+  const background = priority === 'background'
+  if (!canHoldSlot(background)) return false
   activeFfmpeg++
   return true
 }
@@ -351,17 +380,18 @@ export function releaseFfmpegSlot(): void {
   // slots actually held.
   if (activeFfmpeg <= 0) return
   activeFfmpeg--
-  const next = ffmpegWaiters.shift()
-  if (next) next()
+  wakeNextWaiter()
 }
-export function deferFfmpegLaunch(launch: () => void): void { ffmpegWaiters.push(launch) }
+export function deferFfmpegLaunch(launch: () => void, priority: FfmpegPriority = 'foreground'): void {
+  ffmpegWaiters.push({ run: launch, background: priority === 'background' })
+}
 
 // Lets a test assert the pool is whole again after a job ends — by timeout,
 // spawn failure or normal exit — without reaching into module internals.
 export function activeFfmpegCount(): number { return activeFfmpeg }
 
 export {
-  streamFile, parseRangeHeader, THUMB_WIDTH, FFMPEG_MAX_CONCURRENT,
+  streamFile, parseRangeHeader, THUMB_WIDTH, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT,
   runFfmpeg, runFfmpegCollect, probeVideoInfoCached, captureProbeMeta,
   isDecodeFailureCached, recordDecodeFailure, clearDecodeFailure,
 }
