@@ -151,13 +151,6 @@ export function VideoGrid() {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const resizeObserverRef = useRef<ResizeObserver | null>(null)
   const anchorIdRef = useRef<string | null>(null)
-  // The virtualizer re-renders this component on every scroll frame; joining
-  // every video id into a string each time costs real milliseconds on large
-  // libraries, so it is memoized on the filter result identity.
-  const filteredVideoIds = useMemo(
-    () => filteredVideos.map(video => video.id).join('|'),
-    [filteredVideos],
-  )
 
   // Restore the position the library was left at when the user navigated to
   // the player. The scroll div only mounts once videos are loaded, so the
@@ -270,13 +263,18 @@ export function VideoGrid() {
     void ensureVideosLoaded()
   }, [videosFullyLoaded, activeFilters, sortField, ensureVideosLoaded])
 
-  // A new filter result or view mode starts reading from the top — but not on
-  // mount, where the saved scroll position takes precedence instead.
-  const skipScrollResetRef = useRef(true)
+  // Background refreshes recreate filters without changing their values.
+  const previousFiltersRef = useRef(filters)
   useEffect(() => {
-    if (skipScrollResetRef.current) { skipScrollResetRef.current = false; return }
-    scrollRef.current?.scrollTo({ top: 0 })
-  }, [filteredVideoIds, viewMode])
+    const changed = (Object.keys(defaultFilters) as Array<keyof Filters>).some(
+      key => !filterValueEquals(previousFiltersRef.current[key], filters[key]),
+    )
+    previousFiltersRef.current = filters
+    if (!changed) return
+    restoreScrollRef.current = 0
+    saveLibraryScroll(0)
+    virtualizer.scrollToOffset(0)
+  }, [filters, virtualizer])
 
   const handleSelectClick = (id: string, shift: boolean) => {
     // Shift selects the visible range from the last clicked card (month-group order).
