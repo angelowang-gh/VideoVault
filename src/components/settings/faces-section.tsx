@@ -4,6 +4,7 @@ import { Button } from '../ui/button'
 import { RenameMergeConfirmDialog, findSameNameClusters } from '../person-rename-merge'
 import { FaceEnginePanel } from '../face-engine-panel'
 import { toast } from '../ui/toast'
+import { useReviewedFaceMerge } from '../face-merge-review'
 import type { FaceClusterInfo } from '@/lib/types'
 
 export function FaceManagementSection({
@@ -15,8 +16,10 @@ export function FaceManagementSection({
   clusters: FaceClusterInfo[]
   onRename: (id: string, name: string) => Promise<void>
   onDelete: (id: string) => Promise<void>
-  onMerge: (sourceId: string, targetId: string) => Promise<void>
+  onMerge: (sourceId: string, targetId: string, previewToken: string) => Promise<void>
 }) {
+  const { mergeFaceClusters, dialog: mergeDialog } = useReviewedFaceMerge(onMerge)
+  const [mergeBusy, setMergeBusy] = useState(false)
   const [editId, setEditId] = useState<string | null>(null)
   const [editName, setEditName] = useState('')
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
@@ -54,14 +57,17 @@ export function FaceManagementSection({
   }
 
   const handleMerge = async () => {
-    if (!mergeId || !mergeTarget) return
+    if (!mergeId || !mergeTarget || mergeBusy) return
+    setMergeBusy(true)
     try {
-      await onMerge(mergeId, mergeTarget)
+      if (!await mergeFaceClusters(mergeId, mergeTarget)) return
       setMergeId(null)
       setMergeTarget('')
       toast('People merged', 'success')
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Failed to merge', 'error')
+    } finally {
+      setMergeBusy(false)
     }
   }
 
@@ -134,7 +140,9 @@ export function FaceManagementSection({
                 {mergeId === c.id && (
                   <div className="mt-2 flex items-center gap-2 rounded-md border border-border bg-background px-3 py-2 animate-fade-in">
                     <select
+                      aria-label="Person to keep after merging"
                       value={mergeTarget}
+                      disabled={mergeBusy}
                       onChange={e => setMergeTarget(e.target.value)}
                       className="h-8 flex-1 rounded-md border border-border bg-surface px-2 text-sm text-foreground focus:border-primary focus:outline-none"
                     >
@@ -143,9 +151,9 @@ export function FaceManagementSection({
                         <option key={o.id} value={o.id}>{o.name}</option>
                       ))}
                     </select>
-                    <Button size="sm" disabled={!mergeTarget} onClick={handleMerge}>
+                    <Button size="sm" disabled={!mergeTarget || mergeBusy} onClick={handleMerge}>
                       <GitMerge className="h-3.5 w-3.5 mr-1" />
-                      Merge
+                      {mergeBusy ? 'Reviewing…' : 'Review merge'}
                     </Button>
                   </div>
                 )}
@@ -174,13 +182,14 @@ export function FaceManagementSection({
             toast('Person renamed', 'success')
           }}
           onMerge={async target => {
-            await onMerge(renameConflict.source.id, target.id)
+            if (!await mergeFaceClusters(renameConflict.source.id, target.id)) return
             setRenameConflict(null)
             setEditId(null)
             toast('People merged', 'success')
           }}
         />
       )}
+      {mergeDialog}
     </section>
   )
 }

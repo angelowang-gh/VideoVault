@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
@@ -10,7 +10,8 @@ import { cn } from '@/lib/utils'
 import { RenameMergeConfirmDialog, findSameNameClusters } from './person-rename-merge'
 import { FaceEnginePanel } from './face-engine-panel'
 import { FaceClusterManager } from './face-cluster-manager'
-import type { FaceClusterInfo, FaceMergePerson, FaceMergeSuggestion, FaceMergeSuggestionsResult, ClusterNameSuggestion, ClusterNameSuggestionsResult, OrphanCleanupCandidate, OrphanCleanupReport } from '@/lib/types'
+import { FACE_MERGE_UNDO_HELP, FaceMergeImpactList, useFaceMergeReview, useReviewedFaceMerge } from './face-merge-review'
+import type { FaceClusterInfo, FaceMergePerson, FaceMergeSuggestion, FaceMergeSuggestionsResult, ClusterNameSuggestion, ClusterNameSuggestionsResult, OrphanCleanupCandidate, OrphanCleanupReport, FaceMergeHistoryEntry } from '@/lib/types'
 
 const CONFIDENCE_LABELS: Record<ClusterNameSuggestion['confidence'], string> = {
   high: 'high confidence',
@@ -109,6 +110,7 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
   const [showNameIdeas, setShowNameIdeas] = useState(false)
   const [showIdentified, setShowIdentified] = useState(true)
   const [showUnconfirmed, setShowUnconfirmed] = useState(false)
+  const [showMergeHistory, setShowMergeHistory] = useState(false)
   const [managing, setManaging] = useState<FaceClusterInfo | null>(null)
   const { identified, unnamed, unconfirmed } = splitPeople(faceClusters)
 
@@ -172,6 +174,12 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
       </div>
 
       <div className="flex-1 overflow-y-auto scrollbar-thin p-6">
+        <div className="mb-3 flex justify-end">
+          <Button variant={showMergeHistory ? 'default' : 'outline'} size="sm" aria-expanded={showMergeHistory} aria-controls="face-merge-history" onClick={() => setShowMergeHistory(value => !value)}>
+            Merge history
+          </Button>
+        </div>
+        {showMergeHistory && <MergeHistoryPanel />}
         <FaceEnginePanel className="mb-6" />
         {showSuggestions && <MergeSuggestions />}
         {showNameIdeas && <NameSuggestionsPanel />}
@@ -213,14 +221,98 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
   )
 }
 
-// Triage for the single-face fragments above: each one is compared against
-// every established person once. High-confidence and filename-name-verified
-// pairs merge in bulk after one confirmation; the borderline band needs a
-// human per pair; whatever matches nobody can be deleted for good. Nothing
-// runs until this panel is opened, and every action asks first.
-function OrphanCleanupPanel({ orphanCount }: { orphanCount: number }) {
-  const { scanPaths, refreshFaces } = useApp()
+function MergeHistoryPanel() {
+  const { faceClusters, refreshFaces, refreshVideos, refreshPersons } = useApp()
   const { confirm, dialog } = useConfirm()
+  const [records, setRecords] = useState<FaceMergeHistoryEntry[]>([])
+  const [hasMore, setHasMore] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [undoing, setUndoing] = useState<string | null>(null)
+  const requestVersion = useRef(0)
+  const undoLock = useRef(false)
+
+  const load = useCallback(async (offset = 0, clearError = true) => {
+    const version = ++requestVersion.current
+    setLoading(true)
+    if (clearError) setError('')
+    try {
+      const result = await api.getFaceMergeHistory(offset)
+      if (version !== requestVersion.current) return
+      setRecords(previous => offset === 0 ? result.records : [...previous, ...result.records])
+      setHasMore(result.hasMore)
+    } catch (err) {
+      if (version === requestVersion.current) setError(previous => [previous, `History refresh failed: ${(err as Error).message}`].filter(Boolean).join(' '))
+    } finally {
+      if (version === requestVersion.current) setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void load()
+    return () => { ++requestVersion.current }
+  }, [faceClusters, load])
+
+  const undo = async (entry: FaceMergeHistoryEntry) => {
+    if (undoLock.current || loading || !entry.canUndo) return
+    undoLock.current = true
+    setUndoing(entry.id)
+    try {
+      const directions = entry.merges.map(merge => `${merge.source.name} → ${merge.target.name}`).join('\n')
+      const ok = await confirm(`Undo this entire merge record?\n${directions}\nRestore the original albums and face ownership, including unloaded folders, plus any person labels changed by this merge. No faces, videos or images are deleted and no re-analysis is triggered. The server will check for conflicting changes.`)
+      if (!ok) return
+      setError('')
+      await api.undoFaceMerge(entry.id)
+      await Promise.all([refreshFaces(), refreshPersons(), ...(entry.personUpdates > 0 ? [refreshVideos()] : [])])
+      await load()
+      toast('Merge undone — albums and person metadata restored', 'success')
+    } catch (err) {
+      setError(`Undo failed: ${(err as Error).message}. History has been refreshed; review availability before trying again.`)
+      await load(0, false)
+    } finally {
+      undoLock.current = false
+      setUndoing(null)
+    }
+  }
+
+  return (
+    <section id="face-merge-history" aria-label="Merge history" className="mb-6 rounded-xl border border-border bg-card p-4">
+      <div className="flex items-center justify-between gap-3">
+        <h3 className="text-sm font-semibold">Merge history</h3>
+        <Button variant="outline" size="sm" disabled={loading || !!undoing} onClick={() => void load()}>Refresh</Button>
+      </div>
+      <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{FACE_MERGE_UNDO_HELP} History includes unloaded folders; older merges made before this feature are unavailable. Undo restores both albums and their person metadata, not just the visible folder.</p>
+      {error && <p role="alert" className="mt-3 break-words text-sm text-destructive">{error}</p>}
+      {loading && <p role="status" className="mt-3 text-sm text-muted-foreground">Loading merge history…</p>}
+      {!loading && !error && records.length === 0 && <p className="mt-3 text-sm text-muted-foreground">No recorded merges yet.</p>}
+      <div className="mt-3 space-y-3">
+        {records.map(entry => (
+          <article key={entry.id} className="rounded-lg border border-border p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <time dateTime={new Date(entry.createdAt).toISOString()} className="text-xs text-muted-foreground">{new Date(entry.createdAt).toLocaleString()}</time>
+              {entry.canUndo && entry.undoneAt === null && <Button variant="outline" size="sm" disabled={loading || !!undoing} onClick={() => void undo(entry)}>{undoing === entry.id ? 'Please wait…' : 'Undo'}</Button>}
+            </div>
+            <p className="mt-2 text-sm">{entry.merges.length} merge pair(s) · {entry.personUpdates} video person-label update(s)</p>
+            {entry.undoneAt !== null ? <p className="mt-1 text-xs text-muted-foreground">Undone {new Date(entry.undoneAt).toLocaleString()}</p>
+              : entry.conflict ? <p className="mt-1 break-words text-xs text-destructive">Undo unavailable: {entry.conflict}</p>
+                : !entry.canUndo && <p className="mt-1 text-xs text-muted-foreground">Undo unavailable — relevant records have changed.</p>}
+            <details className="mt-2">
+              <summary className="cursor-pointer break-words text-sm">{entry.merges.map(merge => `${merge.source.name} → ${merge.target.name}`).join('; ')} — historical affected counts</summary>
+              <div className="mt-2"><FaceMergeImpactList merges={entry.merges} /></div>
+            </details>
+          </article>
+        ))}
+      </div>
+      {hasMore && <Button variant="outline" size="sm" className="mt-3" disabled={loading || !!undoing} onClick={() => void load(records.length)}>Load more (20 at a time)</Button>}
+      {dialog}
+    </section>
+  )
+}
+
+function OrphanCleanupPanel({ orphanCount }: { orphanCount: number }) {
+  const { scanPaths, refreshFaces, mergeFaceClusters: commitMerge } = useApp()
+  const { confirm, dialog } = useConfirm()
+  const { review: reviewMerge, dialog: mergeDialog, mergeFaceClusters } = useReviewedFaceMerge(commitMerge)
   const [expanded, setExpanded] = useState(false)
   const [revision, setRevision] = useState(0)
   const [result, setResult] = useState<{ paths: string[]; revision: number; data?: OrphanCleanupReport; error?: string } | null>(null)
@@ -246,14 +338,11 @@ function OrphanCleanupPanel({ orphanCount }: { orphanCount: number }) {
     if (!report || busy) return
     const pairs = report.merges.map(candidate => ({ orphanId: candidate.orphanId, targetId: candidate.targetId }))
     if (pairs.length === 0) return
-    const ok = await confirm(
-      `Merge ${pairs.length} single-face fragment(s) into their closest established person?\nHigh-similarity and filename-name-verified pairs only; the server re-verifies every pair at apply time.`
-    )
-    if (!ok) return
     setBusy(true)
     setMessage(null)
     try {
-      const outcome = await api.mergeOrphans(pairs)
+      const outcome = await reviewMerge(() => api.previewOrphanMerge(pairs), token => api.mergeOrphans(pairs, token))
+      if (outcome === null) return
       await refreshFaces()
       setMessage(`Merged ${outcome.merged} fragment(s); ${outcome.skipped.length} skipped (changed since the scan)`)
       setReviewShown(10)
@@ -269,9 +358,8 @@ function OrphanCleanupPanel({ orphanCount }: { orphanCount: number }) {
     if (busy) return
     setBusy(true)
     try {
-      await api.mergeFaceClusters(candidate.orphanId, candidate.targetId)
-      await refreshFaces()
-      setMessage(`Merged a fragment into "${candidate.targetName}"`)
+      if (!await mergeFaceClusters(candidate.orphanId, candidate.targetId)) return
+      setMessage('Fragment merged — details saved in Merge history')
       setRevision(value => value + 1)
     } catch (err) {
       toast(`Merge failed: ${(err as Error).message}`, 'error')
@@ -358,7 +446,7 @@ function OrphanCleanupPanel({ orphanCount }: { orphanCount: number }) {
                 {report.merges.length > 0 && (
                   <Button variant="outline" size="sm" disabled={busy} onClick={() => void mergeAll()}>
                     <Merge className="mr-1 h-3.5 w-3.5" />
-                    {busy ? 'Merging…' : `Merge ${report.merges.length} suggested pair(s)`}
+                    {busy ? 'Reviewing…' : `Review ${report.merges.length} suggested merge pair(s)`}
                   </Button>
                 )}
                 {report.unmatchedIds.length > 0 && (
@@ -414,13 +502,15 @@ function OrphanCleanupPanel({ orphanCount }: { orphanCount: number }) {
         </div>
       )}
       {dialog}
+      {mergeDialog}
     </section>
   )
 }
 
 function MergeSuggestions() {
-  const { faceClusters, scanPaths, mergeFaceClusters } = useApp()
+  const { faceClusters, scanPaths, mergeFaceClusters: commitMerge } = useApp()
   const { confirm, dialog } = useConfirm()
+  const { mergeFaceClusters, dialog: mergeDialog } = useReviewedFaceMerge(commitMerge)
   const [revision, setRevision] = useState(0)
   const [result, setResult] = useState<{
     clusters: FaceClusterInfo[]
@@ -478,10 +568,10 @@ function MergeSuggestions() {
     }
   }
 
-  const confirmMerge = async (sourceId: string, targetId: string, name: string) => {
-    await mergeFaceClusters(sourceId, targetId)
+  const confirmMerge = async (sourceId: string, targetId: string) => {
+    if (!await mergeFaceClusters(sourceId, targetId)) return
     setSelected(null)
-    setMessage({ paths: scanPaths, text: `Merged — kept "${name}"` })
+    setMessage({ paths: scanPaths, text: 'Merge completed — details saved in Merge history' })
     setRevision(value => value + 1)
   }
 
@@ -546,6 +636,7 @@ function MergeSuggestions() {
         <MergeConfirmation suggestion={activeSelection} onClose={() => setSelected(null)} onConfirm={confirmMerge} />
       )}
       {dialog}
+      {mergeDialog}
     </section>
   )
 }
@@ -554,7 +645,8 @@ function MergeSuggestions() {
 // performer name from filename tokens across the videos it appears in. Every
 // name is applied only after an explicit click; nothing is automatic.
 function NameSuggestionsPanel() {
-  const { faceClusters, scanPaths, refreshFaces, refreshVideos } = useApp()
+  const { faceClusters, scanPaths, refreshFaces, refreshVideos, refreshPersons } = useApp()
+  const { review, dialog: mergeDialog } = useFaceMergeReview()
   const [revision, setRevision] = useState(0)
   const [result, setResult] = useState<{
     clusters: FaceClusterInfo[]
@@ -587,11 +679,15 @@ function NameSuggestionsPanel() {
     setApplyingId(suggestion.clusterId)
     setMessage(null)
     try {
-      const result = await api.applyClusterName(suggestion.clusterId, name, suggestion.clusterName)
-      await Promise.all([refreshFaces(), refreshVideos()])
+      const result = await review(
+        () => api.previewClusterName(suggestion.clusterId, name, suggestion.clusterName),
+        token => api.applyClusterName(suggestion.clusterId, name, suggestion.clusterName, token),
+      )
+      if (result === null) return
+      await Promise.all([refreshFaces(), refreshVideos(), refreshPersons()])
       setMessage(result.merged
         ? `Merged "${suggestion.clusterName}" into "${result.cluster.name}" — the name matched an identified person, so both halves became one`
-        : `Renamed "${suggestion.clusterName}" to "${name}"; the person label on its ${suggestion.videoCount} video(s) was updated`)
+        : `Renamed "${suggestion.clusterName}" to "${name}"; the person label on ${result.videos} video(s) was updated`)
       setRevision(value => value + 1)
     } catch (err) {
       setMessage(`Apply failed: ${(err as Error).message}`)
@@ -608,18 +704,34 @@ function NameSuggestionsPanel() {
     setMessage(null)
     let applied = 0
     let mergedCount = 0
-    for (const target of targets) {
-      try {
-        const result = await api.applyClusterName(target.clusterId, target.candidates[0].name, target.clusterName)
-        applied++
-        if (result.merged) mergedCount++
-      } catch { /* keep going; the row stays for a manual retry */ }
-      setBulk(previous => previous ? { ...previous, done: previous.done + 1 } : previous)
+    let skipped = 0
+    let failed = 0
+    let lastError = ''
+    try {
+      for (const target of targets) {
+        const name = target.candidates[0].name
+        try {
+          const result = await review(
+            () => api.previewClusterName(target.clusterId, name, target.clusterName),
+            token => api.applyClusterName(target.clusterId, name, target.clusterName, token),
+          )
+          if (result === null) skipped++
+          else {
+            applied++
+            if (result.merged) mergedCount++
+          }
+        } catch (err) {
+          failed++
+          lastError = (err as Error).message
+        }
+        setBulk(previous => previous ? { ...previous, done: previous.done + 1 } : previous)
+      }
+      if (applied > 0) await Promise.all([refreshFaces(), refreshVideos(), refreshPersons()])
+      setMessage(`Applied ${applied}/${targets.length} names; ${mergedCount} reviewed merges; ${skipped} skipped; ${failed} failed${lastError ? `. Last error: ${lastError}. Failed rows can be retried individually.` : ''}`)
+      setRevision(value => value + 1)
+    } finally {
+      setBulk(null)
     }
-    await Promise.all([refreshFaces(), refreshVideos()])
-    setBulk(null)
-    setMessage(`Bulk-named ${applied}/${targets.length} people${mergedCount > 0 ? `; ${mergedCount} merged into people already identified under that name` : ''}`)
-    setRevision(value => value + 1)
   }
 
   return (
@@ -628,7 +740,7 @@ function NameSuggestionsPanel() {
         <div>
           <h3 className="text-sm font-semibold text-foreground">AI Name Suggestions</h3>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            Infers names from the filenames of the videos each person appears in: real names recur across videos while studio prefixes and genre words do not. Purely local analysis — no faces or videos are uploaded. Applying renames the person and updates their videos' person labels.
+            Infers names from the filenames of the videos each person appears in: real names recur across videos while studio prefixes and genre words do not. Purely local analysis — no faces or videos are uploaded. Applying renames the person and updates their videos' person labels. Every name gets a server preview; matching-person merges are reviewed individually, even with Apply all high confidence. Cancel skips that candidate; name-only updates need no extra confirmation.
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -705,6 +817,7 @@ function NameSuggestionsPanel() {
           })}
         </div>
       )}
+      {mergeDialog}
     </section>
   )
 }
@@ -790,11 +903,11 @@ function MergeConfirmation({ suggestion, onClose, onConfirm }: {
           ))}
         </fieldset>
         <p className="mt-4 break-words text-sm">Merges "{source.name}" into "{target.name}", keeping the latter's name and album.</p>
-        <p className="mt-2 text-xs leading-relaxed text-muted-foreground">All historical face records of both albums (including unloaded folders) move to the kept person; no videos or avatars are deleted. This cannot be undone in one click — review before merging.</p>
+        <p className="mt-2 text-xs leading-relaxed text-muted-foreground">Next, review authoritative historical counts including unloaded folders. No videos or avatars are deleted. Merge history offers undo while relevant people and face ownership remain unchanged, including background analysis.</p>
         {error && <p role="alert" className="mt-3 text-sm text-destructive">{error}</p>}
         <div className="mt-5 flex justify-end gap-2">
           <Button ref={cancelRef} variant="outline" disabled={merging} onClick={onClose}>Cancel</Button>
-          <Button disabled={merging} onClick={submit}>{merging ? 'Merging…' : 'Confirm merge'}</Button>
+          <Button disabled={merging} onClick={submit}>{merging ? 'Reviewing…' : 'Review merge'}</Button>
         </div>
       </div>
     </dialog>
@@ -810,7 +923,8 @@ function PersonCard({ cluster, editMode, editing, onStartEdit, onStopEdit, onOpe
   onOpen: () => void
   onManage: () => void
 }) {
-  const { faceClusters, renameFaceCluster, mergeFaceClusters } = useApp()
+  const { faceClusters, renameFaceCluster, mergeFaceClusters: commitMerge } = useApp()
+  const { mergeFaceClusters, dialog: mergeDialog } = useReviewedFaceMerge(commitMerge)
   const [draft, setDraft] = useState(cluster.name)
   const [conflict, setConflict] = useState<{ name: string; targets: FaceClusterInfo[] } | null>(null)
 
@@ -928,11 +1042,12 @@ function PersonCard({ cluster, editMode, editing, onStartEdit, onStopEdit, onOpe
             setConflict(null)
           }}
           onMerge={async target => {
-            await mergeFaceClusters(cluster.id, target.id)
+            if (!await mergeFaceClusters(cluster.id, target.id)) return
             setConflict(null)
           }}
         />
       )}
+      {mergeDialog}
     </div>
   )
 }

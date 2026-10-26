@@ -121,7 +121,7 @@ export interface AppContextType extends AppState {
   refreshFaces: () => Promise<void>
   renameFaceCluster: (id: string, name: string) => Promise<void>
   deleteFaceCluster: (id: string) => Promise<void>
-  mergeFaceClusters: (sourceId: string, targetId: string) => Promise<void>
+  mergeFaceClusters: (sourceId: string, targetId: string, previewToken: string) => Promise<void>
   filteredVideos: VideoFile[]
   // Whole-library total, independent of how many cursor pages are loaded.
   totalCount: number

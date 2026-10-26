@@ -67,14 +67,17 @@ async function startServer(tempRoot) {
         server.closeAllConnections()
       })
     },
-    request(method, route, body) {
+    request(method, route, body, headers = {}) {
       return new Promise((resolve, reject) => {
         const payload = body === undefined ? undefined : JSON.stringify(body)
         const req = http.request({
           hostname: '127.0.0.1', port, path: route, method, agent: false,
-          headers: payload === undefined ? {} : {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(payload),
+          headers: {
+            ...(payload === undefined ? {} : {
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(payload),
+            }),
+            ...headers,
           },
         }, res => {
           const chunks = []
@@ -198,7 +201,68 @@ async function cleanupFixture(t) {
     assert.equal(response.body.success, status < 400)
     return response.body.data
   }
-  return { f, api, byName }
+  return {
+    f, api, byName, tempRoot, library,
+    async restart() {
+      await f.stop()
+      Object.assign(f, await startServer(tempRoot))
+    },
+  }
+}
+
+const json = value => JSON.parse(JSON.stringify(value))
+const MERGE = '/api/face-clusters/merge'
+const HISTORY = '/api/face-clusters/merge-history'
+const ORPHAN_MERGE = '/api/faces/orphan-cleanup/merge'
+const NAME_MERGE = '/api/face-clusters/high/apply-name'
+const mergeBody = { sourceId: 'high', targetId: 'alice' }
+const nameBody = { name: 'Alice Smith', expectedClusterName: 'Person 9003' }
+
+// Deliberately opt-in: rejection tests send raw requests, never auto-preview.
+async function commitPreview(api, method, route, body) {
+  const preview = await api(method, `${route}/preview`, body)
+  assert.equal(typeof preview.token, 'string')
+  assert.ok(preview.token.length > 0)
+  return api(method, route, { ...body, previewToken: preview.token })
+}
+
+function storedState(f) {
+  const tables = f.state.select("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+  return {
+    memory: json(f.state.getState()),
+    // Undo can change SQLite rowids without changing row values.
+    rows: json(Object.fromEntries(tables.map(({ name }) => [name,
+      f.state.select(`SELECT * FROM "${name}"`).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+    ]))),
+    thumbnails: fs.readdirSync(path.join(f.state.DATA_DIR, 'faces')).sort().map(name => [
+      name, fs.readFileSync(path.join(f.state.DATA_DIR, 'faces', name)).toString('base64'),
+    ]),
+  }
+}
+
+function writes(f) {
+  return f.state.select('SELECT total_changes() AS count')[0].count
+}
+
+async function onlyHistory(api) {
+  const history = await api('GET', HISTORY)
+  assert.equal(history.records.length, 1)
+  assert.equal(history.hasMore, false)
+  return history.records[0]
+}
+
+async function assertUndoConflict(f, api, id) {
+  const before = storedState(f)
+  const count = writes(f)
+  const record = (await api('GET', HISTORY)).records.find(record => record.id === id)
+  assert.ok(record)
+  assert.equal(record.canUndo, false)
+  assert.equal(record.undoneAt, null)
+  assert.equal(typeof record.conflict, 'string')
+  assert.ok(record.conflict.length > 0)
+  await api('POST', `${HISTORY}/${id}/undo`, {}, 409)
+  assert.deepEqual(storedState(f), before, 'conflict must not modify memory, database or thumbnails')
+  assert.equal(writes(f), count, 'conflict performs no SQL writes')
 }
 
 test('an anchored cluster claims a new detection over a more-similar unnamed cluster', async t => {
@@ -319,7 +383,7 @@ test('a dismissed pair moves its orphan to unmatched and blocks the bulk merge',
 
 test('bulk merge re-verifies, moves whole identities, anchors the target and recomputes a 512-d centroid', async t => {
   const { f, api } = await cleanupFixture(t)
-  const outcome = await api('POST', '/api/faces/orphan-cleanup/merge', {
+  const outcome = await commitPreview(api, 'POST', '/api/faces/orphan-cleanup/merge', {
     pairs: [
       { orphanId: 'high', targetId: 'alice' },
       { orphanId: 'nameband', targetId: 'alice' },
@@ -425,7 +489,7 @@ test('similar clusters stay empty for legacy-engine groups', async t => {
 
 test('merging two server-engine clusters keeps a 512-d centroid (regression)', async t => {
   const { f, api } = await cleanupFixture(t)
-  await api('POST', '/api/face-clusters/merge', { sourceId: 'high', targetId: 'alice' })
+  await commitPreview(api, 'POST', '/api/face-clusters/merge', { sourceId: 'high', targetId: 'alice' })
   const alice = f.state.getState().faceClusters.alice
   assert.equal(alice.centroid.length, 512, 'the merge must not empty the centroid')
   assert.equal(alice.anchored, true)
@@ -438,7 +502,7 @@ test('merging two server-engine clusters keeps a 512-d centroid (regression)', a
   data.faceClusters['legacy-1'] = { id: 'legacy-1', name: 'Person 9008', centroid: legacyDescriptor(1), faceIds: ['legacy-a'], createdAt: 1, engine: 'faceapi' }
   data.faceClusters['legacy-2'] = { id: 'legacy-2', name: 'Person 9009', centroid: legacyDescriptor(2), faceIds: ['legacy-b'], createdAt: 1, engine: 'faceapi' }
   f.state.setState(data)
-  await api('POST', '/api/face-clusters/merge', { sourceId: 'legacy-2', targetId: 'legacy-1' })
+  await commitPreview(api, 'POST', '/api/face-clusters/merge', { sourceId: 'legacy-2', targetId: 'legacy-1' })
   const merged = f.state.getState().faceClusters['legacy-1']
   assert.equal(merged.centroid.length, 128)
   assert.equal(merged.centroid[0], 1.5)
@@ -487,7 +551,7 @@ test('applying a name that matches an identified person merges the whole identit
     assert.equal(response.status, 200, `${method} ${route}: ${JSON.stringify(response.body)}`)
     return response.body.data
   }
-  const result = await api('PUT', '/api/face-clusters/split/apply-name', {
+  const result = await commitPreview(api, 'PUT', '/api/face-clusters/split/apply-name', {
     name: 'Alice Smith', expectedClusterName: 'Person 42',
   })
   assert.equal(result.merged, true)
@@ -561,4 +625,521 @@ test('applying a fresh name renames without merging, and a legacy-engine namesak
   assert.equal(data.faceClusters.frag.name, 'Bob Jones')
   assert.equal(data.persons.includes('Bob Jones'), true)
   assert.equal(data.videoMeta[byName['Alice_Smith.1080p.mp4']].person, 'Bob Jones')
+})
+
+// --- Confirmed merge previews and durable, conflict-aware undo ---
+
+test('merge previews are read-only and count global faces, unique videos and loaded members separately', async t => {
+  const { f, api } = await cleanupFixture(t)
+  const before = storedState(f)
+  const count = writes(f)
+  const preview = await api('POST', `${MERGE}/preview`, mergeBody)
+  assert.equal(typeof preview.token, 'string')
+  assert.ok(preview.token.length > 0)
+  assert.equal(preview.personUpdates, 0)
+  assert.deepEqual(preview.merges, [{
+    source: {
+      id: 'high', name: 'Person 9003', faceUrl: '/api/face-thumbs/high-a',
+      faceCount: 2, videoCount: 2, loadedFaceCount: 1, loadedVideoCount: 1,
+    },
+    target: {
+      id: 'alice', name: 'Alice Smith', faceUrl: '/api/face-thumbs/alice-a',
+      faceCount: 2, videoCount: 1, loadedFaceCount: 2, loadedVideoCount: 1,
+    },
+    combinedFaceCount: 4, combinedVideoCount: 3,
+  }])
+  // Both clusters include scene.mp4; combined counts must use a union.
+  const overlap = await api('POST', `${MERGE}/preview`, { sourceId: 'multi', targetId: 'alice' })
+  assert.equal(overlap.merges[0].combinedFaceCount, 4)
+  assert.equal(overlap.merges[0].combinedVideoCount, 2)
+  const named = await api('PUT', `${NAME_MERGE}/preview`, nameBody)
+  assert.equal(named.personUpdates, 1, 'only the loaded source video receives a person label')
+  assert.deepEqual(named.merges, preview.merges)
+  const bulk = await api('POST', `${ORPHAN_MERGE}/preview`, {
+    pairs: [{ orphanId: 'high', targetId: 'alice' }],
+  })
+  assert.deepEqual(bulk.merges, preview.merges)
+  assert.deepEqual(await api('GET', HISTORY), { records: [], hasMore: false })
+  assert.deepEqual(storedState(f), before)
+  assert.equal(writes(f), count, 'all previews and history reads perform zero SQL writes')
+})
+
+test('preview route variants remain read-only, including rename-only previews', async t => {
+  const { f, api } = await cleanupFixture(t)
+  const before = storedState(f)
+  const count = writes(f)
+  for (const suffix of ['/preview', '/preview/', '/PREVIEW']) {
+    for (const [method, route, body] of [
+      ['POST', MERGE, mergeBody],
+      ['POST', ORPHAN_MERGE, { pairs: [{ orphanId: 'high', targetId: 'alice' }] }],
+      ['PUT', NAME_MERGE, { ...nameBody, name: 'Fresh Name' }],
+    ]) {
+      const preview = await api(method, `${route}${suffix}`, body)
+      assert.equal(typeof preview.token, 'string')
+      assert.deepEqual(storedState(f), before)
+    }
+  }
+  assert.equal(writes(f), count)
+})
+
+test('every merging route requires an explicit valid preview token without changing anything', async t => {
+  const { f, api } = await cleanupFixture(t)
+  const before = storedState(f)
+  const count = writes(f)
+  for (const [method, route, body] of [
+    ['POST', MERGE, mergeBody],
+    ['POST', ORPHAN_MERGE, { pairs: [{ orphanId: 'high', targetId: 'alice' }] }],
+    ['PUT', NAME_MERGE, nameBody],
+  ]) {
+    for (const token of [undefined, null, '', 'not-a-preview-token', 123, {}]) {
+      await api(method, route, { ...body, ...(token === undefined ? {} : { previewToken: token }) }, 409)
+      assert.deepEqual(storedState(f), before)
+    }
+  }
+  assert.equal(writes(f), count)
+})
+
+test('preview tokens bind merge direction, source, target and live cluster names', async t => {
+  const { f, api } = await cleanupFixture(t)
+  const { token } = await api('POST', `${MERGE}/preview`, mergeBody)
+  const before = storedState(f)
+  const count = writes(f)
+  for (const body of [
+    { sourceId: 'alice', targetId: 'high' },
+    { sourceId: 'nameband', targetId: 'alice' },
+    { sourceId: 'high', targetId: 'multi' },
+  ]) {
+    await api('POST', MERGE, { ...body, previewToken: token }, 409)
+    assert.deepEqual(storedState(f), before)
+  }
+  assert.equal(writes(f), count)
+  await api('PUT', '/api/face-clusters/alice', { name: 'Alice Renamed' })
+  const renamed = storedState(f)
+  await api('POST', MERGE, { ...mergeBody, previewToken: token }, 409)
+  assert.deepEqual(storedState(f), renamed)
+  await commitPreview(api, 'POST', MERGE, mergeBody)
+  assert.equal((await onlyHistory(api)).merges[0].target.name, 'Alice Renamed')
+})
+
+test('preview tokens become stale when folder scope changes even if both identities remain loaded', async t => {
+  const { f, api, tempRoot } = await cleanupFixture(t)
+  const { token } = await api('POST', `${MERGE}/preview`, mergeBody)
+  const extra = path.join(tempRoot, 'another-loaded-folder')
+  fs.mkdirSync(extra)
+  await api('POST', '/api/scan-paths', { path: extra })
+  // Warm scanner bookkeeping for the new folder before checking merge writes.
+  await api('GET', '/api/videos')
+  const before = storedState(f)
+  const count = writes(f)
+  await api('POST', MERGE, { ...mergeBody, previewToken: token }, 409)
+  assert.deepEqual(storedState(f), before)
+  assert.equal(writes(f), count)
+  await commitPreview(api, 'POST', MERGE, mergeBody)
+})
+
+test('bulk and name tokens reject changed plans and changed person metadata', async t => {
+  const { f, api, byName } = await cleanupFixture(t)
+  const pairs = [{ orphanId: 'high', targetId: 'alice' }, { orphanId: 'nameband', targetId: 'alice' }]
+  const bulk = await api('POST', `${ORPHAN_MERGE}/preview`, { pairs })
+  const named = await api('PUT', `${NAME_MERGE}/preview`, nameBody)
+  const before = storedState(f)
+  await api('POST', ORPHAN_MERGE, { pairs: pairs.slice(0, 1), previewToken: bulk.token }, 409)
+  await api('PUT', NAME_MERGE, { ...nameBody, name: 'Bob Jones', previewToken: named.token }, 409)
+  assert.deepEqual(storedState(f), before)
+  await api('PUT', `/api/videos/${byName['plain.mp4']}/meta`, { person: 'Someone Else' })
+  const changed = storedState(f)
+  await api('PUT', NAME_MERGE, { ...nameBody, previewToken: named.token }, 409)
+  assert.deepEqual(storedState(f), changed)
+})
+
+test('explicit merge history restores exact global ownership and cluster records, never images or analysis markers', async t => {
+  const { f, api, byName } = await cleanupFixture(t)
+  const seed = json(f.state.getState())
+  seed.faceProcessed = { [byName['plain.mp4']]: ENGINE, [byName['scene.mp4']]: ENGINE, v_not_loaded: ENGINE }
+  f.state.setState(seed)
+  for (const id of Object.keys(seed.faces)) {
+    fs.writeFileSync(path.join(f.state.DATA_DIR, 'faces', `${id}.jpg`), Buffer.from(`thumbnail:${id}`))
+  }
+  const before = storedState(f)
+  const preview = await api('POST', `${MERGE}/preview`, mergeBody)
+  const result = await api('POST', MERGE, { ...mergeBody, previewToken: preview.token })
+  assert.equal(result.id, 'alice', 'original commit response shape is retained')
+  assert.equal(f.state.getState().faces['high-inactive'].clusterId, 'alice')
+  const record = await onlyHistory(api)
+  assert.equal(typeof record.id, 'string')
+  assert.ok(record.id.length > 0)
+  assert.equal(typeof record.createdAt, 'number')
+  assert.ok(record.createdAt > 0)
+  assert.equal(record.undoneAt, null)
+  assert.equal(record.canUndo, true)
+  assert.equal(record.conflict, null)
+  assert.equal(record.personUpdates, 0)
+  assert.deepEqual(record.merges, preview.merges)
+  assert.deepEqual(Object.keys(record).sort(), [
+    'id', 'createdAt', 'undoneAt', 'merges', 'personUpdates', 'canUndo', 'conflict',
+  ].sort(), 'the API does not expose internal face descriptors or undo snapshots')
+  assert.deepEqual(await api('POST', `${HISTORY}/${record.id}/undo`, {}), { id: record.id })
+  assert.deepEqual(json(f.state.getState()), before.memory)
+  const after = storedState(f)
+  const { face_merge_history: _historyBefore, ...rowsBefore } = before.rows
+  const { face_merge_history: _historyAfter, ...rowsAfter } = after.rows
+  assert.deepEqual(rowsAfter, rowsBefore, 'all library rows are restored; only audit history changes')
+  assert.deepEqual(after.thumbnails, before.thumbnails)
+  const undone = await onlyHistory(api)
+  assert.equal(undone.canUndo, false)
+  assert.equal(typeof undone.undoneAt, 'number')
+  assert.ok(undone.undoneAt >= record.createdAt)
+  const count = writes(f)
+  await api('POST', `${HISTORY}/${record.id}/undo`, {}, 409)
+  assert.deepEqual(storedState(f), after)
+  assert.equal(writes(f), count, 'double undo writes nothing')
+})
+
+test('history and undo survive restart without any loaded folders', async t => {
+  const { f, api, library, restart } = await cleanupFixture(t)
+  const before = json(f.state.getState())
+  await commitPreview(api, 'POST', MERGE, mergeBody)
+  const record = await onlyHistory(api)
+  await api('DELETE', '/api/scan-paths', { path: library })
+  await restart()
+  assert.deepEqual(json(f.state.getState().scanPaths), [])
+  assert.deepEqual((await api('GET', '/api/faces')).clusters, [])
+  assert.deepEqual(await onlyHistory(api), record)
+  await api('POST', `${HISTORY}/${record.id}/undo`, {})
+  const restored = json(f.state.getState())
+  for (const key of ['faces', 'faceClusters', 'videoMeta', 'persons', 'faceProcessed']) {
+    assert.deepEqual(restored[key], before[key], `${key} restores even for unloaded videos`)
+  }
+  await restart()
+  assert.deepEqual(json(f.state.getState()), restored)
+  assert.equal((await onlyHistory(api)).canUndo, false)
+  assert.equal(typeof (await onlyHistory(api)).undoneAt, 'number')
+})
+
+test('an orphan batch is one history operation and undo restores every source including inactive members', async t => {
+  const { f, api } = await cleanupFixture(t)
+  const before = json(f.state.getState())
+  const pairs = [
+    { orphanId: 'high', targetId: 'alice' },
+    { orphanId: 'nameband', targetId: 'alice' },
+    { orphanId: 'review', targetId: 'alice' },
+  ]
+  const preview = await api('POST', `${ORPHAN_MERGE}/preview`, { pairs })
+  assert.deepEqual(preview.merges.map(merge => [merge.source.id, merge.target.id]), [
+    ['high', 'alice'], ['nameband', 'alice'],
+  ])
+  assert.deepEqual(await api('POST', ORPHAN_MERGE, { pairs, previewToken: preview.token }), {
+    merged: 2, skipped: [{ orphanId: 'review', reason: 'below-threshold' }],
+  })
+  const record = await onlyHistory(api)
+  assert.deepEqual(record.merges, preview.merges)
+  assert.equal(f.state.getState().faces['high-inactive'].clusterId, 'alice')
+  await api('POST', `${HISTORY}/${record.id}/undo`, {})
+  assert.deepEqual(json(f.state.getState()), before)
+  f.state.reload()
+  assert.deepEqual(json(f.state.getState()), before, 'the entire batch is restored on disk as well')
+})
+
+test('name-merge undo restores prior person labels and registry while retaining later ratings, probes and unrelated labels', async t => {
+  const { f, api, byName } = await cleanupFixture(t)
+  const videoId = byName['plain.mp4']
+  const otherId = byName['noise.mp4']
+  const seed = json(f.state.getState())
+  seed.videoMeta[videoId] = { rating: 2, ratingSource: 'folder', country: 'Japan', scene: 'Travel', person: 'Original Person', width: 640 }
+  seed.videoMeta.v_not_loaded = { rating: 1, country: '', scene: '', person: 'Historical Person' }
+  seed.persons = ['Original Person']
+  f.state.setState(seed)
+  const before = json(f.state.getState())
+  const preview = await api('PUT', `${NAME_MERGE}/preview`, nameBody)
+  assert.equal(preview.personUpdates, 1)
+  assert.deepEqual(await api('PUT', NAME_MERGE, { ...nameBody, previewToken: preview.token }), {
+    cluster: { id: 'alice', name: 'Alice Smith' }, videos: 1, merged: true,
+  })
+  const record = await onlyHistory(api)
+  assert.equal(record.personUpdates, 1)
+  assert.deepEqual(json(f.state.getState().persons), ['Original Person', 'Alice Smith'])
+  await api('PUT', `/api/videos/${videoId}/meta`, { rating: 5 })
+  await api('PUT', `/api/videos/${otherId}/meta`, { person: 'Unrelated Person' })
+  // Simulate probe persistence without an import/seed, which clears history.
+  Object.assign(f.state.getState().videoMeta[videoId], { width: 1920, height: 1080, duration: 90 })
+  f.state.exec('UPDATE video_meta SET meta = ? WHERE video_id = ?',
+    JSON.stringify(f.state.getState().videoMeta[videoId]), videoId)
+  const expected = json(f.state.getState())
+  expected.faces = before.faces
+  expected.faceClusters = before.faceClusters
+  expected.persons = before.persons
+  expected.videoMeta[videoId].person = 'Original Person'
+  assert.equal((await onlyHistory(api)).canUndo, true)
+  await api('POST', `${HISTORY}/${record.id}/undo`, {})
+  assert.deepEqual(json(f.state.getState()), expected)
+  assert.equal(expected.videoMeta[videoId].rating, 5)
+  assert.equal(expected.videoMeta[videoId].ratingSource, 'user')
+  assert.equal(expected.videoMeta[videoId].width, 1920)
+  assert.equal(expected.videoMeta[otherId].person, 'Unrelated Person')
+  assert.equal(expected.videoMeta.v_not_loaded.person, 'Historical Person')
+  f.state.reload()
+  assert.deepEqual(json(f.state.getState()), expected)
+})
+
+for (const laterRating of [false, true]) {
+  test(`name-merge undo restores absent metadata (later rating: ${laterRating})`, async t => {
+    const { f, api, byName } = await cleanupFixture(t)
+    const id = byName['plain.mp4']
+    assert.equal(f.state.getState().videoMeta[id], undefined)
+    await commitPreview(api, 'PUT', NAME_MERGE, nameBody)
+    const record = await onlyHistory(api)
+    if (laterRating) await api('PUT', `/api/videos/${id}/meta`, { rating: 4 })
+    await api('POST', `${HISTORY}/${record.id}/undo`, {})
+    if (laterRating) {
+      assert.deepEqual(json(f.state.getState().videoMeta[id]), {
+        rating: 4, ratingSource: 'user', country: '', scene: '', person: '',
+      })
+    } else {
+      assert.equal(f.state.getState().videoMeta[id], undefined)
+      assert.deepEqual(json(f.state.select('SELECT * FROM video_meta WHERE video_id = ?', id)), [])
+    }
+    assert.deepEqual(json(f.state.getState().persons), [])
+  })
+}
+
+for (const [label, mutate] of [
+  ['target rename', ({ api }) => api('PUT', '/api/face-clusters/alice', { name: 'Renamed Person' })],
+  ['face move', ({ api }) => api('POST', '/api/faces/move', { faceIds: ['high-a'], clusterId: 'multi' })],
+  ['face delete', ({ api }) => api('DELETE', '/api/faces/high-a?suppress=0')],
+  ['target delete', ({ api }) => api('DELETE', '/api/face-clusters/alice')],
+  ['new target face from the pipeline', ({ f, byName }) => {
+    const before = new Set(Object.keys(f.state.getState().faces))
+    f.state.faceTest.analyze(byName['noise.mp4'], [
+      { descriptor: vectorAtAngle(0), thumbRgba: fakeThumb(87), thumbSize: 2 },
+    ])
+    const added = Object.values(f.state.getState().faces).filter(face => !before.has(face.id))
+    assert.ok(added.some(face => face.clusterId === 'alice'), 'the pipeline adds a new member to the merged target')
+  }],
+  ['unlisted newly owned target face', ({ f, byName }) => {
+    const face = { id: 'new-unlisted', videoId: byName['noise.mp4'], clusterId: 'alice', descriptor: vectorAtAngle(0), createdAt: 9, engine: ENGINE }
+    f.state.getState().faces[face.id] = face
+    f.state.exec('INSERT INTO faces (id, video_id, cluster_id, data) VALUES (?, ?, ?, ?)',
+      face.id, face.videoId, face.clusterId, JSON.stringify(face))
+    assert.equal(f.state.getState().faceClusters.alice.faceIds.includes(face.id), false)
+  }],
+  ['changed face descriptor', ({ f }) => {
+    const face = f.state.getState().faces['high-a']
+    face.descriptor = vectorAtAngle(1)
+    f.state.exec('UPDATE faces SET data = ? WHERE id = ?', JSON.stringify(face), face.id)
+  }],
+  ['changed cluster fields', ({ f }) => {
+    const cluster = f.state.getState().faceClusters.alice
+    cluster.createdAt += 10
+    f.state.exec('UPDATE face_clusters SET data = ? WHERE id = ?', JSON.stringify(cluster), cluster.id)
+  }],
+]) {
+  test(`undo conflicts after ${label} and makes zero writes`, async t => {
+    const fixture = await cleanupFixture(t)
+    const { f, api } = fixture
+    await commitPreview(api, 'POST', MERGE, mergeBody)
+    const record = await onlyHistory(api)
+    await mutate(fixture)
+    await assertUndoConflict(f, api, record.id)
+  })
+}
+
+for (const [label, mutate] of [
+  ['affected person label', ({ api, byName }) => api('PUT', `/api/videos/${byName['plain.mp4']}/meta`, { person: 'Changed Person' })],
+  ['changed persons registry', ({ api }) => api('PUT', '/api/persons', { persons: ['Alice Smith', 'Another Person'] })],
+]) {
+  test(`name-merge undo conservatively conflicts on ${label}`, async t => {
+    const fixture = await cleanupFixture(t)
+    const { f, api } = fixture
+    await commitPreview(api, 'PUT', NAME_MERGE, nameBody)
+    const record = await onlyHistory(api)
+    await mutate(fixture)
+    await assertUndoConflict(f, api, record.id)
+  })
+}
+
+test('unrelated cluster, face, person and registry edits do not block an explicit merge undo', async t => {
+  const { f, api, byName } = await cleanupFixture(t)
+  const before = json(f.state.getState())
+  await commitPreview(api, 'POST', MERGE, mergeBody)
+  const record = await onlyHistory(api)
+  await api('PUT', '/api/face-clusters/multi', { name: 'Unrelated Identity' })
+  await api('DELETE', '/api/faces/review-a?suppress=0')
+  await api('PUT', `/api/videos/${byName['plain.mp4']}/meta`, { person: 'New Manual Label', rating: 3 })
+  await api('PUT', '/api/persons', { persons: ['New Manual Label'] })
+  const expected = json(f.state.getState())
+  for (const id of ['alice', 'high']) expected.faceClusters[id] = before.faceClusters[id]
+  for (const id of ['high-a', 'high-inactive']) expected.faces[id] = before.faces[id]
+  assert.equal((await onlyHistory(api)).canUndo, true)
+  await api('POST', `${HISTORY}/${record.id}/undo`, {})
+  assert.deepEqual(json(f.state.getState()), expected)
+  f.state.reload()
+  assert.deepEqual(json(f.state.getState()), expected)
+})
+
+test('undoing a later overlapping merge unlocks the earlier operation again', async t => {
+  const { f, api } = await cleanupFixture(t)
+  const before = json(f.state.getState())
+  await commitPreview(api, 'POST', MERGE, mergeBody)
+  const first = await onlyHistory(api)
+  const afterFirst = json(f.state.getState())
+  await commitPreview(api, 'POST', MERGE, { sourceId: 'alice', targetId: 'multi' })
+  const records = (await api('GET', HISTORY)).records
+  assert.equal(records.length, 2)
+  const second = records.find(record => record.id !== first.id)
+  assert.equal(second.canUndo, true)
+  await assertUndoConflict(f, api, first.id)
+  await api('POST', `${HISTORY}/${second.id}/undo`, {})
+  assert.deepEqual(json(f.state.getState()), afterFirst)
+  assert.equal((await api('GET', HISTORY)).records.find(record => record.id === first.id).canUndo, true)
+  await api('POST', `${HISTORY}/${first.id}/undo`, {})
+  assert.deepEqual(json(f.state.getState()), before)
+})
+
+for (const [label, method, route, body] of [
+  ['explicit', 'POST', MERGE, mergeBody],
+  ['orphan batch', 'POST', ORPHAN_MERGE, { pairs: [{ orphanId: 'high', targetId: 'alice' }, { orphanId: 'nameband', targetId: 'alice' }] }],
+  ['name', 'PUT', NAME_MERGE, nameBody],
+]) {
+  test(`${label} merge rolls back database and memory when history INSERT fails`, async t => {
+    const { f, api } = await cleanupFixture(t)
+    const preview = await api(method, `${route}/preview`, body)
+    f.state.exec("CREATE TRIGGER fail_merge_history_insert BEFORE INSERT ON face_merge_history BEGIN SELECT RAISE(ABORT, 'fixture history insert failure'); END")
+    const before = storedState(f)
+    // Unhandled SQLite failures use Express's 500 response, not the API envelope.
+    const failed = await f.request(method, route, { ...body, previewToken: preview.token })
+    assert.equal(failed.status, 500)
+    assert.deepEqual(storedState(f), before, 'faces, clusters, metadata, registry and history all roll back')
+    f.state.exec('DROP TRIGGER fail_merge_history_insert')
+    // A failed transaction cannot consume confirmation or contaminate memory.
+    await api(method, route, { ...body, previewToken: preview.token })
+    assert.equal((await onlyHistory(api)).canUndo, true)
+  })
+}
+
+test('undo rolls back every write when updating the history row fails', async t => {
+  const { f, api } = await cleanupFixture(t)
+  const original = json(f.state.getState())
+  await commitPreview(api, 'PUT', NAME_MERGE, nameBody)
+  const record = await onlyHistory(api)
+  f.state.exec("CREATE TRIGGER fail_merge_history_undo BEFORE UPDATE ON face_merge_history BEGIN SELECT RAISE(ABORT, 'fixture history undo failure'); END")
+  const before = storedState(f)
+  const failed = await f.request('POST', `${HISTORY}/${record.id}/undo`, {})
+  assert.equal(failed.status, 500)
+  assert.deepEqual(storedState(f), before)
+  assert.equal((await onlyHistory(api)).canUndo, true)
+  f.state.exec('DROP TRIGGER fail_merge_history_undo')
+  await api('POST', `${HISTORY}/${record.id}/undo`, {})
+  assert.deepEqual(json(f.state.getState()), original)
+  f.state.reload()
+  assert.deepEqual(json(f.state.getState()), original)
+})
+
+test('history validates offsets and unknown IDs without writes', async t => {
+  const { f, api } = await cleanupFixture(t)
+  const before = storedState(f)
+  const count = writes(f)
+  for (const offset of ['-1', '1.5', 'NaN', 'Infinity', 'nope', '9007199254740992']) {
+    await api('GET', `${HISTORY}?offset=${offset}`, undefined, 400)
+  }
+  for (const id of ['no-such-history', '00000000-0000-0000-0000-000000000000', "quote'--"]) {
+    await api('POST', `${HISTORY}/${encodeURIComponent(id)}/undo`, {}, 404)
+  }
+  assert.deepEqual(await api('GET', `${HISTORY}?offset=0`), { records: [], hasMore: false })
+  assert.deepEqual(await api('GET', `${HISTORY}?offset=100`), { records: [], hasMore: false })
+  assert.deepEqual(storedState(f), before)
+  assert.equal(writes(f), count)
+})
+
+test('history pages newest-first in groups of twenty, including tied timestamps and undone operations', async t => {
+  const { f, api } = await cleanupFixture(t)
+  const ids = []
+  for (let i = 0; i < 21; i++) {
+    await commitPreview(api, 'POST', MERGE, mergeBody)
+    const record = (await api('GET', HISTORY)).records[0]
+    assert.equal(record.canUndo, true)
+    ids.push(record.id)
+    await api('POST', `${HISTORY}/${record.id}/undo`, {})
+  }
+  assert.equal(new Set(ids).size, 21)
+  // Deterministically exercise the tie breaker, without sleeps or wall-clock assumptions.
+  f.state.exec('UPDATE face_merge_history SET created_at = ?', 1000)
+  const before = storedState(f)
+  const count = writes(f)
+  const page1 = await api('GET', `${HISTORY}?offset=0`)
+  const page2 = await api('GET', `${HISTORY}?offset=20`)
+  assert.equal(page1.records.length, 20)
+  assert.equal(page1.hasMore, true)
+  assert.equal(page2.records.length, 1)
+  assert.equal(page2.hasMore, false)
+  assert.deepEqual([...page1.records, ...page2.records].map(record => record.id), [...ids].reverse())
+  assert.ok([...page1.records, ...page2.records].every(record => !record.canUndo && record.undoneAt !== null))
+  assert.deepEqual(await api('GET', `${HISTORY}?offset=21`), { records: [], hasMore: false })
+  assert.deepEqual(storedState(f), before)
+  assert.equal(writes(f), count)
+})
+
+test('permanent cleanup removes affected merge snapshots from the database and backups', async t => {
+  const { f, api, byName, library } = await cleanupFixture(t)
+  await commitPreview(api, 'POST', MERGE, mergeBody)
+  const removed = await onlyHistory(api)
+  await commitPreview(api, 'POST', MERGE, { sourceId: 'anchoredfrag', targetId: 'unmatched' })
+  const kept = (await api('GET', HISTORY)).records.find(record => record.id !== removed.id)
+  await api('DELETE', '/api/faces/high-a?suppress=0')
+  f.state.backupDatabaseFile()
+  const backups = f.state.listDbBackups()
+  assert.ok(backups.length > 0)
+  fs.unlinkSync(path.join(library, 'plain.mp4'))
+  const result = await api('POST', '/api/library/orphans/cleanup', { ids: [byName['plain.mp4']] })
+  assert.equal(result.cleaned, 1)
+  assert.equal(result.backupsScrubbed, backups.length)
+  assert.deepEqual((await api('GET', HISTORY)).records.map(record => record.id), [kept.id])
+  await api('POST', `${HISTORY}/${removed.id}/undo`, {}, 404)
+  const Database = projectRequire('better-sqlite3')
+  for (const name of backups) {
+    const backup = new Database(path.join(f.state.DATA_DIR, name), { readonly: true })
+    try {
+      assert.deepEqual(backup.prepare('SELECT id FROM face_merge_history WHERE id = ?').all(removed.id), [])
+    } finally { backup.close() }
+  }
+})
+
+test('import-style seed resets history so undo cannot resurrect pre-import identities', async t => {
+  const { f, api, restart } = await cleanupFixture(t)
+  await commitPreview(api, 'POST', MERGE, mergeBody)
+  const record = await onlyHistory(api)
+  const imported = json(f.state.getState())
+  f.state.setState(imported) // Intentional import reset, not an ordinary post-merge mutation.
+  assert.deepEqual(await api('GET', HISTORY), { records: [], hasMore: false })
+  const before = storedState(f)
+  await api('POST', `${HISTORY}/${record.id}/undo`, {}, 404)
+  assert.deepEqual(storedState(f), before)
+  await restart()
+  assert.deepEqual(await api('GET', HISTORY), { records: [], hasMore: false })
+  assert.equal(f.state.getState().faceClusters.high, undefined)
+})
+
+test('cross-origin requests cannot preview, commit or undo merges', async t => {
+  const { f, api } = await cleanupFixture(t)
+  const preview = await api('POST', `${MERGE}/preview`, mergeBody)
+  const headers = { Origin: 'https://untrusted.example' }
+  const before = storedState(f)
+  const count = writes(f)
+  for (const [method, route, body] of [
+    ['POST', `${MERGE}/preview`, mergeBody],
+    ['POST', MERGE, { ...mergeBody, previewToken: preview.token }],
+    ['POST', `${ORPHAN_MERGE}/preview`, { pairs: [{ orphanId: 'high', targetId: 'alice' }] }],
+    ['PUT', `${NAME_MERGE}/preview`, nameBody],
+  ]) {
+    const response = await f.request(method, route, body, headers)
+    assert.equal(response.status, 403)
+    assert.equal(response.body.success, false)
+  }
+  assert.deepEqual(storedState(f), before)
+  assert.equal(writes(f), count)
+  await api('POST', MERGE, { ...mergeBody, previewToken: preview.token })
+  const record = await onlyHistory(api)
+  const merged = storedState(f)
+  const response = await f.request('POST', `${HISTORY}/${record.id}/undo`, {}, headers)
+  assert.equal(response.status, 403)
+  assert.deepEqual(storedState(f), merged)
 })

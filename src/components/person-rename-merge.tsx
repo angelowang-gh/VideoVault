@@ -102,7 +102,7 @@ export function RenameMergeConfirmDialog({ source, targets, newName, onClose, on
           </p>
         )}
         <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
-          All history of both albums (including unloaded folders) moves to the kept person; no videos or face images are deleted. This cannot be undone in one click — verify the avatars show the same person first.
+          Next, review the server's historical counts, including unloaded folders. No videos or face images are deleted. Undo is available in Merge history while relevant people and face ownership remain unchanged, including background analysis.
         </p>
         {error && <p role="alert" className="mt-3 break-words text-sm text-destructive">{error}</p>}
         <div className="mt-5 flex justify-end gap-2">
@@ -111,7 +111,7 @@ export function RenameMergeConfirmDialog({ source, targets, newName, onClose, on
             {busy === 'rename' ? 'Saving…' : 'Rename only, keep both'}
           </Button>
           <Button disabled={busy !== null || !target} onClick={run('merge', () => onMerge(target))}>
-            {busy === 'merge' ? 'Merging…' : 'Confirm merge'}
+            {busy === 'merge' ? 'Reviewing…' : 'Review merge'}
           </Button>
         </div>
       </div>

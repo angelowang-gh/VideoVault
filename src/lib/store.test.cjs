@@ -270,6 +270,7 @@ function createApi(videos, clock, holdGets, tags) {
     },
     getScanPaths: async () => ['/fixture'],
     getFaces: async () => ({ clusters: [], processedVideoIds: [] }),
+    mergeFaceClusters: (sourceId, targetId, previewToken) => request('mergeFaceClusters', { sourceId, targetId, previewToken }, null, null, () => null),
     getLibraryVersion: async () => ({ structureVersion: 0, metaVersion: 0 }),
     getVideoMetaDelta: async () => ({ reset: false, metaVersion: 0, videos: [] }),
     getTags: async () => { backend.tagGets++; return clone(backend.tags) },
@@ -1413,4 +1414,23 @@ test('concurrent loadMore and ensure callers share one in-flight page fetch', as
   assert.equal(f.app.videos.length, 1200)
   assert.equal(f.app.videosFullyLoaded, true)
   assert.ok(pageRequests().length <= 4, `Expected at most 4 getVideos calls, got ${pageRequests().length}`)
+})
+
+test('reviewed face merge forwards its token without resetting loaded video pages', async t => {
+  const f = await fixture(t, { videos: Array.from({ length: 1200 }, (_, index) => video(`v${String(index).padStart(4, '0')}`)) })
+  await f.app.loadMoreVideos()
+  await f.flush()
+  const videos = f.app.videos
+  const pageRequests = f.backend.calls.filter(call => call.kind === 'getVideos').length
+  await f.app.mergeFaceClusters('fragment', 'alice', 'reviewed-token')
+  await f.flush()
+  assert.deepEqual(f.backend.calls.find(call => call.kind === 'mergeFaceClusters').input, {
+    sourceId: 'fragment', targetId: 'alice', previewToken: 'reviewed-token',
+  })
+  assert.equal(f.app.videos, videos)
+  assert.equal(f.app.videos.length, 1000)
+  assert.equal(f.backend.calls.filter(call => call.kind === 'getVideos').length, pageRequests)
+  await f.app.loadMoreVideos()
+  await f.flush()
+  assert.equal(f.app.videos.length, 1200)
 })

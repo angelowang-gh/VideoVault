@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry } from './types'
 
 const BASE = '/api'
 
@@ -325,21 +325,37 @@ export const api = {
       body: JSON.stringify({ leftId, rightId }),
     }),
   getClusterNameSuggestions: () => request<ClusterNameSuggestionsResult>('/face-clusters/name-suggestions'),
-  applyClusterName: (clusterId: string, name: string, expectedClusterName: string) =>
-    request<{ cluster: { id: string; name: string }; videos: number; merged?: boolean }>(`/face-clusters/${clusterId}/apply-name`, {
+  previewClusterName: (clusterId: string, name: string, expectedClusterName: string) =>
+    request<FaceMergePreview>(`/face-clusters/${clusterId}/apply-name/preview`, {
       method: 'PUT',
       body: JSON.stringify({ name, expectedClusterName }),
     }),
-  mergeFaceClusters: (sourceId: string, targetId: string) =>
-    request<void>('/face-clusters/merge', { method: 'POST', body: JSON.stringify({ sourceId, targetId }) }),
+  applyClusterName: (clusterId: string, name: string, expectedClusterName: string, previewToken?: string) =>
+    request<{ cluster: { id: string; name: string }; videos: number; merged?: boolean }>(`/face-clusters/${clusterId}/apply-name`, {
+      method: 'PUT',
+      body: JSON.stringify({ name, expectedClusterName, previewToken }),
+    }),
+  previewFaceMerge: (sourceId: string, targetId: string) =>
+    request<FaceMergePreview>('/face-clusters/merge/preview', { method: 'POST', body: JSON.stringify({ sourceId, targetId }) }),
+  mergeFaceClusters: (sourceId: string, targetId: string, previewToken: string) =>
+    request<void>('/face-clusters/merge', { method: 'POST', body: JSON.stringify({ sourceId, targetId, previewToken }) }),
+  getFaceMergeHistory: (offset = 0) =>
+    request<{ records: FaceMergeHistoryEntry[]; hasMore: boolean }>(`/face-clusters/merge-history?offset=${offset}`),
+  undoFaceMerge: (id: string) =>
+    request<{ id: string }>(`/face-clusters/merge-history/${encodeURIComponent(id)}/undo`, { method: 'POST', body: JSON.stringify({}) }),
   getSimilarClusters: (clusterId: string) =>
     request<{ clusters: SimilarClusterInfo[] }>(`/face-clusters/${clusterId}/similar`),
   getOrphanCleanup: () =>
     request<OrphanCleanupReport>('/faces/orphan-cleanup'),
-  mergeOrphans: (pairs: Array<{ orphanId: string; targetId: string }>) =>
-    request<OrphanCleanupMergeResult>('/faces/orphan-cleanup/merge', {
+  previewOrphanMerge: (pairs: Array<{ orphanId: string; targetId: string }>) =>
+    request<FaceMergePreview>('/faces/orphan-cleanup/merge/preview', {
       method: 'POST',
       body: JSON.stringify({ pairs }),
+    }),
+  mergeOrphans: (pairs: Array<{ orphanId: string; targetId: string }>, previewToken: string) =>
+    request<OrphanCleanupMergeResult>('/faces/orphan-cleanup/merge', {
+      method: 'POST',
+      body: JSON.stringify({ pairs, previewToken }),
     }),
   purgeOrphans: (clusterIds: string[]) =>
     request<OrphanCleanupPurgeResult>('/faces/orphan-cleanup/purge', {

@@ -105,6 +105,13 @@ CREATE TABLE IF NOT EXISTS face_clusters (
   name TEXT NOT NULL,
   data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS face_merge_history (
+  id TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL,
+  undone_at INTEGER,
+  data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS face_merge_history_created_idx ON face_merge_history (created_at DESC);
 CREATE TABLE IF NOT EXISTS watch_state (
   video_id TEXT PRIMARY KEY,
   position REAL NOT NULL,
@@ -719,6 +726,49 @@ function persistFaces(faceIds: Iterable<string>, clusterIds: Iterable<string>, p
   maybeAutoBackupDatabase()
 }
 
+// Unlike the legacy memory-first writers, merge/undo publish only after COMMIT.
+export function persistFaceMergeState(
+  next: AppData, faceIds: string[], clusterIds: string[], videoIds: string[],
+  personsChanged: boolean, writeHistory: () => void,
+): void {
+  if (db.inTransaction) throw new Error('Face merge must own its transaction')
+  const write = db.transaction(() => {
+    const faceRow = upsertFaceRow()
+    for (const id of faceIds) {
+      const face = next.faces[id]
+      if (face) faceRow.run(id, face.videoId, face.clusterId, JSON.stringify(face))
+      else db.prepare('DELETE FROM faces WHERE id = ?').run(id)
+    }
+    const clusterRow = upsertFaceClusterRow()
+    for (const id of clusterIds) {
+      const cluster = next.faceClusters[id]
+      if (cluster) clusterRow.run(id, cluster.name, JSON.stringify(cluster))
+      else db.prepare('DELETE FROM face_clusters WHERE id = ?').run(id)
+    }
+    const metaRow = upsertMetaRow()
+    for (const id of videoIds) {
+      const meta = next.videoMeta[id]
+      if (meta) metaRow.run(id, JSON.stringify(meta))
+      else db.prepare('DELETE FROM video_meta WHERE video_id = ?').run(id)
+    }
+    if (personsChanged) {
+      db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+        .run('persons', JSON.stringify(next.persons))
+    }
+    writeHistory()
+  })
+  write()
+  data.faces = next.faces
+  data.faceClusters = next.faceClusters
+  data.videoMeta = next.videoMeta
+  if (personsChanged) data.persons = next.persons
+  for (const id of videoIds) noteVideoMetaChanged(id)
+  noteFacetsChanged()
+  try { maybeAutoBackupDatabase() } catch (err) {
+    console.error('[data] post-merge backup failed:', err)
+  }
+}
+
 // Suppressed (false-positive) faces change one at a time from the face
 // management UI; both directions happen inside one transaction so a face can
 // never be half-migrated between `faces` and `face_suppressed`.
@@ -769,9 +819,17 @@ function persistVideoMigration(oldId: string, newId: string): void {
   persistVideoMigrationTx()(oldId, newId)
 }
 
+function deleteVideoMergeHistory(database: Database.Database, videoIds: string[]): void {
+  const placeholders = videoIds.map(() => '?').join(', ')
+  database.prepare(`DELETE FROM face_merge_history WHERE EXISTS (
+    SELECT 1 FROM json_each(face_merge_history.data, '$.videoIds') WHERE value IN (${placeholders})
+  )`).run(...videoIds)
+}
+
 // Remove every persisted trace of a deleted video. Caller has already applied
 // the memory-side purge (purgeVideoData).
 const persistVideoPurgeTx = () => db.transaction((videoId: string, affectedClusterIds: string[], suppressedFaceIds: string[]) => {
+  deleteVideoMergeHistory(db, [videoId])
   for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'face_suppressed', 'play_events']) {
     db.prepare(`DELETE FROM ${table} WHERE video_id = ?`).run(videoId)
   }
@@ -802,7 +860,7 @@ function persistAllData(next: AppData): void {
     // library_snapshot is deliberately untouched: the snapshot tracks the last
     // on-disk scan and is independent of the imported metadata, exactly like
     // the legacy import never rewrote library-snapshot.json.
-    for (const table of ['settings', 'tags', 'video_tags', 'video_meta', 'face_processed', 'faces', 'face_clusters', 'face_suppressed', 'watch_state', 'collections', 'collection_items']) {
+    for (const table of ['settings', 'tags', 'video_tags', 'video_meta', 'face_processed', 'faces', 'face_clusters', 'face_merge_history', 'face_suppressed', 'watch_state', 'collections', 'collection_items']) {
       db.prepare(`DELETE FROM ${table}`).run()
     }
     const insertSetting = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)')
@@ -1151,6 +1209,9 @@ function scrubVideoFromBackups(videoIds: string[]): number {
       // with no reachable bindings for the placeholders under the test
       // harness, and the deletes would silently never run.
       const scrubBackup = backupDb.transaction(() => {
+        if (backupDb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'face_merge_history'").get()) {
+          deleteVideoMergeHistory(backupDb, byId)
+        }
         for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'face_suppressed', 'library_snapshot', 'play_events', 'faces', 'collection_items']) {
           backupDb.prepare(`DELETE FROM ${table} WHERE video_id IN (${placeholders})`).run(...byId)
         }

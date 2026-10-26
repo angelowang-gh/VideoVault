@@ -420,6 +420,41 @@ export interface FaceMergePerson {
   faceUrls: string[]
 }
 
+// Server snapshots include all historical records, not just loaded folders.
+export interface FaceMergeSnapshotPerson {
+  id: string
+  name: string
+  faceUrl: string
+  faceCount: number
+  videoCount: number
+  loadedFaceCount: number
+  loadedVideoCount: number
+}
+
+export interface FaceMergeImpact {
+  source: FaceMergeSnapshotPerson
+  target: FaceMergeSnapshotPerson
+  // Pair-only counts; repeated targets are measured before the entire batch.
+  combinedFaceCount: number
+  combinedVideoCount: number
+}
+
+export interface FaceMergePreview {
+  token: string
+  merges: FaceMergeImpact[]
+  personUpdates: number
+}
+
+export interface FaceMergeHistoryEntry {
+  id: string
+  createdAt: number
+  undoneAt: number | null
+  merges: FaceMergeImpact[]
+  personUpdates: number
+  canUndo: boolean
+  conflict: string | null
+}
+
 export interface FaceMergeSuggestion {
   left: FaceMergePerson
   right: FaceMergePerson

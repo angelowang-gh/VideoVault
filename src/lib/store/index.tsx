@@ -590,7 +590,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const renameFaceCluster = useCallback(async (id: string, name: string) => { await api.renameFaceCluster(id, name); await refreshFaces() }, [refreshFaces])
   const deleteFaceCluster = useCallback(async (id: string) => { await api.deleteFaceCluster(id); await refreshFaces() }, [refreshFaces])
-  const mergeFaceClusters = useCallback(async (sourceId: string, targetId: string) => { await api.mergeFaceClusters(sourceId, targetId); await refreshFaces() }, [refreshFaces])
+  const mergeFaceClusters = useCallback(async (sourceId: string, targetId: string, previewToken: string) => {
+    await api.mergeFaceClusters(sourceId, targetId, previewToken)
+    await refreshFaces()
+  }, [refreshFaces])
 
   const view = computeView({
     state,

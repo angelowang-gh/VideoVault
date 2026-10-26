@@ -12,6 +12,8 @@ import { ANCHOR_JOIN_SIMILARITY, getFacePipelineStatus, setFacePipelinePaused, r
 import { FACE_ENGINE_ID, FACE_MERGE_SUGGESTION_SIMILARITY, cosineSimilarity, isValidFaceDescriptorForEngine } from '../core/face-engine'
 import { FACE_MERGE_EXCLUSIONS_KEY, reclusterFaceClusters } from '../core/face-recluster'
 import { isTrustedWriteRequest } from '../core/access'
+import { prepareFaceMerge, listFaceMergeHistory, undoFaceMerge } from '../core/face-merge-history'
+import type { MergePair } from '../core/face-merge-history'
 
 // --- Shared write guard ---
 // Every route in this module mutates face or person state (or drives the
@@ -85,6 +87,45 @@ function computeFaceCentroid(descriptors: number[][]): number[] {
 
 function compareStableIds(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0
+}
+
+function faceMergeDraft(data: AppData): AppData {
+  return { ...data, faces: { ...data.faces }, faceClusters: { ...data.faceClusters }, videoMeta: { ...data.videoMeta } }
+}
+
+function mergeDraftClusters(data: AppData, sourceId: string, targetId: string): void {
+  const target = data.faceClusters[targetId]
+  const faceIds = new Set(target.faceIds)
+  for (const face of Object.values(data.faces)) {
+    if (face.clusterId !== sourceId) continue
+    data.faces[face.id] = { ...face, clusterId: targetId }
+    faceIds.add(face.id)
+  }
+  data.faceClusters[targetId] = { ...target, faceIds: [...faceIds], anchored: true }
+  delete data.faceClusters[sourceId]
+}
+
+function confirmFaceMerge(req: express.Request, res: express.Response, previewOnly: boolean, before: AppData, after: AppData,
+  pairs: MergePair[], activeIds: Set<string>, personVideoIds: string[] = []): boolean {
+  for (const targetId of new Set(pairs.map(pair => pair.targetId))) {
+    const target = after.faceClusters[targetId]
+    const engine = faceClusterEngine(after, target)
+    target.centroid = computeFaceCentroid(target.faceIds
+      .map(id => after.faces[id]?.descriptor)
+      .filter((descriptor): descriptor is number[] => isValidFaceDescriptorForEngine(descriptor, engine)))
+  }
+  const operation = prepareFaceMerge(before, after, pairs, activeIds, personVideoIds)
+  if (previewOnly) {
+    res.json({ success: true, data: operation.preview })
+    return false
+  }
+  if ((pairs.length > 0 || req.body?.previewToken !== undefined)
+    && req.body?.previewToken !== operation.preview.token) {
+    res.status(409).json({ success: false, error: 'Merge preview is missing or has changed. Reload the preview and confirm again.' })
+    return false
+  }
+  operation.commit()
+  return true
 }
 
 function euclideanDistance(a: number[], b: number[]): number {
@@ -1085,7 +1126,7 @@ app.get('/api/faces/orphan-cleanup', async (_req, res) => {
 // Bulk-applies the high/name merge bands. Every pair is re-verified against
 // the live library at apply time — the report may be minutes old and the
 // pipeline keeps mutating clusters underneath it.
-app.post('/api/faces/orphan-cleanup/merge', async (req, res) => {
+function mergeOrphanClusters(req: express.Request, res: express.Response, previewOnly: boolean): void {
   if (!guardWrite(req, res)) return
   const { pairs } = req.body ?? {}
   if (!Array.isArray(pairs) || pairs.length === 0 || pairs.length > 1000
@@ -1109,17 +1150,17 @@ app.post('/api/faces/orphan-cleanup/merge', async (req, res) => {
   const anchorById = new Map(anchors.map(entry => [entry.cluster.id, entry]))
   const excludedPairs = getExcludedMergePairs()
 
-  const movedFaceIds = new Set<string>()
-  const touchedClusterIds = new Set<string>()
+  const draft = faceMergeDraft(data)
+  const accepted: MergePair[] = []
+  const targetMemberships = new Map<string, Set<string>>()
   const skipped: Array<{ orphanId: string; reason: string }> = []
-  let merged = 0
   for (const pair of pairs as Array<{ orphanId: string; targetId: string }>) {
     const orphan = orphanById.get(pair.orphanId)
     const anchor = anchorById.get(pair.targetId)
     // Null checks also cover a repeated orphanId: an earlier iteration already
     // deleted that cluster from the live library.
-    const source = orphan ? data.faceClusters[pair.orphanId] : undefined
-    const target = anchor ? data.faceClusters[pair.targetId] : undefined
+    const source = orphan ? draft.faceClusters[pair.orphanId] : undefined
+    const target = anchor ? draft.faceClusters[pair.targetId] : undefined
     if (!orphan || !anchor || !source || !target) {
       skipped.push({ orphanId: pair.orphanId, reason: 'not-an-orphan' })
       continue
@@ -1136,37 +1177,26 @@ app.post('/api/faces/orphan-cleanup/merge', async (req, res) => {
       skipped.push({ orphanId: pair.orphanId, reason: 'below-threshold' })
       continue
     }
-    // The whole identity moves, including faces from folders that are not
-    // loaded right now — same rule as the explicit merge endpoint.
-    for (const face of facesByCluster.get(pair.orphanId) ?? []) {
-      face.clusterId = pair.targetId
-      movedFaceIds.add(face.id)
+    let membership = targetMemberships.get(target.id)
+    if (!membership) {
+      membership = new Set(target.faceIds)
+      targetMemberships.set(target.id, membership)
     }
-    target.faceIds = [...new Set([...target.faceIds, ...(facesByCluster.get(pair.orphanId) ?? []).map(face => face.id)])]
-    delete data.faceClusters[pair.orphanId]
-    touchedClusterIds.add(pair.targetId)
-    touchedClusterIds.add(pair.orphanId)
-    merged++
-  }
-  for (const clusterId of touchedClusterIds) {
-    const cluster = data.faceClusters[clusterId]
-    if (!cluster) continue
-    const descriptors = cluster.faceIds
-      .map(faceId => data.faces[faceId]?.descriptor)
-      .filter((descriptor): descriptor is number[] => isValidFaceDescriptorForEngine(descriptor, FACE_ENGINE_ID))
-    cluster.centroid = descriptors.length > 0 ? computeFaceCentroid(descriptors) : []
-  }
-  if (merged > 0) {
-    // Each surviving target absorbed a fragment on the user's say-so: it is
-    // now a confirmed identity and anchors future auto-joins.
-    for (const clusterId of touchedClusterIds) {
-      const cluster = data.faceClusters[clusterId]
-      if (cluster) cluster.anchored = true
+    for (const face of facesByCluster.get(source.id) ?? []) {
+      draft.faces[face.id] = { ...face, clusterId: target.id }
+      membership.add(face.id)
     }
-    persistFaces(movedFaceIds, touchedClusterIds, [])
+    delete draft.faceClusters[source.id]
+    accepted.push({ sourceId: source.id, targetId: target.id })
   }
-  res.json({ success: true, data: { merged, skipped } })
-})
+  for (const [targetId, faceIds] of targetMemberships) {
+    draft.faceClusters[targetId] = { ...data.faceClusters[targetId], faceIds: [...faceIds], anchored: true }
+  }
+  if (!confirmFaceMerge(req, res, previewOnly, data, draft, accepted, activeIds)) return
+  res.json({ success: true, data: { merged: accepted.length, skipped } })
+}
+app.post('/api/faces/orphan-cleanup/merge', (req, res) => mergeOrphanClusters(req, res, false))
+app.post('/api/faces/orphan-cleanup/merge/preview', (req, res) => mergeOrphanClusters(req, res, true))
 
 // Deletes reviewed junk: unmatched orphans the user chose to remove. Every
 // listed cluster is re-checked to still be a single-active-face auto-named
@@ -1277,7 +1307,7 @@ app.get('/api/face-clusters/:id/similar', (req, res) => {
 // Confirm a suggested name: renames the cluster and stamps meta.person on
 // every loaded video whose faces belong to it, mirroring the per-video
 // person-name confirmation flow.
-app.put('/api/face-clusters/:id/apply-name', (req, res) => {
+function applyClusterName(req: express.Request<{ id: string }>, res: express.Response, previewOnly: boolean): void {
   if (!guardWrite(req, res)) return
   const { id } = req.params
   const body = req.body ?? {}
@@ -1320,45 +1350,23 @@ app.put('/api/face-clusters/:id/apply-name', (req, res) => {
       || a.createdAt - b.createdAt
       || (a.id < b.id ? -1 : 1))[0] ?? null
 
-  let survivingId = cluster.id
-  let survivingName = name
-  let merged = false
-  const movedFaceIds = new Set<string>()
-  if (mergeTarget) {
-    const targetFaceIds = new Set(mergeTarget.faceIds)
-    for (const face of Object.values(data.faces)) {
-      if (face.clusterId !== cluster.id) continue
-      face.clusterId = mergeTarget.id
-      targetFaceIds.add(face.id)
-      movedFaceIds.add(face.id)
-    }
-    mergeTarget.faceIds = [...targetFaceIds]
-    mergeTarget.anchored = true
-    // Recompute from valid global members with the target's engine guard: a
-    // legacy-only validator would silently empty a server-engine centroid.
-    const targetEngine = faceClusterEngine(data, mergeTarget)
-    mergeTarget.centroid = computeFaceCentroid(mergeTarget.faceIds
-      .map(faceId => data.faces[faceId]?.descriptor)
-      .filter((descriptor): descriptor is number[] => isValidFaceDescriptorForEngine(descriptor, targetEngine)))
-    delete data.faceClusters[cluster.id]
-    survivingId = mergeTarget.id
-    survivingName = mergeTarget.name
-    merged = true
-  } else {
-    cluster.name = name
-    cluster.anchored = true
-  }
+  const draft = faceMergeDraft(data)
+  const survivingId = mergeTarget?.id ?? cluster.id
+  const survivingName = mergeTarget?.name ?? name
+  const pairs: MergePair[] = mergeTarget ? [{ sourceId: cluster.id, targetId: mergeTarget.id }] : []
+  if (mergeTarget) mergeDraftClusters(draft, cluster.id, mergeTarget.id)
+  else draft.faceClusters[cluster.id] = { ...cluster, name, anchored: true }
   if (!data.persons.some(person => typeof person === 'string' && personNameKey(person) === personNameKey(survivingName))) {
-    data.persons = [...(Array.isArray(data.persons) ? data.persons : []), survivingName]
+    draft.persons = [...data.persons, survivingName]
   }
   for (const videoId of memberVideos) {
-    data.videoMeta[videoId] = { ...(data.videoMeta[videoId] || { ...defaultMeta }), person: survivingName }
-    persistVideoMeta(videoId)
+    draft.videoMeta[videoId] = { ...(data.videoMeta[videoId] || defaultMeta), person: survivingName }
   }
-  persistSetting('persons')
-  persistFaces(movedFaceIds, merged ? [survivingId, cluster.id] : [survivingId], [])
-  res.json({ success: true, data: { cluster: { id: survivingId, name: survivingName }, videos: memberVideos.length, merged } })
-})
+  if (!confirmFaceMerge(req, res, previewOnly, data, draft, pairs, activeIds, memberVideos)) return
+  res.json({ success: true, data: { cluster: { id: survivingId, name: survivingName }, videos: memberVideos.length, merged: !!mergeTarget } })
+}
+app.put('/api/face-clusters/:id/apply-name', (req, res) => applyClusterName(req, res, false))
+app.put('/api/face-clusters/:id/apply-name/preview', (req, res) => applyClusterName(req, res, true))
 
 app.put('/api/face-clusters/:id', (req, res) => {
   if (!guardWrite(req, res)) return
@@ -1401,7 +1409,7 @@ app.delete('/api/face-clusters/:id', (req, res) => {
   res.json({ success: true })
 })
 
-app.post('/api/face-clusters/merge', (req, res) => {
+function mergeFaceClusters(req: express.Request, res: express.Response, previewOnly: boolean): void {
   if (!guardWrite(req, res)) return
   const { sourceId, targetId } = req.body ?? {}
   if (typeof sourceId !== 'string' || !sourceId.trim()
@@ -1412,8 +1420,9 @@ app.post('/api/face-clusters/merge', (req, res) => {
   const data = loadData(true)
   const source = data.faceClusters[sourceId]
   const target = data.faceClusters[targetId]
+  const activeIds = getActiveVideoIds(data)
   const activeClusterIds = new Set(
-    getActiveFaceClusters(data, getActiveVideoIds(data), false).map(cluster => cluster.id)
+    getActiveFaceClusters(data, activeIds, false).map(cluster => cluster.id)
   )
   if (!source || !target || !activeClusterIds.has(sourceId) || !activeClusterIds.has(targetId)) {
     res.status(404).json({ success: false, error: 'Cluster not found in loaded folders' })
@@ -1425,28 +1434,35 @@ app.post('/api/face-clusters/merge', (req, res) => {
     res.status(400).json({ success: false, error: 'Clusters were built by different engines and cannot be merged' })
     return
   }
-  // Confirmation merges the whole identity, including unloaded historical faces.
-  const targetFaceIds = new Set(target.faceIds)
-  const movedFaceIds = new Set<string>()
-  for (const face of Object.values(data.faces)) {
-    if (face.clusterId !== sourceId) continue
-    face.clusterId = targetId
-    targetFaceIds.add(face.id)
-    movedFaceIds.add(face.id)
+  const draft = faceMergeDraft(data)
+  mergeDraftClusters(draft, sourceId, targetId)
+  if (!confirmFaceMerge(req, res, previewOnly, data, draft, [{ sourceId, targetId }], activeIds)) return
+  res.json({ success: true, data: draft.faceClusters[targetId] })
+}
+app.post('/api/face-clusters/merge', (req, res) => mergeFaceClusters(req, res, false))
+app.post('/api/face-clusters/merge/preview', (req, res) => mergeFaceClusters(req, res, true))
+
+app.get('/api/face-clusters/merge-history', (req, res) => {
+  const rawOffset = req.query.offset
+  const offset = rawOffset === undefined ? 0 : Number(rawOffset)
+  if ((rawOffset !== undefined && (typeof rawOffset !== 'string' || !/^\d+$/.test(rawOffset)))
+    || !Number.isSafeInteger(offset) || offset < 0) {
+    res.status(400).json({ success: false, error: 'offset must be a non-negative integer' })
+    return
   }
-  target.faceIds = [...targetFaceIds]
-  target.anchored = true
-  // Recompute from valid global members, not just the loaded-video projection.
-  // The validity check must match the target's engine: the 128-d-only legacy
-  // guard silently emptied centroids of merged server-engine clusters, and a
-  // cluster with no 512-d centroid never claims a face again.
-  const targetEngine = faceClusterEngine(data, target)
-  target.centroid = computeFaceCentroid(target.faceIds
-    .map(fid => data.faces[fid]?.descriptor)
-    .filter((descriptor): descriptor is number[] => isValidFaceDescriptorForEngine(descriptor, targetEngine)))
-  delete data.faceClusters[sourceId]
-  persistFaces(movedFaceIds, [targetId, sourceId], [])
-  res.json({ success: true, data: target })
+  res.json({ success: true, data: listFaceMergeHistory(offset) })
+})
+
+app.post('/api/face-clusters/merge-history/:id/undo', (req, res, next) => {
+  if (!guardWrite(req, res)) return
+  try {
+    undoFaceMerge(req.params.id)
+    res.json({ success: true, data: { id: req.params.id } })
+  } catch (err) {
+    const status = (err as { status?: number }).status
+    if (status === 404 || status === 409) res.status(status).json({ success: false, error: (err as Error).message })
+    else next(err)
+  }
 })
 
 // --- Face engine (server pipeline) management ---

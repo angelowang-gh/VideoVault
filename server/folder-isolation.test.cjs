@@ -787,12 +787,19 @@ test('merge keeps target identity, all global historical faces, videos and image
   seeded.videoTags[f.ids.old] = [seeded.tags[0].id]
   seeded.videoMeta[f.ids.old] = { rating: 4, country: 'Japan', scene: 'Travel', person: 'Original label' }
   f.state.setState(seeded)
+  // Seed replaces persistent state, not scanner/facet caches from fixture setup.
+  await f.restart()
   const before = f.diskState()
   const videosBefore = await f.api('GET', '/api/videos')
   const fileBytes = Object.values(f.files).filter(file => fs.existsSync(file))
     .map(file => [file, fs.readFileSync(file)])
   assert.deepEqual(suggestionPairs(await mergeSuggestions(f)), [['source', 'target', 0.1]])
-  const result = await f.api('POST', '/api/face-clusters/merge', { sourceId: 'source', targetId: 'target' })
+  const preview = await f.api('POST', '/api/face-clusters/merge/preview', {
+    sourceId: 'source', targetId: 'target',
+  })
+  const result = await f.api('POST', '/api/face-clusters/merge', {
+    sourceId: 'source', targetId: 'target', previewToken: preview.token,
+  })
   assert.equal(result.id, 'target')
   assert.equal(result.name, 'Fixture target')
 

@@ -5,6 +5,7 @@ import { useApp } from '@/lib/store'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
+import { useReviewedFaceMerge } from './face-merge-review'
 import { cn } from '@/lib/utils'
 import type { FaceCatalogEntry, FaceClusterInfo, SimilarClusterInfo } from '@/lib/types'
 import { RefreshCw, UserMinus, UserX, X } from 'lucide-react'
@@ -13,8 +14,9 @@ import { RefreshCw, UserMinus, UserX, X } from 'lucide-react'
 // person (or split them into a new group) and mark false positives. This is
 // what replaces the old all-or-nothing "delete the whole group" repair flow.
 export function FaceClusterManager({ cluster, onClose }: { cluster: FaceClusterInfo; onClose: () => void }) {
-  const { faceClusters, refreshFaces } = useApp()
+  const { faceClusters, refreshFaces, mergeFaceClusters: commitMerge } = useApp()
   const { confirm, dialog } = useConfirm()
+  const { mergeFaceClusters, dialog: mergeDialog } = useReviewedFaceMerge(commitMerge)
   const [faces, setFaces] = useState<FaceCatalogEntry[] | null>(null)
   const [similar, setSimilar] = useState<SimilarClusterInfo[] | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
@@ -112,17 +114,13 @@ export function FaceClusterManager({ cluster, onClose }: { cluster: FaceClusterI
   // its whole identity into this one. Each action here also anchors this
   // group, so future detections claim it at the higher similarity bar.
   const mergeIn = async (other: SimilarClusterInfo) => {
-    const ok = await confirm(
-      `Merge "${other.name}" into "${cluster.name}"?\nAll ${other.faceCount} face(s) (including unloaded folders) move here and "${cluster.name}" keeps its name.`
-    )
-    if (!ok) return
+    if (busy) return
     setBusy(true)
     try {
-      await api.mergeFaceClusters(other.id, cluster.id)
-      await refreshFaces()
+      if (!await mergeFaceClusters(other.id, cluster.id)) return
       loadFaces()
       loadSimilar()
-      toast(`Merged "${other.name}" into "${cluster.name}"`, 'success')
+      toast('Merge completed — details saved in Merge history', 'success')
     } catch (err) {
       toast(`Merge failed: ${(err as Error).message}`, 'error')
     } finally {
@@ -153,15 +151,10 @@ export function FaceClusterManager({ cluster, onClose }: { cluster: FaceClusterI
   const mergeInto = async (targetId: string) => {
     const target = faceClusters.find(candidate => candidate.id === targetId)
     if (!target || busy) return
-    const ok = await confirm(
-      `Merge "${cluster.name}" into "${target.name}"?\nAll faces (including unloaded folders) move there and "${target.name}" keeps its name.`
-    )
-    if (!ok) return
     setBusy(true)
     try {
-      await api.mergeFaceClusters(cluster.id, targetId)
-      await refreshFaces()
-      toast(`Merged "${cluster.name}" into "${target.name}"`, 'success')
+      if (!await mergeFaceClusters(cluster.id, targetId)) return
+      toast('Merge completed — details saved in Merge history', 'success')
       onClose()
     } catch (err) {
       toast(`Merge failed: ${(err as Error).message}`, 'error')
@@ -211,6 +204,7 @@ export function FaceClusterManager({ cluster, onClose }: { cluster: FaceClusterI
           </div>
           <button
             type="button"
+            disabled={busy}
             onClick={onClose}
             aria-label="Close face manager"
             className="rounded-md p-1.5 text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
@@ -344,6 +338,7 @@ export function FaceClusterManager({ cluster, onClose }: { cluster: FaceClusterI
         </div>
       </div>
       {dialog}
+      {mergeDialog}
     </dialog>,
     document.body,
   )
