@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react'
 import { api } from '@/lib/api'
-import { Trash2, Image, RefreshCw, Loader2 } from 'lucide-react'
+import { Trash2, Image, RefreshCw, Loader2, DatabaseBackup, Undo2 } from 'lucide-react'
 import { Button } from '../ui/button'
 import { formatFileSize } from '@/lib/utils'
 import { toast } from '../ui/toast'
-import type { CacheRebuildProgress } from '@/lib/types'
+import { useConfirm } from '../ui/confirm'
+import { cn } from '@/lib/utils'
+import type { CacheRebuildProgress, DatabaseBackupEntry, DatabaseRestoreResult } from '@/lib/types'
 
 // Derived-cache census + per-tier capacity limits (LRU eviction) + one-click
 // rebuild of missing thumbnails and shots. Thumbnails are census-only: they
@@ -187,6 +189,122 @@ export function CacheSection() {
           <span className="text-xs text-muted-foreground">Last rebuild finished</span>
         ) : null}
       </div>
+      <DatabaseBackupsPanel />
     </section>
+  )
+}
+
+// The disaster-recovery surface: automatic daily database backups with their
+// cache manifests, one-click restore against the live server, and the
+// "which caches went missing since the backup" diff that decides whether the
+// rebuild button is worth pressing afterwards.
+function DatabaseBackupsPanel() {
+  const { confirm, dialog } = useConfirm()
+  const [backups, setBackups] = useState<DatabaseBackupEntry[] | null>(null)
+  const [result, setResult] = useState<DatabaseRestoreResult | null>(null)
+  const [restoring, setRestoring] = useState<string | null>(null)
+  const [loading, setLoading] = useState(false)
+
+  const load = () => {
+    setLoading(true)
+    api.getDbBackups()
+      .then(data => setBackups(data.backups))
+      .catch(err => toast(`Could not load backups: ${(err as Error).message}`, 'error'))
+      .finally(() => setLoading(false))
+  }
+  useEffect(load, [])
+
+  const restore = async (backup: DatabaseBackupEntry) => {
+    const ok = await confirm(
+      `Restore the database from "${backup.name}"?\nThe current library state is backed up first (so this can be undone by restoring again), and the server reloads immediately. Open clients refresh on their next poll.`
+    )
+    if (!ok) return
+    setRestoring(backup.name)
+    try {
+      setResult(await api.restoreDbBackup(backup.name))
+      toast(`Database restored from ${backup.name}`, 'success')
+      load()
+    } catch (err) {
+      toast(`Restore failed: ${(err as Error).message}`, 'error')
+    } finally {
+      setRestoring(null)
+    }
+  }
+
+  return (
+    <div className="mt-4 rounded-lg border border-border p-3">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <DatabaseBackup className="h-4 w-4 text-primary" />
+          <h4 className="text-sm font-semibold text-foreground">Database backups</h4>
+        </div>
+        <Button variant="ghost" size="sm" disabled={loading} onClick={load}>
+          <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
+          Refresh
+        </Button>
+      </div>
+      <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
+        The server snapshots the database daily and keeps a 7-day tier. Restoring swaps the live database for the chosen snapshot — the current state is backed up first, so a wrong restore can be undone by restoring again.
+      </p>
+      {backups && backups.length === 0 && (
+        <p className="mt-2 text-xs text-muted-foreground">No backups yet — one is written automatically after the first data change.</p>
+      )}
+      {backups && backups.length > 0 && (
+        <ul className="mt-2 space-y-1.5">
+          {backups.slice().reverse().map(backup => (
+            <li key={backup.name} className="flex items-center justify-between gap-2 rounded-md border border-border bg-background/50 px-2.5 py-1.5">
+              <div className="min-w-0 text-xs">
+                <p className="truncate font-medium text-foreground" title={backup.name}>
+                  {new Date(backup.createdAtMs).toLocaleString()}
+                </p>
+                <p className="tabular-nums text-[11px] text-muted-foreground">
+                  {formatFileSize(backup.sizeBytes)} · {backup.manifest ? 'cache manifest included' : 'no cache manifest'}
+                </p>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={restoring !== null}
+                onClick={() => void restore(backup)}
+              >
+                {restoring === backup.name
+                  ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                  : <Undo2 className="mr-1 h-3.5 w-3.5" />}
+                Restore
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {result && (
+        <div className="mt-3 rounded-md border border-primary/30 bg-primary/5 p-2.5 text-xs">
+          <p className="font-medium text-foreground">
+            Restored from {result.restoredFrom}
+            {result.safetyBackup ? ` — the previous state is saved as ${result.safetyBackup}` : ''}
+          </p>
+          <p className="mt-1 tabular-nums text-muted-foreground">
+            {result.counts.videos} videos · {result.counts.tags} tags · {result.counts.faces} faces · {result.counts.watchRecords} watch records · {result.counts.collections} collections
+          </p>
+          {Object.keys(result.cacheDiff).length > 0 ? (
+            <div className="mt-1.5 space-y-0.5">
+              {Object.entries(result.cacheDiff).map(([tier, diff]) => (
+                <p key={tier} className={diff.missingFiles > 0 ? 'tabular-nums text-amber-600' : 'tabular-nums text-muted-foreground'}>
+                  {tier}: {diff.filesNow.toLocaleString()} now vs {diff.filesAtBackup.toLocaleString()} at backup
+                  {diff.missingFiles > 0 ? ` — ${diff.missingFiles.toLocaleString()} missing (${formatFileSize(diff.missingBytes)}); rebuild regenerates them` : ''}
+                </p>
+              ))}
+              {result.missingTiers.length > 0 && (
+                <p className="mt-1 text-muted-foreground">
+                  Missing tiers: {result.missingTiers.join(', ')} — run "Rebuild missing thumbnails &amp; shots" above to regenerate what the pipeline can.
+                </p>
+              )}
+            </div>
+          ) : (
+            <p className="mt-1 text-muted-foreground">This backup carries no cache manifest, so no cache comparison is available.</p>
+          )}
+        </div>
+      )}
+      {dialog}
+    </div>
   )
 }

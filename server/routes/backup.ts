@@ -3,7 +3,7 @@ import path from 'path'
 import express from 'express'
 import type { AppData } from '../core/types'
 import { app } from '../app'
-import { loadData, persistAllData, replaceState, backupDatabaseFile, getState, DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_SHOTS_CACHE_LIMIT_BYTES } from '../core/data'
+import { loadData, persistAllData, replaceState, backupDatabaseFile, getState, DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_SHOTS_CACHE_LIMIT_BYTES, listDatabaseBackupsDetailed, restoreDatabaseBackup } from '../core/data'
 import { DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS } from '../core/paths'
 import { isLocalControlRequest } from '../core/access'
 
@@ -118,4 +118,44 @@ app.post('/api/app-data/import', (req, res) => {
       },
       backup: backupPath ? path.basename(backupPath) : null,
     },
-  })})
+  })
+})
+
+// --- Database backup list + restore (disaster recovery "claims") ---
+// Automatic daily backups have existed for a long time; these endpoints are
+// the payout path: list them, restore one against the live database, and see
+// which derived caches the backup remembers that no longer survive.
+
+app.get('/api/library/db-backups', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Backup management is only available to local clients' })
+    return
+  }
+  res.json({ success: true, data: { backups: listDatabaseBackupsDetailed() } })
+})
+
+app.post('/api/library/db-backups/restore', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Backup restore is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const body = req.body ?? {}
+  if (body.name !== undefined && typeof body.name !== 'string') {
+    res.status(400).json({ success: false, error: 'name must be a backup file name when present' })
+    return
+  }
+  try {
+    const result = restoreDatabaseBackup(body.name)
+    res.json({ success: true, data: result })
+  } catch (err) {
+    const message = (err as Error).message
+    const status = message.startsWith('No database backup') ? 404
+      : message.startsWith('Unknown backup') ? 404
+      : 500
+    res.status(status).json({ success: false, error: message })
+  }
+})

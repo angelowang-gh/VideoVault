@@ -973,7 +973,16 @@ let recentlyDeleted: DeletedVideoRecord[] = []
 function initializePersistence(): void {
   ensureDataDir()
   try {
-    openAndLoadDatabase()
+    const seededFresh = openAndLoadDatabase()
+    // A freshly seeded database beside existing backups is the signature of
+    // the wiped-database disaster (deleted/lost videovault.db): without this,
+    // a silent factory-fresh library would appear next to a pile of unread
+    // insurance copies. The newest backup restores the library; the pre-restore
+    // safety copy and the cache diff below apply here too.
+    if (seededFresh && listDbBackups().length > 0) {
+      console.error('[data] the database file was missing but backups exist — restoring the newest backup')
+      restoreDatabaseBackup()
+    }
   } catch (firstErr) {
     // A database that fails to open, fails its integrity check or cannot be
     // loaded must not brick the server: set the unusable files aside, fall
@@ -994,7 +1003,10 @@ function initializePersistence(): void {
   }
 }
 
-function openAndLoadDatabase(): void {
+// Opens the database and loads the shared in-memory state. Returns true when
+// the database was freshly seeded (missing/uninitialized file): the caller
+// uses that signal to detect the wiped-database disaster and restore.
+function openAndLoadDatabase(): boolean {
   db = openDatabase()
   // Opening a corrupt file usually succeeds — the first read is what errors,
   // and random requests failing mid-session is far worse than paying one
@@ -1002,7 +1014,9 @@ function openAndLoadDatabase(): void {
   const check = db.pragma('quick_check', { simple: true }) as unknown
   if (check !== 'ok') throw new Error(`integrity check failed: ${String(check)}`)
   const hasInitialized = !!db.prepare("SELECT value FROM settings WHERE key = 'initialized'").get()
+  let seededFresh = false
   if (!hasInitialized) {
+    seededFresh = true
     const legacy = readLegacyAppData()
     if (legacy) {
       persistAllData(legacy)
@@ -1045,6 +1059,7 @@ function openAndLoadDatabase(): void {
   // Scan snapshots of paths no longer configured would resurrect as phantom
   // entries on a later re-add; drop them while the authoritative list is known.
   purgeScanSnapshotsExcept(data.scanPaths)
+  return seededFresh
 }
 
 // One-time migration for the rating provenance split. Before ratingSource
@@ -1099,6 +1114,136 @@ function restoreNewestDatabaseBackup(): void {
   }
   fs.copyFileSync(path.join(DATA_DIR, latest), DB_FILE)
   console.error(`[data] restored database from backup ${latest}`)
+}
+
+// --- Backup list + user-facing restore (the "claims" path) ---
+// Backups have been written automatically for a long time; this is the part
+// that pays out: list them with their manifests, restore a chosen one against
+// the live database, and report which derived caches the backup remembers
+// that no longer exist (the rebuild endpoint covers what went missing).
+
+export interface DatabaseBackupEntry {
+  name: string
+  createdAtMs: number
+  sizeBytes: number
+  manifest: { createdAt: number; caches: Record<string, { files: number; bytes: number }> } | null
+}
+
+export function listDatabaseBackupsDetailed(): DatabaseBackupEntry[] {
+  return listDbBackups().map(name => {
+    const entry: DatabaseBackupEntry = { name, createdAtMs: backupStampMs(name), sizeBytes: 0, manifest: null }
+    try { entry.sizeBytes = fs.statSync(path.join(DATA_DIR, name)).size } catch { /* vanished */ }
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, `${name}.manifest.json`), 'utf-8'))
+      if (raw && typeof raw === 'object' && raw.caches && typeof raw.caches === 'object') {
+        entry.manifest = {
+          createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : entry.createdAtMs,
+          caches: raw.caches,
+        }
+      }
+    } catch { /* manifests are optional; the database copy is what matters */ }
+    return entry
+  })
+}
+
+export interface CacheTierDiff {
+  filesAtBackup: number
+  bytesAtBackup: number
+  filesNow: number
+  bytesNow: number
+  missingFiles: number
+  missingBytes: number
+}
+
+export interface DatabaseRestoreResult {
+  restoredFrom: string
+  safetyBackup: string | null
+  counts: Record<string, number>
+  // Per cache tier: what the backup's manifest recorded vs what survives now.
+  cacheDiff: Record<string, CacheTierDiff>
+  // Tiers that lost files since the backup — feed these to cache-rebuild.
+  missingTiers: string[]
+}
+
+// Restores a database backup (newest when unnamed) into the live server:
+// snapshots the current state first so a wrong choice stays recoverable,
+// swaps the files, reloads the in-memory state, then compares the backup's
+// manifest census against the surviving caches. Close/reopen mirrors the
+// boot-time recovery; Windows refuses to rename open files, so the handle
+// must go first.
+export function restoreDatabaseBackup(name?: string): DatabaseRestoreResult {
+  const backups = listDbBackups()
+  const target = name ?? backups[backups.length - 1]
+  if (!target) throw new Error('No database backup exists to restore from')
+  if (!backups.includes(target)) throw new Error(`Unknown backup: ${target}`)
+  const sourcePath = path.join(DATA_DIR, target)
+
+  // Stage the target's bytes first: the safety backup below lands in the same
+  // directory with the same-second timestamp as the target in the common
+  // "restore the newest" case, and would silently overwrite it before the
+  // copy happens. The staged copy is immune to that collision.
+  const stagedPath = `${sourcePath}.staged-restore`
+  fs.copyFileSync(sourcePath, stagedPath)
+
+  // Read the manifest describing the caches at backup time before any file
+  // moves, so the comparison is anchored to the restored snapshot.
+  let manifestCaches: Record<string, { files: number; bytes: number }> | null = null
+  let manifestAt = 0
+  try {
+    const raw = JSON.parse(fs.readFileSync(`${sourcePath}.manifest.json`, 'utf-8'))
+    if (raw && typeof raw === 'object' && raw.caches && typeof raw.caches === 'object') {
+      manifestCaches = raw.caches
+      manifestAt = typeof raw.createdAt === 'number' ? raw.createdAt : 0
+    }
+  } catch { /* manifests are optional */ }
+
+  // Safety first: the CURRENT database gets its own backup, so a wrong
+  // restore choice is itself recoverable.
+  const safetyBackup = backupDatabaseFile()
+
+  closeDatabase()
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+  for (const suffix of ['', '-wal', '-shm'] as const) {
+    try { fs.renameSync(DB_FILE + suffix, `${DB_FILE}${suffix}.pre-restore-${stamp}`) } catch { /* not present */ }
+  }
+  fs.copyFileSync(stagedPath, DB_FILE)
+  fs.rmSync(stagedPath, { force: true })
+  openAndLoadDatabase()
+  console.error(`[data] database restored from backup ${target}${safetyBackup ? ` (previous state saved as ${path.basename(safetyBackup)})` : ''}`)
+
+  const cacheDiff: Record<string, CacheTierDiff> = {}
+  const missingTiers: string[] = []
+  if (manifestCaches) {
+    const now = collectCacheStatsFresh()
+    for (const [tier, atBackup] of Object.entries(manifestCaches)) {
+      if (!atBackup || typeof atBackup.files !== 'number' || typeof atBackup.bytes !== 'number') continue
+      const nowTier = now[tier] ?? { files: 0, bytes: 0 }
+      const missingFiles = Math.max(0, atBackup.files - nowTier.files)
+      const missingBytes = Math.max(0, atBackup.bytes - nowTier.bytes)
+      cacheDiff[tier] = {
+        filesAtBackup: atBackup.files,
+        bytesAtBackup: atBackup.bytes,
+        filesNow: nowTier.files,
+        bytesNow: nowTier.bytes,
+        missingFiles,
+        missingBytes,
+      }
+      if (missingFiles > 0) missingTiers.push(tier)
+    }
+  }
+
+  const restored = data
+  const counts = {
+    tags: restored.tags.length,
+    // Scan rows are the library size; videoMeta keys only cover probed videos.
+    videos: (db.prepare('SELECT COUNT(*) AS n FROM videos').get() as { n: number }).n,
+    faces: Object.keys(restored.faces).length,
+    faceClusters: Object.keys(restored.faceClusters).length,
+    watchRecords: Object.keys(restored.watchState).length,
+    collections: restored.collections.length,
+    manifestAt,
+  }
+  return { restoredFrom: target, safetyBackup: safetyBackup ? path.basename(safetyBackup) : null, counts, cacheDiff, missingTiers }
 }
 
 initializePersistence()
@@ -1295,9 +1440,9 @@ export function collectCacheStats(): Record<string, { files: number; bytes: numb
     } catch { /* no dir yet */ }
   }
   // Shots live one directory per video; HLS one directory per video.
-  for (const [name, dir, deep] of [
-    ['shots', SHOTS_DIR, true], ['hls', HLS_DIR, true],
-  ] as Array<[string, string, boolean]>) {
+  for (const [name, dir] of [
+    ['shots', SHOTS_DIR], ['hls', HLS_DIR],
+  ] as Array<[string, string]>) {
     stats[name] = { files: 0, bytes: 0 }
     try {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -1315,6 +1460,15 @@ export function collectCacheStats(): Record<string, { files: number; bytes: numb
   }
   cacheStatsMemo = { stats, at: Date.now() }
   return stats
+}
+
+// The memoized census can be up to 5s stale — fine for an informational
+// panel, wrong at the one moment cache state actually changes on purpose:
+// right after a restore, the manifest diff must see the caches as they are
+// NOW, not as the pre-restore poll remembered them.
+export function collectCacheStatsFresh(): Record<string, { files: number; bytes: number }> {
+  cacheStatsMemo = null
+  return collectCacheStats()
 }
 export function resetBackupCheckGate(): void { lastBackupCheckAt = 0 }
 

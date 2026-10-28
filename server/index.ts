@@ -6,6 +6,7 @@ import { app, PORT } from './app'
 import {
   loadData, backupDatabaseFile, listDbBackups, closeDatabase, getState,
   readLibrarySnapshotRows, execSql, selectSql, reloadData, resetBackupCheckGate, seedState,
+  listDatabaseBackupsDetailed, restoreDatabaseBackup,
   DB_FILE, DATA_DIR, collectCacheStats, resetCacheStatsMemo,
 } from './core/data'
 import { syncLibraryWatchers, markProductionListening } from './core/scan'
@@ -181,6 +182,10 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
       status: getMetaBackfillStatus,
     },
     mergeSuggestionsTest: __mergeSuggestionsTest(),
+    // Backup list + user-facing restore with the manifest cache diff; the
+    // restore closes and reopens the module-level handle, so tests must call
+    // it through the same surface the route uses.
+    dbBackups: { list: listDatabaseBackupsDetailed, restore: restoreDatabaseBackup },
     DB_FILE,
     DATA_DIR,
     // Lets the HLS tests shrink the abandoned-transcode idle window.
