@@ -367,6 +367,11 @@ export const api = {
   getFaceEngineStatus: () => request<FaceEngineStatus>('/faces/engine/status'),
   setFaceEnginePaused: (paused: boolean) =>
     request<FaceEngineStatus>('/faces/engine/pause', { method: 'POST', body: JSON.stringify({ paused }) }),
+  // One round trip for the panel's pipeline controls; `paused` is required by
+  // the endpoint and must echo the current value so a schedule tweak never
+  // silently resumes a manually paused pipeline.
+  setFaceEngineConfig: (config: { paused: boolean; nightOnly: boolean; nightStart?: number; nightEnd?: number }) =>
+    request<FaceEngineStatus>('/faces/engine/pause', { method: 'POST', body: JSON.stringify(config) }),
   reanalyzeFaces: (videoIds?: string[]) =>
     request<{ queued: number }>('/faces/engine/reanalyze', {
       method: 'POST',

@@ -323,6 +323,60 @@ test('engine pause persists and the reanalyze endpoint validates input', async t
   assert.equal(queued.body.data.queued, 2)
 })
 
+test('night-only schedule: window math, endpoint persistence and validation', async t => {
+  const tempRoot = makeTempRoot()
+  const f = await startServer(tempRoot, { quietLogs: true })
+  t.after(async () => {
+    await f.stop()
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  })
+  await seedLibrary(f, tempRoot)
+
+  const { isWithinNightWindow, getNightWindow } = f.state.faceTest.nightWindow
+  // Overnight window 22→07 wraps midnight: 22:xx–23:xx and 00:xx–06:xx are in.
+  assert.equal(isWithinNightWindow(22, 22, 7), true)
+  assert.equal(isWithinNightWindow(23, 22, 7), true)
+  assert.equal(isWithinNightWindow(0, 22, 7), true)
+  assert.equal(isWithinNightWindow(6, 22, 7), true)
+  assert.equal(isWithinNightWindow(7, 22, 7), false)
+  assert.equal(isWithinNightWindow(12, 22, 7), false)
+  // Same-day window 08→18 stays inside one day.
+  assert.equal(isWithinNightWindow(8, 8, 18), true)
+  assert.equal(isWithinNightWindow(17, 8, 18), true)
+  assert.equal(isWithinNightWindow(18, 8, 18), false)
+  assert.equal(isWithinNightWindow(5, 8, 18), false)
+  // start === end degenerates to "always in the window": the schedule
+  // disables itself instead of never running.
+  assert.equal(isWithinNightWindow(0, 5, 5), true)
+  assert.equal(isWithinNightWindow(23, 5, 5), true)
+
+  const configured = await f.request('POST', '/api/faces/engine/pause', { paused: false, nightOnly: true, nightStart: 22, nightEnd: 7 })
+  assert.equal(configured.status, 200)
+  assert.equal(configured.body.data.nightOnly, true)
+  assert.deepEqual(configured.body.data.nightWindow, { start: 22, end: 7 })
+  const hour = new Date().getHours()
+  const expectedHold = !(hour >= 22 || hour < 7)
+  assert.equal(configured.body.data.scheduledHold, expectedHold,
+    `scheduledHold must reflect the live clock (hour ${hour}) against the 22→07 window`)
+
+  // Older clients send only `paused`; the stored schedule must survive.
+  const legacy = await f.request('POST', '/api/faces/engine/pause', { paused: true })
+  assert.equal(legacy.status, 200)
+  assert.equal(legacy.body.data.paused, true)
+  assert.equal(legacy.body.data.nightOnly, true, 'nightOnly must survive a paused-only update')
+  assert.equal(legacy.body.data.nightWindow.start, 22)
+
+  const badStart = await f.request('POST', '/api/faces/engine/pause', { paused: false, nightOnly: true, nightStart: 24 })
+  assert.equal(badStart.status, 400)
+  const badFraction = await f.request('POST', '/api/faces/engine/pause', { paused: false, nightOnly: true, nightEnd: 7.5 })
+  assert.equal(badFraction.status, 400)
+
+  // Junk that reached the settings table directly clamps to the default
+  // instead of poisoning every tick with a NaN hour comparison.
+  f.state.faceTest.configure({ nightStart: 99 })
+  assert.equal(getNightWindow().start, 22)
+})
+
 test('cluster name suggestions infer Latin name phrases from filenames', async t => {
   const tempRoot = makeTempRoot()
   const f = await startServer(tempRoot, { quietLogs: true })

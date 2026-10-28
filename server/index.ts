@@ -16,7 +16,7 @@ import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode } from './routes/stream'
 import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, activeFfmpegCount, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT } from './core/media'
 import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
-import { startFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, reanalyzeFaces, isAcceptableFaceDetection } from './core/face-pipeline'
+import { startFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, configureFacePipeline, isWithinNightWindow, getNightWindow, reanalyzeFaces, isAcceptableFaceDetection } from './core/face-pipeline'
 import { startMetaBackfill, getMetaBackfillStatus, __drainMetaBackfillForTests, __resetMetaBackfillForTests } from './core/meta-backfill'
 import { facePoseMetrics, alignedSharpness } from './core/face-engine'
 import { isUserNamedCluster, planClusterMerges } from './core/face-recluster'
@@ -165,6 +165,8 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
       removeVideoFaces: (videoId: string) => removeFacesOfVideo(getState(), videoId),
       status: getFacePipelineStatus,
       setPaused: setFacePipelinePaused,
+      configure: configureFacePipeline,
+      nightWindow: { isWithinNightWindow, getNightWindow },
       reanalyze: reanalyzeFaces,
       isAcceptable: isAcceptableFaceDetection,
       pose: facePoseMetrics,

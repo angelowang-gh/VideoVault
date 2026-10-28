@@ -391,6 +391,44 @@ function isPaused(): boolean {
   return getSettingValue<boolean>('faceEnginePaused', false) === true
 }
 
+// --- Night-only schedule ---
+// The pipeline at half-core still takes days over a five-digit backlog, so the
+// settings panel can confine it to a nightly window (default 22:00–07:00
+// server-local time). start === end degenerates to "always in the window",
+// i.e. the schedule disables itself instead of never running.
+function clampHour(value: unknown, fallback: number): number {
+  const hour = Number(value)
+  return Number.isInteger(hour) && hour >= 0 && hour <= 23 ? hour : fallback
+}
+
+// Pure so tests (and the status endpoint) can pin the wrap-around behavior.
+export function isWithinNightWindow(hour: number, start: number, end: number): boolean {
+  if (start === end) return true
+  return start < end ? hour >= start && hour < end : hour >= start || hour < end
+}
+
+function isNightOnly(): boolean {
+  return getSettingValue<boolean>('faceEngineNightOnly', false) === true
+}
+
+export function getNightWindow(): { start: number; end: number } {
+  return {
+    start: clampHour(getSettingValue<number>('faceEngineNightStart', 22), 22),
+    end: clampHour(getSettingValue<number>('faceEngineNightEnd', 7), 7),
+  }
+}
+
+function inNightWindow(now: Date = new Date()): boolean {
+  const { start, end } = getNightWindow()
+  return isWithinNightWindow(now.getHours(), start, end)
+}
+
+// The pipeline is held by the night-only schedule right now (no work happens,
+// but unlike `paused` it resumes by itself when the window opens).
+function isScheduledHold(): boolean {
+  return isNightOnly() && !inNightWindow()
+}
+
 function computePending(data: AppData): string[] {
   if (!data.scanPaths.length) return []
   const active = getActiveVideoIds(data)
@@ -405,10 +443,14 @@ function computePending(data: AppData): string[] {
 
 export function getFacePipelineStatus() {
   const data = loadData(true)
+  const nightWindow = getNightWindow()
   return {
     engine: FACE_ENGINE_ID,
     model: getFaceModelStatus(),
     paused: isPaused(),
+    nightOnly: isNightOnly(),
+    nightWindow,
+    scheduledHold: isScheduledHold(),
     running: processing,
     currentVideoId,
     lastError,
@@ -420,6 +462,22 @@ export function getFacePipelineStatus() {
 
 export function setFacePipelinePaused(paused: boolean): void {
   persistSettingScalar('faceEnginePaused', paused === true)
+}
+
+export interface FacePipelineConfigPatch {
+  paused?: boolean
+  nightOnly?: boolean
+  nightStart?: number
+  nightEnd?: number
+}
+
+// Applies the subset of pipeline scheduling settings a request carries; each
+// field is validated independently so one bad value cannot reject the rest.
+export function configureFacePipeline(patch: FacePipelineConfigPatch): void {
+  if (patch.paused !== undefined) persistSettingScalar('faceEnginePaused', patch.paused === true)
+  if (patch.nightOnly !== undefined) persistSettingScalar('faceEngineNightOnly', patch.nightOnly === true)
+  if (patch.nightStart !== undefined) persistSettingScalar('faceEngineNightStart', clampHour(patch.nightStart, 22))
+  if (patch.nightEnd !== undefined) persistSettingScalar('faceEngineNightEnd', clampHour(patch.nightEnd, 7))
 }
 
 async function processVideo(video: VideoInfo): Promise<void> {
@@ -470,7 +528,14 @@ async function tick(): Promise<void> {
   if (!isProductionListening()) return
   const data = loadData(true)
   if (!data.scanPaths.length) return
+  // The snapshot refreshes before the gates, so a paused or held pipeline
+  // still reports an accurate queue depth to the status endpoint.
+  const pending = computePending(data)
+  queueSnapshot = { pending: pending.length, processed: Object.keys(data.faceProcessed).filter(id => data.faceProcessed[id]).length }
   if (isPaused()) return
+  // Night-only hold: unlike `paused` this opens by itself, at most one tick
+  // (15s) after the window starts.
+  if (isScheduledHold()) return
   if (!hasFaceModels()) {
     // A library with folders is a real install: fetch the models once. Test
     // sandboxes never configure scan paths, so they stay fully offline.
@@ -478,11 +543,7 @@ async function tick(): Promise<void> {
     return
   }
   let nextId = priorityQueue.shift() ?? null
-  if (!nextId) {
-    const pending = computePending(data)
-    queueSnapshot = { pending: pending.length, processed: Object.keys(data.faceProcessed).filter(id => data.faceProcessed[id]).length }
-    nextId = pending[0] ?? null
-  }
+  if (!nextId) nextId = pending[0] ?? null
   if (!nextId) return
   const video = findVideo(loadData(), nextId)
   if (!video) return

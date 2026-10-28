@@ -393,6 +393,9 @@ export interface FaceEngineStatus {
     error?: string
   }
   paused: boolean
+  nightOnly: boolean
+  nightWindow: { start: number; end: number }
+  scheduledHold: boolean
   running: boolean
   currentVideoId: string | null
   lastError: string | null

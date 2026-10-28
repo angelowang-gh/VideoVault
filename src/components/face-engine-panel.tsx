@@ -5,7 +5,7 @@ import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
 import type { FaceEngineStatus } from '@/lib/types'
-import { Pause, Play, RefreshCw, ScanFace } from 'lucide-react'
+import { Pause, Play, Moon, RefreshCw, ScanFace } from 'lucide-react'
 
 // Live status of the server-side face pipeline: model download, queue
 // progress, pause/resume and the whole-library re-analysis escape hatch.
@@ -44,6 +44,25 @@ export function FaceEnginePanel({ className }: { className?: string }) {
     }
   }
 
+  // Night-only confines the pipeline to a nightly window (default 22:00–07:00
+  // server time); outside it the queue holds and resumes by itself. The
+  // manually paused state must ride along unchanged — the endpoint requires it.
+  const setNightOnly = async (nightOnly: boolean) => {
+    setBusy(true)
+    try {
+      setStatus(await api.setFaceEngineConfig({
+        paused: status?.paused ?? false,
+        nightOnly,
+        nightStart: status?.nightWindow.start,
+        nightEnd: status?.nightWindow.end,
+      }))
+    } catch (err) {
+      toast(`Could not ${nightOnly ? 'enable' : 'disable'} the night schedule: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const reanalyzeAll = async () => {
     const ok = await confirm(
       'Re-analyze every video with the server engine?\nExisting faces are rebuilt (named people keep their names); faces you marked as false positives stay removed. Large libraries take a while — the queue keeps draining in the background.'
@@ -68,6 +87,16 @@ export function FaceEnginePanel({ className }: { className?: string }) {
     : model.state === 'disabled' ? 'model disabled'
     : 'model not downloaded'
 
+  const windowLabel = status
+    ? `${String(status.nightWindow.start).padStart(2, '0')}:00–${String(status.nightWindow.end).padStart(2, '0')}:00`
+    : ''
+  const queueLabel = !status ? '' 
+    : status.running ? 'processing…'
+    : status.paused ? 'paused'
+    : status.scheduledHold ? `waiting for night window (${windowLabel})`
+    : status.pendingCount > 0 ? `${status.pendingCount} pending`
+    : 'idle'
+
   return (
     <section aria-label="Face recognition engine" className={cn('rounded-xl border border-border bg-card p-4', className)}>
       <div className="flex items-start justify-between gap-3">
@@ -76,6 +105,16 @@ export function FaceEnginePanel({ className }: { className?: string }) {
           <h3 className="text-sm font-semibold text-foreground">Face Recognition Engine</h3>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
+          <Button
+            variant={status?.nightOnly ? 'default' : 'outline'}
+            size="sm"
+            disabled={busy || !status}
+            title={`Run the face pipeline only inside the nightly window (${windowLabel}, server time)`}
+            onClick={() => void setNightOnly(!status?.nightOnly)}
+          >
+            <Moon className="mr-1 h-3.5 w-3.5" />
+            Night only
+          </Button>
           <Button
             variant="outline"
             size="sm"
@@ -91,7 +130,7 @@ export function FaceEnginePanel({ className }: { className?: string }) {
         </div>
       </div>
       <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
-        Detection runs on the server and keeps going with every browser closed. Opening or watching videos never pauses it — only the pause button does.
+        Detection runs on the server and keeps going with every browser closed. Opening or watching videos never pauses it — only the pause button does. Night only suspends it outside the nightly window and resumes by itself; inference reserves half the CPU cores for interactive use.
       </p>
       {status && (
         <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-3">
@@ -103,8 +142,8 @@ export function FaceEnginePanel({ className }: { className?: string }) {
           </div>
           <div>
             <dt className="text-muted-foreground">Queue</dt>
-            <dd className="font-medium text-foreground">
-              {status.running ? 'processing…' : status.paused ? 'paused' : status.pendingCount > 0 ? `${status.pendingCount} pending` : 'idle'}
+            <dd className={cn('font-medium', status?.scheduledHold ? 'text-amber-600' : 'text-foreground')}>
+              {queueLabel}
             </dd>
           </div>
           <div>

@@ -1,4 +1,5 @@
 import fs from 'fs'
+import os from 'os'
 import path from 'path'
 import { createRequire } from 'node:module'
 import type { InferenceSession, Tensor } from 'onnxruntime-node'
@@ -167,12 +168,27 @@ interface Sessions {
 let sessions: Sessions | null = null
 let sessionsPromise: Promise<Sessions> | null = null
 
+// Inference thread cap — the core-side sibling of the ffmpeg pool's background
+// limit. onnxruntime sizes its intra-op pool to every logical core by default,
+// so one detection run saturates the whole machine and browse-path work
+// (HTTP handlers, ffmpeg children, the event loop itself) starves at the OS
+// level. Half the cores are reserved for everything else; VIDEOVAULT_FACE_THREADS
+// overrides for machines that want full-speed inference anyway.
+export function faceInferenceThreads(): number {
+  const override = Number(process.env.VIDEOVAULT_FACE_THREADS)
+  if (Number.isInteger(override) && override >= 1) return override
+  const cores = os.availableParallelism ? os.availableParallelism() : os.cpus().length
+  return Math.max(1, Math.floor(cores / 2))
+}
+
 async function loadSessions(): Promise<Sessions> {
   await ensureFaceModels()
   const ort = lazyRequire()('onnxruntime-node')
+  const threads = faceInferenceThreads()
+  const sessionOptions = { graphOptimizationLevel: 'all', intraOpNumThreads: threads }
   const [detect, recognize] = await Promise.all([
-    ort.InferenceSession.create(modelPath(DETECTOR_FILE), { graphOptimizationLevel: 'all' }),
-    ort.InferenceSession.create(modelPath(RECOGNIZER_FILE), { graphOptimizationLevel: 'all' }),
+    ort.InferenceSession.create(modelPath(DETECTOR_FILE), sessionOptions),
+    ort.InferenceSession.create(modelPath(RECOGNIZER_FILE), sessionOptions),
   ])
   return {
     detect: { run: detect.run.bind(detect), inputNames: detect.inputNames },

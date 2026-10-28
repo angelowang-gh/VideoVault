@@ -1,4 +1,5 @@
 import fs from 'fs'
+import os from 'os'
 import { spawn } from 'child_process'
 import ffmpegPath from 'ffmpeg-static'
 import type express from 'express'
@@ -67,6 +68,25 @@ function parseRangeHeader(header: string | undefined, fileSize: number): RangeSp
 // A capped pool of ffmpeg processes keeps burst scrolls from forking hundreds.
 const THUMB_WIDTH = 320
 const FFMPEG_MAX_CONCURRENT = 4
+// A background slot caps how many ffmpeg processes run at once, but ffmpeg
+// also sizes its decoder/filter thread pool to every core by default — one
+// background scene-cut scan can still saturate a small machine from inside
+// its slot. Background launches are pinned to half the cores, the same budget
+// the pool reserves for them, so the interactive path keeps real cores.
+// VIDEOVAULT_FFMPEG_BG_THREADS overrides.
+const FFMPEG_BACKGROUND_THREADS = (() => {
+  const override = Number(process.env.VIDEOVAULT_FFMPEG_BG_THREADS)
+  if (Number.isInteger(override) && override >= 1) return override
+  const cores = os.availableParallelism ? os.availableParallelism() : os.cpus().length
+  return Math.max(1, Math.floor(cores / 2))
+})()
+
+// Input-scoped `-threads` for background launches: limiting the decoder (and,
+// as a trailing default, filters) is what keeps one process from using every
+// core. Foreground playback keeps ffmpeg's default full-parallelism decode.
+function backgroundThreadArgs(background: boolean): string[] {
+  return background ? ['-threads', String(FFMPEG_BACKGROUND_THREADS)] : []
+}
 // Run a pooled ffmpeg process and collect stderr for parsing (scene
 // detection, probing). The pool bounds concurrency with thumbnail generation.
 function runFfmpegCollect(args: string[], timeoutMs = 60000, priority: FfmpegPriority = 'foreground'): Promise<string> {
@@ -90,7 +110,7 @@ function runFfmpegCollect(args: string[], timeoutMs = 60000, priority: FfmpegPri
       if (!ffmpegPath) { finish(() => reject(new Error('ffmpeg is unavailable'))); return }
       activeFfmpeg++
       let output = ''
-      const proc = spawn(ffmpegPath, ['-hide_banner', '-nostats', '-y', ...args], { windowsHide: true })
+      const proc = spawn(ffmpegPath, ['-hide_banner', '-nostats', '-y', ...backgroundThreadArgs(background), ...args], { windowsHide: true })
       timer = setTimeout(() => {
         proc.kill()
         finish(() => reject(new Error('ffmpeg timed out')))
@@ -133,7 +153,7 @@ function runFfmpeg(args: string[], timeoutMs = 60000, priority: FfmpegPriority =
       }
       if (!ffmpegPath) { resolve(false); return }
       activeFfmpeg++
-      const proc = spawn(ffmpegPath, ['-hide_banner', '-loglevel', 'error', '-y', ...args], { windowsHide: true })
+      const proc = spawn(ffmpegPath, ['-hide_banner', '-loglevel', 'error', '-y', ...backgroundThreadArgs(background), ...args], { windowsHide: true })
       timer = setTimeout(() => {
         console.error('[ffmpeg] timed out after', timeoutMs, 'ms:', args[args.length - 1])
         proc.kill()
@@ -225,7 +245,7 @@ function probeVideoInfo(videoPath: string, priority: FfmpegPriority = 'foregroun
         wakeNextWaiter()
         resolve(info)
       }
-      const proc = spawn(ffmpegPath, ['-hide_banner', '-i', videoPath], { windowsHide: true })
+      const proc = spawn(ffmpegPath, ['-hide_banner', ...backgroundThreadArgs(background), '-i', videoPath], { windowsHide: true })
       let stderr = ''
       proc.stdout?.resume()
       proc.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })

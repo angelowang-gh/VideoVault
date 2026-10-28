@@ -85,6 +85,35 @@ function rememberShotsList(videoId: string, shots: VideoShot[] | null) {
 const PREVIEW_HOVER_DELAY_MS = 600
 const PREVIEW_STEP_MS = 500
 
+// --- Thumbnail load scheduler ---
+// A page of cards mounts dozens of <img> tags at once, and the browser only
+// opens six parallel connections per origin (in dev, thumbnails are proxied
+// through the same origin as the API). A burst of on-demand thumbnail
+// generations therefore eats the whole connection pool and API calls — the
+// click handlers and status polls — queue behind pending images. The
+// scheduler grants src to at most THUMB_LOAD_CONCURRENCY images at a time;
+// already-decoded thumbnails bypass the queue because the browser serves
+// them from memory without touching the network.
+const THUMB_LOAD_CONCURRENCY = 4
+let thumbLoadsInFlight = 0
+const thumbLoadWaiters: Array<() => void> = []
+
+function acquireThumbLoadSlot(): Promise<void> {
+  if (thumbLoadsInFlight < THUMB_LOAD_CONCURRENCY) {
+    thumbLoadsInFlight++
+    return Promise.resolve()
+  }
+  return new Promise(resolve => {
+    thumbLoadWaiters.push(() => { thumbLoadsInFlight++; resolve() })
+  })
+}
+
+function releaseThumbLoadSlot(): void {
+  const next = thumbLoadWaiters.shift()
+  if (next) next() // hands the slot straight to the waiter, count unchanged
+  else thumbLoadsInFlight = Math.max(0, thumbLoadsInFlight - 1)
+}
+
 function preloadShot(url: string): Promise<void> {
   return new Promise(resolve => {
     const img = new Image()
@@ -99,6 +128,51 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
   const thumbnailUrl = getThumbnailUrl(videoId, coverVersion)
   const [loaded, setLoaded] = useState(() => loadedThumbUrls.has(thumbnailUrl))
   const [failed, setFailed] = useState(() => failedThumbUrls.has(thumbnailUrl))
+  // The img's src waits for a scheduler slot; cached thumbnails mount at once.
+  const [granted, setGranted] = useState(() => loadedThumbUrls.has(thumbnailUrl))
+  const releaseSlotRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => {
+    releaseSlotRef.current = null
+    // Known-failed URLs render the placeholder without an img, so they never
+    // occupy a slot either.
+    if (failedThumbUrls.has(thumbnailUrl)) return
+    if (loadedThumbUrls.has(thumbnailUrl)) {
+      setGranted(true)
+      return
+    }
+    let disposed = false
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      releaseSlotRef.current = null
+      releaseThumbLoadSlot()
+    }
+    void acquireThumbLoadSlot().then(() => {
+      if (disposed) {
+        release()
+        return
+      }
+      releaseSlotRef.current = release
+      setGranted(true)
+    })
+    return () => { disposed = true; release() }
+  }, [thumbnailUrl])
+
+  // The slot is held until the bytes are in (load or error) — that window is
+  // exactly the server-side on-demand generation this scheduler bounds.
+  const settleThumb = (kind: 'loaded' | 'failed') => {
+    releaseSlotRef.current?.()
+    if (kind === 'loaded') {
+      rememberThumbState(loadedThumbUrls, thumbnailUrl)
+      setLoaded(true)
+    } else {
+      rememberThumbState(failedThumbUrls, thumbnailUrl)
+      setFailed(true)
+    }
+  }
+
   const containerRef = useRef<HTMLDivElement>(null)
   // previewGen invalidates any in-flight loop on leave/unmount; the timer ref
   // is the one pending shot swap.
@@ -203,11 +277,11 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
       )}
     >
       <img
-        src={thumbnailUrl}
+        src={granted ? thumbnailUrl : undefined}
         alt=""
         decoding="async"
-        onLoad={() => { rememberThumbState(loadedThumbUrls, thumbnailUrl); setLoaded(true) }}
-        onError={() => { rememberThumbState(failedThumbUrls, thumbnailUrl); setFailed(true) }}
+        onLoad={() => settleThumb('loaded')}
+        onError={() => settleThumb('failed')}
         className={cn(
           // Only transform/opacity may transition here: a blanket `transition:
           // all` turns any incidental property change into a 0.25s animation,

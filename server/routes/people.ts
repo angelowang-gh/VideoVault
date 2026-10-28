@@ -8,7 +8,7 @@ import { defaultMeta, getSettingValue, loadData, persistFaces, persistSetting, p
 import { FACES_DIR, getFaceThumbPath, saveFaceThumb } from '../core/paths'
 import { getActiveVideoIds, scanDirectory, findVideo } from '../core/scan'
 import { streamFile } from '../core/media'
-import { ANCHOR_JOIN_SIMILARITY, getFacePipelineStatus, setFacePipelinePaused, reanalyzeFaces } from '../core/face-pipeline'
+import { ANCHOR_JOIN_SIMILARITY, getFacePipelineStatus, configureFacePipeline, reanalyzeFaces } from '../core/face-pipeline'
 import { FACE_ENGINE_ID, FACE_MERGE_SUGGESTION_SIMILARITY, cosineSimilarity, isValidFaceDescriptorForEngine } from '../core/face-engine'
 import { FACE_MERGE_EXCLUSIONS_KEY, reclusterFaceClusters } from '../core/face-recluster'
 import { isTrustedWriteRequest } from '../core/access'
@@ -1478,7 +1478,21 @@ app.post('/api/faces/engine/pause', (req, res) => {
     res.status(400).json({ success: false, error: 'A boolean `paused` is required' })
     return
   }
-  setFacePipelinePaused(body.paused)
+  // Optional scheduling fields ride along on the same endpoint so the panel
+  // updates pause and night-only in one round trip; absent fields keep their
+  // stored values (older clients send only `paused`).
+  if ((body.nightOnly !== undefined && typeof body.nightOnly !== 'boolean')
+    || (body.nightStart !== undefined && (!Number.isInteger(body.nightStart) || body.nightStart < 0 || body.nightStart > 23))
+    || (body.nightEnd !== undefined && (!Number.isInteger(body.nightEnd) || body.nightEnd < 0 || body.nightEnd > 23))) {
+    res.status(400).json({ success: false, error: '`nightOnly` must be boolean; `nightStart`/`nightEnd` must be integers 0-23' })
+    return
+  }
+  configureFacePipeline({
+    paused: body.paused,
+    nightOnly: body.nightOnly,
+    nightStart: body.nightStart,
+    nightEnd: body.nightEnd,
+  })
   res.json({ success: true, data: getFacePipelineStatus() })
 })
 
