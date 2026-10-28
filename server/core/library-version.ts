@@ -48,3 +48,11 @@ export function getVideoMetaDeltaSince(since: number): { reset: boolean; current
 let facetVersion = 0
 export function noteFacetsChanged(): void { facetVersion++ }
 export function getFacetVersion(): number { return facetVersion }
+
+// Face-side data version: clusters, faces, suppressions and merge-suggestion
+// exclusions all land here. The merge-suggestion scan is the one expensive
+// face reader (quadratic in the cluster count), so its memo keys on this
+// counter instead of re-deriving a fingerprint from thousands of rows.
+let faceVersion = 0
+export function noteFacesChanged(): void { faceVersion++ }
+export function getFaceVersion(): number { return faceVersion }

@@ -11,6 +11,7 @@ import { streamFile } from '../core/media'
 import { ANCHOR_JOIN_SIMILARITY, getFacePipelineStatus, configureFacePipeline, reanalyzeFaces } from '../core/face-pipeline'
 import { FACE_ENGINE_ID, FACE_MERGE_SUGGESTION_SIMILARITY, cosineSimilarity, isValidFaceDescriptorForEngine } from '../core/face-engine'
 import { FACE_MERGE_EXCLUSIONS_KEY, reclusterFaceClusters } from '../core/face-recluster'
+import { getFaceVersion, noteFacesChanged } from '../core/library-version'
 import { isTrustedWriteRequest } from '../core/access'
 import { prepareFaceMerge, listFaceMergeHistory, undoFaceMerge } from '../core/face-merge-history'
 import type { MergePair } from '../core/face-merge-history'
@@ -202,9 +203,28 @@ function meanNearestFaceDistance(representatives: FaceRecord[], faces: FaceRecor
   return total / representatives.length
 }
 
-function getFaceMergeSuggestions(data: AppData, offset = 0): { suggestions: FaceMergeSuggestion[]; total: number; offset: number } {
-  // Validate historical descriptors before calculating suggestion centroids.
-  const clusters = getActiveFaceClusters(data, getActiveVideoIds(data), false)
+// --- Merge suggestions ---
+// The pairwise scan is quadratic in the active cluster count — at a
+// fragmented ~8k clusters it is tens of millions of pair evaluations, each a
+// handful of 512-d distances. Run synchronously inside an Express handler it
+// blocked the whole event loop: one GET froze every API on the server
+// (browser, LAN devices, DLNA) for minutes. The scan now runs in
+// setImmediate-sliced chunks inside a single-flight background job, memoized
+// against the face-data version, and the handler always answers immediately:
+// the fresh memo, the stale memo with computing:true, or an empty computing
+// response for a first-ever request. Libraries small enough to stay under the
+// pair budget keep the old synchronous contract (tests, fresh installs,
+// well-merged libraries).
+
+interface MergeScanCluster {
+  person: FaceMergePerson
+  faces: FaceRecord[]
+  representatives: FaceRecord[]
+  engine: string
+}
+
+function buildMergeScanClusters(data: AppData, activeVideoIds: Set<string>): MergeScanCluster[] {
+  return getActiveFaceClusters(data, activeVideoIds, false)
     .sort((a, b) => compareStableIds(a.id, b.id))
     .flatMap(cluster => {
       const engine = faceClusterEngine(data, cluster)
@@ -226,41 +246,136 @@ function getFaceMergeSuggestions(data: AppData, offset = 0): { suggestions: Face
       }
       return [{ person, faces, representatives, engine }]
     })
+}
 
-  const excludedPairs = getExcludedMergePairs()
-  const suggestions: FaceMergeSuggestion[] = []
-  for (let i = 0; i < clusters.length; i++) {
-    for (let j = i + 1; j < clusters.length; j++) {
-      const left = clusters[i]
-      const right = clusters[j]
-      if (left.person.id === right.person.id) continue
-      // Different engines live in different vector spaces; their numbers
-      // cannot be compared, so such pairs are never suggested.
-      if (left.engine !== right.engine) continue
-      if (excludedPairs.has(mergePairKey(left.person.id, right.person.id))) continue
-      // Each representative is compared with all valid active faces opposite it.
-      const threshold = mergeSuggestionThreshold(left.engine)
-      const distance = Math.max(
-        meanNearestFaceDistance(left.representatives, right.faces, left.engine),
-        meanNearestFaceDistance(right.representatives, left.faces, left.engine)
-      )
-      if (Number.isFinite(distance) && distance <= threshold) {
-        suggestions.push({ left: left.person, right: right.person, distance })
-      }
-    }
-  }
-  suggestions.sort((a, b) => a.distance - b.distance
+function pairSuggestionDistance(left: MergeScanCluster, right: MergeScanCluster): number | null {
+  if (left.person.id === right.person.id) return null
+  // Different engines live in different vector spaces; their numbers cannot
+  // be compared, so such pairs are never suggested.
+  if (left.engine !== right.engine) return null
+  // Each representative is compared with all valid active faces opposite it.
+  const threshold = mergeSuggestionThreshold(left.engine)
+  const distance = Math.max(
+    meanNearestFaceDistance(left.representatives, right.faces, left.engine),
+    meanNearestFaceDistance(right.representatives, left.faces, left.engine)
+  )
+  return Number.isFinite(distance) && distance <= threshold ? distance : null
+}
+
+function sortSuggestions(suggestions: FaceMergeSuggestion[]): FaceMergeSuggestion[] {
+  return suggestions.sort((a, b) => a.distance - b.distance
     || compareStableIds(a.left.id, b.left.id)
     || compareStableIds(a.right.id, b.right.id))
+}
+
+// ~200k pairs is a few milliseconds of JS; anything larger goes chunked.
+const MERGE_SUGGESTIONS_SYNC_PAIR_BUDGET = 200_000
+// One chunk of pair scanning per event-loop turn: a few ms of work each keeps
+// request handling responsive while a multi-minute scan grinds in the
+// background.
+const MERGE_SUGGESTIONS_SLICE_MS = 8
+
+function scanMergeSuggestionsSync(clusters: MergeScanCluster[], excludedPairs: ReadonlySet<string>): FaceMergeSuggestion[] {
+  const suggestions: FaceMergeSuggestion[] = []
+  for (let i = 0; i < clusters.length; i++) {
+    const left = clusters[i]
+    for (let j = i + 1; j < clusters.length; j++) {
+      const right = clusters[j]
+      if (excludedPairs.has(mergePairKey(left.person.id, right.person.id))) continue
+      const distance = pairSuggestionDistance(left, right)
+      if (distance !== null) suggestions.push({ left: left.person, right: right.person, distance })
+    }
+  }
+  return sortSuggestions(suggestions)
+}
+
+async function scanMergeSuggestionsChunked(clusters: MergeScanCluster[], excludedPairs: ReadonlySet<string>): Promise<FaceMergeSuggestion[]> {
+  const suggestions: FaceMergeSuggestion[] = []
+  let sliceStart = Date.now()
+  for (let i = 0; i < clusters.length; i++) {
+    const left = clusters[i]
+    for (let j = i + 1; j < clusters.length; j++) {
+      const right = clusters[j]
+      if (excludedPairs.has(mergePairKey(left.person.id, right.person.id))) continue
+      const distance = pairSuggestionDistance(left, right)
+      if (distance !== null) suggestions.push({ left: left.person, right: right.person, distance })
+    }
+    if (Date.now() - sliceStart >= MERGE_SUGGESTIONS_SLICE_MS) {
+      await new Promise(resolve => setImmediate(resolve))
+      sliceStart = Date.now()
+    }
+  }
+  return sortSuggestions(suggestions)
+}
+
+// Memoized against the face-data version (bumped by every face persist and by
+// exclusion writes); one flight at a time, so polling clients can never stack
+// scans on top of each other.
+interface MergeSuggestionsMemo { key: number; suggestions: FaceMergeSuggestion[] }
+let mergeSuggestionsMemo: MergeSuggestionsMemo | null = null
+let mergeSuggestionsJob: Promise<void> | null = null
+let mergeSuggestionsComputations = 0
+
+// Test seam: the memo is transparent by design, so hit behavior is observed
+// through how often the scan actually ran.
+export function __mergeSuggestionsTest(): { computations: () => number } {
+  return { computations: () => mergeSuggestionsComputations }
+}
+
+function serveFaceMergeSuggestions(offset: number): { suggestions: FaceMergeSuggestion[]; total: number; offset: number; computing: boolean } {
+  const data = loadData(true)
+  const excludedPairs = getExcludedMergePairs()
+  // getActiveVideoIds walks the scan folders — the liveness signal the old
+  // per-request recompute got for free: a file deleted (or a folder removed)
+  // without any persist must retire the cached pairs, so the walk's result
+  // is folded into the memo key. The walk is tens of milliseconds; the
+  // distance scan it guards is orders of magnitude more expensive. The face
+  // version plus the row counts catch every persist and bulk replaces
+  // (import, backup restore) that bypass persistFaces.
+  const activeIds = getActiveVideoIds(data)
+  const key = [
+    getFaceVersion(),
+    [...activeIds].sort().join(','),
+    Object.keys(data.faceClusters).length,
+    Object.keys(data.faces).length,
+  ].join('|')
+  let fresh = mergeSuggestionsMemo?.key === key
+  if (!fresh && !mergeSuggestionsJob) {
+    const clusters = buildMergeScanClusters(data, activeIds)
+    const pairCount = clusters.length * (clusters.length - 1) / 2
+    if (pairCount <= MERGE_SUGGESTIONS_SYNC_PAIR_BUDGET) {
+      mergeSuggestionsMemo = { key, suggestions: scanMergeSuggestionsSync(clusters, excludedPairs) }
+      mergeSuggestionsComputations++
+      fresh = true
+    } else {
+      // Inputs are snapshotted up front: a pipeline persist mid-scan must not
+      // corrupt the run. The finished list caches under the starting key, so
+      // the next request after any face change recomputes instead of serving
+      // silently outdated pairs.
+      mergeSuggestionsJob = (async () => {
+        try {
+          const suggestions = await scanMergeSuggestionsChunked(clusters, excludedPairs)
+          mergeSuggestionsMemo = { key, suggestions }
+          mergeSuggestionsComputations++
+        } finally {
+          mergeSuggestionsJob = null
+        }
+      })()
+      mergeSuggestionsJob.catch(err => console.error('[face-merge-suggestions] scan failed:', err))
+    }
+  }
+  const memo = mergeSuggestionsMemo
+  const all = memo?.suggestions ?? []
   return {
     // Paged: the closest page first, and pairs the user dismissed as "not the
     // same person" are gone for good instead of re-occupying the top slots.
-    suggestions: suggestions.slice(offset, offset + FACE_MERGE_SUGGESTION_PAGE).map(suggestion => ({
+    suggestions: all.slice(offset, offset + FACE_MERGE_SUGGESTION_PAGE).map(suggestion => ({
       ...suggestion,
       distance: Math.round(suggestion.distance * 1000) / 1000,
     })),
-    total: suggestions.length,
+    total: all.length,
     offset,
+    computing: !fresh && mergeSuggestionsJob !== null,
   }
 }
 
@@ -754,8 +869,10 @@ app.get('/api/face-clusters/merge-suggestions', (req, res) => {
   // Even a first request with no data file must not create records or directories.
   const raw = req.query.offset
   const offset = typeof raw === 'string' && /^\d{1,6}$/.test(raw) ? Number(raw) : 0
-  const data = loadData(true)
-  res.json({ success: true, data: getFaceMergeSuggestions(data, offset) })
+  // Always answers within milliseconds: fresh memo, stale memo with
+  // computing:true, or an empty computing response while the chunked
+  // background scan grinds. Never blocks the event loop.
+  res.json({ success: true, data: serveFaceMergeSuggestions(offset) })
 })
 
 // Marks a suggested pair as "not the same person": stored persistently and
@@ -781,6 +898,9 @@ app.post('/api/face-clusters/merge-suggestions/exclude', (req, res) => {
     return !!data.faceClusters[a] && !!data.faceClusters[b]
   })
   persistSettingScalar(FACE_MERGE_EXCLUSIONS_KEY, live.sort())
+  // The suggestions memo keys on the face version; an exclusion write must
+  // retire the cached pairs.
+  noteFacesChanged()
   res.json({ success: true, data: { pairKey: mergePairKey(leftId, rightId), excluded: live.length } })
 })
 

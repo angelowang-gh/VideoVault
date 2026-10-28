@@ -31,6 +31,7 @@ import './routes/collections'
 import './routes/watch'
 import './routes/trash'
 import './routes/people'
+import { __mergeSuggestionsTest } from './routes/people'
 import './routes/stream'
 import './routes/backup'
 import './routes/dlna'
@@ -179,6 +180,7 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
       reset: __resetMetaBackfillForTests,
       status: getMetaBackfillStatus,
     },
+    mergeSuggestionsTest: __mergeSuggestionsTest(),
     DB_FILE,
     DATA_DIR,
     // Lets the HLS tests shrink the abandoned-transcode idle window.

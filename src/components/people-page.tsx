@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
-import { Pencil, Check, X, Users, User, Film, Merge, RefreshCw, Sparkles, Wand2, UserX, LayoutGrid, ChevronDown, ChevronRight, Trash2 } from 'lucide-react'
+import { Pencil, Check, X, Users, User, Film, Merge, RefreshCw, Sparkles, Wand2, UserX, LayoutGrid, ChevronDown, ChevronRight, Trash2, Loader2 } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
@@ -508,14 +508,10 @@ function OrphanCleanupPanel({ orphanCount }: { orphanCount: number }) {
 }
 
 function MergeSuggestions() {
-  const { faceClusters, scanPaths, mergeFaceClusters: commitMerge } = useApp()
+  const { scanPaths, mergeFaceClusters: commitMerge } = useApp()
   const { confirm, dialog } = useConfirm()
   const { mergeFaceClusters, dialog: mergeDialog } = useReviewedFaceMerge(commitMerge)
-  const [revision, setRevision] = useState(0)
   const [result, setResult] = useState<{
-    clusters: FaceClusterInfo[]
-    paths: string[]
-    revision: number
     data?: FaceMergeSuggestionsResult
     error?: string
   } | null>(null)
@@ -523,28 +519,50 @@ function MergeSuggestions() {
   // shrinks the server-side total, so accumulated length stays a valid offset.
   const [extraPages, setExtraPages] = useState<FaceMergeSuggestion[]>([])
   const [loadingMore, setLoadingMore] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
   const [selected, setSelected] = useState<FaceMergeSuggestion | null>(null)
   const [message, setMessage] = useState<{ paths: string[]; text: string } | null>(null)
+  const pollRef = useRef<number | null>(null)
 
-  useEffect(() => {
-    let cancelled = false
+  // Manual trigger by design: the pairwise suggestion scan is quadratic in the
+  // cluster count, so it must not run just because the page mounted or the
+  // face pipeline touched its state — every new cluster would re-trigger a
+  // full recompute while thousands of videos are still queued. The server
+  // answers instantly with its last snapshot and computing:true while its
+  // chunked background scan grinds; poll until the fresh page lands.
+  const fetchSuggestions = useCallback(async () => {
+    if (pollRef.current !== null) {
+      window.clearTimeout(pollRef.current)
+      pollRef.current = null
+    }
     setSelected(null)
     setExtraPages([])
-    const scope = { clusters: faceClusters, paths: scanPaths, revision }
-    api.getFaceMergeSuggestions()
-      .then(data => { if (!cancelled) setResult({ ...scope, data }) })
-      .catch(err => { if (!cancelled) setResult({ ...scope, error: (err as Error).message }) })
-    return () => { cancelled = true }
-  }, [faceClusters, scanPaths, revision])
+    setRefreshing(true)
+    try {
+      const data = await api.getFaceMergeSuggestions()
+      setResult({ data })
+      if (data.computing) {
+        pollRef.current = window.setTimeout(() => { void fetchSuggestions() }, 2000)
+      }
+    } catch (err) {
+      setResult({ error: (err as Error).message })
+    } finally {
+      setRefreshing(false)
+    }
+  }, [])
 
-  const current = result?.clusters === faceClusters && result.paths === scanPaths && result.revision === revision ? result : null
-  const suggestions = current?.data?.suggestions ?? []
+  useEffect(() => () => {
+    if (pollRef.current !== null) window.clearTimeout(pollRef.current)
+  }, [])
+
+  const suggestions = result?.data?.suggestions ?? []
   const shown = [...suggestions, ...extraPages]
   const activeSelection = selected && shown.includes(selected) ? selected : null
-  const remaining = current?.data ? current.data.total - shown.length : 0
+  const remaining = result?.data ? result.data.total - shown.length : 0
+  const computing = result?.data?.computing ?? false
 
   const loadMore = async () => {
-    if (!current?.data || loadingMore) return
+    if (!result?.data || loadingMore || computing) return
     setLoadingMore(true)
     try {
       const data = await api.getFaceMergeSuggestions(shown.length)
@@ -562,7 +580,7 @@ function MergeSuggestions() {
     try {
       await api.excludeMergeSuggestion(suggestion.left.id, suggestion.right.id)
       setMessage({ paths: scanPaths, text: `Marked "${suggestion.left.name}" and "${suggestion.right.name}" as different people` })
-      setRevision(value => value + 1)
+      void fetchSuggestions()
     } catch (err) {
       toast(`Could not exclude the pair: ${(err as Error).message}`, 'error')
     }
@@ -572,7 +590,7 @@ function MergeSuggestions() {
     if (!await mergeFaceClusters(sourceId, targetId)) return
     setSelected(null)
     setMessage({ paths: scanPaths, text: 'Merge completed — details saved in Merge history' })
-    setRevision(value => value + 1)
+    void fetchSuggestions()
   }
 
   return (
@@ -580,23 +598,40 @@ function MergeSuggestions() {
       <div className="flex items-start justify-between gap-3">
         <div>
           <h3 className="text-sm font-semibold text-foreground">Possibly the same person</h3>
-          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">Compares faces from loaded folders only; suggestions are not identity claims and nothing merges automatically.</p>
+          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">Compares faces from loaded folders only; suggestions are not identity claims and nothing merges automatically. The comparison is expensive on large libraries, so it runs when asked — not on every page load.</p>
         </div>
-        <Button variant="ghost" size="sm" disabled={!current} onClick={() => { setMessage(null); setRevision(value => value + 1) }}>
-          <RefreshCw className={cn('mr-1 h-3.5 w-3.5', !current && 'animate-spin')} />
-          Re-check
+        <Button variant="ghost" size="sm" disabled={refreshing} onClick={() => { setMessage(null); void fetchSuggestions() }}>
+          <RefreshCw className={cn('mr-1 h-3.5 w-3.5', refreshing && 'animate-spin')} />
+          Scan / Re-check
         </Button>
       </div>
       {message?.paths === scanPaths && <p role="status" className="mt-3 text-sm text-primary">{message.text}</p>}
-      {!current ? (
-        <p role="status" className="py-5 text-sm text-muted-foreground">Comparing people…</p>
-      ) : current.error ? (
-        <p role="alert" className="py-5 text-sm text-destructive">Could not load merge suggestions: {current.error}. Re-check to retry.</p>
+      {!result ? (
+        <div className="py-5">
+          <p className="text-sm text-muted-foreground">Not scanned yet. Comparing every pair of people is expensive on large libraries and runs in the background; click "Scan" to start it.</p>
+          <Button variant="outline" size="sm" className="mt-3" disabled={refreshing} onClick={() => void fetchSuggestions()}>
+            <RefreshCw className={cn('mr-1 h-3.5 w-3.5', refreshing && 'animate-spin')} />
+            Scan for merge suggestions
+          </Button>
+        </div>
+      ) : result.error ? (
+        <p role="alert" className="py-5 text-sm text-destructive">Could not load merge suggestions: {result.error}. Re-check to retry.</p>
+      ) : computing && suggestions.length === 0 ? (
+        <p role="status" className="flex items-center gap-2 py-5 text-sm text-muted-foreground">
+          <Loader2 className="h-4 w-4 animate-spin" />
+          Comparing people in the background — the rest of the app stays responsive. Results appear here automatically.
+        </p>
       ) : suggestions.length === 0 ? (
         <p className="py-5 text-sm text-muted-foreground">No merge suggestions right now; that does not guarantee every person is correctly separated.</p>
       ) : (
         <>
-          <p className="mt-3 text-xs text-muted-foreground">{current.data!.total} candidate pair(s), showing the closest {shown.length}; a smaller distance means more similar — this is not a confidence probability.</p>
+          {computing && (
+            <p role="status" className="mt-3 flex items-center gap-2 text-xs text-muted-foreground">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              Recomputing in the background for the latest face data — the list below is the previous snapshot.
+            </p>
+          )}
+          <p className="mt-3 text-xs text-muted-foreground">{result.data!.total} candidate pair(s), showing the closest {shown.length}; a smaller distance means more similar — this is not a confidence probability.</p>
           <div className="mt-3 grid gap-3 xl:grid-cols-2">
             {shown.map(suggestion => (
               <div key={`${suggestion.left.id}:${suggestion.right.id}`} className="rounded-lg border border-border bg-background/50 p-3">

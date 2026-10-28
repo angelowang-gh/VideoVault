@@ -579,7 +579,14 @@ for (const entryPoint of ['faces', 'match', 'batch', 'face-assign']) {
   })
 }
 
-const mergeSuggestions = f => f.api('GET', '/api/face-clusters/merge-suggestions')
+// `computing` is stripped: these tests target suggestion semantics, not the
+// response envelope (a background chunked scan reports computing:true while
+// it grinds; these fixtures are small enough to stay on the synchronous path).
+const mergeSuggestions = async f => {
+  const data = await f.api('GET', '/api/face-clusters/merge-suggestions')
+  delete data.computing
+  return data
+}
 const suggestionPairs = data => data.suggestions.map(s => [s.left.id, s.right.id, s.distance])
 const suggestionSide = (id, faceIds, videoCount = 1, faceCount = faceIds.length) => ({
   id, name: `Fixture ${id}`, faceCount, videoCount,

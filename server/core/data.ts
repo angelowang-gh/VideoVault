@@ -5,7 +5,7 @@ import type { AppData, PlayStats, ScanPathDefault, SuppressedFace, VideoInfo, Vi
 import { v4 as uuidv4 } from 'uuid'
 import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, ensureDataDir } from './paths'
 import { FACE_ENGINE_ID } from './face-engine'
-import { noteVideoMetaChanged, noteFacetsChanged } from './library-version'
+import { noteVideoMetaChanged, noteFacetsChanged, noteFacesChanged } from './library-version'
 
 
 function applyDataMigrations(data: AppData): AppData {
@@ -723,6 +723,7 @@ const persistFacesTx = () => db.transaction((faceIds: Iterable<string>, clusterI
 
 function persistFaces(faceIds: Iterable<string>, clusterIds: Iterable<string>, processedVideoIds: Iterable<string>): void {
   guardedPersist(() => persistFacesTx()(faceIds, clusterIds, processedVideoIds))
+  noteFacesChanged()
   maybeAutoBackupDatabase()
 }
 
@@ -783,6 +784,7 @@ function persistSuppressedFaces(upsertIds: Iterable<string>, deleteIds: Iterable
     }
   })
   guardedPersist(write)
+  noteFacesChanged()
   maybeAutoBackupDatabase()
 }
 

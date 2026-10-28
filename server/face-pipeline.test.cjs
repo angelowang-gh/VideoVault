@@ -377,6 +377,91 @@ test('night-only schedule: window math, endpoint persistence and validation', as
   assert.equal(getNightWindow().start, 22)
 })
 
+test('merge suggestions: chunked scan keeps the API responsive and memoizes', async t => {
+  const tempRoot = makeTempRoot()
+  const f = await startServer(tempRoot, { quietLogs: true })
+  t.after(async () => {
+    await f.stop()
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  })
+  const { library, videoIds } = await seedLibrary(f, tempRoot)
+
+  // Small libraries stay on the synchronous path and memoize: the second
+  // request must not rescan, and the response is complete on arrival.
+  const first = await f.request('GET', '/api/face-clusters/merge-suggestions')
+  assert.equal(first.status, 200)
+  assert.equal(first.body.data.computing, false)
+  const computationsAfterFirst = f.state.mergeSuggestionsTest.computations()
+  assert.equal(computationsAfterFirst, 1)
+  await f.request('GET', '/api/face-clusters/merge-suggestions')
+  assert.equal(f.state.mergeSuggestionsTest.computations(), computationsAfterFirst,
+    'a repeat request with unchanged face data must be a memo hit')
+
+  // 650 singleton clusters exceed the 200k-pair sync budget. This is the
+  // shape that used to freeze the whole server for minutes inside one GET.
+  const clusterCount = 650
+  const faceClusters = {}
+  const faces = {}
+  for (let i = 0; i < clusterCount; i++) {
+    const clusterId = `vc_${String(i).padStart(4, '0')}`
+    const faceId = `vf_${String(i).padStart(4, '0')}`
+    const vector = descriptor(i % 512)
+    faceClusters[clusterId] = { id: clusterId, name: `Person ${i + 1}`, centroid: vector, faceIds: [faceId], createdAt: 0, engine: 'buffalo-l-arc512' }
+    faces[faceId] = { id: faceId, videoId: videoIds[0], clusterId, descriptor: vector, createdAt: 0, engine: 'buffalo-l-arc512' }
+  }
+  f.state.setState({
+    tags: [], videoTags: {}, videoMeta: {}, countries: [], scenes: [], persons: [],
+    scanPaths: [library], faceProcessed: { [videoIds[0]]: true }, faces, faceClusters, faceSuppressed: {},
+    watchState: {}, collections: [],
+  })
+
+  const started = Date.now()
+  const burst = await f.request('GET', '/api/face-clusters/merge-suggestions')
+  assert.equal(burst.status, 200)
+  assert.equal(burst.body.data.computing, true,
+    'an over-budget library must kick the background scan and answer immediately')
+  assert.ok(Date.now() - started < 2000, `the first response took ${Date.now() - started}ms`)
+
+  // The whole point of the chunked scan: while it grinds, an unrelated
+  // lightweight endpoint must still answer in milliseconds, not queue behind
+  // the scan for minutes.
+  const probeStarted = Date.now()
+  const probe = await f.request('GET', '/api/library-version')
+  assert.equal(probe.status, 200)
+  assert.ok(Date.now() - probeStarted < 1000,
+    `the API froze behind the scan: library-version took ${Date.now() - probeStarted}ms`)
+
+  // Poll until the background pass lands, then the memo takes over.
+  let final = null
+  for (let i = 0; i < 300; i++) {
+    final = (await f.request('GET', '/api/face-clusters/merge-suggestions')).body.data
+    if (!final.computing) break
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  assert.equal(final.computing, false, 'the chunked scan must complete')
+  assert.ok(final.total > 0, 'identical singletons must pair up as suggestions')
+  const computationsAfterScan = f.state.mergeSuggestionsTest.computations()
+  assert.equal(computationsAfterScan, computationsAfterFirst + 1)
+  await f.request('GET', '/api/face-clusters/merge-suggestions')
+  assert.equal(f.state.mergeSuggestionsTest.computations(), computationsAfterScan,
+    'the completed scan must serve further requests from the memo')
+
+  // An exclusion write bumps the face version, retiring the cached pairs.
+  const excluded = await f.request('POST', '/api/face-clusters/merge-suggestions/exclude', {
+    leftId: 'vc_0000', rightId: 'vc_0512',
+  })
+  assert.equal(excluded.status, 200)
+  let afterExclusion = null
+  for (let i = 0; i < 300; i++) {
+    afterExclusion = (await f.request('GET', '/api/face-clusters/merge-suggestions')).body.data
+    if (!afterExclusion.computing) break
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  assert.equal(afterExclusion.computing, false)
+  assert.ok(f.state.mergeSuggestionsTest.computations() > computationsAfterScan,
+    'an exclusion write must invalidate the memo and force a rescan')
+})
+
 test('cluster name suggestions infer Latin name phrases from filenames', async t => {
   const tempRoot = makeTempRoot()
   const f = await startServer(tempRoot, { quietLogs: true })

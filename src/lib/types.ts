@@ -470,6 +470,11 @@ export interface FaceMergeSuggestionsResult {
   // starting at `offset`.
   total: number
   offset: number
+  // True while the server's chunked background scan is still grinding for the
+  // current face state; `suggestions`/`total` are then the previous snapshot.
+  // The pairwise scan no longer blocks the API, but the fresh page only
+  // arrives once the pass completes — poll until computing turns false.
+  computing: boolean
 }
 
 export interface ClusterNameCandidate {
