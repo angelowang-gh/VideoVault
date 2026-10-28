@@ -74,7 +74,7 @@ function minimalFilters(searchQuery) {
     collectionId: '',
     seriesKey: '',
     codec: '',
-    favorite: false,
+    favorite: null,
   }
 }
 

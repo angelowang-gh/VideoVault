@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult } from './types'
 
 const BASE = '/api'
 
@@ -51,10 +51,11 @@ export async function setAccessPassword(password: string): Promise<{ enabled: bo
 }
 
 export const api = {
-  getVideos: (page?: { cursor?: string; limit?: number }) => {
+  getVideos: (page?: { cursor?: string; limit?: number; query?: Record<string, string> }) => {
     const params = new URLSearchParams()
     if (page?.cursor) params.set('cursor', page.cursor)
     if (page?.limit) params.set('limit', String(page.limit))
+    for (const [key, value] of Object.entries(page?.query ?? {})) params.set(key, value)
     const query = params.toString()
     return request<ScanResult>(`/videos${query ? `?${query}` : ''}`)
   },
@@ -99,6 +100,9 @@ export const api = {
       body: JSON.stringify(settings),
     }),
   getCacheStats: () => request<CacheStats>('/library/cache-stats'),
+  getDbBackups: () => request<{ backups: DatabaseBackupEntry[] }>('/library/db-backups'),
+  restoreDbBackup: (name?: string) =>
+    request<DatabaseRestoreResult>('/library/db-backups/restore', { method: 'POST', body: JSON.stringify(name ? { name } : {}) }),
   updateCacheLimit: (limits: { limitBytes?: number; shotsLimitBytes?: number }) =>
     request<{ limitBytes: number; shotsLimitBytes: number }>('/library/cache-limit', { method: 'PUT', body: JSON.stringify(limits) }),
   evictCaches: () =>

@@ -1,5 +1,5 @@
 import type { Filters, WatchFilter } from './store/types'
-import type { Resolution, Orientation, DurationCategory, Rating } from './types'
+import type { Resolution, Orientation, DurationCategory, Rating, SortField } from './types'
 
 // Filter state ⇄ URL query string. Field names double as parameter names so
 // the mapping stays mechanical; every value is canonicalized on write (empty
@@ -75,4 +75,60 @@ export function searchParamsToFilters(params: URLSearchParams): Partial<Filters>
   const favorite = params.get('favorite')
   patch.favorite = favorite === '1' ? true : favorite === '0' ? false : null
   return patch
+}
+
+// True when the current state needs the server's query mode: any filter
+// (except duplicateYear — it is a result-level client-side sub-filter that
+// must never shrink the scan scope) or a non-default sort field.
+export function hasQueryCriteria(filters: Filters, sortField: SortField): boolean {
+  if (sortField !== 'default') return true
+  return filters.searchQuery.trim() !== ''
+    || filters.selectedTagIds.length > 0
+    || filters.selectedPath !== null
+    || filters.year !== null
+    || filters.watchFilter !== null
+    || filters.resolution !== null
+    || filters.orientation !== null
+    || filters.rating !== null
+    || filters.duration !== null
+    || filters.country !== null
+    || filters.scene !== null
+    || filters.person !== null
+    || filters.faceClusterId !== null
+    || filters.collectionId !== null
+    || filters.seriesKey !== null
+    || filters.codec !== null
+    || filters.favorite !== null
+}
+
+// The /api/videos query-mode parameters for the current state. Names mirror
+// filtersToSearchParams so the mapping to the server's parseVideoQuery stays
+// mechanical; values the server treats as absent are omitted.
+export function queryCriteriaToParams(filters: Filters, sortField: SortField, sortDirection: 'asc' | 'desc'): Record<string, string> {
+  const params: Record<string, string> = {}
+  if (filters.searchQuery.trim() !== '') params.searchQuery = filters.searchQuery.trim()
+  if (filters.selectedTagIds.length > 0) {
+    params.selectedTagIds = filters.selectedTagIds.join(',')
+    if (filters.tagMatch !== 'any') params.tagMatch = filters.tagMatch
+  }
+  if (filters.selectedPath !== null) params.selectedPath = filters.selectedPath
+  if (filters.year !== null) params.year = filters.year
+  if (filters.watchFilter !== null) params.watchFilter = filters.watchFilter
+  if (filters.resolution !== null) params.resolution = filters.resolution
+  if (filters.orientation !== null) params.orientation = filters.orientation
+  if (filters.rating !== null) params.rating = String(filters.rating)
+  if (filters.duration !== null) params.duration = filters.duration
+  if (filters.country !== null) params.country = filters.country
+  if (filters.scene !== null) params.scene = filters.scene
+  if (filters.person !== null) params.person = filters.person
+  if (filters.faceClusterId !== null) params.faceClusterId = filters.faceClusterId
+  if (filters.collectionId !== null) params.collectionId = filters.collectionId
+  if (filters.seriesKey !== null) params.seriesKey = filters.seriesKey
+  if (filters.codec !== null) params.codec = filters.codec
+  if (filters.favorite !== null) params.favorite = filters.favorite ? '1' : '0'
+  if (sortField !== 'default') {
+    params.sort = sortField
+    params.dir = sortDirection
+  }
+  return params
 }

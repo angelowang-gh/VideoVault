@@ -481,9 +481,12 @@ test('filter ID-set changes discard seen-only history, seed live IDs, and ignore
   f.app.setFilter('searchQuery', 'keep')
   await f.flush()
   assert.equal(old.signal.aborted, true, 'Changing the selection must invalidate the old batch')
-  const postsBefore = f.backend.calls.filter(call => call.kind !== 'get').length
+  const postsBefore = f.backend.calls.filter(call => call.kind !== 'get' && call.kind !== 'getVideos').length
   await f.advance(1000)
-  assert.equal(f.backend.calls.filter(call => call.kind !== 'get').length, postsBefore, 'An aborted but unsettled POST must retain the lock')
+  // The searchQuery change now legitimately fires a debounced getVideos query
+  // fetch; the lock under test is on the duplicates POST, so those are exempt.
+  assert.equal(f.backend.calls.filter(call => call.kind !== 'get' && call.kind !== 'getVideos').length, postsBefore,
+    'An aborted but unsettled POST must retain the lock')
   old.resolve({ generation: 'obsolete-response' })
   await f.flush()
   assert.equal(f.app.duplicateQueueError, null, 'A stale response must not become a current-scope generation error')
@@ -1383,7 +1386,7 @@ test('classification rejection preserves state and counts, and retry accepts emp
   assert.equal(classificationCalls(f).length, 2)
 })
 
-test('windowed library: refresh fetches one page, loadMore appends, ensure completes', async t => {
+test('windowed library: refresh fetches one page, loadMore appends page by page', async t => {
   const ids = Array.from({ length: 1200 }, (_, index) => `v${String(index).padStart(4, '0')}`)
   const f = await fixture(t, { videos: ids.map(id => video(id)) })
   assert.equal(f.app.videos.length, 500, 'The first refresh must paint only one window')
@@ -1393,9 +1396,9 @@ test('windowed library: refresh fetches one page, loadMore appends, ensure compl
   await f.flush()
   assert.equal(f.app.videos.length, 1000)
   assert.equal(f.app.videosFullyLoaded, false)
-  await f.app.ensureVideosLoaded()
+  await f.app.loadMoreVideos()
   await f.flush()
-  assert.equal(f.app.videos.length, 1200, 'ensure must walk every remaining page')
+  assert.equal(f.app.videos.length, 1200, 'The final page completes the library')
   assert.equal(f.app.videosFullyLoaded, true)
   assert.equal(new Set(f.app.videos.map(v => v.id)).size, 1200, 'Appended pages must not duplicate rows')
   const got = f.app.videos.map(v => v.id)
@@ -1405,15 +1408,56 @@ test('windowed library: refresh fetches one page, loadMore appends, ensure compl
   assert.equal(f.app.videos.length, 1200, 'Loading past the end is a no-op')
 })
 
-test('concurrent loadMore and ensure callers share one in-flight page fetch', async t => {
+test('concurrent loadMore callers share one in-flight page fetch', async t => {
   const ids = Array.from({ length: 1200 }, (_, index) => `v${String(index).padStart(4, '0')}`)
   const f = await fixture(t, { videos: ids.map(id => video(id)) })
   const pageRequests = () => f.backend.calls.filter(call => call.kind === 'getVideos')
-  await Promise.all([f.app.loadMoreVideos(), f.app.ensureVideosLoaded()])
+  await Promise.all([f.app.loadMoreVideos(), f.app.loadMoreVideos()])
   await f.flush()
-  assert.equal(f.app.videos.length, 1200)
-  assert.equal(f.app.videosFullyLoaded, true)
-  assert.ok(pageRequests().length <= 4, `Expected at most 4 getVideos calls, got ${pageRequests().length}`)
+  assert.equal(f.app.videos.length, 1000, 'One shared fetch appends exactly one page')
+  assert.ok(pageRequests().length <= 3, `Expected at most 3 getVideos calls (initial + shared page), got ${pageRequests().length}`)
+})
+
+test('query mode: filter criteria debounce-fetch the server query and replace the window', async t => {
+  const ids = Array.from({ length: 1200 }, (_, index) => `v${String(index).padStart(4, '0')}`)
+  const f = await fixture(t, { videos: ids.map(id => video(id)) })
+  const pageRequests = () => f.backend.calls.filter(call => call.kind === 'getVideos')
+  const callsBefore = pageRequests().length
+
+  f.app.setFilter('searchQuery', 'tokyo')
+  await f.advance(50)
+  const settledMidDebounce = pageRequests().filter(call => call.settled).length
+  await f.advance(200)
+  await f.flush()
+  const queryCalls = pageRequests().slice(callsBefore)
+  assert.equal(queryCalls.length, 1, 'One debounced query request after the criteria settle')
+  // Field-wise comparison: the criteria object crosses the VM realm, so a
+  // prototype-strict deepEqual would fail on identical shapes.
+  assert.equal(queryCalls[0].input.query.searchQuery, 'tokyo', 'Query criteria must reach getVideos')
+  assert.equal(Object.keys(queryCalls[0].input.query).length, 1)
+  assert.equal(f.app.queryTotal, 1200, 'queryTotal mirrors the server filtered total')
+  assert.equal(f.app.videos.length, 500, 'The query window replaces the grid (no full-library download)')
+  assert.equal(f.app.videosFullyLoaded, false, 'The filtered window can still page')
+  assert.equal(settledMidDebounce, pageRequests().filter(call => call.settled).length - 1,
+    'The debounce window itself must not have fired a request')
+
+  // loadMore carries the same query criteria and the query cursor.
+  const before = pageRequests().length
+  await f.app.loadMoreVideos()
+  await f.flush()
+  const more = pageRequests()[before]
+  assert.ok(more.input.cursor, 'loadMore in query mode pages the query cursor')
+  assert.equal(more.input.query.searchQuery, 'tokyo')
+
+  // Clearing the query returns to default browsing with a fresh plain page.
+  const afterClear = pageRequests().length
+  f.app.setFilter('searchQuery', '')
+  await f.advance(300)
+  await f.flush()
+  const cleared = pageRequests().slice(afterClear)
+  assert.ok(cleared.length > 0)
+  assert.ok(cleared.every(call => !call.input.query), 'Leaving query mode fetches a plain page')
+  assert.equal(f.app.queryTotal, null)
 })
 
 test('reviewed face merge forwards its token without resetting loaded video pages', async t => {

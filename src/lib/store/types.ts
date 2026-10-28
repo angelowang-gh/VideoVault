@@ -33,8 +33,12 @@ export interface Filters {
 export interface AppState {
   videos: VideoFile[]
   // False while cursor pages are still arriving: filters and non-default sorts
-  // only see the loaded window until the library finishes streaming in.
+  // only see the loaded window until the library finishes streaming in. In
+  // query mode it means "the whole matching window is loaded" instead.
   videosFullyLoaded: boolean
+  // Query mode only: the server's filtered result total. The grid header
+  // counts the matches; the sidebar census stays whole-library.
+  queryTotal: number | null
   // Server-side aggregates over the whole library. Present from the first
   // page on, so facet counts never describe the loaded window alone.
   libraryCounts?: LibraryCounts | null
@@ -80,9 +84,9 @@ export interface AppContextType extends AppState {
   setSortDirection: (dir: SortDirection) => void
   setShowSettings: (show: boolean) => void
   refreshVideos: () => Promise<void>
-  // Cursor-paged library loading: the next page, or every remaining page.
+  // Cursor-paged library loading: the next page (in default browsing or the
+  // active query window).
   loadMoreVideos: () => Promise<void>
-  ensureVideosLoaded: () => Promise<void>
   refreshTags: () => Promise<void>
   addTag: (name: string, color: string) => Promise<Tag>
   updateTag: (id: string, name: string, color: string) => Promise<void>
@@ -141,6 +145,9 @@ export interface AppContextType extends AppState {
   collectionCounts: Record<string, number>
   codecCounts: Record<string, number>
   favoriteCount: number
+  // Series navigation source: server census in query mode, the local
+  // seriesIndex in default browsing. Same render shape either way.
+  seriesNavGroups: Array<{ key: string; name: string; count: number }>
   seriesGroups: SeriesGroup[]
   seriesInfoByVideoId: Map<string, SeriesInfo>
   shuffleSeed: number | null

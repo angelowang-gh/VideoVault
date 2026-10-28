@@ -340,6 +340,34 @@ export interface LibraryCounts {
   monthCounts: Record<string, number>
   codecCounts: Record<string, number>
   collectionCounts: Record<string, number>
+  // Shows with at least two parsed episodes (S01E02-style names), counted over
+  // the whole library so series navigation survives query-mode windows.
+  seriesCounts: Array<{ key: string; name: string; count: number }>
+}
+
+// Database backup list entry + restore report (disaster recovery).
+export interface DatabaseBackupEntry {
+  name: string
+  createdAtMs: number
+  sizeBytes: number
+  manifest: { createdAt: number; caches: Record<string, { files: number; bytes: number }> } | null
+}
+
+export interface CacheTierDiff {
+  filesAtBackup: number
+  bytesAtBackup: number
+  filesNow: number
+  bytesNow: number
+  missingFiles: number
+  missingBytes: number
+}
+
+export interface DatabaseRestoreResult {
+  restoredFrom: string
+  safetyBackup: string | null
+  counts: Record<string, number>
+  cacheDiff: Record<string, CacheTierDiff>
+  missingTiers: string[]
 }
 
 export interface ScanResult {

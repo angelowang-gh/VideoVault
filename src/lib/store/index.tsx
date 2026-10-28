@@ -2,10 +2,10 @@ import React, { createContext, useContext, useState, useCallback, useEffect, use
 import { api } from '../api'
 import { buildSeriesIndex } from '../series'
 import { toast } from '../../components/ui/toast'
-import type { Collection, VideoMeta, VideoClassification, SortField, SortDirection, PersonNameConfirmation, WatchState } from '../types'
+import type { Collection, VideoFile, VideoMeta, VideoClassification, SortField, SortDirection, PersonNameConfirmation, WatchState } from '../types'
 import type { AppContextType, AppState, Filters } from './types'
 import { defaultFilters } from './types'
-import { searchParamsToFilters } from '../filters-query'
+import { searchParamsToFilters, hasQueryCriteria, queryCriteriaToParams } from '../filters-query'
 
 // Browser-only store seed: test harnesses render the provider inside VM
 // sandboxes without a window/location.
@@ -38,6 +38,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AppState>({
     videos: [],
     videosFullyLoaded: true,
+    queryTotal: null,
     tags: [],
     collections: [],
     trashItems: [],
@@ -100,6 +101,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const videosCursor = useRef<string | null>(null)
   const loadingMoreVideos = useRef<Promise<void> | null>(null)
 
+  // Query mode: any filter or non-default sort is evaluated server-side, and
+  // the grid holds only the matching window instead of the whole library.
+  // The criteria travel through a ref so the paging callbacks keep stable
+  // identities while always sending the current query.
+  const { filters: stateFilters, sortField, sortDirection } = state
+  const queryActive = useMemo(
+    () => hasQueryCriteria(stateFilters, sortField),
+    [stateFilters, sortField],
+  )
+  const queryCriteria = useMemo(
+    () => (queryActive ? queryCriteriaToParams(stateFilters, sortField, sortDirection) : null),
+    [queryActive, stateFilters, sortField, sortDirection],
+  )
+  const queryCriteriaRef = useRef<Record<string, string> | null>(queryCriteria)
+  useEffect(() => { queryCriteriaRef.current = queryCriteria }, [queryCriteria])
+  const queryActiveRef = useRef(queryActive)
+  useEffect(() => { queryActiveRef.current = queryActive }, [queryActive])
+  // How many rows the grid currently holds — the query-mode window refetch
+  // re-reads at least this many so id coverage (and the scroll position) stay.
+  const loadedCountRef = useRef(0)
+  useEffect(() => { loadedCountRef.current = state.videos.length }, [state.videos])
+
   const filtered = useMemo(() => filterVideos({
     videos: state.videos,
     filters,
@@ -136,9 +159,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setDuplicateControlError(null)
     try {
       // Page 1 of the cursor-paged library: the grid paints this window right
-      // away and the rest streams in as the user scrolls.
+      // away and the rest streams in as the user scrolls. With query criteria
+      // active, page 1 IS the query's first window — the server filters and
+      // sorts, so no full-library download happens at all.
+      const criteria = queryCriteriaRef.current
       const [result, scanPaths, faces] = await Promise.all([
-        api.getVideos({ limit: VIDEO_PAGE_SIZE }),
+        api.getVideos({ limit: VIDEO_PAGE_SIZE, query: criteria ?? undefined }),
         api.getScanPaths(),
         api.getFaces(),
       ])
@@ -148,6 +174,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         ...s,
         videos: result.videos,
         videosFullyLoaded: result.nextCursor == null,
+        queryTotal: criteria ? result.total : null,
         libraryCounts: result.counts ?? null,
         scanPaths,
         faceClusters: faces.clusters,
@@ -176,16 +203,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const loadMoreVideos = useCallback(async () => {
     const inFlight = loadingMoreVideos.current
-    // Sharing the in-flight task (instead of returning early) matters:
-    // ensureVideosLoaded loops on this call, and an early return would spin
+    // Sharing the in-flight task (instead of returning early) matters: scroll
+    // prefetch effects call this repeatedly, and an early return would spin
     // the microtask queue at 100% CPU, starving timers and rendering.
     if (inFlight) return inFlight
     const cursor = videosCursor.current
     if (!cursor) return
     const revision = libraryRevision.current
+    const criteria = queryCriteriaRef.current
     const task = (async () => {
       try {
-        const result = await api.getVideos({ cursor, limit: VIDEO_PAGE_SIZE })
+        const result = await api.getVideos({ cursor, limit: VIDEO_PAGE_SIZE, query: criteria ?? undefined })
         if (revision !== libraryRevision.current) return
         videosCursor.current = result.nextCursor ?? null
         setState(s => {
@@ -197,6 +225,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             // a same-revision retry can slip through).
             videos: [...s.videos, ...result.videos.filter(v => !seen.has(v.id))],
             videosFullyLoaded: result.nextCursor == null,
+            queryTotal: criteria ? s.queryTotal : null,
           }
         })
       } catch (err) {
@@ -210,17 +239,86 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return task
   }, [])
 
-  // Filters and sorting run on the full library client-side, so they need
-  // every page before the view is trustworthy; pulls the rest in one loop.
-  const ensureVideosLoaded = useCallback(async () => {
+  // Query-mode head fetch: replaces the grid with the query's first window.
+  // Criteria changes are debounced 200ms upstream (search typing fires one
+  // request per settled value, and the server's census memo absorbs repeats).
+  const queryRequestRevision = useRef(0)
+  const fetchQueryHead = useCallback(async () => {
     const revision = libraryRevision.current
-    while (videosCursor.current) {
-      await loadMoreVideos()
-      // A revision bump mid-loop means refreshVideos will restart from page 1;
-      // stop here so we don't keep appending stale-ordered pages.
-      if (libraryRevision.current !== revision) return
+    const queryRevision = ++queryRequestRevision.current
+    const criteria = queryCriteriaRef.current
+    if (!criteria) return
+    try {
+      const result = await api.getVideos({ limit: VIDEO_PAGE_SIZE, query: criteria })
+      if (revision !== libraryRevision.current || queryRevision !== queryRequestRevision.current) return
+      videosCursor.current = result.nextCursor ?? null
+      setState(s => ({
+        ...s,
+        videos: result.videos,
+        videosFullyLoaded: result.nextCursor == null,
+        queryTotal: result.total,
+        libraryCounts: result.counts ?? s.libraryCounts,
+      }))
+    } catch (err) {
+      if (queryRevision !== queryRequestRevision.current) return
+      toast(`Search failed: ${(err as Error).message}`, 'error')
     }
-  }, [loadMoreVideos])
+  }, [])
+
+  // Re-fetches the currently loaded query window after meta edits (probe
+  // write-backs continuously bump metaVersion, so rows can drift across the
+  // filter boundary without any structure change). Pages are re-read by the
+  // previously loaded count and the window is replaced wholesale, keeping the
+  // id set and the scroll position stable.
+  const refetchQueryWindow = useCallback(async () => {
+    const revision = libraryRevision.current
+    const queryRevision = ++queryRequestRevision.current
+    const criteria = queryCriteriaRef.current
+    if (!criteria) return
+    try {
+      const loadedCount = loadedCountRef.current
+      const collected: VideoFile[] = []
+      let cursor: string | null = null
+      let total = 0
+      for (let guard = 0; guard < 40; guard++) {
+        const result = await api.getVideos({
+          cursor: cursor ?? undefined,
+          limit: VIDEO_PAGE_SIZE,
+          query: criteria,
+        })
+        if (revision !== libraryRevision.current || queryRevision !== queryRequestRevision.current) return
+        collected.push(...result.videos)
+        total = result.total
+        cursor = result.nextCursor ?? null
+        if (!cursor || collected.length >= loadedCount) break
+      }
+      videosCursor.current = cursor
+      setState(s => ({
+        ...s,
+        videos: collected,
+        videosFullyLoaded: cursor == null,
+        queryTotal: total,
+        libraryCounts: s.libraryCounts,
+      }))
+    } catch { /* transient; the next meta-delta re-runs the convergence */ }
+  }, [])
+
+  // Leaving query mode returns to plain library browsing: the grid still holds
+  // a narrow filtered window, so pull a fresh default page.
+  const wasQueryActive = useRef(queryActive)
+  useEffect(() => {
+    if (wasQueryActive.current && !queryActive) void refreshVideos()
+    wasQueryActive.current = queryActive
+  }, [queryActive, refreshVideos])
+
+  // Debounced head fetch on criteria changes (200ms, matching the server's
+  // census memo cadence and the search box's typing rhythm).
+  const criteriaKey = queryCriteria ? JSON.stringify(queryCriteria) : ''
+  useEffect(() => {
+    if (!criteriaKey) return
+    const timer = setTimeout(() => { void fetchQueryHead() }, 200)
+    return () => clearTimeout(timer)
+  }, [criteriaKey, fetchQueryHead])
 
   const refreshTags = useCallback(async () => {
     try {
@@ -387,6 +485,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let disposed = false
     let timer: ReturnType<typeof setTimeout> | undefined
+    let windowRefetchTimer: ReturnType<typeof setTimeout> | undefined
     let structureBaseline: number | null = null
     let metaBaseline: number | null = null
     let lastStructureRefreshAt = 0
@@ -418,6 +517,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             else patchVideoMetaInPlace(delta.videos)
             metaBaseline = delta.metaVersion
             if (disposed) return
+            // In query mode the patch alone is not convergence: rows can have
+            // drifted across the filter boundary, so the loaded window is
+            // re-read (debounced — probe write-backs arrive in bursts).
+            if (queryActiveRef.current) {
+              if (windowRefetchTimer) clearTimeout(windowRefetchTimer)
+              windowRefetchTimer = setTimeout(() => { void refetchQueryWindow() }, 1500)
+            }
           }
         }
       } catch { /* server briefly unreachable; retry on the next tick */ }
@@ -427,8 +533,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => {
       disposed = true
       clearTimeout(timer)
+      if (windowRefetchTimer) clearTimeout(windowRefetchTimer)
     }
-  }, [refreshVideos, patchVideoMetaInPlace])
+  }, [refreshVideos, patchVideoMetaInPlace, refetchQueryWindow])
 
   const setFilter = useCallback(<K extends keyof Filters>(key: K, value: Filters[K]) => {
     setState(s => ({ ...s, filters: { ...s.filters, [key]: value } }))
@@ -601,6 +708,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     duplicatesByVideoId,
     collectionIndexes,
     seriesInfoByVideoId,
+    queryActive,
+    seriesLibraryCounts: state.libraryCounts?.seriesCounts ?? null,
+    seriesGroups: seriesIndex.groups.map(group => ({ key: group.key, name: group.name, count: group.episodes.length })),
   })
 
   const setShuffleSeed = useCallback((seed: number | null) => setState(s => ({ ...s, shuffleSeed: seed })), [])
@@ -613,7 +723,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
       registerVisibleDuplicateVideo, checkAllDuplicates, ...view,
       setFilter, applyFilters, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
-      refreshVideos, loadMoreVideos, ensureVideosLoaded, refreshTags, addTag, updateTag, deleteTag,
+      refreshVideos, loadMoreVideos, refreshTags, addTag, updateTag, deleteTag,
       refreshCollections, createCollection, renameCollection, deleteCollection,
       addToCollection, removeFromCollection, setCollectionOrder,
       updateVideoTags, updateVideoClassification, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,

@@ -4,6 +4,7 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { useApp } from '@/lib/store'
 import { defaultFilters } from '@/lib/store/types'
 import type { Filters } from '@/lib/store/types'
+import { hasQueryCriteria } from '@/lib/filters-query'
 import { SORT_OPTIONS } from '@/lib/types'
 import type { SortField, VideoFile } from '@/lib/types'
 import { VideoCard, VideoListItem } from './video-card'
@@ -38,19 +39,15 @@ const ROW_OVERSCAN = 5
 // Rows before the end of the loaded window at which the next page is fetched.
 const ROW_LOAD_AHEAD = 25
 
-// Deviating from defaults in any field means the view depends on the whole
-// library (filters and sorting run client-side), not just the loaded window.
+// Deviating from defaults in any field means the view is a server query: the
+// grid holds the matching window, not the whole library. duplicateYear is
+// excluded there (a result-level client sub-filter); the shared
+// hasQueryCriteria in filters-query.ts is the single source of truth.
 function filterValueEquals(a: unknown, b: unknown): boolean {
   if (Array.isArray(a) || Array.isArray(b)) {
     return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i])
   }
   return a === b
-}
-
-function hasActiveFilters(filters: Filters): boolean {
-  return (Object.keys(defaultFilters) as Array<keyof Filters>).some(
-    key => !filterValueEquals(defaultFilters[key], filters[key]),
-  )
 }
 
 interface MonthGroup {
@@ -120,7 +117,7 @@ export function VideoGrid() {
     filteredVideos, viewMode, loading, filters, tags, setShowSettings, scanPaths,
     sortField, sortDirection, setSortField, setSortDirection,
     selectionMode, selectedVideoIds, setSelectedVideoIds,
-    addScanPath, videosFullyLoaded, loadMoreVideos, ensureVideosLoaded, monthCounts,
+    addScanPath, videosFullyLoaded, loadMoreVideos, monthCounts,
   } = useApp()
   const [collapsedMonths, setCollapsedMonths] = useState<Set<string>>(new Set())
   const [listWidth, setListWidth] = useState(0)
@@ -180,7 +177,7 @@ export function VideoGrid() {
   const fullGroups = useMemo(() => groupByMonth(filteredVideos), [filteredVideos])
   // Filters and any explicit sort need the full library to be correct; don't
   // wait for scroll boundaries in that case, pull every page up front.
-  const activeFilters = useMemo(() => hasActiveFilters(filters), [filters])
+  const activeFilters = useMemo(() => hasQueryCriteria(filters, sortField), [filters, sortField])
   // Header totals describe the whole month, not the rows that happen to be
   // loaded: the first page is 500 rows, so an unfiltered October would read
   // "21 videos" while 400 more wait on the server. With a filter active the
@@ -245,7 +242,8 @@ export function VideoGrid() {
 
   // Windowed loading: approaching the end of the loaded rows with more pages
   // on the server pulls the next window, so libraries larger than one page
-  // still start with a fast first screen.
+  // still start with a fast first screen. In query mode the same prefetch
+  // walks the matching window (loadMoreVideos carries the query).
   const visibleRowItems = virtualizer.getVirtualItems()
   const lastVisibleRowIndex = visibleRowItems.length > 0 ? visibleRowItems[visibleRowItems.length - 1].index : -1
   useEffect(() => {
@@ -254,14 +252,6 @@ export function VideoGrid() {
     if (lastVisibleRowIndex < rows.length - ROW_LOAD_AHEAD) return
     void loadMoreVideos()
   }, [videosFullyLoaded, rows.length, lastVisibleRowIndex, loadMoreVideos])
-
-  // Filters and any explicit sort need the full library to be correct; don't
-  // wait for scroll boundaries in that case, pull every page up front.
-  useEffect(() => {
-    if (videosFullyLoaded) return
-    if (!activeFilters && sortField === 'default') return
-    void ensureVideosLoaded()
-  }, [videosFullyLoaded, activeFilters, sortField, ensureVideosLoaded])
 
   // Background refreshes recreate filters without changing their values.
   const previousFiltersRef = useRef(filters)

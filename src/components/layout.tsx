@@ -100,7 +100,7 @@ export function Sidebar({ nav }: { nav?: SidebarNav }) {
   const {
     filters, setFilter, clearFilters,
     setShowSettings, scanPaths, faceClusters, tags, tagCounts,
-    collections, collectionCounts, seriesGroups,
+    collections, collectionCounts, seriesNavGroups,
     resolutionCounts, orientationCounts, ratingCounts,
     durationCounts, countryCounts, sceneCounts, personCounts, pathCounts, yearCounts, yearDuplicateCounts,
     continueCount, recentCount, codecCounts, favoriteCount, totalCount,
@@ -282,16 +282,18 @@ export function Sidebar({ nav }: { nav?: SidebarNav }) {
           </SidebarSection>
         )}
 
-        {/* Series derived from filenames (S01E02 etc), >= 2 episodes */}
-        {seriesGroups.length > 0 && (
+        {/* Series derived from filenames (S01E02 etc), >= 2 episodes. The
+            source switches with the view: server census in query mode, local
+            index while browsing. */}
+        {seriesNavGroups.length > 0 && (
           <SidebarSection title="Series" icon={Tv} defaultOpen={false}>
-            {seriesGroups.map(group => {
+            {seriesNavGroups.map(group => {
               const active = filters.seriesKey === group.key
               return (
                 <FilterItem
                   key={group.key}
                   label={group.name}
-                  count={group.episodes.length}
+                  count={group.count}
                   active={active}
                   onClick={() => {
                     setFilter('collectionId', null)
@@ -627,7 +629,7 @@ export function Sidebar({ nav }: { nav?: SidebarNav }) {
             )}
             {filters.seriesKey && (
               <FilterChip
-                label={seriesGroups.find(g => g.key === filters.seriesKey)?.name || 'Series'}
+                label={seriesNavGroups.find(g => g.key === filters.seriesKey)?.name || 'Series'}
                 onRemove={() => setFilter('seriesKey', null)}
               />
             )}

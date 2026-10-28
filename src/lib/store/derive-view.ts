@@ -85,7 +85,10 @@ export function filterVideos({ videos, filters, faceClusters, tagNamesById, seri
     if (filters.seriesKey && seriesInfoByVideoId.get(v.id)?.key !== filters.seriesKey) return false
     if (filters.collectionId && !collectionOrder?.has(v.id)) return false
     if (filters.codec && v.meta.codec !== filters.codec) return false
-    if (filters.favorite && !v.meta.favorite) return false
+    // favorite filters both ways: true keeps favorites only, false keeps only
+    // the unrated-by-heart rows (the old `filters.favorite &&` form silently
+    // ignored favorite=false).
+    if (filters.favorite !== null && v.meta.favorite !== filters.favorite) return false
     return true
   })
 }
@@ -96,12 +99,19 @@ export interface ViewInput {
   duplicatesByVideoId: Record<string, VideoFile[]>
   collectionIndexes: Map<string, Map<string, number>>
   seriesInfoByVideoId: Map<string, import('../types').SeriesInfo>
+  // Server query mode: the grid window holds only matching rows, so local
+  // counting/reordering would describe a fraction of the truth.
+  queryActive: boolean
+  seriesLibraryCounts: Array<{ key: string; name: string; count: number }> | null
+  // Local series groups (default mode's navigation source, already built once
+  // per library change by buildSeriesIndex).
+  seriesGroups: Array<{ key: string; name: string; count: number }>
 }
 
 // The result half of the view: watch/duplicate sub-filters, sorting, shuffle
 // and every counter the sidebar facets render. Runs per render on purpose —
 // the counters are cheap and the state they read changes often.
-export function computeView({ state, filtered, duplicatesByVideoId, collectionIndexes, seriesInfoByVideoId }: ViewInput) {
+export function computeView({ state, filtered, duplicatesByVideoId, collectionIndexes, seriesInfoByVideoId, queryActive, seriesLibraryCounts, seriesGroups }: ViewInput) {
   const { filters } = state
   const yearDuplicateCounts: Record<string, number> = {}
   for (const video of filtered) {
@@ -129,8 +139,10 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
     return sortDirection === 'asc' ? cmp : -cmp
   })
   // Collection and series views follow their own stored / episode order until
-  // the user picks an explicit sort field.
-  if (filters.watchFilter === null && sortField === 'default') {
+  // the user picks an explicit sort field. In query mode the server has
+  // already applied that order to the window — re-sorting here is a no-op at
+  // best and wrong at the window's edges.
+  if (!queryActive && filters.watchFilter === null && sortField === 'default') {
     if (filters.collectionId) {
       const order = collectionIndexes.get(filters.collectionId)
       if (order) {
@@ -167,8 +179,9 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
   // `state.videos` would label the sidebar with the first window ("500 videos"
   // for a 3,800-item library). Until every page has arrived the server's
   // aggregates describe the whole library; once it has, the local loop is both
-  // exact and reactive to edits that do not trigger a refresh.
-  const counts = state.videosFullyLoaded ? null : state.libraryCounts
+  // exact and reactive to edits that do not trigger a refresh. In query mode
+  // the window never becomes the library, so the server census always wins.
+  const counts = (state.videosFullyLoaded && !queryActive) ? null : state.libraryCounts
 
   if (counts) {
     Object.assign(resolutionCounts, counts.resolutionCounts)
@@ -206,7 +219,10 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
     }
   }
 
-  const totalCount = counts ? counts.total : state.videos.length
+  // The grid header counts the FILTERED set: in query mode that is the
+  // server's filtered total (the window is not the whole result), otherwise
+  // the full-library census / local rows as before.
+  const totalCount = queryActive ? (state.queryTotal ?? 0) : counts ? counts.total : state.videos.length
   const continueCount = counts ? counts.continueCount : state.videos.filter(isInProgress).length
   const recentCount = counts ? counts.recentCount : state.videos.filter(v => v.watch !== null).length
 
@@ -217,6 +233,13 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
     collectionCounts[collection.id] = collection.items.length
   }
 
+  // Series navigation: query mode reads the server's whole-library census
+  // (the window only holds matching rows); default mode uses the local index.
+  // Both share the {key, name, count} shape the sidebar renders.
+  const seriesNavGroups = queryActive
+    ? (seriesLibraryCounts ?? []).map(group => ({ key: group.key, name: group.name, count: group.count }))
+    : seriesGroups
+
   return {
     filteredVideos,
     totalCount, monthCounts,
@@ -226,5 +249,6 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
     duplicateScopeCount: filtered.length,
     continueCount, recentCount, collectionCounts,
     codecCounts, favoriteCount,
+    seriesNavGroups,
   }
 }

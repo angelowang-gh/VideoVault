@@ -23,6 +23,9 @@ import { getVideoMetaDeltaSince, getMetaVersion, getFacetVersion } from '../core
 import { getMetaBackfillStatus, setMetaBackfillPaused } from '../core/meta-backfill'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { hasPassword } from '../core/auth'
+import { parseSearchQuery, ratingMatches } from '../../src/lib/search-query'
+import { parseSeriesInfo } from '../../src/lib/series'
+import { getPinyinKeys } from '../../src/lib/pinyin'
 import { ensureThumbnail, ensureShots, enforceDerivedCacheLimit } from './stream'
 import { startDlna, stopDlna } from './dlna'
 import { syncDuplicatePaths, isInsideVideoRoot, videoStatKey, scanPathsKey, validateDuplicateFile } from './duplicates'
@@ -204,6 +207,20 @@ function buildLibraryCounts(rows: RawVideoEntry[], data: AppData, scanPaths: str
   const collectionCounts: Record<string, number> = {}
   for (const collection of collections) collectionCounts[collection.id] = collection.items.length
 
+  // Sidebar series navigation must describe the whole library in query mode
+  // too (the grid window only holds matching rows). Same rule as the client's
+  // buildSeriesIndex: shows with at least two parsed episodes become groups.
+  const seriesGroupsAcc = new Map<string, { key: string; name: string; count: number }>()
+  for (const entry of rows) {
+    const info = parseSeriesInfo(entry.name, entry.path)
+    if (!info) continue
+    const group = seriesGroupsAcc.get(info.key)
+    if (group) group.count++
+    else seriesGroupsAcc.set(info.key, { key: info.key, name: info.name, count: 1 })
+  }
+  const seriesCounts = [...seriesGroupsAcc.values()].filter(group => group.count >= 2)
+    .sort((a, b) => b.count - a.count || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+
   return {
     total: rows.length,
     totalBytes,
@@ -234,6 +251,7 @@ function buildLibraryCounts(rows: RawVideoEntry[], data: AppData, scanPaths: str
     monthCounts,
     codecCounts,
     collectionCounts,
+    seriesCounts,
   }
 }
 
@@ -282,8 +300,7 @@ function projectRawVideo(entry: RawVideoEntry, data: AppData): VideoInfo {
   }
 }
 
-function buildLibraryRowsMemo(data: AppData, health: ScanPathHealth[], scanComplete: boolean): LibraryRowsMemo {
-  const all: RawVideoEntry[] = []
+function buildLibraryRowsMemo(data: AppData, health: ScanPathHealth[], scanComplete: boolean): LibraryRowsMemo {  const all: RawVideoEntry[] = []
   for (const { path: scanPath, status } of health) {
     if (status !== 'online') continue
     // New videos pick up the folder's default country/scene/year/rating (and
@@ -312,6 +329,338 @@ function buildLibraryRowsMemo(data: AppData, health: ScanPathHealth[], scanCompl
   rows.sort((a, b) => b.lastModified - a.lastModified
     || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   return { key: '', sourceData: data, rows, migrations }
+}
+
+// --- Query mode: filters, search and sort evaluated server-side ---
+//
+// The authoritative rows already live in server memory (libraryRowsMemo), so
+// the query path filters and sorts those rows and hands the client only the
+// matching window — no full-library download, no client-side pinyin
+// conversion on the UI thread. Semantics mirror the client's filterVideos
+// (derive-view.ts) predicate by predicate; parseSearchQuery/parseSeriesInfo/
+// getPinyinKeys are the same shared modules the client imports, so the two
+// sides cannot drift. `counts` stays the whole-library census (sidebar
+// semantics); `total` becomes the filtered count.
+
+interface VideoQuery {
+  searchQuery?: string
+  selectedTagIds: string[]
+  tagMatch: 'any' | 'all'
+  selectedPath?: string
+  year?: number
+  resolution?: string
+  orientation?: string
+  rating?: number
+  duration?: string
+  country?: string
+  scene?: string
+  person?: string
+  codec?: string
+  favorite?: boolean
+  faceClusterId?: string
+  collectionId?: string
+  seriesKey?: string
+  watchFilter?: 'continue' | 'recent'
+  sort?: 'duration' | 'size' | 'date' | 'rating'
+  collectionOrder?: boolean
+  seriesOrder?: boolean
+  dir: 'asc' | 'desc'
+}
+
+const QUERY_RESOLUTIONS = ['4K', '2K', '1080p', '720p', '480p', 'other']
+const QUERY_ORIENTATIONS = ['landscape', 'portrait', 'square']
+const QUERY_DURATIONS = ['<1min', '1-5min', '5-10min', '10-30min', '30-60min', '>60min']
+const QUERY_SORTS = ['duration', 'size', 'date', 'rating']
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+// Parses /api/videos query parameters. Returns null when no criterion is
+// present (plain cursor paging / legacy full download). Invalid values are a
+// 400: the client only ever sends canonical values, so anything else is a bug
+// or a hand-built URL that should fail loudly instead of silently matching
+// everything.
+function parseVideoQuery(search: Record<string, unknown>): VideoQuery | null {
+  const query: VideoQuery = { selectedTagIds: [], tagMatch: 'any', dir: 'desc' }
+  query.searchQuery = optionalString(search.searchQuery)
+  if (typeof search.selectedTagIds === 'string' && search.selectedTagIds !== '') {
+    query.selectedTagIds = search.selectedTagIds.split(',').filter(id => id !== '')
+  }
+  if (search.tagMatch !== undefined) {
+    if (search.tagMatch !== 'any' && search.tagMatch !== 'all') throw new Error('tagMatch must be "any" or "all"')
+    query.tagMatch = search.tagMatch
+  }
+  query.selectedPath = optionalString(search.selectedPath)
+  if (search.year !== undefined) {
+    const year = Number(search.year)
+    if (!Number.isInteger(year) || year < 1900 || year > 2100) throw new Error('year must be an integer between 1900 and 2100')
+    query.year = year
+  }
+  if (search.resolution !== undefined) {
+    if (typeof search.resolution !== 'string' || !QUERY_RESOLUTIONS.includes(search.resolution)) throw new Error('invalid resolution')
+    query.resolution = search.resolution
+  }
+  if (search.orientation !== undefined) {
+    if (typeof search.orientation !== 'string' || !QUERY_ORIENTATIONS.includes(search.orientation)) throw new Error('invalid orientation')
+    query.orientation = search.orientation
+  }
+  if (search.rating !== undefined) {
+    const rating = Number(search.rating)
+    if (!Number.isInteger(rating) || rating < 0 || rating > 5) throw new Error('rating must be an integer between 0 and 5')
+    query.rating = rating
+  }
+  if (search.duration !== undefined) {
+    if (typeof search.duration !== 'string' || !QUERY_DURATIONS.includes(search.duration)) throw new Error('invalid duration')
+    query.duration = search.duration
+  }
+  query.country = optionalString(search.country)
+  query.scene = optionalString(search.scene)
+  query.person = optionalString(search.person)
+  query.codec = optionalString(search.codec)
+  if (search.favorite !== undefined) {
+    if (search.favorite !== '1' && search.favorite !== '0') throw new Error('favorite must be "1" or "0"')
+    query.favorite = search.favorite === '1'
+  }
+  query.faceClusterId = optionalString(search.faceClusterId)
+  query.collectionId = optionalString(search.collectionId)
+  query.seriesKey = optionalString(search.seriesKey)
+  if (search.watchFilter !== undefined) {
+    if (search.watchFilter !== 'continue' && search.watchFilter !== 'recent') throw new Error('watchFilter must be "continue" or "recent"')
+    query.watchFilter = search.watchFilter
+  }
+  if (search.sort !== undefined) {
+    if (typeof search.sort !== 'string' || !QUERY_SORTS.includes(search.sort)) throw new Error('invalid sort')
+    query.sort = search.sort as VideoQuery['sort']
+  }
+  // Without an explicit sort, collection and series views keep their stored /
+  // episode order (mirrors computeView's ordering rules).
+  if (query.sort === undefined && query.collectionId) query.collectionOrder = true
+  if (query.sort === undefined && query.seriesKey) query.seriesOrder = true
+  if (search.dir !== undefined) {
+    if (search.dir !== 'asc' && search.dir !== 'desc') throw new Error('dir must be "asc" or "desc"')
+    query.dir = search.dir
+  }
+  const hasCriteria = query.searchQuery !== undefined || query.selectedTagIds.length > 0
+    || query.selectedPath !== undefined || query.year !== undefined || query.resolution !== undefined
+    || query.orientation !== undefined || query.rating !== undefined || query.duration !== undefined
+    || query.country !== undefined || query.scene !== undefined || query.person !== undefined
+    || query.codec !== undefined || query.favorite !== undefined || query.faceClusterId !== undefined
+    || query.collectionId !== undefined || query.seriesKey !== undefined || query.watchFilter !== undefined
+    || query.sort !== undefined
+  return hasCriteria ? query : null
+}
+
+// Same haystack as filterVideos: name, title, year, tag names, person,
+// country, scene, device. Pinyin conversion stays lazy per row and only runs
+// when the raw haystack missed — converting the whole library up front would
+// re-pay the client's old cold-start freeze on the server instead.
+function filterRowsForQuery(rows: RawVideoEntry[], data: AppData, query: VideoQuery, activeIds: Set<string>): RawVideoEntry[] {
+  const tagNamesById: Record<string, string> = {}
+  for (const tag of data.tags) tagNamesById[tag.id] = tag.name
+  const predicates = query.searchQuery !== undefined ? parseSearchQuery(query.searchQuery) : null
+  const collectionMembership = query.collectionId
+    ? new Set((data.collections.find(c => c.id === query.collectionId)?.items ?? []).map(item => item.videoId))
+    : null
+  let clusterVideoIds: Set<string> | null = null
+  if (query.faceClusterId) {
+    clusterVideoIds = new Set<string>()
+    const cluster = data.faceClusters[query.faceClusterId]
+    if (cluster) {
+      for (const faceId of cluster.faceIds) {
+        const face = data.faces[faceId]
+        if (face && activeIds.has(face.videoId)) clusterVideoIds.add(face.videoId)
+      }
+    }
+  }
+
+  return rows.filter(entry => {
+    const meta = data.videoMeta[entry.id] || defaultMeta
+    if (predicates) {
+      const freeTerms = predicates.freeText
+      if (freeTerms.length > 0) {
+        const haystack = [
+          entry.name,
+          meta.title ?? '',
+          meta.year ? String(meta.year) : '',
+          ...entryTagNames(data, entry, tagNamesById),
+          meta.person, meta.country, meta.scene, meta.device,
+        ].filter(Boolean).join('\n').toLowerCase()
+        const textHit = (term: string) => haystack.includes(term)
+        const pinyinHit = (term: string) => {
+          const nameKeys = getPinyinKeys(entry.name)
+          const personKeys = meta.person ? getPinyinKeys(meta.person) : null
+          const titleKeys = meta.title ? getPinyinKeys(meta.title) : null
+          return nameKeys.full.includes(term) || nameKeys.initials.includes(term)
+            || (!!personKeys && (personKeys.full.includes(term) || personKeys.initials.includes(term)))
+            || (!!titleKeys && (titleKeys.full.includes(term) || titleKeys.initials.includes(term)))
+        }
+        if (!freeTerms.every(term => textHit(term) || pinyinHit(term))) return false
+      }
+      if (predicates.resolutions.length > 0 && !predicates.resolutions.includes(meta.resolution ?? '')) return false
+      if (predicates.durations.length > 0 && !predicates.durations.includes(meta.durationCategory ?? '')) return false
+      if (predicates.ratings.length > 0 && !predicates.ratings.some(rating => ratingMatchesMeta(meta, rating))) return false
+      if (predicates.years.length > 0 && !predicates.years.includes(meta.year ?? -1)) return false
+      if (predicates.countries.length > 0 && !predicates.countries.some(country => (meta.country || '').toLowerCase().includes(country))) return false
+      if (predicates.scenes.length > 0 && !predicates.scenes.some(scene => (meta.scene || '').toLowerCase().includes(scene))) return false
+      if (predicates.persons.length > 0 && !predicates.persons.some(person => (meta.person || '').toLowerCase().includes(person))) return false
+      if (predicates.tagNames.length > 0 && !predicates.tagNames.every(tagName =>
+        (data.videoTags[entry.id] || []).some(tid => (tagNamesById[tid] || '').toLowerCase().includes(tagName)))) return false
+    }
+    if (query.selectedTagIds.length > 0) {
+      const tags = data.videoTags[entry.id] || []
+      const matched = query.tagMatch === 'all'
+        ? query.selectedTagIds.every(tid => tags.includes(tid))
+        : query.selectedTagIds.some(tid => tags.includes(tid))
+      if (!matched) return false
+    }
+    if (query.selectedPath !== undefined && !entry.path.startsWith(query.selectedPath)) return false
+    if (query.year !== undefined && yearKeyOf(entry.lastModified) !== String(query.year)) return false
+    if (query.resolution !== undefined && meta.resolution !== query.resolution) return false
+    if (query.orientation !== undefined && meta.orientation !== query.orientation) return false
+    if (query.rating !== undefined && meta.rating !== query.rating) return false
+    if (query.duration !== undefined && meta.durationCategory !== query.duration) return false
+    if (query.country !== undefined && meta.country !== query.country) return false
+    if (query.scene !== undefined && meta.scene !== query.scene) return false
+    if (query.person !== undefined && meta.person !== query.person) return false
+    if (query.codec !== undefined && meta.codec !== query.codec) return false
+    if (query.favorite !== undefined && !!meta.favorite !== query.favorite) return false
+    if (clusterVideoIds && !clusterVideoIds.has(entry.id)) return false
+    if (collectionMembership && !collectionMembership.has(entry.id)) return false
+    if (query.seriesKey !== undefined && parseSeriesInfo(entry.name, entry.path)?.key !== query.seriesKey) return false
+    if (query.watchFilter !== undefined) {
+      const watch = data.watchState[entry.id] ?? null
+      if (query.watchFilter === 'recent') {
+        if (!watch) return false
+      } else {
+        // Same continue rule as buildLibraryCounts: started (>=15s) and not
+        // finished (95% or within 5s of the end; unknown duration counts as
+        // unfinished).
+        if (!watch || watch.watched) return false
+        const incomplete = !(watch.duration > 0) || !isWatchComplete(watch.position, watch.duration)
+        if (!(watch.position >= 15 && incomplete)) return false
+      }
+    }
+    return true
+  })
+}
+
+function entryTagNames(data: AppData, entry: RawVideoEntry, tagNamesById: Record<string, string>): string[] {
+  return (data.videoTags[entry.id] || []).map(tid => tagNamesById[tid])
+}
+
+// ratingMatches works on VideoFile ({ meta: { rating } }); a tiny structural
+// twin keeps the server filter allocation-free per row.
+function ratingMatchesMeta(meta: VideoMeta, rating: ReturnType<typeof parseSearchQuery>['ratings'][number]): boolean {
+  const value = meta.rating
+  switch (rating.op) {
+    case '>=': return value >= rating.exact
+    case '<=': return value <= rating.exact
+    case '>': return value > rating.exact
+    case '<': return value < rating.exact
+    default: return value === rating.exact
+  }
+}
+
+// Orders the filtered rows. Explicit sort > collection position order >
+// series episode order > library order (lastModified DESC, id ASC). Ties are
+// broken by id ascending in every mode, keeping the order total so the
+// keyset cursor can never straddle a tie differently between requests.
+function orderRowsForQuery(filtered: RawVideoEntry[], data: AppData, query: VideoQuery): { ordered: RawVideoEntry[]; cursorKeyOf: (entry: RawVideoEntry) => number } {
+  if (query.sort) {
+    const dir = query.dir === 'asc' ? 1 : -1
+    const keyOf = (entry: RawVideoEntry): number => {
+      const meta = data.videoMeta[entry.id] || defaultMeta
+      switch (query.sort) {
+        case 'duration': return meta.duration || 0
+        case 'size': return entry.size
+        case 'date': return entry.lastModified
+        case 'rating': return meta.rating
+      }
+    }
+    const ordered = [...filtered].sort((a, b) => {
+      const cmp = keyOf(a) - keyOf(b)
+      return cmp !== 0 ? dir * cmp : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    })
+    return { ordered, cursorKeyOf: keyOf }
+  }
+  if (query.collectionOrder && query.collectionId) {
+    const order = new Map<string, number>()
+    ;(data.collections.find(c => c.id === query.collectionId)?.items ?? []).forEach((item, index) => {
+      if (!order.has(item.videoId)) order.set(item.videoId, index)
+    })
+    const keyOf = (entry: RawVideoEntry): number => order.get(entry.id) ?? Number.MAX_SAFE_INTEGER
+    const ordered = [...filtered].sort((a, b) => {
+      const cmp = keyOf(a) - keyOf(b)
+      return cmp !== 0 ? cmp : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    })
+    return { ordered, cursorKeyOf: keyOf }
+  }
+  if (query.seriesOrder && query.seriesKey) {
+    const keyOf = (entry: RawVideoEntry): number => {
+      const info = parseSeriesInfo(entry.name, entry.path)
+      return (info ? info.season * 1_000_000 + info.episode : Number.MAX_SAFE_INTEGER)
+    }
+    const ordered = [...filtered].sort((a, b) => {
+      const cmp = keyOf(a) - keyOf(b)
+      return cmp !== 0 ? cmp : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    })
+    return { ordered, cursorKeyOf: keyOf }
+  }
+  // Library order: rows are already sorted (lastModified DESC, id ASC); the
+  // cursor key is the lastModified, matching the existing page format.
+  return { ordered: filtered, cursorKeyOf: entry => entry.lastModified }
+}
+
+function serveVideoQuery(res: express.Response, rows: RawVideoEntry[], data: AppData, query: VideoQuery, cursorParam: unknown, limit: number, migrations: LibraryRowsMemo['migrations']) {
+  const activeIds = new Set(rows.map(entry => entry.id))
+  const filtered = filterRowsForQuery(rows, data, query, activeIds)
+  const { ordered, cursorKeyOf } = orderRowsForQuery(filtered, data, query)
+
+  let startIndex = 0
+  if (cursorParam !== undefined) {
+    if (typeof cursorParam !== 'string') {
+      res.status(400).json({ success: false, error: 'cursor must be "<sortKey>:<videoId>"' })
+      return
+    }
+    const sep = cursorParam.indexOf(':')
+    const cursorKey = sep > 0 ? Number(cursorParam.slice(0, sep)) : NaN
+    const cursorId = sep > 0 ? cursorParam.slice(sep + 1) : ''
+    if (!Number.isFinite(cursorKey) || !cursorId) {
+      res.status(400).json({ success: false, error: 'cursor must be "<sortKey>:<videoId>"' })
+      return
+    }
+    // Rows sorting strictly after the cursor position in the array order:
+    // smaller keys first when descending, larger keys first when ascending,
+    // id ascending inside a tie.
+    startIndex = ordered.findIndex(entry => {
+      const key = cursorKeyOf(entry)
+      return query.dir === 'asc'
+        ? key > cursorKey || (key === cursorKey && entry.id > cursorId)
+        : key < cursorKey || (key === cursorKey && entry.id > cursorId)
+    })
+    if (startIndex < 0) startIndex = ordered.length
+  }
+
+  const pageRows = ordered.slice(startIndex, startIndex + limit)
+  const last = pageRows[pageRows.length - 1]
+  const nextCursor = last && startIndex + pageRows.length < ordered.length
+    ? `${cursorKeyOf(last)}:${last.id}` : null
+  const page = pageRows.map(entry => projectRawVideo(entry, data))
+  stampDecodeFailuresForPage(page)
+  res.json({ success: true, data: { videos: page, nextCursor, total: ordered.length, counts: buildLibraryCountsCached(rows, data), migrations } })
+}
+
+// The undecodable mark is derived from the in-memory decode-failure cache,
+// never stored: stamp it onto a copy of each marked video's meta so cards can
+// badge sources ffmpeg cannot read. Copying keeps the shared meta object
+// clean, so a later persist can never write the transient flag.
+function stampDecodeFailuresForPage(videos: VideoInfo[]) {
+  for (const video of videos) {
+    if (isDecodeFailureCached(video.id)) {
+      video.meta = { ...video.meta, undecodable: true }
+    }
+  }
 }
 
 app.get('/api/videos', (req, res) => {
@@ -344,26 +693,11 @@ app.get('/api/videos', (req, res) => {
     }
   }
 
-  // The undecodable mark is derived from the in-memory decode-failure cache,
-  // never stored: stamp it onto a copy of each marked video's meta so cards
-  // can badge sources ffmpeg cannot read. Copying keeps the shared meta
-  // object clean, so a later persist can never write the transient flag.
-  const stampDecodeFailures = (videos: VideoInfo[]) => {
-    for (const video of videos) {
-      if (isDecodeFailureCached(video.id)) {
-        video.meta = { ...video.meta, undecodable: true }
-      }
-    }
-  }
+  // The undecodable badge is stamped by stampDecodeFailuresForPage (module
+  // scope, shared with the query path below).
 
   const cursorParam = req.query.cursor
   const limitParam = req.query.limit
-  if (cursorParam === undefined && limitParam === undefined) {
-    const videos = rows.map(entry => projectRawVideo(entry, data))
-    stampDecodeFailures(videos)
-    res.json({ success: true, data: { videos, total: rows.length, counts: buildLibraryCountsCached(rows, data), migrations } })
-    return
-  }
 
   let limit = VIDEO_PAGE_DEFAULT
   if (limitParam !== undefined) {
@@ -373,6 +707,28 @@ app.get('/api/videos', (req, res) => {
       return
     }
     limit = parsed
+  }
+
+  // Query mode: any filter/search/sort criterion routes through the server-side
+  // filter+sort+keyset path; `total` is the filtered count, `counts` stays the
+  // whole-library census. Evaluated before the legacy branches so a search
+  // without cursor/limit gets the paged query shape instead of a full download.
+  try {
+    const query = parseVideoQuery(req.query as Record<string, unknown>)
+    if (query) {
+      serveVideoQuery(res, rows, data, query, cursorParam, limit, migrations)
+      return
+    }
+  } catch (err) {
+    res.status(400).json({ success: false, error: (err as Error).message })
+    return
+  }
+
+  if (cursorParam === undefined && limitParam === undefined) {
+    const videos = rows.map(entry => projectRawVideo(entry, data))
+    stampDecodeFailuresForPage(videos)
+    res.json({ success: true, data: { videos, total: rows.length, counts: buildLibraryCountsCached(rows, data), migrations } })
+    return
   }
 
   let startIndex = 0
@@ -400,7 +756,7 @@ app.get('/api/videos', (req, res) => {
   const nextCursor = last && startIndex + pageRows.length < rows.length
     ? `${last.lastModified}:${last.id}` : null
   const page = pageRows.map(entry => projectRawVideo(entry, data))
-  stampDecodeFailures(page)
+  stampDecodeFailuresForPage(page)
   res.json({ success: true, data: { videos: page, nextCursor, total: rows.length, counts: buildLibraryCountsCached(rows, data), migrations } })
 })
 
