@@ -266,14 +266,18 @@ let libraryRowsMemo: LibraryRowsMemo | null = null
 
 // Every /api/videos response carries the full-library facet census, and in
 // query mode the 200ms search debounce amplifies request frequency — so the
-// census is memoized against the three versions its inputs actually read:
-// structure (rows, scan paths), meta (videoMeta) and facets (watch state,
-// collection and tag membership). A probe write bumps metaVersion and costs
-// one recompute; idle browsing serves every request from the memo.
+// census is memoized against the rows memo's freshness key (the census
+// describes exactly those rows) plus meta (videoMeta) and facets (watch state,
+// collection and tag membership) versions. The rows key — not structureVersion
+// alone — is load-bearing: registering a scan path bumps no version, yet the
+// rebuilt rows include the new folder, and a stale census hit there is the
+// user-visible "sidebar counts don't include the folder I just added" bug. A
+// probe write bumps metaVersion and costs one recompute; idle browsing serves
+// every request from the memo.
 let libraryCountsMemo: { key: string; counts: ReturnType<typeof buildLibraryCounts> } | null = null
 let libraryCountsComputations = 0
-function buildLibraryCountsCached(rows: RawVideoEntry[], data: AppData): ReturnType<typeof buildLibraryCounts> {
-  const key = `${getLibraryVersion().structureVersion}:${getMetaVersion()}:${getFacetVersion()}`
+function buildLibraryCountsCached(rows: RawVideoEntry[], data: AppData, rowsKey: string): ReturnType<typeof buildLibraryCounts> {
+  const key = `${rowsKey}:${getMetaVersion()}:${getFacetVersion()}`
   if (libraryCountsMemo?.key === key) return libraryCountsMemo.counts
   const counts = buildLibraryCounts(rows, data, data.scanPaths, data.collections)
   libraryCountsMemo = { key, counts }
@@ -612,7 +616,7 @@ function orderRowsForQuery(filtered: RawVideoEntry[], data: AppData, query: Vide
   return { ordered: filtered, cursorKeyOf: entry => entry.lastModified }
 }
 
-function serveVideoQuery(res: express.Response, rows: RawVideoEntry[], data: AppData, query: VideoQuery, cursorParam: unknown, limit: number, migrations: LibraryRowsMemo['migrations']) {
+function serveVideoQuery(res: express.Response, rows: RawVideoEntry[], data: AppData, query: VideoQuery, cursorParam: unknown, limit: number, migrations: LibraryRowsMemo['migrations'], rowsKey: string) {
   const activeIds = new Set(rows.map(entry => entry.id))
   const filtered = filterRowsForQuery(rows, data, query, activeIds)
   const { ordered, cursorKeyOf } = orderRowsForQuery(filtered, data, query)
@@ -648,7 +652,7 @@ function serveVideoQuery(res: express.Response, rows: RawVideoEntry[], data: App
     ? `${cursorKeyOf(last)}:${last.id}` : null
   const page = pageRows.map(entry => projectRawVideo(entry, data))
   stampDecodeFailuresForPage(page)
-  res.json({ success: true, data: { videos: page, nextCursor, total: ordered.length, counts: buildLibraryCountsCached(rows, data), migrations } })
+  res.json({ success: true, data: { videos: page, nextCursor, total: ordered.length, counts: buildLibraryCountsCached(rows, data, rowsKey), migrations } })
 }
 
 // The undecodable mark is derived from the in-memory decode-failure cache,
@@ -716,7 +720,7 @@ app.get('/api/videos', (req, res) => {
   try {
     const query = parseVideoQuery(req.query as Record<string, unknown>)
     if (query) {
-      serveVideoQuery(res, rows, data, query, cursorParam, limit, migrations)
+      serveVideoQuery(res, rows, data, query, cursorParam, limit, migrations, memo.key)
       return
     }
   } catch (err) {
@@ -727,7 +731,7 @@ app.get('/api/videos', (req, res) => {
   if (cursorParam === undefined && limitParam === undefined) {
     const videos = rows.map(entry => projectRawVideo(entry, data))
     stampDecodeFailuresForPage(videos)
-    res.json({ success: true, data: { videos, total: rows.length, counts: buildLibraryCountsCached(rows, data), migrations } })
+    res.json({ success: true, data: { videos, total: rows.length, counts: buildLibraryCountsCached(rows, data, memo.key), migrations } })
     return
   }
 
@@ -757,7 +761,7 @@ app.get('/api/videos', (req, res) => {
     ? `${last.lastModified}:${last.id}` : null
   const page = pageRows.map(entry => projectRawVideo(entry, data))
   stampDecodeFailuresForPage(page)
-  res.json({ success: true, data: { videos: page, nextCursor, total: rows.length, counts: buildLibraryCountsCached(rows, data), migrations } })
+  res.json({ success: true, data: { videos: page, nextCursor, total: rows.length, counts: buildLibraryCountsCached(rows, data, memo.key), migrations } })
 })
 
 // --- Scan paths ---
