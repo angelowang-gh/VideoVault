@@ -100,6 +100,11 @@ CREATE TABLE IF NOT EXISTS faces (
   cluster_id TEXT NOT NULL,
   data TEXT NOT NULL
 );
+-- faces is the largest table (one row per detected face, 128-dim descriptors
+-- in data). Video purge, rename-follow, backup erasure and cluster queries all
+-- filter by video_id or cluster_id; without these they full-scan every row.
+CREATE INDEX IF NOT EXISTS faces_video_idx ON faces (video_id);
+CREATE INDEX IF NOT EXISTS faces_cluster_idx ON faces (cluster_id);
 CREATE TABLE IF NOT EXISTS face_clusters (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
