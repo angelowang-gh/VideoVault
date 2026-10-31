@@ -311,7 +311,7 @@ async function scanMergeSuggestionsChunked(clusters: MergeScanCluster[], exclude
 // Memoized against the face-data version (bumped by every face persist and by
 // exclusion writes); one flight at a time, so polling clients can never stack
 // scans on top of each other.
-interface MergeSuggestionsMemo { key: number; suggestions: FaceMergeSuggestion[] }
+interface MergeSuggestionsMemo { key: string; suggestions: FaceMergeSuggestion[] }
 let mergeSuggestionsMemo: MergeSuggestionsMemo | null = null
 let mergeSuggestionsJob: Promise<void> | null = null
 let mergeSuggestionsComputations = 0

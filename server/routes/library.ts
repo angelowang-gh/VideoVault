@@ -580,6 +580,7 @@ function orderRowsForQuery(filtered: RawVideoEntry[], data: AppData, query: Vide
         case 'size': return entry.size
         case 'date': return entry.lastModified
         case 'rating': return meta.rating
+        default: return entry.lastModified
       }
     }
     const ordered = [...filtered].sort((a, b) => {
