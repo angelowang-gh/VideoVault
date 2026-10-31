@@ -46,7 +46,10 @@ async function startServer(tempRoot) {
       assert.ok(relative && !relative.startsWith('..') && !path.isAbsolute(relative),
         'FFmpeg must only read temporary fixture files')
       spawnCalls.push([...args])
-      const proc = childProcess.spawn(command, args, { ...options, timeout: 30000 })
+      // Same per-command budget as the production ffmpeg pool (60s): a tighter
+      // cap turns machine slowness into missing-shot assertion failures that
+      // mask the real story.
+      const proc = childProcess.spawn(command, args, { ...options, timeout: 60000 })
       const closed = new Promise(resolve => proc.once('close', resolve))
       running.add(closed)
       closed.then(() => running.delete(closed))
@@ -172,7 +175,10 @@ async function startServer(tempRoot) {
           })
         })
         req.on('error', reject)
-        req.setTimeout(120000, () => req.destroy(new Error(`${method} ${route} timed out`)))
+        // A generation request legitimately waits out many pooled FFmpeg
+        // commands; on a loaded box that is minutes, not seconds. The pool's
+        // own per-command timeout bounds the real hang case.
+        req.setTimeout(300000, () => req.destroy(new Error(`${method} ${route} timed out`)))
         req.end(payload)
       })
     },
@@ -391,7 +397,13 @@ async function rejectCover(f, video, body, status, route = video.coverRoute, raw
   assert.deepEqual(fileTree(f.tempRoot), before, 'rejected selection leaves every file and mtime untouched')
 }
 
-test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 360000 }, async t => {
+// ~150 real FFmpeg spawns flow through the 4-slot pool, and each spawn costs
+// seconds on a Windows desktop with background load (AV hooks, resident
+// helpers): the same commits measure anywhere from ~4 to ~7+ minutes here.
+// The former 360s budget sat inside that band, so a loaded run timed out —
+// and the timeout's cleanup closes the in-process server, cascading
+// ECONNREFUSED into every later subtest. 15 minutes covers the loaded case.
+test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 900000 }, async t => {
   const f = await fixture(t)
   const { landscape, portrait } = f.videos
 
