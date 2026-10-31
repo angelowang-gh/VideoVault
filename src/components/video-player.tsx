@@ -27,7 +27,12 @@ export function VideoPlayerPage() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
   const { videos, filteredVideos, loading, saveProgress, collections, seriesGroups, faceClusters } = useApp()
-  const video = videos.find(v => v.id === id)
+  // The store only holds the first paginated window of the library, so a deep
+  // link (refresh, bookmark, history entry) can point at a video that is not
+  // loaded yet — fetch its record by id instead of giving up on it.
+  const [fetchedVideo, setFetchedVideo] = useState<VideoFile | null>(null)
+  const fetchedVideoIdRef = useRef<string | null>(null)
+  const video = videos.find(v => v.id === id) ?? fetchedVideo
   // Playback context arrives through the URL so it survives opening the player
   // in a new tab: a collection (?collection=) or a series (?series=).
   const [searchParams] = useSearchParams()
@@ -162,6 +167,27 @@ export function VideoPlayerPage() {
     setRemuxing(false)
     setRemuxStatus(null)
   }, [videoId])
+
+  // Resolve a video that the paginated store has not loaded (direct link,
+  // refresh, bookmark). The edit hooks below mutate the player-local copy via
+  // video.id, so the fallback record behaves like any loaded one.
+  useEffect(() => {
+    setFetchedVideo(null)
+    fetchedVideoIdRef.current = null
+  }, [id])
+
+  useEffect(() => {
+    if (!id) return
+    if (videos.some(v => v.id === id)) return
+    if (fetchedVideoIdRef.current === id) return
+    fetchedVideoIdRef.current = id
+    const requestedId = id
+    let cancelled = false
+    api.getVideo(requestedId)
+      .then(v => { if (!cancelled && fetchedVideoIdRef.current === requestedId) setFetchedVideo(v) })
+      .catch(() => { /* unknown id keeps the "Video not found" state */ })
+    return () => { cancelled = true }
+  }, [id, videos])
 
   // Live feedback while the server converts the container.
   useEffect(() => {

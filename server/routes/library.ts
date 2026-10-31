@@ -14,7 +14,7 @@ import {
   scanDirectoryRaw, scanDirectory, scheduleScanRevalidate, isProductionListening,
   purgeVideoData, moveVideoFile, hlsHook,
   classifyDuration, findVideo, generateVideoId, scanPathsHealth, isScanComplete,
-  seedScanPathDefaults, applyScanPathDefaults,
+  seedScanPathDefaults, applyScanPathDefaults, lookupVideoRaw,
 } from '../core/scan'
 import type { RawVideoEntry, ScanPathHealth } from '../core/scan'
 import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs } from '../core/paths'
@@ -1071,6 +1071,21 @@ function listOrphanEntries(): Array<{ id: string; name: string; path: string | n
     }))
     .sort((a, b) => a.name.localeCompare(b.name))
 }
+
+// Single-video lookup by id. The grid fetches paginated windows, so a direct
+// link (refresh, bookmark, history entry) can point at a video outside the
+// loaded window — the player resolves its own record through this instead of
+// scanning every page client-side.
+app.get('/api/videos/:videoId', (req, res) => {
+  const entry = lookupVideoRaw(req.params.videoId)
+  if (!entry) {
+    res.status(404).json({ success: false, error: 'Video not found' })
+    return
+  }
+  const video = projectRawVideo(entry, loadData())
+  stampDecodeFailuresForPage([video])
+  res.json({ success: true, data: video })
+})
 
 app.post('/api/videos/batch-delete', async (req, res) => {
   if (!isLocalControlRequest(req)) {

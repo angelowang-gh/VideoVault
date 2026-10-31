@@ -59,6 +59,7 @@ export const api = {
     const query = params.toString()
     return request<ScanResult>(`/videos${query ? `?${query}` : ''}`)
   },
+  getVideo: (videoId: string) => request<VideoFile>(`/videos/${videoId}`),
   getLibraryVersion: (signal?: AbortSignal) => request<{ structureVersion: number; metaVersion: number }>('/library-version', { signal }),
   getVideoMetaDelta: (since: number, signal?: AbortSignal) =>
     request<{ reset: boolean; metaVersion: number; videos: Array<{ id: string; meta: VideoMeta }> }>(`/videos/meta-delta?since=${since}`, { signal }),
