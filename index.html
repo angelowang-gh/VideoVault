@@ -4,7 +4,9 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- viewport-fit=cover: required for env(safe-area-inset-*) to be non-zero,
+         which the player uses together with black-translucent below. -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <!-- Inter never blocks the first paint: the download runs in parallel and
          the sheet only applies once it arrives (the system font stack fills in
          meanwhile), which matters on a LAN where the CDN may be unreachable. -->

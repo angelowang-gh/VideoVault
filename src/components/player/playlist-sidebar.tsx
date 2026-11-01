@@ -13,7 +13,10 @@ export function PlaylistSidebar({ playlist, activeId, contextName, collectionId,
   onSelect: (videoId: string) => void
 }) {
   return (
-    <aside className="w-48 shrink-0 overflow-hidden border-l border-border p-3">
+    // Hidden below md: a fixed 12rem column leaves a portrait phone (~390px)
+    // roughly 200px for the video itself. Small screens get PlaylistStrip
+    // (a horizontal filmstrip under the video) instead.
+    <aside className="hidden w-48 shrink-0 overflow-hidden border-l border-border p-3 md:block">
       <div className="flex h-full flex-col gap-2">
         {contextName && (
           <p className="flex shrink-0 items-center gap-1 text-[10px] font-medium text-muted-foreground" title={contextName}>
@@ -61,5 +64,45 @@ function NavThumb({ video, active, onClick }: { video: VideoFile; active: boolea
         </p>
       </div>
     </button>
+  )
+}
+
+// Small-screen counterpart of PlaylistSidebar: the same neighbours as a
+// horizontally scrollable filmstrip under the video, so a portrait phone keeps
+// its full width for playback instead of losing 12rem to a fixed column.
+export function PlaylistStrip({ playlist, activeId, onSelect }: {
+  playlist: VideoFile[]
+  activeId: string | undefined
+  onSelect: (videoId: string) => void
+}) {
+  if (playlist.length === 0) return null
+  return (
+    <div className="shrink-0 border-t border-border px-2 py-2 md:hidden">
+      <div className="flex gap-2 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        {playlist.map(video => (
+          <button
+            key={video.id}
+            onClick={() => onSelect(video.id)}
+            title={video.name}
+            className={cn(
+              'relative h-16 w-28 shrink-0 overflow-hidden rounded-lg border text-left transition-smooth',
+              video.id === activeId ? 'border-primary' : 'border-border',
+            )}
+          >
+            <Thumbnail
+              key={`${video.id}:${video.meta.cover?.version ?? 0}`}
+              videoId={video.id}
+              coverVersion={video.meta.cover?.version}
+              className="object-cover"
+            />
+            {video.id === activeId && (
+              <span className="pointer-events-none absolute left-1 top-1 z-10 rounded bg-primary px-1 py-0.5 text-[9px] font-bold text-primary-foreground">
+                Now
+              </span>
+            )}
+          </button>
+        ))}
+      </div>
+    </div>
   )
 }

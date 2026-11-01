@@ -2,11 +2,11 @@ import { useApp } from '@/lib/store'
 import { api, getVideoStreamUrl, isLocalClient } from '@/lib/api'
 import { formatDuration } from '@/lib/utils'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
-import { Cast, FolderOpen } from 'lucide-react'
+import { Cast, Download, FolderOpen, Maximize } from 'lucide-react'
 import { Button } from './ui/button'
 import { toast } from './ui/toast'
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react'
-import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react'
+import type { CSSProperties, MouseEvent as ReactMouseEvent, TouchEvent as ReactTouchEvent } from 'react'
 import { cn } from '@/lib/utils'
 import { RatioMenu, SpeedMenu, ChapterMenu, QualityMenu, RATIO_VALUES, SPEED_OPTIONS, PLAYBACK_RATE_STORAGE_KEY } from './player/controls'
 import type { FitMode, RatioOption, QualityChoice } from './player/controls'
@@ -16,7 +16,7 @@ import { useChromecast } from './player/use-chromecast'
 import { useTimelinePreview } from './player/use-timeline-preview'
 import { usePlaybackShortcuts } from './player/use-playback-shortcuts'
 import { PlayerHeader } from './player/player-header'
-import { PlaylistSidebar } from './player/playlist-sidebar'
+import { PlaylistSidebar, PlaylistStrip } from './player/playlist-sidebar'
 import { MetaEditor } from './player/meta-editor'
 import type { VideoFile } from '@/lib/types'
 
@@ -73,6 +73,12 @@ export function VideoPlayerPage() {
   const videoRef = useRef<HTMLVideoElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
   const surfaceClickTimer = useRef<number | null>(null)
+  // Horizontal swipe seeking. Native <video controls> gives a usable baseline,
+  // but on a phone the seek handle is a few pixels wide; a swipe anywhere on the
+  // surface is the gesture people expect. The flag swallows the click a swipe
+  // would otherwise synthesize, so a seek never toggles playback.
+  const swipeStart = useRef<{ x: number; y: number } | null>(null)
+  const suppressSurfaceClick = useRef(false)
 
   // Random recommendations shown after playback ends
   const [recommendList, setRecommendList] = useState<VideoFile[]>([])
@@ -384,11 +390,48 @@ export function VideoPlayerPage() {
   const toggleFullscreen = () => {
     const container = containerRef.current
     if (!container) return
-    if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
-    else container.requestFullscreen().catch(() => {})
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {})
+      return
+    }
+    void container.requestFullscreen().then(() => {
+      // Landscape is the natural orientation for a video, but the lock API only
+      // exists in some browsers and only while fullscreen; a rejected promise
+      // just means the user keeps whatever orientation they held.
+      const orientation = screen.orientation as (ScreenOrientation & { lock?: (o: string) => Promise<void> }) | undefined
+      try { void orientation?.lock?.('landscape')?.catch(() => {}) } catch { /* unsupported */ }
+    }).catch(() => {})
+  }
+
+  const handleTouchStart = (e: ReactTouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) { swipeStart.current = null; return }
+    swipeStart.current = { x: e.touches[0].clientX, y: e.touches[0].clientY }
+  }
+
+  const handleTouchEnd = (e: ReactTouchEvent<HTMLDivElement>) => {
+    const start = swipeStart.current
+    swipeStart.current = null
+    if (!start || e.changedTouches.length !== 1) return
+    const dx = e.changedTouches[0].clientX - start.x
+    const dy = e.changedTouches[0].clientY - start.y
+    // Horizontal-dominant swipe only: a vertical drag is page scrolling.
+    if (Math.abs(dx) < 40 || Math.abs(dx) < Math.abs(dy) * 1.5) return
+    const el = videoRef.current
+    if (!el || !Number.isFinite(el.duration)) return
+    // Swipe left (dx < 0) seeks forward; the distance scales the jump (10–90s).
+    const seconds = Math.min(90, Math.max(10, Math.abs(dx) / 4))
+    const delta = dx < 0 ? seconds : -seconds
+    el.currentTime = Math.min(Math.max(0, el.currentTime + delta), el.duration)
+    setSeekFeedback(delta < 0 ? 'back' : 'forward')
+    if (seekFeedbackTimer.current !== null) window.clearTimeout(seekFeedbackTimer.current)
+    seekFeedbackTimer.current = window.setTimeout(() => setSeekFeedback(null), 600)
+    suppressSurfaceClick.current = true
+    // Clear even if the browser never synthesizes the trailing click.
+    window.setTimeout(() => { suppressSurfaceClick.current = false }, 350)
   }
 
   const handleSurfaceClick = (e: ReactMouseEvent<HTMLVideoElement>) => {
+    if (suppressSurfaceClick.current) { suppressSurfaceClick.current = false; return }
     if (resumeInfo || showRecommend) return
     const el = videoRef.current
     if (!el) return
@@ -489,13 +532,23 @@ export function VideoPlayerPage() {
     )
   }
 
+  // viewport-fit=cover makes env() real; the header and the metadata panel keep
+  // clear of the notch and the home-indicator strip.
   return (
-    <div className="flex h-screen flex-col bg-background">
+    <div
+      className="flex h-screen flex-col bg-background"
+      style={{ paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)' }}
+    >
       <PlayerHeader video={video} contextName={contextName} collectionId={collectionId} />
 
       {/* Video + prev/next sidebar */}
       <div className="flex flex-1 min-h-0">
-        <div ref={containerRef} className="relative flex-1 bg-black flex items-center justify-center min-w-0 min-h-0">
+        <div
+          ref={containerRef}
+          className="relative flex-1 bg-black flex items-center justify-center min-w-0 min-h-0"
+          onTouchStart={handleTouchStart}
+          onTouchEnd={handleTouchEnd}
+        >
           <video
             ref={videoRef}
             key={`${video.id}#${decodeRetry}#${hlsMode ? 'hls' : 'native'}`}
@@ -601,6 +654,23 @@ export function VideoPlayerPage() {
 
           {/* Playback speed + quality + aspect ratio / fit menu */}
           <div className="absolute right-3 top-3 z-20 flex items-start gap-2">
+            {/* Save the stream to this device — the LAN phone has no Explorer
+                menu, so this is its only "take the file with me" entry. */}
+            <a
+              href={getVideoStreamUrl(video.id)}
+              download={video.name}
+              title="Download this video to this device"
+              className="rounded-md bg-background/70 px-1.5 py-1.5 text-muted-foreground transition-smooth hover:text-foreground"
+            >
+              <Download className="h-4 w-4" />
+            </a>
+            <button
+              onClick={toggleFullscreen}
+              title="Fullscreen"
+              className="rounded-md bg-background/70 px-1.5 py-1.5 text-muted-foreground transition-smooth hover:text-foreground"
+            >
+              <Maximize className="h-4 w-4" />
+            </button>
             <ChapterMenu times={chapterTimes} onSeek={seekToTime} />
             <SpeedMenu rate={playbackRate} onRate={changePlaybackRate} />
             <QualityMenu value={hlsMode ? hlsQuality : 'source'} onPick={handleQualityPick} />
@@ -688,6 +758,13 @@ export function VideoPlayerPage() {
           onSelect={videoId => navigate(`/video/${videoId}${contextQuery}`)}
         />
       </div>
+
+      {/* Narrow screens: the sidebar is hidden, the playlist becomes a strip */}
+      <PlaylistStrip
+        playlist={playlist}
+        activeId={id}
+        onSelect={videoId => navigate(`/video/${videoId}${contextQuery}`)}
+      />
 
       {/* Bottom panel: metadata + tags + synopsis */}
       <MetaEditor video={video} onUnwatch={handleUnwatch} />
