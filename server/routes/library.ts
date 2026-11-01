@@ -17,7 +17,7 @@ import {
   seedScanPathDefaults, applyScanPathDefaults, lookupVideoRaw,
 } from '../core/scan'
 import type { RawVideoEntry, ScanPathHealth } from '../core/scan'
-import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs } from '../core/paths'
+import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs, toExternalPath } from '../core/paths'
 import { captureProbeMeta, probeVideoInfoCached, isDecodeFailureCached } from '../core/media'
 import { getVideoMetaDeltaSince, getMetaVersion, getFacetVersion } from '../core/library-version'
 import { getMetaBackfillStatus, setMetaBackfillPaused } from '../core/meta-backfill'
@@ -105,6 +105,12 @@ app.post('/api/videos/:videoId/reveal', async (req, res) => {
       if (scanPathsKey(loadData(true).scanPaths) !== scanPathsKey(data.scanPaths)) throw new Error('Loaded folders changed')
     } catch {
       res.status(404).json({ success: false, error: 'Video is missing, changed, or outside loaded folders' })
+      return
+    }
+    // Explorer is not long-path aware: past MAX_PATH it silently fails to
+    // locate the file, so say so instead of spawning a child that does nothing.
+    if (toExternalPath(absolutePath) !== absolutePath) {
+      res.status(400).json({ success: false, error: 'The path is too long for Windows Explorer to locate' })
       return
     }
     // Explorer needs literal quotes after /select, for filenames containing commas.
@@ -918,6 +924,16 @@ app.get('/api/browse-dir', (req, res) => {
 
 // Adding or removing scan paths decides which local folders the server reads
 // and watches — a host decision, not something a LAN client may make.
+// Windows and macOS volumes are case-insensitive: C:\Videos and c:\videos are
+// the same folder, but path.resolve preserves the case it was given. Comparing
+// raw strings let both roots coexist, and since the video id hashes the path
+// string the same file then appeared twice, each with its own thumbnail,
+// tags and progress.
+function scanPathKey(scanPath: string): string {
+  const resolved = path.resolve(scanPath)
+  return process.platform === 'win32' || process.platform === 'darwin' ? resolved.toLowerCase() : resolved
+}
+
 app.post('/api/scan-paths', (req, res) => {
   if (!isLocalControlRequest(req)) {
     res.status(403).json({ success: false, error: 'Scan path changes are only available to local clients' })
@@ -934,7 +950,7 @@ app.post('/api/scan-paths', (req, res) => {
     return
   }
   const data = loadData()
-  if (!data.scanPaths.includes(normalizedPath)) {
+  if (!data.scanPaths.some(existing => scanPathKey(existing) === scanPathKey(normalizedPath))) {
     data.scanPaths.push(normalizedPath)
     persistSetting('scanPaths')
     syncDuplicatePaths(data.scanPaths)
@@ -950,7 +966,7 @@ app.delete('/api/scan-paths', (req, res) => {
   }
   const { path: scanPath } = req.body
   const data = loadData()
-  data.scanPaths = data.scanPaths.filter(p => p !== scanPath)
+  data.scanPaths = data.scanPaths.filter(p => scanPathKey(p) !== scanPathKey(scanPath))
   persistSetting('scanPaths')
   // Files under a removed path stay on disk unlisted; they must not pose as
   // "vanished" candidates when identical files show up elsewhere later.
@@ -991,6 +1007,11 @@ function resolveVideosForFileOps(res: express.Response, videoIds: unknown): Vide
 // PowerShell's VisualBasic FileIO is the only reliable per-file way into the
 // recycle bin; "in use" errors surface as dialogs the local user can dismiss.
 function deleteToRecycleBin(paths: string[]): Promise<void> {
+  // The VisualBasic recycle-bin API cannot take a \\?\ path, and past MAX_PATH
+  // it would fail file by file with no explanation. Refuse up front so the
+  // caller can tell the user which file needs to be shortened or deleted by hand.
+  const tooLong = paths.find(p => toExternalPath(p) !== p)
+  if (tooLong) return Promise.reject(new Error(`the recycle bin cannot handle paths longer than 260 characters: ${tooLong}`))
   const list = paths.map(p => `'${p.replace(/'/g, "''")}'`).join(',')
   const script = [
     'Add-Type -AssemblyName Microsoft.VisualBasic',
@@ -1454,6 +1475,33 @@ function reconcileLibrary(data: AppData, current: RawVideoEntry[], offlinePaths?
         list.push({ oldId, score, sameName })
         candidates.set(addedVideo.id, list)
       }
+    }
+    // A rename can land beyond any name similarity (clip01.mp4 → 最终版.mp4):
+    // the loop above then finds no candidate and every label, rating, progress
+    // and face record is lost. When a folder lost exactly one file and gained
+    // exactly one of the same size and extension, that pairing is unique — pair
+    // them. Two same-size renames in one folder stay ambiguous and are left for
+    // manual recovery, exactly like the name-based ties above.
+    const matchedOldIds = new Set<string>()
+    for (const list of candidates.values()) for (const candidate of list) matchedOldIds.add(candidate.oldId)
+    const folderKey = (filePath: string, size: number, name: string) => `${process.platform === 'win32' ? path.dirname(filePath).toLowerCase() : path.dirname(filePath)}|${size}|${path.extname(name).toLowerCase()}`
+    const addedGroups = new Map<string, RawVideoEntry[]>()
+    for (const addedVideo of added) {
+      if (candidates.has(addedVideo.id)) continue
+      const key = folderKey(addedVideo.path, addedVideo.size, addedVideo.name)
+      addedGroups.set(key, [...(addedGroups.get(key) ?? []), addedVideo])
+    }
+    const vanishedGroups = new Map<string, string[]>()
+    for (const oldId of disappeared) {
+      if (matchedOldIds.has(oldId)) continue
+      const entry = snapshot[oldId]
+      const key = folderKey(entry.path, entry.size, entry.name)
+      vanishedGroups.set(key, [...(vanishedGroups.get(key) ?? []), oldId])
+    }
+    for (const [key, group] of addedGroups) {
+      const oldIds = vanishedGroups.get(key)
+      if (group.length !== 1 || oldIds?.length !== 1) continue
+      candidates.set(group[0].id, [{ oldId: oldIds[0], score: 0.9, sameName: false }])
     }
     const claimed = new Set<string>()
     for (const [newId, list] of candidates) {

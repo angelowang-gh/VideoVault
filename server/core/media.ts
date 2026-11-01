@@ -8,6 +8,7 @@ import type { VideoMeta } from './types'
 import { classifyResolution, classifyOrientation, classifyDuration } from './scan'
 import { noteVideoMetaChanged } from './library-version'
 import { loadData } from './data'
+import { toExternalArgs } from './paths'
 
 // --- Safe file streaming ---
 // Destroy the read stream when the client disconnects mid-stream; otherwise
@@ -110,7 +111,7 @@ function runFfmpegCollect(args: string[], timeoutMs = 60000, priority: FfmpegPri
       if (!ffmpegPath) { finish(() => reject(new Error('ffmpeg is unavailable'))); return }
       activeFfmpeg++
       let output = ''
-      const proc = spawn(ffmpegPath, ['-hide_banner', '-nostats', '-y', ...backgroundThreadArgs(background), ...args], { windowsHide: true })
+      const proc = spawn(ffmpegPath, toExternalArgs(['-hide_banner', '-nostats', '-y', ...backgroundThreadArgs(background), ...args]), { windowsHide: true })
       timer = setTimeout(() => {
         proc.kill()
         finish(() => reject(new Error('ffmpeg timed out')))
@@ -153,7 +154,7 @@ function runFfmpeg(args: string[], timeoutMs = 60000, priority: FfmpegPriority =
       }
       if (!ffmpegPath) { resolve(false); return }
       activeFfmpeg++
-      const proc = spawn(ffmpegPath, ['-hide_banner', '-loglevel', 'error', '-y', ...backgroundThreadArgs(background), ...args], { windowsHide: true })
+      const proc = spawn(ffmpegPath, toExternalArgs(['-hide_banner', '-loglevel', 'error', '-y', ...backgroundThreadArgs(background), ...args]), { windowsHide: true })
       timer = setTimeout(() => {
         console.error('[ffmpeg] timed out after', timeoutMs, 'ms:', args[args.length - 1])
         proc.kill()
@@ -245,7 +246,7 @@ function probeVideoInfo(videoPath: string, priority: FfmpegPriority = 'foregroun
         wakeNextWaiter()
         resolve(info)
       }
-      const proc = spawn(ffmpegPath, ['-hide_banner', ...backgroundThreadArgs(background), '-i', videoPath], { windowsHide: true })
+      const proc = spawn(ffmpegPath, toExternalArgs(['-hide_banner', ...backgroundThreadArgs(background), '-i', videoPath]), { windowsHide: true })
       let stderr = ''
       proc.stdout?.resume()
       proc.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })

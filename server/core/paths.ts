@@ -83,10 +83,31 @@ function getAllHlsDirs(videoId: string): string[] {
   return HLS_QUALITY_SUFFIXES.map(suffix => path.join(HLS_DIR, `${videoId}${suffix}`))
 }
 
+// ffmpeg-class binaries open files through the Win32 API and fail past
+// MAX_PATH (260) unless the path carries the \\?\ prefix. Node's own fs calls
+// add it automatically, so the scan finds deep files while every external tool
+// (thumbnails, shots, remux, HLS, transcodes) fails on them. Only paths that
+// actually need it are rewritten, so ordinary paths stay untouched.
+const EXTERNAL_LONG_PATH_THRESHOLD = 240
+function toExternalPath(filePath: string): string {
+  if (process.platform !== 'win32') return filePath
+  if (filePath.length < EXTERNAL_LONG_PATH_THRESHOLD) return filePath
+  if (filePath.startsWith('\\\\?\\')) return filePath
+  if (filePath.startsWith('\\\\')) return `\\\\?\\UNC\\${filePath.slice(2)}`
+  if (/^[A-Za-z]:\\/.test(filePath)) return `\\\\?\\${filePath}`
+  return filePath
+}
+// Convenience for ffmpeg argument lists: of the arguments, only the ones that
+// are themselves long absolute paths change.
+function toExternalArgs(args: string[]): string[] {
+  return args.map(arg => toExternalPath(arg))
+}
+
 export {
   DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE,
   THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, MODELS_DIR, FACE_FRAMES_DIR,
   VIDEO_EXTENSIONS, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS,
   ensureDataDir, getFaceThumbPath, saveFaceThumb, getThumbPath, getCoverPath,
+  toExternalPath, toExternalArgs,
   getRemuxPath, getHlsDir, getHlsTierDir, getAllHlsDirs,
 }

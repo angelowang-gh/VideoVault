@@ -246,7 +246,7 @@ test('two vanished files with the same name and size never auto-pick a winner', 
   assert.deepEqual(data.videoTags[f.ids.y], [tagY.id])
 })
 
-test('a completely different name with the same size does not migrate', async t => {
+test('a rename inside one folder migrates even when the name is unrelated', async t => {
   const f = await fixture(t, { a: 'clip01.mp4' })
   const redTagId = await seedUserData(f, f.ids.a)
 
@@ -255,9 +255,11 @@ test('a completely different name with the same size does not migrate', async t 
   const newId = generateVideoId(target)
 
   const catalog = await f.api('GET', '/api/videos')
-  assert.deepEqual(catalog.migrations, [], 'unrelated names must not match by size alone')
-  assert.deepEqual(catalog.videos.find(v => v.id === newId).tagIds, [])
-  assert.deepEqual(f.readData().videoTags[f.ids.a], [redTagId], 'the old identity is retained')
+  // One file left the folder and one appeared, same size and extension: that
+  // pairing is unique, so the labels follow the file instead of being lost.
+  assert.deepEqual(catalog.migrations, [{ videoId: newId, oldId: f.ids.a, name: 'gx010099.mp4' }])
+  assert.deepEqual(catalog.videos.find(v => v.id === newId).tagIds, [redTagId],
+    'the renamed file keeps its labels')
 })
 
 test('copying a file is not mistaken for a move', async t => {

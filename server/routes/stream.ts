@@ -7,7 +7,7 @@ import type { AppData, VideoInfo } from '../core/types'
 import { v4 as uuidv4 } from 'uuid'
 import { app } from '../app'
 import { defaultMeta, loadData, persistVideoMeta, persistSettingScalar, resetCacheStatsMemo } from '../core/data'
-import { DATA_DIR, REMUX_DIR, HLS_DIR, SHOTS_DIR, THUMB_DIR, ensureDataDir, getThumbPath, getCoverPath, getRemuxPath, getHlsTierDir } from '../core/paths'
+import { DATA_DIR, REMUX_DIR, HLS_DIR, SHOTS_DIR, THUMB_DIR, ensureDataDir, getThumbPath, getCoverPath, getRemuxPath, getHlsTierDir, toExternalPath } from '../core/paths'
 import {
   lookupVideoRaw, findVideo, moveVideoFile, noteLibraryStructureChanged, invalidateScanCache, hlsHook,
 } from '../core/scan'
@@ -216,7 +216,7 @@ function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number 
         // first range request; -progress reports out_time for the UI.
         const proc = spawn(ffmpegPath, [
           '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
-          '-i', videoPath, '-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', tmpPath,
+          '-i', toExternalPath(videoPath), '-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', toExternalPath(tmpPath),
         ], { windowsHide: true })
         proc.stdout?.on('data', (d: Buffer) => {
           buffer += d.toString()
@@ -559,7 +559,7 @@ function startHlsTranscode(videoId: string, quality: HlsQuality, srcPath: string
     const proc = spawn(ffmpegPath, [
       '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
       ...plan.inputColorArgs,
-      '-i', srcPath,
+      '-i', toExternalPath(srcPath),
       '-map', '0:v:0', '-map', '0:a:0?',
       ...plan.videoArgs,
       '-vf', plan.filterChain ?? LIVE_SCALE_CAP,
@@ -572,9 +572,9 @@ function startHlsTranscode(videoId: string, quality: HlsQuality, srcPath: string
       '-hls_playlist_type', 'event',
       '-hls_segment_type', 'mpegts',
       '-hls_flags', 'independent_segments+temp_file',
-      '-hls_segment_filename', path.join(dir, `seg${job.runId}_%05d.ts`),
+      '-hls_segment_filename', toExternalPath(path.join(dir, `seg${job.runId}_%05d.ts`)),
       '-start_number', '0',
-      path.join(dir, 'index.m3u8'),
+      toExternalPath(path.join(dir, 'index.m3u8')),
     ], { windowsHide: true })
     job.proc = proc
     job.idleTimer = setInterval(() => {
@@ -1522,8 +1522,8 @@ function runTranscode(videoId: string, srcPath: string, outPath: string, duratio
         : ['-c:a', 'aac', '-b:a', '128k', '-ac', '2']
       const proc = spawn(ffmpegPath, [
         '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
-        '-i', srcPath, ...encoderArgs, ...audioArgs,
-        '-movflags', '+faststart', '-f', 'mp4', outPath,
+        '-i', toExternalPath(srcPath), ...encoderArgs, ...audioArgs,
+        '-movflags', '+faststart', '-f', 'mp4', toExternalPath(outPath),
       ], { windowsHide: true })
       proc.stdout?.on('data', (d: Buffer) => {
         buffer += d.toString()

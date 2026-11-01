@@ -19,6 +19,49 @@ function generateVideoId(filePath: string): string {
   return 'v_' + Math.abs(hash).toString(36)
 }
 
+// FNV-1a over the full path; used only to break an id collision, never as the
+// primary id (changing the scheme would orphan every stored record).
+function pathFingerprint(filePath: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < filePath.length; i++) {
+    hash ^= filePath.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(36)
+}
+
+// The path hash is 32 bits: at ten thousand files a collision is ~1% likely,
+// and the library indexes rows by id, so the second file used to vanish without
+// any trace (and overwrite the first one's row). Collisions are rare but
+// silent, so detect them and give the non-canonical file a stable derived id —
+// its records may start empty, but it stays visible.
+function disambiguateIds(entries: RawVideoEntry[]): RawVideoEntry[] {
+  const groups = new Map<string, RawVideoEntry[]>()
+  for (const entry of entries) {
+    const list = groups.get(entry.id)
+    if (list) list.push(entry)
+    else groups.set(entry.id, [entry])
+  }
+  let collisions = 0
+  const result: RawVideoEntry[] = []
+  for (const [id, list] of groups) {
+    if (list.length < 2) { result.push(list[0]); continue }
+    // Deterministic owner: the lexicographically first path keeps the plain id,
+    // so repeated scans of an unchanged tree always agree.
+    const sorted = [...list].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    for (let index = 0; index < sorted.length; index++) {
+      const entry = sorted[index]
+      if (index === 0) { result.push(entry); continue }
+      collisions++
+      const derived = id + pathFingerprint(entry.path)
+      console.warn('[scan] video id collision — keeping both files:', id, sorted[0].path, entry.path, '→', derived)
+      result.push({ ...entry, id: derived })
+    }
+  }
+  if (collisions > 0) console.warn('[scan]', collisions, 'video id collision(s) resolved while indexing')
+  return result
+}
+
 // Mirrors of the frontend classifiers, used when the server fills in
 // resolution / orientation / duration itself (device probing, face frames).
 function classifyResolution(width: number, height: number): string {
@@ -267,7 +310,7 @@ async function scanDirectoryRawAsync(dirPath: string): Promise<RawVideoEntry[]> 
   }
   await walk(dirPath)
   scanUnreadableDirs.set(dirPath, unreadable)
-  return entries
+  return disambiguateIds(entries)
 }
 
 // Revalidation bookkeeping: at most one background refresh per scan path, and
@@ -388,13 +431,14 @@ function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
 
   walk(dirPath)
   scanUnreadableDirs.set(dirPath, unreadable)
+  const unique = disambiguateIds(entries)
   scanCache.set(dirPath, {
-    entries,
+    entries: unique,
     rootSignature: computeRootSignature(dirPath) ?? '',
   })
   scanCacheGeneration++
-  try { persistScanSnapshot(dirPath, entries) } catch { /* the next scan persists again */ }
-  return entries
+  try { persistScanSnapshot(dirPath, unique) } catch { /* the next scan persists again */ }
+  return unique
 }
 
 // Drop cached entries for one scan path (or all of them when omitted).
