@@ -283,6 +283,12 @@ function addCollectionItemsForeignKey(database: Database.Database): void {
 // engine re-process a video the legacy browser engine already covered. Rows
 // from the old shape belong to the legacy engine; both shapes coexist through
 // a rename-and-copy that keeps every existing "already processed" verdict.
+// The engine id the browser's face-api build used before the server engine
+// existed. Verdicts loaded from the legacy JSON belong to it: they must never
+// be recorded as the current engine, or the server pipeline would skip those
+// videos forever (loadAllData only counts rows whose engine matches).
+const LEGACY_FACE_ENGINE_ID = 'faceapi'
+
 function migrateFaceProcessedEngine(db: Database.Database): void {
   const columns = db.prepare('PRAGMA table_info(face_processed)').all() as Array<{ name: string }>
   if (columns.length === 0 || columns.some(column => column.name === 'engine')) return
@@ -292,7 +298,7 @@ function migrateFaceProcessedEngine(db: Database.Database): void {
     engine TEXT NOT NULL,
     PRIMARY KEY (video_id, engine)
   )`)
-  db.exec("INSERT OR IGNORE INTO face_processed (video_id, engine) SELECT video_id, 'faceapi' FROM face_processed_legacy")
+  db.exec(`INSERT OR IGNORE INTO face_processed (video_id, engine) SELECT video_id, '${LEGACY_FACE_ENGINE_ID}' FROM face_processed_legacy`)
   db.exec('DROP TABLE face_processed_legacy')
 }
 
@@ -1022,7 +1028,11 @@ export function readSupplementalExport(): SupplementalExport {
 // previous state untouched. Tables covered only by `supplement` are left
 // alone when the payload predates them: an older export must not silently
 // delete history it never contained.
-function persistAllData(next: AppData, supplement?: Partial<SupplementalExport>): void {
+// `faceEngine` records which engine produced the "already processed" verdicts
+// in the payload. Imports come from this build (current engine), while the
+// one-time legacy JSON migration carries browser face-api verdicts — writing
+// those as the current engine would make the server pipeline skip them forever.
+function persistAllData(next: AppData, supplement?: Partial<SupplementalExport>, faceEngine: string = FACE_ENGINE_ID): void {
   const write = db.transaction(() => {
     // library_snapshot stays untouched unless the payload carries it: the
     // snapshot tracks the last on-disk scan and is independent of imported
@@ -1055,7 +1065,7 @@ function persistAllData(next: AppData, supplement?: Partial<SupplementalExport>)
     const insertMeta = db.prepare('INSERT INTO video_meta (video_id, meta) VALUES (?, ?)')
     for (const [videoId, meta] of Object.entries(next.videoMeta)) insertMeta.run(videoId, JSON.stringify(meta))
     const insertProcessed = db.prepare('INSERT INTO face_processed (video_id, engine) VALUES (?, ?)')
-    for (const videoId of Object.keys(next.faceProcessed)) insertProcessed.run(videoId, FACE_ENGINE_ID)
+    for (const videoId of Object.keys(next.faceProcessed)) insertProcessed.run(videoId, faceEngine)
     const insertFace = db.prepare('INSERT INTO faces (id, video_id, cluster_id, data) VALUES (?, ?, ?, ?)')
     for (const face of Object.values(next.faces)) {
       insertFace.run(face.id, face.videoId, face.clusterId, JSON.stringify(face))
@@ -1234,7 +1244,9 @@ function openAndLoadDatabase(): boolean {
     seededFresh = true
     const legacy = readLegacyAppData()
     if (legacy) {
-      persistAllData(legacy)
+      // The legacy JSON holds verdicts from the browser face-api engine; they
+      // must stay attributed to it so the server engine still processes them.
+      persistAllData(legacy, undefined, LEGACY_FACE_ENGINE_ID)
       const snapshot = readLegacySnapshot()
       saveLibrarySnapshot(snapshot)
       renameMigratedFile(LEGACY_DATA_FILE)

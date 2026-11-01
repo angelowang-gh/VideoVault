@@ -470,7 +470,10 @@ test('a legacy app-data.json is imported once and renamed aside', async t => {
     videoMeta: {},
     countries: ['Japan'],
     scanPaths: [library],
-    faceProcessed: {},
+    // Verdicts in the legacy JSON came from the browser face-api build. They
+    // must be recorded under that engine, never as the server engine: a
+    // "processed" row for the server engine would silently skip analysis.
+    faceProcessed: { v_faceapi: true },
     faces: {},
     faceClusters: {},
     watchState: {},
@@ -484,6 +487,11 @@ test('a legacy app-data.json is imported once and renamed aside', async t => {
     const exported = await server.request('GET', '/api/app-data/export').then(r => r.body)
     assert.ok(exported.tags.some(tag => tag.name === 'LegacyTag'), 'legacy tags are migrated')
     assert.deepEqual(exported.scanPaths, [library], 'legacy scan paths are migrated')
+    assert.deepEqual(exported.faceProcessed, {},
+      'browser-engine verdicts never count as server-engine verdicts')
+    assert.deepEqual(server.state.select('SELECT video_id, engine FROM face_processed'),
+      [{ video_id: 'v_faceapi', engine: 'faceapi' }],
+      'legacy verdicts keep their browser engine label')
 
     await server.request('POST', '/api/scan-paths', { path: library })
     const catalog = await server.request('GET', '/api/videos').then(r => r.body.data)
