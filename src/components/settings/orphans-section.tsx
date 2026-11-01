@@ -19,7 +19,9 @@ export function OrphanDataSection() {
     try {
       const { entries, scanHealth } = await api.getOrphans()
       setEntries(entries)
-      setUnreachable(scanHealth.complete ? [] : scanHealth.paths.filter(entry => entry.status !== 'online'))
+      setUnreachable(scanHealth.complete
+        ? []
+        : scanHealth.paths.filter(entry => entry.status !== 'online' || entry.unreadableDirs > 0))
       if (entries.length === 0) toast('No orphaned data found — the library is clean', 'success')
     } catch (err) {
       toast(`Scan failed: ${(err as Error).message}`, 'error')
@@ -96,7 +98,9 @@ export function OrphanDataSection() {
           <ul className="mt-1.5 ml-6 space-y-0.5">
             {unreachable.map(entry => (
               <li key={entry.path} className="truncate text-[11px] text-muted-foreground" title={entry.path}>
-                {entry.path} · {entry.status === 'offline' ? 'offline' : 'unreadable'}
+                {entry.path} · {entry.status === 'offline' ? 'offline'
+                  : entry.status === 'failed' ? 'unreadable'
+                  : `${entry.unreadableDirs} unreadable subfolder${entry.unreadableDirs === 1 ? '' : 's'}`}
               </li>
             ))}
           </ul>

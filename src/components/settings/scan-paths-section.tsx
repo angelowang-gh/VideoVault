@@ -134,7 +134,7 @@ function DefaultsDialog({
             <select
               value={draft.country}
               onChange={e => setDraft({ ...draft, country: e.target.value })}
-              className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+              className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
             >
               <option value="">Not set</option>
               {countries.map(country => <option key={country} value={country}>{country}</option>)}
@@ -145,7 +145,7 @@ function DefaultsDialog({
             <select
               value={draft.scene}
               onChange={e => setDraft({ ...draft, scene: e.target.value })}
-              className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+              className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
             >
               <option value="">Not set</option>
               {scenes.map(scene => <option key={scene} value={scene}>{scene}</option>)}
@@ -159,7 +159,7 @@ function DefaultsDialog({
               value={draft.year}
               placeholder="e.g. 2024"
               onChange={e => setDraft({ ...draft, year: e.target.value.replace(/[^\d]/g, '') })}
-              className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+              className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
             />
           </label>
           <label className="min-w-0 space-y-1">
@@ -167,7 +167,7 @@ function DefaultsDialog({
             <select
               value={draft.rating}
               onChange={e => setDraft({ ...draft, rating: e.target.value })}
-              className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+              className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
             >
               <option value="">Not set</option>
               {[1, 2, 3, 4, 5].map(rating => <option key={rating} value={String(rating)}>{rating} star{rating > 1 ? 's' : ''}</option>)}
@@ -229,7 +229,7 @@ export function ScanPathsSection({
     return () => { cancelled = true }
   }, [scanPaths])
 
-  const healthByPath = new Map(health.map(entry => [entry.path, entry.status]))
+  const healthByPath = new Map(health.map(entry => [entry.path, entry]))
 
   const handleAdd = async () => {
     if (!newPath.trim()) return
@@ -262,7 +262,7 @@ export function ScanPathsSection({
           value={newPath}
           onChange={e => setNewPath(e.target.value)}
           onKeyDown={e => e.key === 'Enter' && handleAdd()}
-          className="flex-1 h-9 rounded-lg border border-border bg-surface px-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
+          className="flex-1 h-9 rounded-lg border border-border bg-surface px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary transition-smooth"
         />
         <Button onClick={() => setPicking(true)} disabled={isAdding} variant="outline" size="sm" title="Browse for a folder">
           <FolderOpen className="h-4 w-4 mr-1" />
@@ -283,7 +283,7 @@ export function ScanPathsSection({
       {/* Path list */}
       <div className="space-y-2">
         {scanPaths.map(p => {
-          const status = healthByPath.get(p)
+          const entry = healthByPath.get(p)
           const defaults = defaultsMap[p]
           const hasDefaults = !!defaults && Object.keys(defaults).length > 0
           return (
@@ -291,10 +291,17 @@ export function ScanPathsSection({
               <div className="flex items-center gap-2 min-w-0">
                 <FolderOpen className="h-4 w-4 text-muted-foreground shrink-0" />
                 <span className="text-sm text-foreground truncate">{p}</span>
-                {status && (
-                  <span className="ml-1 flex items-center gap-1.5 shrink-0" title={status === 'online' ? 'Folder is readable' : 'Videos in this folder are temporarily missing from the library'}>
-                    <span className={`h-1.5 w-1.5 rounded-full ${STATUS_DOT[status]}`} />
-                    <span className="text-[11px] text-muted-foreground">{STATUS_LABEL[status]}</span>
+                {entry && (
+                  <span className="ml-1 flex items-center gap-1.5 shrink-0" title={entry.status !== 'online'
+                    ? 'Videos in this folder are temporarily missing from the library'
+                    : entry.unreadableDirs > 0
+                      ? `${entry.unreadableDirs} subfolder(s) could not be read, so the listing is incomplete`
+                      : 'Folder is readable'}>
+                    <span className={`h-1.5 w-1.5 rounded-full ${STATUS_DOT[entry.status]}`} />
+                    <span className="text-[11px] text-muted-foreground">{STATUS_LABEL[entry.status]}</span>
+                    {entry.status === 'online' && entry.unreadableDirs > 0 && (
+                      <span className="text-[11px] text-amber-400">{entry.unreadableDirs} subfolder(s) unreadable</span>
+                    )}
                   </span>
                 )}
               </div>

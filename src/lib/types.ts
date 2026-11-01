@@ -95,6 +95,9 @@ export type ScanPathStatus = 'online' | 'offline' | 'failed'
 export interface ScanPathHealth {
   path: string
   status: ScanPathStatus
+  // Subfolders the last scan could not enumerate; > 0 means the listing is
+  // incomplete even when the root folder answered.
+  unreadableDirs: number
 }
 
 // Folder-level default metadata a user configures per scan path: new videos

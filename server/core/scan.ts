@@ -160,6 +160,12 @@ const scanCache = new Map<string, ScanCacheEntry>()
 
 let scanCacheGeneration = 0
 const scanCacheInvalidatedPaths = new Set<string>()
+// Directories the last walk of each scan path could not enumerate. Root-level
+// failures already surface as 'failed'/'offline', but a subtree that becomes
+// unreadable (permissions, a dropped mount, a file vanished mid-walk) would
+// otherwise look like an empty folder and make "the videos are gone" actions
+// (orphan cleanup, snapshot rebuilds) proceed on partial data.
+const scanUnreadableDirs = new Map<string, Set<string>>()
 // Global invalidation disables cold-start snapshots for the rest of this process.
 let scanSnapshotsAllowed = true
 
@@ -224,22 +230,28 @@ async function computeRootSignatureAsync(dirPath: string): Promise<string | null
 
 async function scanDirectoryRawAsync(dirPath: string): Promise<RawVideoEntry[]> {
   const entries: RawVideoEntry[] = []
+  const unreadable = new Set<string>()
   async function walk(dir: string): Promise<void> {
     let items: fs.Dirent[]
     try {
       items = await fsp.readdir(dir, { withFileTypes: true })
     } catch {
+      unreadable.add(dir)
       return // skip directories we can't read, exactly like the sync walk
     }
     for (const entry of items) {
       const fullPath = path.join(dir, entry.name)
       if (entry.isDirectory()) {
         await walk(fullPath)
-      } else if (entry.isFile()) {
+      } else if (entry.isFile() || entry.isSymbolicLink()) {
         const ext = path.extname(entry.name).toLowerCase()
         if (VIDEO_EXTENSIONS.has(ext)) {
           try {
+            // Symlinks report neither isFile nor isDirectory; stat follows the
+            // link, and only files are accepted, so a link to a directory can
+            // never turn the walk into a cycle.
             const stat = await fsp.stat(fullPath)
+            if (!stat.isFile()) continue
             entries.push({
               id: generateVideoId(fullPath),
               name: entry.name,
@@ -248,12 +260,13 @@ async function scanDirectoryRawAsync(dirPath: string): Promise<RawVideoEntry[]> 
               extension: ext.slice(1),
               lastModified: stat.mtimeMs,
             })
-          } catch { /* the file vanished mid-walk; the next revalidation drops it */ }
+          } catch { /* vanished mid-walk or a broken link; the next revalidation drops it */ }
         }
       }
     }
   }
   await walk(dirPath)
+  scanUnreadableDirs.set(dirPath, unreadable)
   return entries
 }
 
@@ -333,35 +346,48 @@ function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
   }
 
   const entries: RawVideoEntry[] = []
+  const unreadable = new Set<string>()
 
   function walk(dir: string) {
+    let items: fs.Dirent[]
     try {
-      const items = fs.readdirSync(dir, { withFileTypes: true })
-      for (const entry of items) {
-        const fullPath = path.join(dir, entry.name)
-        if (entry.isDirectory()) {
-          walk(fullPath)
-        } else if (entry.isFile()) {
-          const ext = path.extname(entry.name).toLowerCase()
-          if (VIDEO_EXTENSIONS.has(ext)) {
-            const stat = fs.statSync(fullPath)
-            entries.push({
-              id: generateVideoId(fullPath),
-              name: entry.name,
-              path: fullPath,
-              size: stat.size,
-              extension: ext.slice(1),
-              lastModified: stat.mtimeMs,
-            })
-          }
-        }
-      }
+      items = fs.readdirSync(dir, { withFileTypes: true })
     } catch {
-      // Skip directories we can't read
+      unreadable.add(dir)
+      return // skip directories we can't read
+    }
+    for (const entry of items) {
+      const fullPath = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(fullPath)
+      } else if (entry.isFile() || entry.isSymbolicLink()) {
+        const ext = path.extname(entry.name).toLowerCase()
+        if (!VIDEO_EXTENSIONS.has(ext)) continue
+        // One unreadable/locked/vanished file must not drop the rest of this
+        // directory, so the stat gets its own guard (the directory readdir is
+        // the only all-or-nothing step). Symlinks are followed via stat, which
+        // also keeps directory links out: only files are accepted.
+        let stat: fs.Stats
+        try {
+          stat = fs.statSync(fullPath)
+        } catch {
+          continue
+        }
+        if (!stat.isFile()) continue
+        entries.push({
+          id: generateVideoId(fullPath),
+          name: entry.name,
+          path: fullPath,
+          size: stat.size,
+          extension: ext.slice(1),
+          lastModified: stat.mtimeMs,
+        })
+      }
     }
   }
 
   walk(dirPath)
+  scanUnreadableDirs.set(dirPath, unreadable)
   scanCache.set(dirPath, {
     entries,
     rootSignature: computeRootSignature(dirPath) ?? '',
@@ -375,9 +401,11 @@ function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
 function invalidateScanCache(dirPath?: string): void {
   if (dirPath) {
     scanCache.delete(dirPath)
+    scanUnreadableDirs.delete(dirPath)
     scanCacheInvalidatedPaths.add(dirPath)
   } else {
     scanCache.clear()
+    scanUnreadableDirs.clear()
     scanCacheInvalidatedPaths.clear()
     scanSnapshotsAllowed = false
   }
@@ -479,6 +507,10 @@ export type ScanPathStatus = 'online' | 'offline' | 'failed'
 export interface ScanPathHealth {
   path: string
   status: ScanPathStatus
+  // Subdirectories the last completed walk could not enumerate. The root can
+  // answer while a nested folder is unreadable, so this is the only signal
+  // that the entry list is incomplete rather than the folder being empty.
+  unreadableDirs: number
 }
 
 function scanPathStatus(scanPath: string): ScanPathStatus {
@@ -494,12 +526,16 @@ function scanPathStatus(scanPath: string): ScanPathStatus {
 }
 
 function scanPathsHealth(scanPaths: string[]): ScanPathHealth[] {
-  return scanPaths.map(path => ({ path, status: scanPathStatus(path) }))
+  return scanPaths.map(scanPath => ({
+    path: scanPath,
+    status: scanPathStatus(scanPath),
+    unreadableDirs: scanUnreadableDirs.get(scanPath)?.size ?? 0,
+  }))
 }
 
-// True only when every loaded folder was readable for this scan.
+// True only when every loaded folder was fully readable for this scan.
 function isScanComplete(health: ScanPathHealth[]): boolean {
-  return health.every(entry => entry.status === 'online')
+  return health.every(entry => entry.status === 'online' && entry.unreadableDirs === 0)
 }
 
 function getActiveVideoIds(data: AppData): Set<string> {

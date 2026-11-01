@@ -22,7 +22,9 @@ const FACE_FRAMES_DIR = path.join(DATA_DIR, 'face-frames')
 // Video extensions
 const VIDEO_EXTENSIONS = new Set([
   '.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm',
-  '.m4v', '.mpg', '.mpeg', '.3gp', '.ts', '.vob', '.rmvb', '.rm'
+  '.m4v', '.mpg', '.mpeg', '.3gp', '.ts', '.vob', '.rmvb', '.rm',
+  // AVCHD / Blu-ray camcorder streams, DivX, Flash and Ogg media.
+  '.m2ts', '.mts', '.divx', '.f4v', '.ogm', '.ogv', '.asf'
 ])
 
 const DEFAULT_COUNTRIES = ['China', 'USA', 'Japan', 'Korea', 'UK', 'France', 'Germany', 'India', 'Thailand', 'Other']
