@@ -490,6 +490,9 @@ function filterRowsForQuery(rows: RawVideoEntry[], data: AppData, query: VideoQu
           meta.title ?? '',
           meta.year ? String(meta.year) : '',
           ...entryTagNames(data, entry, tagNamesById),
+          ...(meta.cast ?? []),
+          meta.studio ?? '',
+          meta.synopsis ?? '',
           meta.person, meta.country, meta.scene, meta.device,
         ].filter(Boolean).join('\n').toLowerCase()
         const textHit = (term: string) => haystack.includes(term)

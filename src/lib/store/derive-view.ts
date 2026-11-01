@@ -39,6 +39,9 @@ export function filterVideos({ videos, filters, faceClusters, tagNamesById, seri
           v.meta.title ?? '',
           v.meta.year ? String(v.meta.year) : '',
           ...v.tagIds.map(tid => tagNamesById[tid]),
+          ...(v.meta.cast ?? []),
+          v.meta.studio ?? '',
+          v.meta.synopsis ?? '',
           v.meta.person, v.meta.country, v.meta.scene, v.meta.device,
         ].filter(Boolean).join('\n').toLowerCase()
         const textHit = (term: string) => haystack.includes(term)

@@ -37,8 +37,9 @@ export interface VideoMeta {
   // Transient server flag: ffmpeg could not decode this source at all — it is
   // damaged beyond playback in any player. Drives the red CORRUPT badge.
   undecodable?: boolean
-  // Parsed from the filename (smart recognition) or typed by hand; the filename stays
-  // the fallback display everywhere. null means the value was cleared.
+  // Parsed from the filename (smart recognition) or typed by hand. Shown as the
+  // card / player title when set; the filename is the fallback. null means the
+  // value was cleared.
   title?: string | null
   year?: number | null
   // Extended library metadata, edited on the player page.

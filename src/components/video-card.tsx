@@ -660,9 +660,9 @@ export function VideoCard({ video }: VideoCardProps) {
           <a
             href={playerUrl}
             className="block text-xs font-medium text-foreground line-clamp-1 cursor-pointer hover:text-primary transition-smooth"
-            title={video.name}
+            title={video.meta.title ? `${video.meta.title} (${video.name})` : video.name}
           >
-            {video.name}
+            {video.meta.title?.trim() || video.name}
           </a>
           <div className="flex items-center gap-0.5">
             <AddToCollectionButton videoIds={[video.id]} />
@@ -691,6 +691,9 @@ export function VideoCard({ video }: VideoCardProps) {
             <Clock className="h-3 w-3" />
             {new Date(video.lastModified).toLocaleDateString()}
           </span>
+          {video.meta.year ? (
+            <span title="Release year">{video.meta.year}</span>
+          ) : null}
           <div className="ml-auto flex shrink-0 items-center gap-1.5">
             <RevealFolderButton videoId={video.id} videoName={video.name} variant="card" />
             <button
@@ -1102,7 +1105,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
             <summary className="cursor-pointer">File properties (read-only)</summary>
             <dl className="mt-2 space-y-1">
               <div><dt className="inline font-medium">Folder: </dt><dd className="inline break-all">{video.path.replace(/[\\/][^\\/]*$/, '')}</dd></div>
-              <div><dt className="inline font-medium">Modified year: </dt><dd className="inline">{video.lastModified && Number.isFinite(modifiedYear) ? modifiedYear : 'Unknown Date'}</dd></div>
+              <div><dt className="inline font-medium">File modified year: </dt><dd className="inline">{video.lastModified && Number.isFinite(modifiedYear) ? modifiedYear : 'Unknown Date'}</dd></div>
               <div><dt className="inline font-medium">Duplicates: </dt><dd className="inline">{duplicateCount > 1 ? `${duplicateCount} confirmed copies` : 'No confirmed result'}</dd></div>
             </dl>
           </details>

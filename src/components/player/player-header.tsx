@@ -31,7 +31,7 @@ export function PlayerHeader({ video, contextName, collectionId }: {
         <ArrowLeft className="h-5 w-5" />
       </Button>
       <div className="flex min-w-0 flex-1 items-center gap-4">
-        <h2 title={video.name} className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">{video.name}</h2>
+        <h2 title={video.meta.title ? `${video.meta.title} (${video.name})` : video.name} className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">{video.meta.title?.trim() || video.name}</h2>
         {contextName && (
           <span
             title={collectionId ? 'Collection playback: auto-advances to the next video' : 'Series playback: auto-advances to the next episode'}
@@ -46,6 +46,7 @@ export function PlayerHeader({ video, contextName, collectionId }: {
           <span>{formatFileSize(video.size)}</span>
           <span>{video.extension.toUpperCase()}</span>
           <span>{new Date(video.lastModified).toLocaleDateString()}</span>
+          {video.meta.year ? <span title="Release year">{video.meta.year}</span> : null}
           {video.meta.resolution && (
             <span className="rounded bg-primary/20 px-1.5 py-0.5 text-[10px] font-bold text-primary">
               {video.meta.resolution}
