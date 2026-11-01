@@ -204,7 +204,10 @@ test('a marked false positive is removed and never re-added by re-analysis', asy
   f.state.faceTest.analyze(videoId, [{ descriptor: wrong, thumbRgba: fakeThumb(1), thumbSize: 2 }])
   let catalog = (await f.request('GET', '/api/videos/' + videoId + '/faces')).body.data
   assert.equal(catalog.faces.length, 1)
-  const removed = await f.request('DELETE', `/api/faces/${catalog.faces[0].id}`)
+  const faceImpact = await f.request('GET', `/api/faces/${catalog.faces[0].id}/delete-impact`)
+  assert.equal(faceImpact.status, 200)
+  const removed = await f.request('DELETE',
+    `/api/faces/${catalog.faces[0].id}?previewToken=${faceImpact.body.data.previewToken}`)
   assert.equal(removed.status, 200)
   assert.equal(removed.body.data.suppressed, true)
 
@@ -292,7 +295,10 @@ test('deleting a group resets its videos so the pipeline re-detects them', async
   assert.ok(catalog.processedVideoIds.includes(videoId))
   const clusterId = catalog.clusters[0].id
 
-  const removed = await f.request('DELETE', `/api/face-clusters/${clusterId}`)
+  const clusterImpact = await f.request('GET', `/api/face-clusters/${clusterId}/delete-impact`)
+  assert.equal(clusterImpact.status, 200)
+  const removed = await f.request('DELETE',
+    `/api/face-clusters/${clusterId}?previewToken=${clusterImpact.body.data.previewToken}`)
   assert.equal(removed.status, 200)
   catalog = (await f.request('GET', '/api/faces')).body.data
   assert.equal(catalog.clusters.length, 0)

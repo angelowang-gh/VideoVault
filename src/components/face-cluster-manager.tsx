@@ -97,7 +97,10 @@ export function FaceClusterManager({ cluster, onClose }: { cluster: FaceClusterI
       let removed = 0
       for (const faceId of faceIds) {
         try {
-          await api.deleteFace(faceId, true)
+          // Each removal is irreversible, so the server wants the scope it
+          // reported for this face (and whether it is suppressed).
+          const impact = await api.getFaceDeleteImpact(faceId, true)
+          await api.deleteFace(faceId, true, impact.previewToken)
           removed++
         } catch { /* keep going; the row stays for a retry */ }
       }

@@ -15,6 +15,7 @@ import { getFaceVersion, noteFacesChanged } from '../core/library-version'
 import { isTrustedWriteRequest } from '../core/access'
 import { prepareFaceMerge, listFaceMergeHistory, undoFaceMerge } from '../core/face-merge-history'
 import type { MergePair } from '../core/face-merge-history'
+import { previewToken, verifyPreviewToken } from '../core/preview-token'
 
 // --- Shared write guard ---
 // Every route in this module mutates face or person state (or drives the
@@ -1323,21 +1324,73 @@ app.post('/api/faces/orphan-cleanup/merge/preview', (req, res) => mergeOrphanClu
 // orphan at apply time. Unlike cluster deletion this does NOT clear
 // faceProcessed — the video stays analyzed, so the same fragment is not
 // immediately re-detected; "Re-analyze all" remains the way back.
-app.post('/api/faces/orphan-cleanup/purge', (req, res) => {
-  if (!guardWrite(req, res)) return
+const ORPHAN_PURGE_SCOPE = 'face-orphan-purge'
+
+function evaluateOrphanPurge(data: AppData, clusterIds: string[]) {
+  const activeIds = getActiveVideoIds(data)
+  const facesByCluster = facesByClusterIndex(data)
+  const accepted: string[] = []
+  const skipped: Array<{ clusterId: string; reason: string }> = []
+  let faces = 0
+  for (const clusterId of [...new Set(clusterIds)]) {
+    const cluster = data.faceClusters[clusterId]
+    const activeMembers = (facesByCluster.get(clusterId) ?? [])
+      .filter(face => activeIds.has(face.videoId)
+        && isValidFaceDescriptorForEngine(face.descriptor, FACE_ENGINE_ID))
+    if (!cluster || !AUTO_CLUSTER_NAME_RE.test(cluster.name) || cluster.anchored === true
+      || activeMembers.length >= 2) {
+      skipped.push({ clusterId, reason: 'not-an-orphan' })
+      continue
+    }
+    accepted.push(clusterId)
+    faces += (facesByCluster.get(clusterId) ?? []).length
+  }
+  return { accepted, skipped, faces }
+}
+
+function orphanPurgeScope(clusterIds: string[], evaluation: { accepted: string[]; faces: number }) {
+  return { ids: [...new Set(clusterIds)].sort(), clusters: evaluation.accepted.length, faces: evaluation.faces }
+}
+
+function readClusterIds(req: express.Request, res: express.Response): string[] | null {
   const { clusterIds } = req.body ?? {}
   if (!Array.isArray(clusterIds) || clusterIds.length === 0 || clusterIds.length > 2000
     || !clusterIds.every((id: unknown) => typeof id === 'string')) {
     res.status(400).json({ success: false, error: 'clusterIds must be a non-empty array of cluster ids (max 2000)' })
+    return null
+  }
+  return clusterIds as string[]
+}
+
+app.post('/api/faces/orphan-cleanup/purge/preview', (req, res) => {
+  if (!guardWrite(req, res)) return
+  const clusterIds = readClusterIds(req, res)
+  if (!clusterIds) return
+  const data = loadData(true)
+  const evaluation = evaluateOrphanPurge(data, clusterIds)
+  const scope = orphanPurgeScope(clusterIds, evaluation)
+  res.json({ success: true, data: { ...scope, skipped: evaluation.skipped, previewToken: previewToken(ORPHAN_PURGE_SCOPE, scope) } })
+})
+
+app.post('/api/faces/orphan-cleanup/purge', (req, res) => {
+  if (!guardWrite(req, res)) return
+  const clusterIds = readClusterIds(req, res)
+  if (!clusterIds) return
+  const data = loadData()
+  const scope = orphanPurgeScope(clusterIds, evaluateOrphanPurge(data, clusterIds))
+  if (!verifyPreviewToken(ORPHAN_PURGE_SCOPE, scope, req.body?.previewToken)) {
+    res.status(409).json({
+      success: false,
+      error: `This cleanup removes ${scope.faces} face(s) in ${scope.clusters} group(s) and cannot be undone. Reload the orphan list and confirm again.`,
+    })
     return
   }
-  const data = loadData()
-  const activeIds = getActiveVideoIds(data)
-  const facesByCluster = facesByClusterIndex(data)
   const removedFaceIds: string[] = []
   const removedClusterIds: string[] = []
   const skipped: Array<{ clusterId: string; reason: string }> = []
-  for (const clusterId of [...new Set(clusterIds as string[])]) {
+  const facesByCluster = facesByClusterIndex(data)
+  const activeIds = getActiveVideoIds(data)
+  for (const clusterId of [...new Set(clusterIds)]) {
     const cluster = data.faceClusters[clusterId]
     const activeMembers = (facesByCluster.get(clusterId) ?? [])
       .filter(face => activeIds.has(face.videoId)
@@ -1505,12 +1558,43 @@ app.put('/api/face-clusters/:id', (req, res) => {
   res.json({ success: true, data: cluster })
 })
 
+// A group delete drops every member face and its thumbnail, then resets the
+// videos so the pipeline can rebuild groups. That is irreversible, so the
+// impact is reported up front and the write only runs against it.
+const FACE_CLUSTER_DELETE_SCOPE = 'face-cluster-delete'
+
+function faceClusterDeleteScope(data: AppData, cluster: FaceCluster) {
+  const videos = new Set<string>()
+  for (const faceId of cluster.faceIds) {
+    const face = data.faces[faceId]
+    if (face) videos.add(face.videoId)
+  }
+  return { id: cluster.id, name: cluster.name, faces: cluster.faceIds.length, videos: videos.size }
+}
+
+app.get('/api/face-clusters/:id/delete-impact', (req, res) => {
+  const { id } = req.params
+  const data = loadData(true)
+  const cluster = data.faceClusters[id]
+  if (!cluster) { res.status(404).json({ success: false, error: 'Cluster not found' }); return }
+  const scope = faceClusterDeleteScope(data, cluster)
+  res.json({ success: true, data: { ...scope, previewToken: previewToken(FACE_CLUSTER_DELETE_SCOPE, scope) } })
+})
+
 app.delete('/api/face-clusters/:id', (req, res) => {
   if (!guardWrite(req, res)) return
   const { id } = req.params
   const data = loadData()
   const cluster = data.faceClusters[id]
   if (!cluster) { res.status(404).json({ success: false, error: 'Cluster not found' }); return }
+  const scope = faceClusterDeleteScope(data, cluster)
+  if (!verifyPreviewToken(FACE_CLUSTER_DELETE_SCOPE, scope, req.body?.previewToken ?? req.query.previewToken)) {
+    res.status(409).json({
+      success: false,
+      error: `Deleting "${cluster.name}" removes ${scope.faces} face(s) from ${scope.videos} video(s) and cannot be undone. Reload the person list and confirm again.`,
+    })
+    return
+  }
   const memberVideoIds = new Set<string>()
   for (const faceId of cluster.faceIds) {
     const face = data.faces[faceId]
@@ -1804,6 +1888,33 @@ app.post('/api/faces/move', (req, res) => {
 // descriptor lands in the suppression list, so re-analyzing the video drops
 // the same wrong detection instead of re-adding it. `?suppress=0` deletes the
 // record without suppressing (the face may come back on re-analysis).
+// Removing a face is irreversible (its descriptor and thumbnail go away), so
+// it follows the same preview + token rule as the group delete. The suppress
+// flag is part of the scope: "remove but remember the false positive" and
+// "remove and allow re-detection" are different commitments.
+const FACE_DELETE_SCOPE = 'face-delete'
+
+function faceDeleteScope(data: AppData, face: FaceRecord, suppress: boolean) {
+  const cluster = data.faceClusters[face.clusterId]
+  return {
+    faceId: face.id,
+    videoId: face.videoId,
+    clusterId: face.clusterId ?? '',
+    clusterName: cluster?.name ?? '',
+    suppress,
+  }
+}
+
+app.get('/api/faces/:faceId/delete-impact', (req, res) => {
+  const { faceId } = req.params
+  const suppress = req.query.suppress !== '0'
+  const data = loadData(true)
+  const face = data.faces[faceId]
+  if (!face) { res.status(404).json({ success: false, error: 'Face not found' }); return }
+  const scope = faceDeleteScope(data, face, suppress)
+  res.json({ success: true, data: { ...scope, previewToken: previewToken(FACE_DELETE_SCOPE, scope) } })
+})
+
 app.delete('/api/faces/:faceId', (req, res) => {
   if (!guardWrite(req, res)) return
   const { faceId } = req.params
@@ -1811,6 +1922,16 @@ app.delete('/api/faces/:faceId', (req, res) => {
   const data = loadData()
   const face = data.faces[faceId]
   if (!face) { res.status(404).json({ success: false, error: 'Face not found' }); return }
+  const scope = faceDeleteScope(data, face, suppress)
+  if (!verifyPreviewToken(FACE_DELETE_SCOPE, scope, req.body?.previewToken ?? req.query.previewToken)) {
+    res.status(409).json({
+      success: false,
+      error: suppress
+        ? `Removing this face from "${scope.clusterName || 'its group'}" is permanent and cannot be undone. Reload the face list and confirm again.`
+        : 'Removing this face is permanent and cannot be undone. Reload the face list and confirm again.',
+    })
+    return
+  }
   const engine = engineOfDescriptor(face.descriptor, face.engine)
   const cluster = data.faceClusters[face.clusterId]
   if (cluster) {

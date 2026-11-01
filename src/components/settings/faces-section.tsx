@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import { GitMerge, ScanFace } from 'lucide-react'
+import { api } from '@/lib/api'
 import { Button } from '../ui/button'
+import { useConfirm } from '../ui/confirm'
 import { RenameMergeConfirmDialog, findSameNameClusters } from '../person-rename-merge'
 import { FaceEnginePanel } from '../face-engine-panel'
 import { toast } from '../ui/toast'
@@ -15,14 +17,15 @@ export function FaceManagementSection({
 }: {
   clusters: FaceClusterInfo[]
   onRename: (id: string, name: string) => Promise<void>
-  onDelete: (id: string) => Promise<void>
+  onDelete: (id: string, previewToken: string) => Promise<void>
   onMerge: (sourceId: string, targetId: string, previewToken: string) => Promise<void>
 }) {
   const { mergeFaceClusters, dialog: mergeDialog } = useReviewedFaceMerge(onMerge)
+  const { confirm, dialog } = useConfirm()
   const [mergeBusy, setMergeBusy] = useState(false)
   const [editId, setEditId] = useState<string | null>(null)
   const [editName, setEditName] = useState('')
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+  const [deleteBusy, setDeleteBusy] = useState<string | null>(null)
   const [mergeId, setMergeId] = useState<string | null>(null)
   const [mergeTarget, setMergeTarget] = useState('')
   const [renameConflict, setRenameConflict] = useState<{ source: FaceClusterInfo; name: string; targets: FaceClusterInfo[] } | null>(null)
@@ -46,13 +49,25 @@ export function FaceManagementSection({
     }
   }
 
+  // Deleting a group drops every member face, so the confirmation names what
+  // the server says it will destroy instead of only the group name.
   const handleDelete = async (id: string) => {
+    if (deleteBusy) return
+    setDeleteBusy(id)
     try {
-      await onDelete(id)
-      setConfirmDeleteId(null)
-      toast('Person removed', 'info')
+      const impact = await api.getFaceClusterDeleteImpact(id)
+      const faces = impact.faces === 1 ? '1 face' : `${impact.faces} faces`
+      const videos = impact.videos === 1 ? '1 video' : `${impact.videos} videos`
+      const ok = await confirm(
+        `Delete the person "${impact.name}"?\n${faces} from ${videos} will be removed permanently and those videos become unanalyzed for faces (the pipeline re-detects them later, minus faces you marked as false positives). This cannot be undone.`,
+      )
+      if (!ok) return
+      await onDelete(id, impact.previewToken)
+      toast(`Person "${impact.name}" removed (${faces} discarded)`, 'info')
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Failed to delete', 'error')
+    } finally {
+      setDeleteBusy(null)
     }
   }
 
@@ -112,31 +127,26 @@ export function FaceManagementSection({
                   </div>
                   <div className="flex gap-1 shrink-0">
                     <button
-                      onClick={() => { setEditId(c.id); setEditName(c.name); setConfirmDeleteId(null); setMergeId(null) }}
+                      onClick={() => { setEditId(c.id); setEditName(c.name); setMergeId(null) }}
                       className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth"
                     >
                       Edit
                     </button>
                     <button
-                      onClick={() => { setMergeId(mergeId === c.id ? null : c.id); setMergeTarget(''); setConfirmDeleteId(null) }}
+                      onClick={() => { setMergeId(mergeId === c.id ? null : c.id); setMergeTarget('') }}
                       className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth"
                     >
                       Merge
                     </button>
                     <button
-                      onClick={() => { setConfirmDeleteId(confirmDeleteId === c.id ? null : c.id); setMergeId(null) }}
-                      className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth"
+                      onClick={() => { setMergeId(null); void handleDelete(c.id) }}
+                      disabled={deleteBusy === c.id}
+                      className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth disabled:opacity-50"
                     >
-                      {confirmDeleteId === c.id ? 'Confirm?' : 'Delete'}
+                      {deleteBusy === c.id ? 'Checking…' : 'Delete'}
                     </button>
                   </div>
                 </div>
-                {confirmDeleteId === c.id && (
-                  <div className="mt-2 flex items-center justify-between rounded-md bg-destructive/10 px-3 py-2 animate-fade-in">
-                    <p className="text-xs text-foreground">Delete “{c.name}” and its face data? Its videos will be re-detected.</p>
-                    <Button variant="destructive" size="sm" onClick={() => handleDelete(c.id)}>Delete</Button>
-                  </div>
-                )}
                 {mergeId === c.id && (
                   <div className="mt-2 flex items-center gap-2 rounded-md border border-border bg-background px-3 py-2 animate-fade-in">
                     <select
@@ -190,6 +200,7 @@ export function FaceManagementSection({
         />
       )}
       {mergeDialog}
+      {dialog}
     </section>
   )
 }

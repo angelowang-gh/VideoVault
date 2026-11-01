@@ -389,14 +389,22 @@ function OrphanCleanupPanel({ orphanCount }: { orphanCount: number }) {
     if (!report || busy) return
     const ids = report.unmatchedIds
     if (ids.length === 0) return
-    const ok = await confirm(
-      `Delete ${report.totals.unmatched} unmatched fragment(s)?\nOnly single-face, auto-named groups that matched no established person are deleted; their videos stay analyzed (Re-analyze all can rebuild them). This cannot be undone.`
-    )
-    if (!ok) return
     setBusy(true)
     setMessage(null)
     try {
-      const outcome = await api.purgeOrphans(ids)
+      // Re-check against the server before naming a blast radius: the scan
+      // report may be a few seconds old, and the purge only accepts the
+      // scope its preview reported.
+      const preview = await api.previewOrphanPurge(ids)
+      if (preview.clusters === 0) {
+        setMessage('Nothing to delete — those fragments changed since the scan')
+        return
+      }
+      const ok = await confirm(
+        `Delete ${preview.clusters} unmatched fragment(s) (${preview.faces} face${preview.faces === 1 ? '' : 's'})?\nOnly single-face, auto-named groups that matched no established person are deleted; their videos stay analyzed (Re-analyze all can rebuild them). This cannot be undone.`,
+      )
+      if (!ok) return
+      const outcome = await api.purgeOrphans(ids, preview.previewToken)
       await refreshFaces()
       setMessage(`Deleted ${outcome.purged} fragment(s); ${outcome.skipped.length} skipped (changed since the scan)`)
       setRevision(value => value + 1)

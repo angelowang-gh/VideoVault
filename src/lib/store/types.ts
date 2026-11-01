@@ -124,7 +124,7 @@ export interface AppContextType extends AppState {
   refreshPersons: () => Promise<void>
   refreshFaces: () => Promise<void>
   renameFaceCluster: (id: string, name: string) => Promise<void>
-  deleteFaceCluster: (id: string) => Promise<void>
+  deleteFaceCluster: (id: string, previewToken: string) => Promise<void>
   mergeFaceClusters: (sourceId: string, targetId: string, previewToken: string) => Promise<void>
   filteredVideos: VideoFile[]
   // Whole-library total, independent of how many cursor pages are loaded.
@@ -156,7 +156,7 @@ export interface AppContextType extends AppState {
   refreshTrash: () => Promise<void>
   restoreFromTrash: (videoId: string) => Promise<void>
   discardTrashRecord: (videoId: string) => Promise<void>
-  purgeTrashItem: (videoId: string) => Promise<{ purged: number }>
+  purgeTrashItem: (videoId: string, previewToken: string) => Promise<{ purged: number; backupsScrubbed: number }>
 }
 
 export const defaultFilters: Filters = {

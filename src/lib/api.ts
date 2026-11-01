@@ -249,8 +249,15 @@ export const api = {
     request<{ videoId: string; path: string; name: string }>(`/trash/${videoId}/restore`, { method: 'POST', body: JSON.stringify({}) }),
   discardTrashRecord: (videoId: string) =>
     request<void>(`/trash/${videoId}`, { method: 'DELETE' }),
-  purgeTrashItem: (videoId: string) =>
-    request<{ purged: number }>(`/trash/${videoId}/purge`, { method: 'POST', body: JSON.stringify({}) }),
+  purgeTrashItem: (videoId: string, previewToken: string) =>
+    request<{ purged: number; backupsScrubbed: number }>(`/trash/${videoId}/purge`, {
+      method: 'POST',
+      body: JSON.stringify({ previewToken }),
+    }),
+  getTrashPurgeImpact: (videoId: string) =>
+    request<{ videoId: string; name: string; path: string; size: number; deletedAt: number; previewToken: string }>(
+      `/trash/${videoId}/purge-impact`,
+    ),
   revealTrashFolder: (videoId: string) =>
     request<null>(`/trash/${videoId}/reveal`, { method: 'POST', body: JSON.stringify({}) }),
   getOrphans: () => request<{ entries: OrphanEntry[]; scanHealth: { complete: boolean; paths: ScanPathHealth[] } }>('/library/orphans'),
@@ -334,8 +341,12 @@ export const api = {
   getFaces: () => request<FacesResult>('/faces'),
   renameFaceCluster: (id: string, name: string) =>
     request<void>(`/face-clusters/${id}`, { method: 'PUT', body: JSON.stringify({ name }) }),
-  deleteFaceCluster: (id: string) =>
-    request<void>(`/face-clusters/${id}`, { method: 'DELETE' }),
+  deleteFaceCluster: (id: string, previewToken: string) =>
+    request<void>(`/face-clusters/${id}`, { method: 'DELETE', body: JSON.stringify({ previewToken }) }),
+  getFaceClusterDeleteImpact: (id: string) =>
+    request<{ id: string; name: string; faces: number; videos: number; previewToken: string }>(
+      `/face-clusters/${id}/delete-impact`,
+    ),
   getFaceMergeSuggestions: (offset = 0) =>
     request<FaceMergeSuggestionsResult>(`/face-clusters/merge-suggestions?offset=${offset}`),
   excludeMergeSuggestion: (leftId: string, rightId: string) =>
@@ -376,11 +387,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ pairs, previewToken }),
     }),
-  purgeOrphans: (clusterIds: string[]) =>
+  purgeOrphans: (clusterIds: string[], previewToken: string) =>
     request<OrphanCleanupPurgeResult>('/faces/orphan-cleanup/purge', {
       method: 'POST',
-      body: JSON.stringify({ clusterIds }),
+      body: JSON.stringify({ clusterIds, previewToken }),
     }),
+  previewOrphanPurge: (clusterIds: string[]) =>
+    request<{ ids: string[]; clusters: number; faces: number; skipped: Array<{ clusterId: string; reason: string }>; previewToken: string }>(
+      '/faces/orphan-cleanup/purge/preview',
+      { method: 'POST', body: JSON.stringify({ clusterIds }) },
+    ),
 
   // --- Server-side face engine (detection never runs in the browser) ---
   getFaceEngineStatus: () => request<FaceEngineStatus>('/faces/engine/status'),
@@ -407,8 +423,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ faceIds, ...target }),
     }),
-  deleteFace: (faceId: string, suppress = true) =>
-    request<{ suppressed: boolean }>(`/faces/${faceId}${suppress ? '' : '?suppress=0'}`, { method: 'DELETE' }),
+  deleteFace: (faceId: string, suppress: boolean, previewToken: string) =>
+    request<{ suppressed: boolean }>(
+      `/faces/${faceId}?suppress=${suppress ? 1 : 0}`,
+      { method: 'DELETE', body: JSON.stringify({ previewToken }) },
+    ),
+  getFaceDeleteImpact: (faceId: string, suppress = true) =>
+    request<{ faceId: string; videoId: string; clusterId: string; clusterName: string; suppress: boolean; previewToken: string }>(
+      `/faces/${faceId}/delete-impact?suppress=${suppress ? 1 : 0}`,
+    ),
 }
 
 export function getVideoStreamUrl(videoId: string): string {

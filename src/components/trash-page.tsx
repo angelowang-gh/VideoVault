@@ -44,15 +44,26 @@ export function TrashPage() {
     }
   }
 
-  const purge = async (videoId: string, name: string, path: string) => {
+  const purge = async (videoId: string) => {
     if (busyId) return
-    const ok = await confirm(`Permanently delete "${name}" from disk?\n${path}\nThe recycle bin entry is destroyed and the file becomes unrecoverable. This cannot be undone.`)
-    if (!ok) return
     setBusyId(videoId)
     try {
-      const { purged } = await purgeTrashItem(videoId)
-      if (purged > 0) toast(`"${name}" was permanently deleted from disk`, 'success')
-      else toast(`"${name}" was not found in the recycle bin (it may have been emptied already); the restore record was removed`, 'info')
+      // The purge destroys the recycled file and scrubs it out of the daily
+      // backups, so the server states the scope first and only accepts the
+      // write that matches it.
+      const impact = await api.getTrashPurgeImpact(videoId)
+      const ok = await confirm(
+        `Permanently delete "${impact.name}" from disk?\n${impact.path}\n`
+        + 'The recycle-bin entry is destroyed, its metadata is removed and the daily backups are scrubbed, so nothing can bring this file back. This cannot be undone.',
+      )
+      if (!ok) return
+      const { purged, backupsScrubbed } = await purgeTrashItem(videoId, impact.previewToken)
+      if (purged > 0) {
+        toast(`"${impact.name}" was permanently deleted from disk`
+          + (backupsScrubbed > 0 ? ` and scrubbed from ${backupsScrubbed} daily backup(s)` : ''), 'success')
+      } else {
+        toast(`"${impact.name}" was not found in the recycle bin (it may have been emptied already); the restore record was removed`, 'info')
+      }
     } catch (err) {
       toast(`Purge failed: ${(err as Error).message}`, 'error')
     } finally {
@@ -148,7 +159,7 @@ export function TrashPage() {
                     className="text-destructive hover:text-destructive"
                     disabled={busyId !== null || restoringAll}
                     title="Permanently delete the file from disk (purges its recycle bin entry; cannot be undone)"
-                    onClick={() => purge(item.videoId, item.name, item.path)}
+                    onClick={() => purge(item.videoId)}
                   >
                     {busyId === item.videoId ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <XCircle className="h-3.5 w-3.5 mr-1" />}
                     Delete permanently

@@ -249,7 +249,14 @@ test('purging destroys the recycle bin entry and removes the restore record', as
   await f.api('POST', '/api/videos/batch-delete', { videoIds: [f.id] })
   assert.equal(fs.existsSync(f.videoPath), false, 'the file is in the recycle bin before the purge')
 
-  const purged = await f.api('POST', `/api/trash/${f.id}/purge`, {})
+  // The purge is the one irreversible operation, so it reports its scope and
+  // refuses to run without the matching token.
+  const impact = await f.api('GET', `/api/trash/${f.id}/purge-impact`)
+  assert.equal(impact.videoId, f.id)
+  assert.ok(impact.previewToken)
+  await f.api('POST', `/api/trash/${f.id}/purge`, {}, 409)
+
+  const purged = await f.api('POST', `/api/trash/${f.id}/purge`, { previewToken: impact.previewToken })
   assert.equal(purged.purged, 1, 'the recycle bin entry must be located and destroyed')
   assert.ok(purged.backupsScrubbed >= 1, 'the daily backup must be scrubbed')
   assert.equal((await f.api('GET', '/api/trash')).items.length, 0, 'the record is consumed by the purge')

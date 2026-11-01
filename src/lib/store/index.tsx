@@ -384,8 +384,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setState(s => ({ ...s, trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
   }, [])
 
-  const purgeTrashItem = useCallback(async (videoId: string) => {
-    const result = await api.purgeTrashItem(videoId)
+  const purgeTrashItem = useCallback(async (videoId: string, previewToken: string) => {
+    const result = await api.purgeTrashItem(videoId, previewToken)
     setState(s => ({ ...s, trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
     return result
   }, [])
@@ -696,7 +696,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const updatePersons = useCallback(async (list: string[]) => { await api.updatePersons(list); setState(s => ({ ...s, persons: list })) }, [])
 
   const renameFaceCluster = useCallback(async (id: string, name: string) => { await api.renameFaceCluster(id, name); await refreshFaces() }, [refreshFaces])
-  const deleteFaceCluster = useCallback(async (id: string) => { await api.deleteFaceCluster(id); await refreshFaces() }, [refreshFaces])
+  const deleteFaceCluster = useCallback(async (id: string, previewToken: string) => { await api.deleteFaceCluster(id, previewToken); await refreshFaces() }, [refreshFaces])
   const mergeFaceClusters = useCallback(async (sourceId: string, targetId: string, previewToken: string) => {
     await api.mergeFaceClusters(sourceId, targetId, previewToken)
     await refreshFaces()

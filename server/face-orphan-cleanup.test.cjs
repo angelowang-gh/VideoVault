@@ -226,6 +226,23 @@ async function commitPreview(api, method, route, body) {
   return api(method, route, { ...body, previewToken: preview.token })
 }
 
+// Irreversible face writes report their scope first and insist on the token.
+async function deleteFace(api, faceId, { suppress = false } = {}) {
+  const query = `suppress=${suppress ? 1 : 0}`
+  const impact = await api('GET', `/api/faces/${faceId}/delete-impact?${query}`)
+  return api('DELETE', `/api/faces/${faceId}?${query}&previewToken=${impact.previewToken}`)
+}
+
+async function deleteCluster(api, clusterId) {
+  const impact = await api('GET', `/api/face-clusters/${clusterId}/delete-impact`)
+  return api('DELETE', `/api/face-clusters/${clusterId}?previewToken=${impact.previewToken}`)
+}
+
+async function purgeOrphans(api, clusterIds) {
+  const preview = await api('POST', '/api/faces/orphan-cleanup/purge/preview', { clusterIds })
+  return api('POST', '/api/faces/orphan-cleanup/purge', { clusterIds, previewToken: preview.previewToken })
+}
+
 function storedState(f) {
   const tables = f.state.select("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
   return {
@@ -432,9 +449,7 @@ test('bulk merge re-verifies similarity and target eligibility against the live 
 
 test('purge deletes only single-face auto-named fragments and never reschedules their videos', async t => {
   const { f, api } = await cleanupFixture(t)
-  const outcome = await api('POST', '/api/faces/orphan-cleanup/purge', {
-    clusterIds: ['unmatched', 'review', 'alice', 'anchoredfrag'],
-  })
+  const outcome = await purgeOrphans(api, ['unmatched', 'review', 'alice', 'anchoredfrag'])
   assert.deepEqual(outcome, {
     purged: 2,
     skipped: [
@@ -905,8 +920,8 @@ for (const laterRating of [false, true]) {
 for (const [label, mutate] of [
   ['target rename', ({ api }) => api('PUT', '/api/face-clusters/alice', { name: 'Renamed Person' })],
   ['face move', ({ api }) => api('POST', '/api/faces/move', { faceIds: ['high-a'], clusterId: 'multi' })],
-  ['face delete', ({ api }) => api('DELETE', '/api/faces/high-a?suppress=0')],
-  ['target delete', ({ api }) => api('DELETE', '/api/face-clusters/alice')],
+  ['face delete', ({ api }) => deleteFace(api, 'high-a')],
+  ['target delete', ({ api }) => deleteCluster(api, 'alice')],
   ['new target face from the pipeline', ({ f, byName }) => {
     const before = new Set(Object.keys(f.state.getState().faces))
     f.state.faceTest.analyze(byName['noise.mp4'], [
@@ -963,7 +978,7 @@ test('unrelated cluster, face, person and registry edits do not block an explici
   await commitPreview(api, 'POST', MERGE, mergeBody)
   const record = await onlyHistory(api)
   await api('PUT', '/api/face-clusters/multi', { name: 'Unrelated Identity' })
-  await api('DELETE', '/api/faces/review-a?suppress=0')
+  await deleteFace(api, 'review-a')
   await api('PUT', `/api/videos/${byName['plain.mp4']}/meta`, { person: 'New Manual Label', rating: 3 })
   await api('PUT', '/api/persons', { persons: ['New Manual Label'] })
   const expected = json(f.state.getState())
@@ -1084,7 +1099,7 @@ test('permanent cleanup removes affected merge snapshots from the database and b
   const removed = await onlyHistory(api)
   await commitPreview(api, 'POST', MERGE, { sourceId: 'anchoredfrag', targetId: 'unmatched' })
   const kept = (await api('GET', HISTORY)).records.find(record => record.id !== removed.id)
-  await api('DELETE', '/api/faces/high-a?suppress=0')
+  await deleteFace(api, 'high-a')
   f.state.backupDatabaseFile()
   const backups = f.state.listDbBackups()
   assert.ok(backups.length > 0)

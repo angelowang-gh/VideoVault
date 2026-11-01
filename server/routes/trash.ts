@@ -7,6 +7,7 @@ import { app } from '../app'
 import type { DeletedVideoRecord } from '../core/data'
 import { loadData, getRecentlyDeleted, setRecentlyDeleted, deleteDeletedRow, scrubVideoFromBackups, persistCollections, persistVideoMeta, persistVideoTags, persistWatch } from '../core/data'
 import { purgeVideoData, invalidateScanCache } from '../core/scan'
+import { previewToken, verifyPreviewToken } from '../core/preview-token'
 import { isLocalControlRequest } from '../core/access'
 
 // Permanently destroys a recycled file: locates the $I/$R metadata pair that
@@ -244,6 +245,40 @@ app.post('/api/trash/:videoId/reveal', (req, res) => {
   })
 })
 
+// The purge is the only operation that destroys the file at the filesystem
+// level and also scrubs the daily backups, so no recovery path remains. Like
+// the other irreversible writes it reports its scope up front and refuses to
+// run without the matching token.
+const TRASH_PURGE_SCOPE = 'trash-purge'
+
+function trashPurgeScope(record: DeletedVideoRecord) {
+  return { videoId: record.videoId, path: record.path }
+}
+
+app.get('/api/trash/:videoId/purge-impact', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Purging is only available to local clients' })
+    return
+  }
+  const { videoId } = req.params
+  const record = getRecentlyDeleted().find(entry => entry.videoId === videoId)
+  if (!record) {
+    res.status(404).json({ success: false, error: 'Trash record not found' })
+    return
+  }
+  res.json({
+    success: true,
+    data: {
+      videoId: record.videoId,
+      name: record.name,
+      path: record.path,
+      size: record.size,
+      deletedAt: record.deletedAt,
+      previewToken: previewToken(TRASH_PURGE_SCOPE, trashPurgeScope(record)),
+    },
+  })
+})
+
 // Destroys the recycled file permanently: the recycle bin entry is purged from
 // disk (unrecoverable) and the restore record is removed. Host-only by design.
 app.post('/api/trash/:videoId/purge', async (req, res) => {  if (!isLocalControlRequest(req)) {
@@ -258,6 +293,13 @@ app.post('/api/trash/:videoId/purge', async (req, res) => {  if (!isLocalControl
   const record = getRecentlyDeleted().find(entry => entry.videoId === videoId)
   if (!record) {
     res.status(404).json({ success: false, error: 'Trash record not found' })
+    return
+  }
+  if (!verifyPreviewToken(TRASH_PURGE_SCOPE, trashPurgeScope(record), req.body?.previewToken)) {
+    res.status(409).json({
+      success: false,
+      error: `Purging "${record.name}" destroys the file and scrubs it from the daily backups. Open the trash list again and confirm the purge.`,
+    })
     return
   }
   try {

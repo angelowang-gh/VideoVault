@@ -215,7 +215,8 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     if (!ok) return
     setBusyFaceId(face.id)
     try {
-      await api.deleteFace(face.id, true)
+      const impact = await api.getFaceDeleteImpact(face.id, true)
+      await api.deleteFace(face.id, true, impact.previewToken)
       await refreshFaces()
       loadFaces()
       toast('Face removed and marked as false positive', 'success')
