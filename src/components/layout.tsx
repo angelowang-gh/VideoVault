@@ -6,9 +6,11 @@ import {
   Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users, ChevronDown, X, Tag, Calendar,
   Pause, Play, ScanSearch, LoaderCircle, Copy, History, Clock, CheckSquare, ScanFace,
   ListVideo, Shuffle, Tv, Trash2, Menu, PanelLeft, PanelLeftClose, Heart,
+  HelpCircle,
 } from 'lucide-react'
 import { Button } from './ui/button'
 import { getTagColorStyle } from './tag-badge'
+import { ShortcutsDialog } from './shortcuts-dialog'
 import { cn } from '@/lib/utils'
 
 // --- Sidebar navigation state (desktop collapse + mobile drawer) ---
@@ -805,11 +807,19 @@ export function MainTabs({ tab, onChange, showSettings, onCloseSettings, trashCo
 export function TopBar({ nav }: { nav?: SidebarNav }) {
   const { filters, setFilter, viewMode, setViewMode, refreshVideos, setShowSettings, selectionMode, setSelectionMode, setSelectedVideoIds, shuffleSeed, setShuffleSeed, reshuffle } = useApp()
   const [isRefreshing, setIsRefreshing] = useState(false)
+  const [showHelp, setShowHelp] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'k') { e.preventDefault(); inputRef.current?.focus() }
+      if ((e.ctrlKey || e.metaKey) && e.key === 'k') { e.preventDefault(); inputRef.current?.focus(); return }
+      if (e.key !== '?' || e.ctrlKey || e.metaKey || e.altKey) return
+      // Bare "?" is a real character in text fields: never hijack typing there.
+      const target = e.target as HTMLElement | null
+      const tag = target?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return
+      e.preventDefault()
+      setShowHelp(true)
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
@@ -845,17 +855,31 @@ export function TopBar({ nav }: { nav?: SidebarNav }) {
             + 'country:Japan, scene:Beach, person:smith, #tagname — partial matches'}
           value={filters.searchQuery}
           onChange={e => setFilter('searchQuery', e.target.value)}
-          className="h-9 w-full rounded-lg border border-border bg-surface pl-10 pr-4 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
+          className="h-9 w-full rounded-lg border border-border bg-surface pl-10 pr-9 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
         />
+        {/* A title tooltip is invisible on touch, so the syntax also has a
+            tappable entry point here. */}
+        <button
+          type="button"
+          title="Search syntax and keyboard shortcuts"
+          aria-label="Search syntax and keyboard shortcuts"
+          onClick={() => setShowHelp(true)}
+          className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
+        >
+          <HelpCircle className="h-3.5 w-3.5" />
+        </button>
       </div>
       <div className="flex items-center gap-2">
         <Button variant="ghost" size="icon" onClick={handleRefresh} title="Refresh">
           <RefreshCw className={cn("h-4 w-4", isRefreshing && "animate-spin")} />
         </Button>
+        <Button variant="ghost" size="icon" onClick={() => setShowHelp(true)} title="Keyboard shortcuts and search syntax (?)" aria-label="Help">
+          <HelpCircle className="h-4 w-4" />
+        </Button>
         <Button
           variant={selectionMode ? "default" : "ghost"}
           size="sm"
-          title="Batch selection: set tags, rating, country, scene or person for the selected videos"
+          title="Batch selection: set tags, rating, country, scene or person for the selected videos. Shift+click a second card to select the whole range between them."
           aria-pressed={selectionMode}
           onClick={() => { if (selectionMode) setSelectedVideoIds([]); setSelectionMode(!selectionMode) }}
         >
@@ -901,6 +925,7 @@ export function TopBar({ nav }: { nav?: SidebarNav }) {
           <Plus className="h-4 w-4 mr-1" /> Add Folder
         </Button>
       </div>
+      <ShortcutsDialog open={showHelp} onClose={() => setShowHelp(false)} />
     </header>
   )
 }

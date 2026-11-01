@@ -1,6 +1,7 @@
 import express from 'express'
 import { app } from '../app'
 import { isLocalControlRequest } from '../core/access'
+import { stopDlna } from './dlna'
 import {
   hasPassword, verifyPassword, setPassword,
   createSession, sessionCookieHeader, clearSessionCookieHeader,
@@ -140,10 +141,16 @@ app.post('/auth/password', express.json({ limit: '8kb' }), (req, res) => {
   }
   const wasEnabled = hasPassword()
   setPassword(password)
+  // SSDP has no authentication: the moment a password goes on, discovery must
+  // stop announcing a server nobody can browse any more (the byebye also
+  // removes it from renderers that already listed it). Startup refuses to
+  // announce while a password is set; this closes the reverse order.
+  if (hasPassword()) stopDlna()
   res.json({
     success: true,
     data: { enabled: hasPassword(), message: !hasPassword()
-      ? 'Access password removed — LAN access is open again'
-      : wasEnabled ? 'Access password changed — all devices must sign in again' : 'Access password enabled' },
+      ? 'Access password removed — LAN access is open again; turn DLNA back on to announce this server'
+      : wasEnabled ? 'Access password changed — all devices must sign in again'
+      : 'Access password enabled — DLNA discovery stopped' },
   })
 })
