@@ -271,7 +271,7 @@ function createApi(videos, clock, holdGets, tags) {
     getScanPaths: async () => ['/fixture'],
     getFaces: async () => ({ clusters: [], processedVideoIds: [] }),
     mergeFaceClusters: (sourceId, targetId, previewToken) => request('mergeFaceClusters', { sourceId, targetId, previewToken }, null, null, () => null),
-    getLibraryVersion: async () => ({ structureVersion: 0, metaVersion: 0 }),
+    getLibraryVersion: async () => ({ structureVersion: 0, metaVersion: 0, collectionsVersion: 0 }),
     getVideoMetaDelta: async () => ({ reset: false, metaVersion: 0, videos: [] }),
     getTags: async () => { backend.tagGets++; return clone(backend.tags) },
     createTag: (name, color) => request('createTag', { name, color }, null, backend.createTagPlans.shift(),
@@ -282,7 +282,7 @@ function createApi(videos, clock, holdGets, tags) {
       result => { backend.tags = backend.tags.map(tag => tag.id === id ? clone(result) : tag) }),
     updateVideoTags: (videoId, tagIds) => request('updateVideoTags', { videoId, tagIds }, null, backend.videoTagPlans.shift(),
       () => ({ id: videoId, tagIds })),
-    updateVideoClassification: (videoId, tagIds, meta) => request('updateVideoClassification', { videoId, tagIds, meta },
+    updateVideoClassification: (videoId, tagChanges, meta) => request('updateVideoClassification', { videoId, tagChanges, meta },
       null, backend.classificationPlans.shift(),
       () => assert.fail('Classification tests must supply an authoritative server response')),
     getCountries: async () => [], getScenes: async () => [], getPersons: async () => [],
@@ -1212,7 +1212,7 @@ test('classification saves atomically from the authoritative response and recomp
   const before = classificationSnapshot(f.app)
   const { videos, tags, filters } = f.app
   const tagGets = f.backend.tagGets
-  const tagIds = Object.freeze(['other', 'other'])
+  const tagChanges = Object.freeze({ addedTagIds: Object.freeze(['other', 'other']), removedTagIds: Object.freeze([]) })
   const meta = Object.freeze({ country: 'Requested country', scene: 'Requested scene', rating: 4 })
   const response = {
     id: 'a', tagIds: ['other'],
@@ -1232,13 +1232,13 @@ test('classification saves atomically from the authoritative response and recomp
     duration: { '1-5min': 2 }, person: { Before: 2 },
   })
   f.backend.classificationPlans.push({ hold: true })
-  const pending = f.app.updateVideoClassification('a', tagIds, meta)
+  const pending = f.app.updateVideoClassification('a', tagChanges, meta)
   await f.advance(30000)
   const calls = classificationCalls(f)
   assert.equal(calls.length, 1, 'Exactly one classification request per save')
   assert.equal(calls[0].settled, false)
-  assert.deepEqual(calls[0].input, { videoId: 'a', tagIds: ['other', 'other'], meta },
-    'Forward only the sparse edited metadata, not a stale full-video snapshot')
+  assert.deepEqual(calls[0].input, { videoId: 'a', tagChanges, meta },
+    'Forward only the tag increments and sparse edited metadata, not a stale full-video snapshot')
   assert.deepEqual(classificationSnapshot(f.app), before, 'Neither tags nor metadata may change while the response is held')
   assert.equal(f.app.videos, videos)
   assert.equal(f.app.tags, tags)
@@ -1290,16 +1290,16 @@ test('overlapping classification saves preserve intervening video, filter, and d
   const tags = f.app.tags
   const save = f.app.updateVideoClassification
   f.backend.classificationPlans.push({ hold: true }, { hold: true })
-  const first = save('a', ['shared'], {})
-  const second = save('b', ['other'], { country: 'Canada' })
+  const first = save('a', { addedTagIds: ['shared'], removedTagIds: ['other'] }, {})
+  const second = save('b', { addedTagIds: ['other'], removedTagIds: ['shared'] }, { country: 'Canada' })
   f.app.setFilter('selectedTagIds', ['other'])
   f.app.setViewMode('list')
   await f.flush()
   const filters = f.app.filters
   const calls = classificationCalls(f)
   assert.equal(calls.length, 2)
-  assert.deepEqual(calls[0].input, { videoId: 'a', tagIds: ['shared'], meta: {} }, 'Tag-only edits keep metadata sparse')
-  assert.deepEqual(calls[1].input, { videoId: 'b', tagIds: ['other'], meta: { country: 'Canada' } })
+  assert.deepEqual(calls[0].input, { videoId: 'a', tagChanges: { addedTagIds: ['shared'], removedTagIds: ['other'] }, meta: {} }, 'Tag-only edits keep metadata sparse')
+  assert.deepEqual(calls[1].input, { videoId: 'b', tagChanges: { addedTagIds: ['other'], removedTagIds: ['shared'] }, meta: { country: 'Canada' } })
   assert.equal(f.app.videos, original)
   assert.deepEqual(Array.from(f.app.filteredVideos, item => item.id), ['a', 'c'])
   f.stateUpdates.length = 0
@@ -1338,11 +1338,11 @@ test('classification rejection preserves state and counts, and retry accepts emp
   const meta = { rating: 0, country: '' }
   const failure = new ApiError('Classification unavailable', 503)
   f.backend.classificationPlans.push({ hold: true }, { hold: true })
-  const pending = f.app.updateVideoClassification('a', [], meta)
+  const pending = f.app.updateVideoClassification('a', { addedTagIds: [], removedTagIds: [] }, meta)
   await f.flush()
   const calls = classificationCalls(f)
   assert.equal(calls.length, 1)
-  assert.deepEqual(calls[0].input, { videoId: 'a', tagIds: [], meta })
+  assert.deepEqual(calls[0].input, { videoId: 'a', tagChanges: { addedTagIds: [], removedTagIds: [] }, meta })
   assert.deepEqual(classificationSnapshot(f.app), before)
   const rejected = assert.rejects(pending, error => error === failure, 'Propagate the original API rejection')
   calls[0].reject(failure)
@@ -1355,7 +1355,7 @@ test('classification rejection preserves state and counts, and retry accepts emp
   assert.equal(f.stateUpdates.filter(update => update.previous?.videos).length, 0)
   assert.equal(classificationCalls(f).length, 1, 'A failed classification must not automatically resubmit')
 
-  const retry = f.app.updateVideoClassification('a', [], meta)
+  const retry = f.app.updateVideoClassification('a', { addedTagIds: [], removedTagIds: [] }, meta)
   await f.flush()
   assert.deepEqual(classificationSnapshot(f.app), before, 'Retry also waits for its response')
   const retriedCalls = classificationCalls(f)

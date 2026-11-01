@@ -2,7 +2,7 @@ import React, { createContext, useContext, useState, useCallback, useEffect, use
 import { api } from '../api'
 import { buildSeriesIndex } from '../series'
 import { toast } from '../../components/ui/toast'
-import type { Collection, VideoFile, VideoMeta, VideoClassification, SortField, SortDirection, PersonNameConfirmation, WatchState } from '../types'
+import type { Collection, VideoFile, VideoMeta, VideoClassification, VideoTagChanges, SortField, SortDirection, PersonNameConfirmation, WatchState } from '../types'
 import type { AppContextType, AppState, Filters } from './types'
 import { defaultFilters } from './types'
 import { searchParamsToFilters, hasQueryCriteria, queryCriteriaToParams } from '../filters-query'
@@ -458,44 +458,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     init()
   }, [refreshVideos, refreshTags, refreshCollections, refreshTrash, refreshCountries, refreshScenes, refreshPersons])
 
-  // Merges per-video metadata changes (edits from another client, probe
-  // write-backs) into the loaded pages without resetting pagination or the
-  // duplicate queue. Sidebar counts stay stale until the next full refresh.
-  const patchVideoMetaInPlace = useCallback((entries: Array<{ id: string; meta: VideoMeta }>) => {
+  // Merges per-video changes (edits from another client, probe write-backs)
+  // into the loaded pages without resetting pagination or the duplicate queue.
+  // The payload carries tag membership too, so card badges follow another
+  // tab's tag edits. Sidebar counts stay stale until the next full refresh.
+  const patchVideosInPlace = useCallback((entries: Array<{ id: string; meta: VideoMeta; tagIds: string[] }>) => {
     if (entries.length === 0) return
     setState(s => {
-      const metaById = new Map(entries.map(entry => [entry.id, entry.meta]))
+      const entryById = new Map(entries.map(entry => [entry.id, entry]))
       let touched = false
       const videos = s.videos.map(video => {
-        const meta = metaById.get(video.id)
-        if (!meta) return video
+        const entry = entryById.get(video.id)
+        if (!entry) return video
         touched = true
-        return { ...video, meta }
+        return { ...video, meta: entry.meta, tagIds: entry.tagIds }
       })
       return touched ? { ...s, videos } : s
     })
   }, [])
 
   // Follow server-side library changes (folder watching, deletes, moves): poll
-  // a cheap version pair and react only to what moved. structureVersion pays
-  // for a full refresh; metaVersion merges in place. The first poll
-  // establishes the baselines instead of refreshing. While the tab is hidden
-  // the baselines are frozen, so returning to the foreground catches up on the
-  // next tick instead of silently adopting the new version as "seen".
+  // a cheap version triple and react only to what moved. structureVersion pays
+  // for a full refresh; metaVersion merges in place; collectionsVersion only
+  // re-reads the collection list. The first poll establishes the baselines
+  // instead of refreshing. While the tab is hidden the baselines are frozen,
+  // so returning to the foreground catches up on the next tick instead of
+  // silently adopting the new version as "seen".
   useEffect(() => {
     let disposed = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let windowRefetchTimer: ReturnType<typeof setTimeout> | undefined
     let structureBaseline: number | null = null
     let metaBaseline: number | null = null
+    let collectionsBaseline: number | null = null
     let lastStructureRefreshAt = 0
     const tick = async () => {
       try {
         const versions = await api.getLibraryVersion()
         if (disposed) return
-        if (structureBaseline === null || metaBaseline === null) {
+        if (structureBaseline === null || metaBaseline === null || collectionsBaseline === null) {
           structureBaseline = versions.structureVersion
           metaBaseline = versions.metaVersion
+          collectionsBaseline = versions.collectionsVersion
         } else if (!document.hidden && !refreshingLibrary.current) {
           if (versions.structureVersion !== structureBaseline) {
             // Throttled: leave the baseline behind so the change re-triggers
@@ -504,6 +508,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               lastStructureRefreshAt = Date.now()
               structureBaseline = versions.structureVersion
               metaBaseline = versions.metaVersion
+              collectionsBaseline = versions.collectionsVersion
               await refreshVideos()
               if (disposed) return
             }
@@ -514,7 +519,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             // reset means the log no longer covers `since` (server restart or
             // overflow) — only a full refresh can catch up.
             if (delta.reset) await refreshVideos()
-            else patchVideoMetaInPlace(delta.videos)
+            else patchVideosInPlace(delta.videos)
             metaBaseline = delta.metaVersion
             if (disposed) return
             // In query mode the patch alone is not convergence: rows can have
@@ -524,6 +529,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               if (windowRefetchTimer) clearTimeout(windowRefetchTimer)
               windowRefetchTimer = setTimeout(() => { void refetchQueryWindow() }, 1500)
             }
+          }
+          // Collection edits (add/remove/rename) live outside the meta ring.
+          if (!disposed && versions.collectionsVersion !== collectionsBaseline) {
+            collectionsBaseline = versions.collectionsVersion
+            await refreshCollections()
           }
         }
       } catch { /* server briefly unreachable; retry on the next tick */ }
@@ -535,7 +545,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       clearTimeout(timer)
       if (windowRefetchTimer) clearTimeout(windowRefetchTimer)
     }
-  }, [refreshVideos, patchVideoMetaInPlace, refetchQueryWindow])
+  }, [refreshVideos, patchVideosInPlace, refetchQueryWindow, refreshCollections])
 
   const setFilter = useCallback(<K extends keyof Filters>(key: K, value: Filters[K]) => {
     setState(s => ({ ...s, filters: { ...s.filters, [key]: value } }))
@@ -572,8 +582,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, tagIds } : v) }))
   }, [])
 
-  const updateVideoClassification = useCallback(async (videoId: string, tagIds: string[], meta: Partial<VideoClassification>) => {
-    const updated = await api.updateVideoClassification(videoId, tagIds, meta)
+  const updateVideoClassification = useCallback(async (videoId: string, tagChanges: VideoTagChanges, meta: Partial<VideoClassification>) => {
+    const updated = await api.updateVideoClassification(videoId, tagChanges, meta)
     setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, tagIds: updated.tagIds, meta: updated.meta } : v) }))
   }, [])
 

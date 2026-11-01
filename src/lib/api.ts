@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult } from './types'
 
 const BASE = '/api'
 
@@ -60,9 +60,9 @@ export const api = {
     return request<ScanResult>(`/videos${query ? `?${query}` : ''}`)
   },
   getVideo: (videoId: string) => request<VideoFile>(`/videos/${videoId}`),
-  getLibraryVersion: (signal?: AbortSignal) => request<{ structureVersion: number; metaVersion: number }>('/library-version', { signal }),
+  getLibraryVersion: (signal?: AbortSignal) => request<{ structureVersion: number; metaVersion: number; collectionsVersion: number }>('/library-version', { signal }),
   getVideoMetaDelta: (since: number, signal?: AbortSignal) =>
-    request<{ reset: boolean; metaVersion: number; videos: Array<{ id: string; meta: VideoMeta }> }>(`/videos/meta-delta?since=${since}`, { signal }),
+    request<{ reset: boolean; metaVersion: number; videos: Array<{ id: string; meta: VideoMeta; tagIds: string[] }> }>(`/videos/meta-delta?since=${since}`, { signal }),
   getVideoDuplicates: (signal?: AbortSignal) => request<VideoDuplicatesResult>('/video-duplicates', { signal }),
   checkVideoDuplicates: (input: VideoDuplicatesCheckRequest, signal?: AbortSignal) => request<{ generation: string }>('/video-duplicates/check', {
     method: 'POST',
@@ -123,10 +123,13 @@ export const api = {
       body: JSON.stringify({ tagIds }),
     }),
 
-  updateVideoClassification: (videoId: string, tagIds: string[], meta: Partial<VideoClassification>) =>
+  // Increments, not a full set: the editor's tag list is a snapshot taken when
+  // its dialog opened, so replaying it whole would erase tags another client
+  // added in the meantime.
+  updateVideoClassification: (videoId: string, tagChanges: VideoTagChanges, meta: Partial<VideoClassification>) =>
     request<{ id: string; tagIds: string[]; meta: VideoMeta }>(`/videos/${videoId}/classification`, {
       method: 'PUT',
-      body: JSON.stringify({ tagIds, meta }),
+      body: JSON.stringify({ ...tagChanges, meta }),
     }),
 
   updateVideoMeta: (videoId: string, meta: Partial<VideoMeta>) =>
@@ -159,10 +162,12 @@ export const api = {
       body: JSON.stringify({ videoIds, targetPath }),
     }),
 
+  // playedAt is the client's capture time; it lets the server prefer a newer
+  // report from another device over a late-arriving older one.
   saveProgress: (videoId: string, position: number, duration: number) =>
     request<WatchState>(`/videos/${videoId}/progress`, {
       method: 'PUT',
-      body: JSON.stringify({ position, duration }),
+      body: JSON.stringify({ position, duration, playedAt: Date.now() }),
     }),
 
   // Sent on page hide, where a regular request may be dropped.
@@ -170,7 +175,7 @@ export const api = {
     fetch(`${BASE}/videos/${videoId}/progress`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ position, duration }),
+      body: JSON.stringify({ position, duration, playedAt: Date.now() }),
       keepalive: true,
     }),
 

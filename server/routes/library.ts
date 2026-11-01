@@ -53,12 +53,18 @@ app.get('/api/videos/meta-delta', (req, res) => {
     return
   }
   const data = loadData()
-  const videos: Array<{ id: string; meta: VideoMeta }> = []
+  const videos: Array<{ id: string; meta: VideoMeta; tagIds: string[] }> = []
   for (const videoId of delta.videoIds) {
     const meta = data.videoMeta[videoId]
     if (!meta) continue
     // Same transient CORRUPT badge stamping as /api/videos.
-    videos.push({ id: videoId, meta: isDecodeFailureCached(videoId) ? { ...meta, undecodable: true } : meta })
+    videos.push({
+      id: videoId,
+      meta: isDecodeFailureCached(videoId) ? { ...meta, undecodable: true } : meta,
+      // Tag membership travels with the entry: a tag edit in another tab
+      // patches the card badges without a full library reload.
+      tagIds: data.videoTags[videoId] ?? [],
+    })
   }
   res.json({ success: true, data: { reset: false, metaVersion: delta.currentVersion, videos } })
 })

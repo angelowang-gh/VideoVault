@@ -49,6 +49,13 @@ let facetVersion = 0
 export function noteFacetsChanged(): void { facetVersion++ }
 export function getFacetVersion(): number { return facetVersion }
 
+// Collections are their own facet. Watch writes already bump facetVersion every
+// few seconds during playback, so clients key their collection refresh on this
+// counter instead of polling a version that never settles.
+let collectionsVersion = 0
+export function noteCollectionsChanged(): void { collectionsVersion++ }
+export function getCollectionsVersion(): number { return collectionsVersion }
+
 // Face-side data version: clusters, faces, suppressions and merge-suggestion
 // exclusions all land here. The merge-suggestion scan is the one expensive
 // face reader (quadratic in the cluster count), so its memo keys on this

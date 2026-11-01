@@ -1,7 +1,7 @@
 import type {
   VideoFile, Tag, Collection, TrashItem, SeriesGroup, SeriesInfo, VideoMeta,
   VideoClassification, Resolution, Orientation, Rating, DurationCategory,
-  SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation,
+  VideoTagChanges, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation,
   PersonNameConfirmationResult, VideoDuplicatesResult, VideoMigration,
   LibraryCounts,
 } from '../types'
@@ -99,7 +99,7 @@ export interface AppContextType extends AppState {
   removeFromCollection: (id: string, videoIds: string[]) => Promise<void>
   setCollectionOrder: (id: string, videoIds: string[]) => Promise<void>
   updateVideoTags: (videoId: string, tagIds: string[]) => Promise<void>
-  updateVideoClassification: (videoId: string, tagIds: string[], meta: Partial<VideoClassification>) => Promise<void>
+  updateVideoClassification: (videoId: string, tagChanges: VideoTagChanges, meta: Partial<VideoClassification>) => Promise<void>
   updateVideoMeta: (videoId: string, meta: Partial<VideoMeta>) => Promise<void>
   setVideoCover: (videoId: string, shotIndex: number, shotVersion: number) => Promise<void>
   confirmPersonName: (videoId: string, confirmation: PersonNameConfirmation) => Promise<PersonNameConfirmationResult>

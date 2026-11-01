@@ -5,7 +5,7 @@ import type { AppData, PlayStats, ScanPathDefault, SuppressedFace, VideoInfo, Vi
 import { v4 as uuidv4 } from 'uuid'
 import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, ensureDataDir } from './paths'
 import { FACE_ENGINE_ID } from './face-engine'
-import { noteVideoMetaChanged, noteFacetsChanged, noteFacesChanged } from './library-version'
+import { noteVideoMetaChanged, noteFacetsChanged, noteFacesChanged, noteCollectionsChanged } from './library-version'
 
 
 function applyDataMigrations(data: AppData): AppData {
@@ -604,6 +604,9 @@ function persistVideoTags(videoId: string): void {
       db.prepare('DELETE FROM video_tags WHERE video_id = ?').run(videoId)
     }
   })
+  // Tag membership rides the meta delta payload, so another tab patches the
+  // card badges instead of waiting for a full library reload.
+  noteVideoMetaChanged(videoId)
 }
 
 // Deleting a tag has to retire it from every video that referenced it, and
@@ -766,6 +769,7 @@ function readLibrarySnapshotRows(): Record<string, { path: string; name: string;
 
 function persistCollections(): void {
   noteFacetsChanged()
+  noteCollectionsChanged()
   const write = db.transaction(() => {
     db.prepare('DELETE FROM collections').run()
     db.prepare('DELETE FROM collection_items').run()

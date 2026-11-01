@@ -2,7 +2,7 @@ import express from 'express'
 import { v4 as uuidv4 } from 'uuid'
 import type { AppData, Tag, VideoMeta } from '../core/types'
 import { app } from '../app'
-import { defaultMeta, loadData, persistSetting, persistTags, persistDeletedTag, persistVideoTags, persistVideoMeta } from '../core/data'
+import { defaultMeta, loadData, persistSetting, persistTags, persistDeletedTag, persistVideoTags, persistVideoMeta, withDbTransaction } from '../core/data'
 import { findVideo } from '../core/scan'
 import { isTrustedWriteRequest } from '../core/access'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
@@ -241,16 +241,39 @@ app.put('/api/videos/:id/tags', (req, res) => {
   res.json({ success: true, data: { id, tagIds: data.videoTags[id] } })
 })
 
+// Tag intents travel either as an explicit full set or as increments. The grid
+// dialog sends increments: the tag list it opened with is a snapshot, so replaying
+// that snapshot as a whole set would erase tags another client added meanwhile.
+const CLASSIFICATION_TAG_KEYS = ['tagIds', 'addedTagIds', 'removedTagIds'] as const
+function isTagIdList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= 100 && value.every((tagId: unknown) => typeof tagId === 'string')
+}
+
 app.put('/api/videos/:id/classification', (req, res) => {
   if (!guardWrite(req, res)) return
   const body = req.body
   const { id } = req.params
   if (!isVideoId(id) || !body || typeof body !== 'object' || Array.isArray(body)
-    || Object.keys(body).length !== 2 || !Array.isArray(body.tagIds)
-    || body.tagIds.some((tagId: unknown) => typeof tagId !== 'string')
     || !body.meta || typeof body.meta !== 'object' || Array.isArray(body.meta)) {
-    res.status(400).json({ success: false, error: 'Valid tagIds and classification metadata are required' })
+    res.status(400).json({ success: false, error: 'A tag edit and classification metadata are required' })
     return
+  }
+  const unknownKey = Object.keys(body).find(key => key !== 'meta' && !(CLASSIFICATION_TAG_KEYS as readonly string[]).includes(key))
+  if (unknownKey) {
+    res.status(400).json({ success: false, error: `Unknown classification field: ${unknownKey}` })
+    return
+  }
+  const fullSet = Object.hasOwn(body, 'tagIds')
+  const incremental = Object.hasOwn(body, 'addedTagIds') || Object.hasOwn(body, 'removedTagIds')
+  if (fullSet === incremental) {
+    res.status(400).json({ success: false, error: 'Send either tagIds or addedTagIds/removedTagIds, not both' })
+    return
+  }
+  for (const key of CLASSIFICATION_TAG_KEYS) {
+    if (Object.hasOwn(body, key) && !isTagIdList(body[key])) {
+      res.status(400).json({ success: false, error: `${key} must be an array of tag ids` })
+      return
+    }
   }
   // This route edits the classification triple only, so it stays narrower than
   // the shared writable set: the extended fields (cast, synopsis, favorite)
@@ -272,11 +295,24 @@ app.put('/api/videos/:id/classification', (req, res) => {
     return
   }
   const knownTags = new Set(data.tags.map(tag => tag.id))
-  if (body.tagIds.some((tagId: string) => !knownTags.has(tagId))) {
+  const referenced = [...(body.tagIds ?? []), ...(body.addedTagIds ?? [])] as string[]
+  if (referenced.some((tagId: string) => !knownTags.has(tagId))) {
     res.status(400).json({ success: false, error: 'A selected tag no longer exists. Reopen the editor.' })
     return
   }
-  const tagIds = [...new Set<string>(body.tagIds)]
+  let tagIds: string[]
+  if (fullSet) {
+    const unique = [...new Set<string>(body.tagIds)]
+    tagIds = body.tagIds.length === unique.length ? body.tagIds : unique
+  } else {
+    // Increments apply to the stored set, not to whatever the caller last saw.
+    const removed = new Set<string>(body.removedTagIds ?? [])
+    const next = (data.videoTags[id] ?? []).filter(tagId => !removed.has(tagId))
+    for (const tagId of (body.addedTagIds ?? []) as string[]) {
+      if (!next.includes(tagId)) next.push(tagId)
+    }
+    tagIds = next
+  }
   const merged = { ...(data.videoMeta[id] || defaultMeta), ...body.meta }
   stampRatingSource(merged, body.meta as Partial<VideoMeta>)
   data.videoTags[id] = tagIds
@@ -348,12 +384,16 @@ app.post('/api/videos/batch-meta', (req, res) => {
     accepted.set(videoId, patch)
   }
   const data = loadData()
-  for (const [videoId, patch] of accepted) {
-    const merged = { ...(data.videoMeta[videoId] || { ...defaultMeta }), ...patch }
-    stampRatingSource(merged, patch)
-    data.videoMeta[videoId] = merged
-    persistVideoMeta(videoId)
-  }
+  // One transaction for the whole batch: a failure part-way (disk error, crash)
+  // must not leave a client reading a half-applied batch after a refresh.
+  withDbTransaction(() => {
+    for (const [videoId, patch] of accepted) {
+      const merged = { ...(data.videoMeta[videoId] || { ...defaultMeta }), ...patch }
+      stampRatingSource(merged, patch)
+      data.videoMeta[videoId] = merged
+      persistVideoMeta(videoId)
+    }
+  })
   res.json({ success: true })
 })
 
@@ -382,13 +422,15 @@ app.post('/api/videos/batch-tags', (req, res) => {
   }
   const updated: Record<string, string[]> = {}
   const uniqueTagIds = [...new Set<string>(tagIds)]
-  for (const videoId of new Set<string>(videoIds)) {
-    const current = mode === 'add' ? new Set(data.videoTags[videoId] || []) : new Set<string>()
-    for (const tagId of uniqueTagIds) current.add(tagId)
-    data.videoTags[videoId] = [...current]
-    updated[videoId] = [...current]
-    persistVideoTags(videoId)
-  }
+  withDbTransaction(() => {
+    for (const videoId of new Set<string>(videoIds)) {
+      const current = mode === 'add' ? new Set(data.videoTags[videoId] || []) : new Set<string>()
+      for (const tagId of uniqueTagIds) current.add(tagId)
+      data.videoTags[videoId] = [...current]
+      updated[videoId] = [...current]
+      persistVideoTags(videoId)
+    }
+  })
   res.json({ success: true, data: { updated } })
 })
 // --- Countries & Scenes lists ---

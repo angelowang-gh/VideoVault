@@ -12,6 +12,13 @@ function isWatchComplete(position: number, duration: number): boolean {
   return position / duration >= 0.95 || duration - position <= 5
 }
 
+// Two clients playing the same video report every few seconds. A report that
+// arrives after a newer one (reordered delivery, a paused tab flushing late)
+// must not rewind the other client's progress, so the caller's capture time is
+// compared with the stored write. The grace absorbs plain network jitter; it is
+// not a clock-skew correction.
+const PROGRESS_CLOCK_GRACE_MS = 2000
+
 app.put('/api/videos/:id/progress', (req, res) => {
   if (!isTrustedWriteRequest(req)) {
     res.status(403).json({ success: false, error: 'Progress updates are only available to the host machine or same-origin clients' })
@@ -27,14 +34,21 @@ app.put('/api/videos/:id/progress', (req, res) => {
     return
   }
   const body = req.body ?? {}
-  const { position, duration } = body
+  const { position, duration, playedAt } = body
   if (!Number.isFinite(position) || position < 0 || position > 2592000
-    || (duration !== undefined && (!Number.isFinite(duration) || duration <= 0 || duration > 2592000))) {
-    res.status(400).json({ success: false, error: 'Valid position and optional duration are required' })
+    || (duration !== undefined && (!Number.isFinite(duration) || duration <= 0 || duration > 2592000))
+    || (playedAt !== undefined && (!Number.isFinite(playedAt) || playedAt < 0))) {
+    res.status(400).json({ success: false, error: 'Valid position, optional duration and optional playedAt are required' })
     return
   }
   const data = loadData()
   const previous = data.watchState[id]
+  if (previous && typeof playedAt === 'number' && previous.lastPlayedAt > playedAt + PROGRESS_CLOCK_GRACE_MS) {
+    // A newer report already owns this position; hand it back so the client
+    // resumes from the authoritative state instead of overwriting it.
+    res.json({ success: true, data: previous })
+    return
+  }
   const safeDuration = duration ?? previous?.duration ?? 0
   const watched = (Number.isFinite(safeDuration) && isWatchComplete(position, safeDuration)) || previous?.watched === true
   const state: WatchState = {

@@ -16,6 +16,13 @@ export interface WatchState {
   lastPlayedAt: number
 }
 
+// Tag membership is edited as increments so a snapshot taken earlier cannot
+// erase tags another client added in the meantime.
+export interface VideoTagChanges {
+  addedTagIds: string[]
+  removedTagIds: string[]
+}
+
 // Aggregated per-session watch statistics from the server's play_events log.
 export interface PlayStats {
   daily: Array<{ day: string; seconds: number; plays: number }>

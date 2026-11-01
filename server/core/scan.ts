@@ -5,7 +5,7 @@ import chokidar, { type FSWatcher } from 'chokidar'
 import type { AppData, ScanPathDefault, VideoInfo, VideoMeta, WatchState } from './types'
 import { VIDEO_EXTENSIONS, SHOTS_DIR, THUMB_DIR, getThumbPath, getCoverPath, getFaceThumbPath, getRemuxPath, getAllHlsDirs } from './paths'
 import { defaultMeta, loadData, persistVideoPurge, persistScanSnapshot, loadScanSnapshot, persistVideoMetas } from './data'
-import { getMetaVersion } from './library-version'
+import { getMetaVersion, getCollectionsVersion } from './library-version'
 
 // --- Helpers ---
 
@@ -633,8 +633,8 @@ export function markProductionListening(): void { productionListening = true }
 // would otherwise see every tick scan folders, fork ffmpeg or start network
 // downloads — stays completely idle.
 export function isProductionListening(): boolean { return productionListening }
-export function getLibraryVersion(): { structureVersion: number; metaVersion: number } {
-  return { structureVersion, metaVersion: getMetaVersion() }
+export function getLibraryVersion(): { structureVersion: number; metaVersion: number; collectionsVersion: number } {
+  return { structureVersion, metaVersion: getMetaVersion(), collectionsVersion: getCollectionsVersion() }
 }
 
 // Without a watcher, synchronous tree signatures remain the freshness authority.

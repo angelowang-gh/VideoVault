@@ -887,6 +887,10 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
   const dialogRef = useRef<HTMLDialogElement>(null)
   const submitting = useRef(false)
   const [selectedIds, setSelectedIds] = useState(video.tagIds)
+  // The tag list this dialog opened with. Saves travel as increments against
+  // it, so tags another client added meanwhile are never erased by this tab's
+  // older snapshot.
+  const initialTagIds = useRef(video.tagIds)
   const [metaDraft, setMetaDraft] = useState<Partial<VideoClassification>>({})
   const [titleDraft, setTitleDraft] = useState(video.meta.title ?? '')
   const [yearDraft, setYearDraft] = useState(video.meta.year ? String(video.meta.year) : '')
@@ -905,7 +909,11 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
     if (nextYear !== null && Number.isFinite(nextYear) && nextYear >= 1900 && nextYear <= 2100) titleYearPatch.year = nextYear
     else if (nextYear === null) titleYearPatch.year = null
   }
-  const changed = selectedIds.length !== video.tagIds.length || selectedIds.some(id => !video.tagIds.includes(id)) || Object.keys(metaPatch).length > 0 || Object.keys(titleYearPatch).length > 0
+  const tagChanges = {
+    addedTagIds: selectedIds.filter(id => !initialTagIds.current.includes(id)),
+    removedTagIds: initialTagIds.current.filter(id => !selectedIds.includes(id)),
+  }
+  const changed = tagChanges.addedTagIds.length > 0 || tagChanges.removedTagIds.length > 0 || Object.keys(metaPatch).length > 0 || Object.keys(titleYearPatch).length > 0
   const currentMeta = { ...video.meta, ...metaDraft }
   const filteredTags = tags.filter(tag => tag.name.toLocaleLowerCase().includes(tagQuery.trim().toLocaleLowerCase()))
   const fields: Array<{ key: keyof VideoClassification; label: string; options: string[]; labels?: Record<string, string> }> = [
@@ -957,7 +965,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
   }
 
   const persistCurrent = async () => {
-    await updateVideoClassification(video.id, selectedIds, metaPatch)
+    await updateVideoClassification(video.id, tagChanges, metaPatch)
     if (Object.keys(titleYearPatch).length > 0) await updateVideoMeta(video.id, titleYearPatch as Partial<VideoMeta>)
   }
 
@@ -986,7 +994,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
     const folderPatch: Partial<VideoMeta> = { ...metaPatch }
     if (typeof titleYearPatch.title === 'string') folderPatch.title = titleYearPatch.title
     if (typeof titleYearPatch.year === 'number') folderPatch.year = titleYearPatch.year
-    const addedTagIds = selectedIds.filter(id => !video.tagIds.includes(id))
+    const addedTagIds = tagChanges.addedTagIds
     if (Object.keys(folderPatch).length === 0 && addedTagIds.length === 0) {
       toast('No changes to apply yet — edit the fields or tags first', 'info')
       return
