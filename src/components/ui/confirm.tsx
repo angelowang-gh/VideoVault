@@ -1,7 +1,11 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Button } from './button'
 
+// Confirmation modal shared by every destructive action in the app. It uses a
+// native <dialog> + showModal() — the same pattern as the tag and face-merge
+// dialogs — so focus is trapped inside, Esc is handled by the browser, the
+// backdrop blocks the page underneath, and focus returns to the opener on close.
 export function ConfirmDialog({
   open,
   message,
@@ -13,20 +17,60 @@ export function ConfirmDialog({
   onConfirm: () => void
   onCancel: () => void
 }) {
+  const descriptionId = useId()
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const cancelRef = useRef<HTMLButtonElement>(null)
+  const openerRef = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const dialog = dialogRef.current
+    if (!dialog) return
+    openerRef.current = document.activeElement as HTMLElement | null
+    dialog.showModal()
+    // Destructive default: the safe action gets the initial focus.
+    cancelRef.current?.focus()
+    return () => {
+      dialog.close()
+      const opener = openerRef.current
+      if (!opener?.isConnected) return
+      opener.focus()
+      // The opener's selector may still be disabled until it rerenders.
+      requestAnimationFrame(() => {
+        if (opener.isConnected && (document.activeElement === document.body || document.activeElement?.tagName === 'DIALOG')) opener.focus()
+      })
+    }
+  }, [open])
+
   if (!open) return null
   // Portal to the body: callers inside video cards sit in the virtualized
   // grid's transformed rows, which would otherwise position and clip this
-  // fixed overlay inside the card.
+  // overlay inside the card.
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm animate-fade-in">
-      <div className="max-h-[85dvh] w-[calc(100%-2rem)] max-w-sm overflow-y-auto rounded-xl border border-border bg-card p-6 shadow-card-hover animate-scale-in">
-        <p className="text-sm text-foreground mb-6 whitespace-pre-line">{message}</p>
-        <div className="flex justify-end gap-3">
-          <Button variant="ghost" size="sm" onClick={onCancel}>Cancel</Button>
-          <Button size="sm" onClick={onConfirm}>Confirm</Button>
-        </div>
+    <dialog
+      ref={dialogRef}
+      aria-modal="true"
+      aria-label="Confirm action"
+      aria-describedby={descriptionId}
+      onCancel={event => { event.preventDefault(); event.stopPropagation(); onCancel() }}
+      onKeyDown={event => {
+        event.stopPropagation()
+        // Belt and braces: resolve through the key handler as well, so Esc
+        // still cancels even if the dialog's cancel event is not delivered.
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          onCancel()
+        }
+      }}
+      onClick={event => { event.stopPropagation(); if (event.target === event.currentTarget) onCancel() }}
+      className="m-auto max-h-[85dvh] w-[calc(100%-2rem)] max-w-sm overflow-y-auto rounded-xl border border-border bg-card p-6 text-foreground shadow-card-hover backdrop:bg-background/80 backdrop:backdrop-blur-sm"
+    >
+      <p id={descriptionId} className="mb-6 whitespace-pre-line text-sm">{message}</p>
+      <div className="flex justify-end gap-3">
+        <Button ref={cancelRef} variant="ghost" size="sm" onClick={onCancel}>Cancel</Button>
+        <Button size="sm" onClick={onConfirm}>Confirm</Button>
       </div>
-    </div>,
+    </dialog>,
     document.body,
   )
 }
