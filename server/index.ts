@@ -21,6 +21,7 @@ import { startFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, a
 import { startMetaBackfill, getMetaBackfillStatus, __drainMetaBackfillForTests, __resetMetaBackfillForTests } from './core/meta-backfill'
 import { facePoseMetrics, alignedSharpness } from './core/face-engine'
 import { isUserNamedCluster, planClusterMerges } from './core/face-recluster'
+import { logError } from './core/logger'
 
 // Route modules register their handlers on import; the order mirrors the
 // original single-file registration order.
@@ -37,6 +38,30 @@ import './routes/stream'
 import './routes/backup'
 import './routes/dlna'
 import './routes/auth'
+
+// --- API error envelope ---
+// Registered after every route, so a handler that throws lands here instead of
+// Express's default HTML error page. The client's api.ts can only degrade an
+// HTML body to "Request failed (500)", which throws away the real reason; a
+// JSON envelope keeps it visible in the UI and in the request log.
+app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  const isApi = req.path.startsWith('/api') || req.path.startsWith('/video-stream')
+  const status = typeof (err as { status?: unknown })?.status === 'number'
+    ? (err as { status: number }).status
+    : typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+      ? (err as { statusCode: number }).statusCode
+      : 500
+  const message = err instanceof Error ? err.message : String(err)
+  logError(`${req.method} ${req.originalUrl} failed:`, err)
+  if (!isApi) { next(err); return }
+  if (res.headersSent) return
+  // body-parser's own rejections are user-facing facts, not server faults.
+  const type = (err as { type?: string })?.type
+  const detail = type === 'entity.too.large' ? 'Request body too large'
+    : type === 'entity.parse.failed' ? 'Request body is not valid JSON'
+      : message || 'Internal server error'
+  res.status(status).json({ success: false, error: detail })
+})
 
 // --- Production static hosting ---
 // `npm start` builds the client (tsc -b && vite build) and serves dist/ from
@@ -71,6 +96,21 @@ startFacePipeline()
 // Same for the metadata backfill: duration/resolution/codec coverage reaches
 // 100% without any user action and stays there as files come and go.
 startMetaBackfill()
+
+// A background-heavy process must not die silently on an unhandled rejection:
+// Node's default is to terminate, which leaves nothing but a vanished service.
+// Log with a timestamp and keep serving — the loops this server runs (face
+// pipeline, metadata backfill) are explicitly retryable, and both now guard
+// their own ticks, so reaching this handler means something unexpected.
+// The node:test runner owns these signals in tests, so leave them alone there.
+if (!process.env.NODE_TEST_CONTEXT) {
+  process.on('unhandledRejection', reason => {
+    logError('unhandled rejection:', reason)
+  })
+  process.on('uncaughtException', err => {
+    logError('uncaught exception:', err)
+  })
+}
 
 // ffmpeg children must not outlive the server — a still-running transcode
 // would keep writing into a directory the next startup wipes as stale.

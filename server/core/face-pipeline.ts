@@ -541,7 +541,24 @@ async function processVideo(video: VideoInfo): Promise<void> {
   }
 }
 
+// A background tick must never take the process down. Node terminates on an
+// unhandled rejection, and this loop runs for the life of the service: one
+// failed database read (disk full, a bad handle, a transient I/O error) used
+// to be a process-wide outage. Everything below the gate is a retry, not a
+// crash.
 async function tick(): Promise<void> {
+  try {
+    await tickOnce()
+  } catch (err) {
+    console.error('[face-pipeline] tick failed:', err)
+    // Clear the in-flight markers in case the failure landed between
+    // `processing = true` and its try/finally.
+    processing = false
+    currentVideoId = null
+  }
+}
+
+async function tickOnce(): Promise<void> {
   if (processing) return
   if (process.env.VIDEOVAULT_FACE_PIPELINE === '0') return
   // The pipeline only exists for the real, listening server. The VM test

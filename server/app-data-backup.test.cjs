@@ -282,11 +282,13 @@ test('import validation rejects malformed payloads and leaves stored data unchan
   const backupsBefore = backupFiles(f.dataDir)
 
   // body-parser's default strict mode rejects JSON scalars and broken syntax
-  // with its own 400 page before route validation ever runs.
+  // with its own 400 before route validation ever runs. Those failures must
+  // still answer with the API envelope, not Express's HTML error page.
   for (const rawBody of ['null', '"text"', '{broken']) {
     const response = await f.server.request('POST', '/api/app-data/import', { rawBody })
     assert.equal(response.status, 400, `payload ${rawBody}`)
-    assert.equal(response.body, null, 'parser rejections answer with a non-JSON error page')
+    assert.deepEqual(response.body, { success: false, error: 'Request body is not valid JSON' },
+      'parser rejections use the JSON error envelope')
   }
 
   const cases = [

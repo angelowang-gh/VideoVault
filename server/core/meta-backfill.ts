@@ -94,7 +94,20 @@ async function drainOnce(): Promise<void> {
   }
 }
 
+// Same rule as the face pipeline: the tick is the whole background loop, so a
+// thrown error (pending-set computation, a database read) must be logged and
+// retried on the next interval instead of becoming an unhandled rejection that
+// terminates Node.
 async function tick(): Promise<void> {
+  try {
+    await tickOnce()
+  } catch (err) {
+    console.error('[meta-backfill] tick failed:', err)
+    draining = false
+  }
+}
+
+async function tickOnce(): Promise<void> {
   if (draining) return
   if (isPaused() || process.env.VIDEOVAULT_META_BACKFILL === '0') return
   // Same gate as the face pipeline: the VM test harness stubs app.listen, and
