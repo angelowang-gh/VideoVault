@@ -692,6 +692,11 @@ function stampDecodeFailuresForPage(videos: VideoInfo[]) {
 
 app.get('/api/videos', (req, res) => {
   const data = loadData()
+  // This GET intentionally carries write-side effects, all idempotent and
+  // self-healing for a filesystem-backed library: start watchers, reconcile ids
+  // whose file was renamed outside the app (rewriting the snapshot), and
+  // schedule a throttled revalidation walk. A "pure read" here would strand
+  // externally renamed files on their old ids until the next restart.
   // Restarts and imports change the folder list without touching the endpoints
   // above; the no-op key check keeps this free in the steady state.
   syncLibraryWatchers(data.scanPaths)
@@ -1124,6 +1129,42 @@ app.get('/api/videos/:videoId', (req, res) => {
   res.json({ success: true, data: video })
 })
 
+// Batch file operations accept an optional Idempotency-Key. Without one, a
+// retried delete/move is indistinguishable from a real failure ("file still
+// exists", "a file with this name is already there"), which is exactly the
+// report the user sees after a flaky network replay. With one, the first
+// successful answer is stored briefly and handed back verbatim.
+const IDEMPOTENT_BATCH_TTL_MS = 10 * 60 * 1000
+const idempotentBatchResults = new Map<string, { at: number; status: number; body: unknown }>()
+
+function idempotencyKeyOf(req: express.Request): string | null {
+  const key = req.get('Idempotency-Key')
+  return key && /^[A-Za-z0-9_-]{1,80}$/.test(key) ? key : null
+}
+
+function replayIdempotentBatch(req: express.Request, res: express.Response): boolean {
+  const key = idempotencyKeyOf(req)
+  if (!key) return false
+  const record = idempotentBatchResults.get(key)
+  if (!record) return false
+  if (Date.now() - record.at > IDEMPOTENT_BATCH_TTL_MS) {
+    idempotentBatchResults.delete(key)
+    return false
+  }
+  res.status(record.status).json(record.body)
+  return true
+}
+
+function rememberIdempotentBatch(req: express.Request, status: number, body: unknown): void {
+  const key = idempotencyKeyOf(req)
+  if (!key || status >= 400) return
+  const now = Date.now()
+  for (const [existing, record] of idempotentBatchResults) {
+    if (now - record.at > IDEMPOTENT_BATCH_TTL_MS) idempotentBatchResults.delete(existing)
+  }
+  idempotentBatchResults.set(key, { at: now, status, body })
+}
+
 app.post('/api/videos/batch-delete', async (req, res) => {
   if (!isLocalControlRequest(req)) {
     res.status(403).json({ success: false, error: 'Deleting videos is only available to local clients' })
@@ -1133,6 +1174,7 @@ app.post('/api/videos/batch-delete', async (req, res) => {
     res.status(415).json({ success: false, error: 'A JSON request is required' })
     return
   }
+  if (replayIdempotentBatch(req, res)) return
   const videos = resolveVideosForFileOps(res, (req.body ?? {}).videoIds)
   if (!videos) return
   if (process.platform !== 'win32') {
@@ -1176,7 +1218,9 @@ app.post('/api/videos/batch-delete', async (req, res) => {
     return
   }
   invalidateScanCache()
-  res.json({ success: true, data: { deleted, kept } })
+  const body = { success: true, data: { deleted, kept } }
+  rememberIdempotentBatch(req, 200, body)
+  res.json(body)
 })
 
 app.post('/api/videos/batch-move', (req, res) => {
@@ -1188,6 +1232,7 @@ app.post('/api/videos/batch-move', (req, res) => {
     res.status(415).json({ success: false, error: 'A JSON request is required' })
     return
   }
+  if (replayIdempotentBatch(req, res)) return
   const body = req.body ?? {}
   const videos = resolveVideosForFileOps(res, body.videoIds)
   if (!videos) return
@@ -1244,7 +1289,9 @@ app.post('/api/videos/batch-move', (req, res) => {
     return
   }
   invalidateScanCache()
-  res.json({ success: true, data: { moved, failed } })
+  const response = { success: true, data: { moved, failed } }
+  rememberIdempotentBatch(req, 200, response)
+  res.json(response)
 })
 // --- Orphaned data report + cleanup ---
 
@@ -1565,8 +1612,18 @@ app.get('/api/videos/:videoId/device', async (req, res) => {
   const existing = data.videoMeta[videoId]?.device
   if (typeof existing === 'string') {
     // Device already probed; the codec may still be missing on older entries.
-    if (typeof data.videoMeta[videoId]?.codec !== 'string') void captureProbeMeta(videoId, video.path)
+    if (typeof data.videoMeta[videoId]?.codec !== 'string' && isTrustedWriteRequest(req)) {
+      void captureProbeMeta(videoId, video.path)
+    }
     res.json({ success: true, data: { device: existing || null } })
+    return
+  }
+
+  // The probe writes meta. A read route may only start it for a client that
+  // is already trusted for writes; everyone else gets "not probed yet" and
+  // the SPA can retry when it is the one asking.
+  if (!isTrustedWriteRequest(req)) {
+    res.json({ success: true, data: { device: null } })
     return
   }
 

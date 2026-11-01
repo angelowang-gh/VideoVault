@@ -173,6 +173,9 @@ app.get('/api/app-data/export', (req, res) => {
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
   res.setHeader('Content-Type', 'application/json; charset=utf-8')
   res.setHeader('Content-Disposition', `attachment; filename="app-data-${stamp}.json"`)
+  // A file download, not an API response: the body is the importable document
+  // itself, so it deliberately has no { success, data } envelope. Import accepts
+  // exactly this shape back.
   res.send(JSON.stringify(payload, null, 2))
 })
 

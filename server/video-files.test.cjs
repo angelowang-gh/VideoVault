@@ -113,7 +113,7 @@ async function startServer(tempRoot, behavior) {
         server.closeAllConnections()
       })
     },
-    request(method, route, { body, remoteAddress } = {}) {
+    request(method, route, { body, remoteAddress, headers } = {}) {
       return new Promise((resolve, reject) => {
         const payload = body === undefined ? undefined : JSON.stringify(body)
         const key = String(++requestNumber)
@@ -124,6 +124,7 @@ async function startServer(tempRoot, behavior) {
             ...(payload === undefined ? {} : {
               'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload),
             }),
+            ...headers,
             'x-fixture-request': key,
           },
         }, res => {
@@ -348,6 +349,27 @@ test('moving into the same folder and empty targets are rejected without side ef
     assert.equal(rejected.status, 400, `payload ${JSON.stringify(body)}`)
   }
   assert.deepEqual(f.readState(), before)
+})
+
+test('an idempotency key replays the first batch outcome instead of a false failure', async t => {
+  const f = await fixture(t)
+  f.behavior.deleteFiles = true
+  const key = 'batch-delete-replay-1'
+  const headers = { 'Idempotency-Key': key }
+  const first = await f.server.request('POST', '/api/videos/batch-delete', {
+    body: { videoIds: [f.id] }, headers,
+  })
+  assert.equal(first.status, 200, first.text)
+  assert.deepEqual(first.body.data.deleted, [f.id])
+  assert.deepEqual(first.body.data.kept, [])
+
+  // The video and its file are gone now: replaying the same key must return the
+  // recorded success instead of a fresh "file still exists" failure.
+  const replay = await f.server.request('POST', '/api/videos/batch-delete', {
+    body: { videoIds: [f.id] }, headers,
+  })
+  assert.equal(replay.status, 200, replay.text)
+  assert.deepEqual(replay.body, first.body, 'the replay is identical to the first response')
 })
 
 // A cursor page carries 500 rows, so every counter the sidebar renders used to

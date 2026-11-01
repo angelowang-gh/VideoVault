@@ -254,7 +254,7 @@ function conflictFor(data: AppData, record: MergeRecord | null): string | null {
   } catch { return 'This merge history record is unavailable or incompatible' }
 }
 
-export function listFaceMergeHistory(offset = 0): {
+export function listFaceMergeHistory(offset = 0, limit = 20): {
   records: Array<{
     id: string; createdAt: number; undoneAt: number | null; merges: FaceMergePreview['merges']
     personUpdates: number; canUndo: boolean; conflict: string | null
@@ -262,11 +262,13 @@ export function listFaceMergeHistory(offset = 0): {
   hasMore: boolean
 } {
   const start = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0
+  // One extra row proves "there is another page" without a second COUNT query.
+  const pageSize = Number.isSafeInteger(limit) && limit > 0 ? limit : 20
   const rows = selectSql<HistoryRow>(
-    'SELECT id, created_at, undone_at, data FROM face_merge_history ORDER BY created_at DESC, rowid DESC LIMIT 21 OFFSET ?', start)
+    'SELECT id, created_at, undone_at, data FROM face_merge_history ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?', pageSize + 1, start)
   const current = getState()
   return {
-    records: rows.slice(0, 20).map(row => {
+    records: rows.slice(0, pageSize).map(row => {
       const record = readRecord(row)
       const conflict = row.undone_at !== null ? 'This merge has already been undone' : conflictFor(current, record)
       return {
@@ -275,7 +277,7 @@ export function listFaceMergeHistory(offset = 0): {
         canUndo: conflict === null, conflict,
       }
     }),
-    hasMore: rows.length > 20,
+    hasMore: rows.length > pageSize,
   }
 }
 

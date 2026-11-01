@@ -326,7 +326,7 @@ export function __mergeSuggestionsTest(): { computations: () => number } {
   return { computations: () => mergeSuggestionsComputations }
 }
 
-function serveFaceMergeSuggestions(offset: number): { suggestions: FaceMergeSuggestion[]; total: number; offset: number; computing: boolean } {
+function serveFaceMergeSuggestions(offset: number, limit: number = FACE_PAGE_DEFAULT): { suggestions: FaceMergeSuggestion[]; total: number; offset: number; computing: boolean } {
   const data = loadData(true)
   const excludedPairs = getExcludedMergePairs()
   // getActiveVideoIds walks the scan folders — the liveness signal the old
@@ -373,7 +373,7 @@ function serveFaceMergeSuggestions(offset: number): { suggestions: FaceMergeSugg
   return {
     // Paged: the closest page first, and pairs the user dismissed as "not the
     // same person" are gone for good instead of re-occupying the top slots.
-    suggestions: all.slice(offset, offset + FACE_MERGE_SUGGESTION_PAGE).map(suggestion => ({
+    suggestions: all.slice(offset, offset + limit).map(suggestion => ({
       ...suggestion,
       distance: Math.round(suggestion.distance * 1000) / 1000,
     })),
@@ -383,11 +383,33 @@ function serveFaceMergeSuggestions(offset: number): { suggestions: FaceMergeSugg
   }
 }
 
+// --- Shared paging contract ---
+// The face lists used to hard-code their page size and accept only ?offset=N,
+// while /api/videos speaks a cursor+limit dialect. Within this module both
+// endpoints now share one offset+limit shape with an explicit default and cap,
+// so a client can page them the same way.
+const FACE_PAGE_DEFAULT = 20
+const FACE_PAGE_MAX = 100
+
+function parseFacePage(req: express.Request): { offset: number; limit: number } | { error: string } {
+  const rawOffset = req.query.offset
+  const rawLimit = req.query.limit
+  if (rawOffset !== undefined && (typeof rawOffset !== 'string' || !/^\d{1,6}$/.test(rawOffset))) {
+    return { error: 'offset must be a non-negative integer' }
+  }
+  const offset = rawOffset === undefined ? 0 : Number(rawOffset)
+  if (!Number.isSafeInteger(offset)) return { error: 'offset must be a non-negative integer' }
+  if (rawLimit !== undefined && (typeof rawLimit !== 'string' || !/^\d{1,3}$/.test(rawLimit))) {
+    return { error: `limit must be an integer between 1 and ${FACE_PAGE_MAX}` }
+  }
+  const limit = rawLimit === undefined ? FACE_PAGE_DEFAULT : Number(rawLimit)
+  if (limit < 1 || limit > FACE_PAGE_MAX) return { error: `limit must be an integer between 1 and ${FACE_PAGE_MAX}` }
+  return { offset, limit }
+}
+
 // Pairs the user dismissed as "not the same person" never come back as
 // suggestions; stored as sorted "idA|idB" keys in the settings table. The key
 // lives in face-recluster.ts so the auto re-cluster respects the same list.
-const FACE_MERGE_SUGGESTION_PAGE = 20
-
 function mergePairKey(a: string, b: string): string {
   return compareStableIds(a, b) <= 0 ? `${a}|${b}` : `${b}|${a}`
 }
@@ -730,6 +752,8 @@ app.post('/api/faces/batch', (req, res) => {
 
 // Match detected face descriptors against known clusters (recommendations only,
 // nothing is persisted) so the client can offer "join this person" choices.
+// POST is a transport choice, not a mutation: the 128-d descriptor array does
+// not fit a query string, while the route itself writes nothing.
 app.post('/api/faces/match', (req, res) => {
   if (!guardWrite(req, res)) return
   const { descriptors } = req.body
@@ -871,12 +895,15 @@ app.get('/api/face-thumbs/:faceId', (req, res) => {
 
 app.get('/api/face-clusters/merge-suggestions', (req, res) => {
   // Even a first request with no data file must not create records or directories.
-  const raw = req.query.offset
-  const offset = typeof raw === 'string' && /^\d{1,6}$/.test(raw) ? Number(raw) : 0
+  const page = parseFacePage(req)
+  if ('error' in page) {
+    res.status(400).json({ success: false, error: page.error })
+    return
+  }
   // Always answers within milliseconds: fresh memo, stale memo with
   // computing:true, or an empty computing response while the chunked
   // background scan grinds. Never blocks the event loop.
-  res.json({ success: true, data: serveFaceMergeSuggestions(offset) })
+  res.json({ success: true, data: serveFaceMergeSuggestions(page.offset, page.limit) })
 })
 
 // Marks a suggested pair as "not the same person": stored persistently and
@@ -1546,6 +1573,9 @@ function applyClusterName(req: express.Request<{ id: string }>, res: express.Res
   res.json({ success: true, data: { cluster: { id: survivingId, name: survivingName }, videos: memberVideos.length, merged: !!mergeTarget } })
 }
 app.put('/api/face-clusters/:id/apply-name', (req, res) => applyClusterName(req, res, false))
+// Preview shares the verb of the write it previews (so the client can send the
+// same payload to either route) but persists nothing: it returns the projected
+// clusters and a preview token, and the commit path is what saves.
 app.put('/api/face-clusters/:id/apply-name/preview', (req, res) => applyClusterName(req, res, true))
 
 app.put('/api/face-clusters/:id', (req, res) => {
@@ -1654,14 +1684,12 @@ app.post('/api/face-clusters/merge', (req, res) => mergeFaceClusters(req, res, f
 app.post('/api/face-clusters/merge/preview', (req, res) => mergeFaceClusters(req, res, true))
 
 app.get('/api/face-clusters/merge-history', (req, res) => {
-  const rawOffset = req.query.offset
-  const offset = rawOffset === undefined ? 0 : Number(rawOffset)
-  if ((rawOffset !== undefined && (typeof rawOffset !== 'string' || !/^\d+$/.test(rawOffset)))
-    || !Number.isSafeInteger(offset) || offset < 0) {
-    res.status(400).json({ success: false, error: 'offset must be a non-negative integer' })
+  const page = parseFacePage(req)
+  if ('error' in page) {
+    res.status(400).json({ success: false, error: page.error })
     return
   }
-  res.json({ success: true, data: listFaceMergeHistory(offset) })
+  res.json({ success: true, data: listFaceMergeHistory(page.offset, page.limit) })
 })
 
 app.post('/api/face-clusters/merge-history/:id/undo', (req, res, next) => {
