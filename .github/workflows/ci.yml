@@ -7,7 +7,15 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # The app is Windows-specific in places (Explorer reveal, the PowerShell
+    # recycle bin, ffmpeg-static's Windows binary), so the Windows job is the
+    # one that exercises the platform the app actually ships on. Ubuntu stays
+    # for the pure logic and to catch accidental case/platform assumptions.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -16,4 +24,10 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      # The server is type-checked by tsc (strict + noUnused*), which until now
+      # only ran inside `npm run build` and therefore never gated a PR.
+      - run: npm run typecheck
       - run: npm test
+      # The client build is also part of the gate: a broken import or a
+      # chunk-splitting regression should fail here, not on `npm start`.
+      - run: npx vite build

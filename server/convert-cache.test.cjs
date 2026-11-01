@@ -332,6 +332,12 @@ test('live transcodes are capped: the third concurrent viewer gets 503 until a s
   })
   const manifest = id => f.server.request('GET', `/video-stream/${id}/hls/index.m3u8`)
 
+  // Pin the software encoder: hardware probes (AMF/NVENC/QSV) can report
+  // available on machines where concurrent sessions still fail, which would
+  // turn a cap assertion into a hardware lottery.
+  const pinned = await f.server.request('PUT', '/api/videos/convert-settings', { body: { encoder: 'libx264', quality: 19 } })
+  assert.equal(pinned.status, 200, pinned.text)
+
   // Three viewers hit long videos at once: the first two start transcoding,
   // the third is refused while both slots are busy.
   const results = await Promise.all([manifest(f.idOf('long1.avi')), manifest(f.idOf('long2.avi')), manifest(f.idOf('long3.avi'))])
