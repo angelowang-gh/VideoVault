@@ -523,20 +523,49 @@ function pruneDbBackups(): void {
   }
 }
 
+// Every persist* helper asks for a chance at the daily snapshot; the ask is a
+// cheap throttled check, the work never blocks the triggering request. Two
+// reasons the old arrangement was wrong: only a handful of metadata writers
+// called it, so a library that was mostly *watched* (progress reports every
+// few seconds) could grow its WAL for days between snapshots; and the
+// checkpoint + synchronous copy ran inside whichever request tripped the gate,
+// stalling the event loop for hundreds of milliseconds.
+let backupScheduled = false
+
 function maybeAutoBackupDatabase(): void {
-  const now = Date.now()
-  if (now - lastBackupCheckAt < DB_BACKUP_CHECK_INTERVAL_MS) return
-  lastBackupCheckAt = now
-  const backups = listDbBackups()
-  if (backups.length) {
-    if (now - backupStampMs(backups[backups.length - 1]) < DB_BACKUP_INTERVAL_MS) return
-  }
-  try {
-    backupDatabaseFile()
-  } catch (err) {
-    // A failed snapshot must never block the persist itself.
-    console.error('[data] auto-backup failed:', err)
-  }
+  if (backupScheduled) return
+  if (Date.now() - lastBackupCheckAt < DB_BACKUP_CHECK_INTERVAL_MS) return
+  backupScheduled = true
+  // Runs after the current request has been answered: a checkpoint blocks the
+  // main thread regardless of caller, so it must at least not delay a response.
+  setImmediate(() => {
+    backupScheduled = false
+    lastBackupCheckAt = Date.now()
+    const backups = listDbBackups()
+    if (backups.length && Date.now() - backupStampMs(backups[backups.length - 1]) < DB_BACKUP_INTERVAL_MS) return
+    try {
+      backupDatabaseFile()
+    } catch (err) {
+      // A failed snapshot must never affect the persist that asked for it.
+      console.error('[data] auto-backup failed:', err)
+    }
+  })
+}
+
+// Between snapshots the WAL only ever grows. A periodic PASSIVE checkpoint
+// moves pages back into the database file without blocking new commits and
+// without truncating (that still happens, briefly, at backup time).
+const WAL_CHECKPOINT_INTERVAL_MS = 15 * 60 * 1000
+let walCheckpointTimer: ReturnType<typeof setInterval> | null = null
+
+function startWalCheckpointTimer(): void {
+  if (walCheckpointTimer) return
+  walCheckpointTimer = setInterval(() => {
+    try { db.pragma('wal_checkpoint(PASSIVE)') } catch { /* closed or busy — next tick retries */ }
+  }, WAL_CHECKPOINT_INTERVAL_MS)
+  // Housekeeping must never hold the process (or a test run) open.
+  const timer = walCheckpointTimer as unknown as { unref?: () => void }
+  if (typeof timer.unref === 'function') timer.unref()
 }
 
 // Flush pending WAL content and release the file handle. Exported for the
@@ -642,6 +671,7 @@ function persistVideoTags(videoId: string): void {
   // Tag membership rides the meta delta payload, so another tab patches the
   // card badges instead of waiting for a full library reload.
   noteVideoMetaChanged(videoId)
+  maybeAutoBackupDatabase()
 }
 
 // Deleting a tag has to retire it from every video that referenced it, and
@@ -674,6 +704,7 @@ function persistVideoMeta(videoId: string): void {
   // Every meta writer (user edits, probe results, covers, person-name applies)
   // funnels through here, so the delta log hook catches them all.
   noteVideoMetaChanged(videoId)
+  maybeAutoBackupDatabase()
 }
 
 // One transaction for a whole folder's default-metadata application: thousands
@@ -689,6 +720,7 @@ export function persistVideoMetas(videoIds: string[]): void {
   })
   guardedPersist(write)
   for (const videoId of videoIds) noteVideoMetaChanged(videoId)
+  maybeAutoBackupDatabase()
 }
 
 // The library census reads only three coarse facts out of a watch row: the
@@ -737,6 +769,7 @@ function persistWatch(videoId: string): void {
       db.prepare('DELETE FROM play_events WHERE video_id = ?').run(videoId)
     }
   })
+  maybeAutoBackupDatabase()
 }
 
 function clearWatchRows(): void {
@@ -746,6 +779,7 @@ function clearWatchRows(): void {
     db.prepare('DELETE FROM play_events').run()
   })
   watchFacetSignatures.clear()
+  maybeAutoBackupDatabase()
 }
 
 // --- Play events (per-session watch statistics) ---
@@ -781,6 +815,7 @@ function clearPlayEvents(): void {
   guardedPersist(() => {
     db.prepare('DELETE FROM play_events').run()
   })
+  maybeAutoBackupDatabase()
 }
 
 // Records one progress report into the session log: extends the open session
@@ -801,6 +836,7 @@ function recordPlayEvent(videoId: string, position: number): void {
         .run(videoId, now, now, position)
     }
   })
+  maybeAutoBackupDatabase()
 }
 
 // Watch statistics over the session log. `days` scopes the daily curve; the
@@ -1053,6 +1089,7 @@ function persistVideoMigration(oldId: string, newId: string): void {
   const signature = watchFacetSignatures.get(oldId)
   watchFacetSignatures.delete(oldId)
   if (signature !== undefined) watchFacetSignatures.set(newId, signature)
+  maybeAutoBackupDatabase()
 }
 
 function deleteVideoMergeHistory(database: Database.Database, videoIds: string[]): void {
@@ -1096,6 +1133,7 @@ function persistVideoPurge(videoId: string, affectedClusterIds: string[], suppre
   })
   noteFacetsChanged()
   noteCollectionsChanged()
+  maybeAutoBackupDatabase()
 }
 
 // --- Supplemental datasets ---
@@ -1400,6 +1438,7 @@ function openAndLoadDatabase(): boolean {
   loadRecentlyDeleted()
   refreshWatchFacetSignatures()
   lastBackupCheckAt = Date.now()
+  startWalCheckpointTimer()
   migrateRatingProvenance()
   // Scan snapshots of paths no longer configured would resurrect as phantom
   // entries on a later re-add; drop them while the authoritative list is known.
@@ -1763,6 +1802,7 @@ export function replaceState(next: AppData): void {
   data = next
   refreshWatchFacetSignatures()
   lastBackupCheckAt = Date.now()
+  startWalCheckpointTimer()
 }
 export function getState(): AppData { return data }
 export function reloadData(): void {
@@ -1787,6 +1827,7 @@ export function persistSettingScalar(key: string, value: unknown): void {
     db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
       .run(key, JSON.stringify(value))
   })
+  maybeAutoBackupDatabase()
 }
 
 // Read counterpart for settings a domain module owns without a place in the
