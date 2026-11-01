@@ -1,5 +1,6 @@
 import { getSettingValue, loadData, persistFaces } from './data'
 import { FACE_ENGINE_ID } from './face-engine'
+import { faceReclusterSimilarity } from './face-settings'
 import type { AppData } from './types'
 
 // --- Whole-library re-cluster ---
@@ -13,11 +14,11 @@ import type { AppData } from './types'
 // means, so dot(centroidA, centroidB) IS the mean cross-face similarity, and a
 // weighted-centroid merge keeps that property through the whole run.
 
-// Bar for automatic merges. Sits between the single-detection auto-join floor
-// (0.45) and the merge-suggestion floor (0.36); average linkage over entire
-// clusters is more robust than one detection vs a centroid, so it can safely
-// work lower than the auto-join bar.
-export const FACE_RECLUSTER_SIMILARITY = 0.42
+// Bar for automatic merges. The default (0.42) sits between the anchored
+// auto-join floor (0.45) and the merge-suggestion floor (0.36); average linkage
+// over entire clusters is more robust than one detection vs a centroid, so it
+// can safely work lower than the auto-join bar. The value is user-tunable in
+// the settings panel (see face-settings.ts).
 
 // Same storage and key format as the merge-suggestion exclusions in
 // routes/people.ts — a pair the user dismissed as "not the same person" must
@@ -222,7 +223,7 @@ export async function reclusterFaceClusters(
   data: AppData,
   options: { threshold?: number; signal?: { aborted: boolean } } = {},
 ): Promise<ReclusterResult> {
-  const threshold = options.threshold ?? FACE_RECLUSTER_SIMILARITY
+  const threshold = options.threshold ?? faceReclusterSimilarity()
   const excludedPairs = new Set(
     (Array.isArray(getSettingValue<unknown>(FACE_MERGE_EXCLUSIONS_KEY, []))
       ? getSettingValue<string[]>(FACE_MERGE_EXCLUSIONS_KEY, [])
@@ -286,7 +287,7 @@ export async function reclusterFaceClusters(
 export const RECLUSTER_ENGINE = FACE_ENGINE_ID
 
 // Convenience wrapper for the periodic pipeline pass: plan, apply, persist.
-export async function reclusterAndPersist(threshold = FACE_RECLUSTER_SIMILARITY): Promise<ReclusterResult> {
+export async function reclusterAndPersist(threshold = faceReclusterSimilarity()): Promise<ReclusterResult> {
   const result = await reclusterFaceClusters(loadData(), { threshold })
   if (result.touchedFaceIds.size > 0 || result.touchedClusterIds.size > 0) {
     persistFaces(result.touchedFaceIds, result.touchedClusterIds, [])

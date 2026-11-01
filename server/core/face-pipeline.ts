@@ -4,10 +4,15 @@ import { createRequire } from 'node:module'
 import { v4 as uuidv4 } from 'uuid'
 import type { AppData, FaceCluster, VideoInfo } from './types'
 import {
-  FACE_ENGINE_ID, FACE_JOIN_SIMILARITY, FACE_VIDEO_DEDUPE_SIMILARITY, FACE_SUPPRESS_SIMILARITY,
-  getFaceEngine, getFaceModelStatus, hasFaceModels, type EngineDetection, type FaceEngine,
+  FACE_ENGINE_ID, FACE_VIDEO_DEDUPE_SIMILARITY, FACE_SUPPRESS_SIMILARITY,
+  getFaceEngine, getFaceModelStatus, hasFaceModels, faceInferenceThreads, setFaceInferenceThreads,
+  type EngineDetection, type FaceEngine,
 } from './face-engine'
-import { FACE_RECLUSTER_SIMILARITY, reclusterAndPersist, isUserNamedCluster } from './face-recluster'
+import { reclusterAndPersist, isUserNamedCluster } from './face-recluster'
+import {
+  faceAnchorJoinSimilarity, faceJoinSimilarity, faceReclusterSimilarity, faceThresholds,
+  faceThreadsSetting, persistFaceThreshold, persistFaceThreads, FACE_THREADS_MAX,
+} from './face-settings'
 import { FACES_DIR, FACE_FRAMES_DIR } from './paths'
 import { clearJob, journalJob, readJob } from './job-journal'
 import { loadData, getSettingValue, persistFaces, persistSettingScalar } from './data'
@@ -47,12 +52,6 @@ const MAX_FACE_YAW = 0.35
 const MIN_FACE_PITCH_RATIO = 0.85
 const MAX_FACE_PITCH_RATIO = 1.45
 const MIN_FACE_SHARPNESS = 50
-
-// Anchored (user-confirmed) clusters claim new detections at this bar. It sits
-// above the generic auto-join floor on purpose: the claim is only interesting
-// when it overrides a wrong best match, and below this bar the borderline
-// review workflows (merge suggestions, orphan cleanup) are the right venue.
-export const ANCHOR_JOIN_SIMILARITY = 0.45
 
 export function isAcceptableFaceDetection(detection: EngineDetection, minFaceSize: number): boolean {
   const faceSize = Math.max(detection.bbox[2] - detection.bbox[0], detection.bbox[3] - detection.bbox[1])
@@ -133,6 +132,10 @@ export interface AnalyzableFace {
 // into the engine's vector space, store faces + thumbnails and mark the video
 // processed. Replaces any previous analysis of the video (both engines).
 function analyzeFrames(data: AppData, videoId: string, faces: AnalyzableFace[]): { created: number; clustersTouched: string[] } {
+  // One settings read per video, not per detection: these come from the
+  // database and the panel can change them while the queue drains.
+  const joinSimilarity = faceJoinSimilarity()
+  const anchorJoinSimilarity = faceAnchorJoinSimilarity()
   const suppressed = Object.values(data.faceSuppressed)
     .filter(entry => entry.videoId === videoId && entry.descriptor.length === 512)
   const kept: AnalyzableFace[] = []
@@ -180,9 +183,9 @@ function analyzeFrames(data: AppData, videoId: string, faces: AnalyzableFace[]):
     // An anchored cluster claims the face at a higher bar than the generic
     // auto-join and overrides the plain best match: a user-vouched identity
     // beats an unconfirmed cluster that happens to score slightly higher.
-    const claimed = bestAnchoredCluster && bestAnchoredSimilarity >= ANCHOR_JOIN_SIMILARITY
+    const claimed = bestAnchoredCluster && bestAnchoredSimilarity >= anchorJoinSimilarity
       ? bestAnchoredCluster
-      : bestCluster && bestSimilarity >= FACE_JOIN_SIMILARITY ? bestCluster : null
+      : bestCluster && bestSimilarity >= joinSimilarity ? bestCluster : null
 
     const faceId = uuidv4()
     if (claimed) {
@@ -360,7 +363,7 @@ async function runPeriodicRecluster(): Promise<void> {
   if (reclusterRunning) return
   reclusterRunning = true
   try {
-    const result = await reclusterAndPersist(FACE_RECLUSTER_SIMILARITY)
+    const result = await reclusterAndPersist(faceReclusterSimilarity())
     if (result.mergedCount > 0) console.log('[face-pipeline] periodic recluster merged', result.mergedCount, 'clusters')
   } catch (err) {
     console.error('[face-pipeline] periodic recluster failed:', err)
@@ -452,6 +455,10 @@ export function getFacePipelineStatus() {
     paused: isPaused(),
     nightOnly: isNightOnly(),
     nightWindow,
+    // Exposed so the panel edits the values actually in force (env override,
+    // stored settings, or the half-core fallback).
+    thresholds: faceThresholds(),
+    threads: faceInferenceThreads(),
     scheduledHold: isScheduledHold(),
     running: processing,
     currentVideoId,
@@ -471,15 +478,28 @@ export interface FacePipelineConfigPatch {
   nightOnly?: boolean
   nightStart?: number
   nightEnd?: number
+  joinSimilarity?: number
+  anchorJoinSimilarity?: number
+  reclusterSimilarity?: number
+  // null restores the automatic half-core cap.
+  threads?: number | null
 }
 
-// Applies the subset of pipeline scheduling settings a request carries; each
-// field is validated independently so one bad value cannot reject the rest.
+// Applies the subset of pipeline settings a request carries; each field is
+// validated independently so one bad value cannot reject the rest.
 export function configureFacePipeline(patch: FacePipelineConfigPatch): void {
   if (patch.paused !== undefined) persistSettingScalar('faceEnginePaused', patch.paused === true)
   if (patch.nightOnly !== undefined) persistSettingScalar('faceEngineNightOnly', patch.nightOnly === true)
   if (patch.nightStart !== undefined) persistSettingScalar('faceEngineNightStart', clampHour(patch.nightStart, 22))
   if (patch.nightEnd !== undefined) persistSettingScalar('faceEngineNightEnd', clampHour(patch.nightEnd, 7))
+  if (patch.joinSimilarity !== undefined) persistFaceThreshold('joinSimilarity', patch.joinSimilarity)
+  if (patch.anchorJoinSimilarity !== undefined) persistFaceThreshold('anchorJoinSimilarity', patch.anchorJoinSimilarity)
+  if (patch.reclusterSimilarity !== undefined) persistFaceThreshold('reclusterSimilarity', patch.reclusterSimilarity)
+  if (patch.threads !== undefined) {
+    persistFaceThreads(patch.threads)
+    // Applied immediately: the session rebuild happens lazily on the next job.
+    setFaceInferenceThreads(patch.threads === null ? null : Math.min(FACE_THREADS_MAX, Math.max(1, Math.floor(patch.threads))))
+  }
 }
 
 async function processVideo(video: VideoInfo): Promise<void> {
@@ -592,6 +612,9 @@ let ticker: NodeJS.Timeout | null = null
 
 export function startFacePipeline(): void {
   if (ticker) return
+  // Persisted inference cap lands before the first job, so the sessions are
+  // built with the value the panel shows (not the auto half-core default).
+  setFaceInferenceThreads(faceThreadsSetting())
   ticker = setInterval(() => { void tick() }, 15_000)
   ticker.unref?.()
   void tick()

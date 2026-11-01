@@ -8,7 +8,10 @@ import { defaultMeta, getSettingValue, loadData, persistFaces, persistSetting, p
 import { FACES_DIR, getFaceThumbPath, saveFaceThumb } from '../core/paths'
 import { getActiveVideoIds, scanDirectory, findVideo } from '../core/scan'
 import { streamFile } from '../core/media'
-import { ANCHOR_JOIN_SIMILARITY, getFacePipelineStatus, configureFacePipeline, reanalyzeFaces } from '../core/face-pipeline'
+import { getFacePipelineStatus, configureFacePipeline, reanalyzeFaces } from '../core/face-pipeline'
+import {
+  faceAnchorJoinSimilarity, FACE_THRESHOLD_MIN, FACE_THRESHOLD_MAX, FACE_THREADS_MIN, FACE_THREADS_MAX,
+} from '../core/face-settings'
 import { FACE_ENGINE_ID, FACE_MERGE_SUGGESTION_SIMILARITY, cosineSimilarity, ensureFaceModels, hasFaceModels, isValidFaceDescriptorForEngine } from '../core/face-engine'
 import { FACE_MERGE_EXCLUSIONS_KEY, reclusterFaceClusters } from '../core/face-recluster'
 import { getFaceVersion, noteFacesChanged } from '../core/library-version'
@@ -1161,6 +1164,9 @@ async function buildOrphanCleanupReport(data: AppData): Promise<OrphanCleanupRep
   }
   const { orphans, anchors } = classifyFaceClusters(data, activeIds, facesByClusterIndex(data))
   const excludedPairs = getExcludedMergePairs()
+  // One settings read for the whole report: the band each orphan lands in
+  // follows the same anchored-join bar the analysis uses.
+  const anchorJoinSimilarity = faceAnchorJoinSimilarity()
 
   const merges: OrphanCleanupCandidate[] = []
   const review: OrphanCleanupCandidate[] = []
@@ -1192,7 +1198,7 @@ async function buildOrphanCleanupReport(data: AppData): Promise<OrphanCleanupRep
       continue
     }
     const band: OrphanCleanupCandidate['band'] | null =
-      best.similarity >= ANCHOR_JOIN_SIMILARITY ? 'high'
+      best.similarity >= anchorJoinSimilarity ? 'high'
         : filenameCarriesName(videoName, best.anchor.cluster.name) ? 'name'
         : best.similarity >= FACE_MERGE_SUGGESTION_SIMILARITY ? 'review'
         : null
@@ -1270,6 +1276,7 @@ function mergeOrphanClusters(req: express.Request, res: express.Response, previe
   const orphanById = new Map(orphans.map(entry => [entry.cluster.id, entry]))
   const anchorById = new Map(anchors.map(entry => [entry.cluster.id, entry]))
   const excludedPairs = getExcludedMergePairs()
+  const anchorJoinSimilarity = faceAnchorJoinSimilarity()
 
   const draft = faceMergeDraft(data)
   const accepted: MergePair[] = []
@@ -1291,7 +1298,7 @@ function mergeOrphanClusters(req: express.Request, res: express.Response, previe
       continue
     }
     const similarity = cosineSimilarity(orphan.face.descriptor, anchor.centroid)
-    const qualifies = similarity >= ANCHOR_JOIN_SIMILARITY
+    const qualifies = similarity >= anchorJoinSimilarity
       || (similarity >= ORPHAN_NAME_SIMILARITY
         && filenameCarriesName(videoNameById.get(orphan.face.videoId) ?? '', anchor.cluster.name))
     if (!qualifies) {
@@ -1701,11 +1708,26 @@ app.post('/api/faces/engine/pause', (req, res) => {
     res.status(400).json({ success: false, error: '`nightOnly` must be boolean; `nightStart`/`nightEnd` must be integers 0-23' })
     return
   }
+  // Clustering bars and the inference thread cap ride on the same endpoint; a
+  // null thread count restores the automatic half-core default.
+  const thresholdsInvalid = (['joinSimilarity', 'anchorJoinSimilarity', 'reclusterSimilarity'] as const)
+    .some(key => body[key] !== undefined && (typeof body[key] !== 'number'
+      || !(body[key] >= FACE_THRESHOLD_MIN) || !(body[key] <= FACE_THRESHOLD_MAX)))
+  const threadsInvalid = body.threads !== undefined && body.threads !== null
+    && (!Number.isInteger(body.threads) || body.threads < FACE_THREADS_MIN || body.threads > FACE_THREADS_MAX)
+  if (thresholdsInvalid || threadsInvalid) {
+    res.status(400).json({ success: false, error: `Thresholds must be numbers ${FACE_THRESHOLD_MIN}–${FACE_THRESHOLD_MAX}; threads an integer ${FACE_THREADS_MIN}–${FACE_THREADS_MAX} or null` })
+    return
+  }
   configureFacePipeline({
     paused: body.paused,
     nightOnly: body.nightOnly,
     nightStart: body.nightStart,
     nightEnd: body.nightEnd,
+    joinSimilarity: body.joinSimilarity,
+    anchorJoinSimilarity: body.anchorJoinSimilarity,
+    reclusterSimilarity: body.reclusterSimilarity,
+    threads: body.threads,
   })
   res.json({ success: true, data: getFacePipelineStatus() })
 })

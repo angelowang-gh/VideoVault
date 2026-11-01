@@ -438,6 +438,10 @@ export interface FaceEngineStatus {
   paused: boolean
   nightOnly: boolean
   nightWindow: { start: number; end: number }
+  // Effective clustering bars and inference thread cap (after env override and
+  // stored settings).
+  thresholds: { joinSimilarity: number; anchorJoinSimilarity: number; reclusterSimilarity: number }
+  threads: number
   scheduledHold: boolean
   running: boolean
   currentVideoId: string | null

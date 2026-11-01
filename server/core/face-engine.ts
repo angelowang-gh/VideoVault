@@ -362,15 +362,30 @@ interface Sessions {
 let sessions: Sessions | null = null
 let sessionsPromise: Promise<Sessions> | null = null
 
+// Settings-driven override of the inference thread cap (null = auto). The face
+// pipeline applies the persisted value at startup. The sessions capture
+// intraOpNumThreads when they are created, so changing the cap drops them and
+// lets the next job rebuild with the new value.
+let threadOverride: number | null = null
+
+export function setFaceInferenceThreads(threads: number | null): void {
+  const next = threads === null || !Number.isInteger(threads) || threads < 1 ? null : threads
+  if (next === threadOverride) return
+  threadOverride = next
+  sessions = null
+  sessionsPromise = null
+}
+
 // Inference thread cap — the core-side sibling of the ffmpeg pool's background
 // limit. onnxruntime sizes its intra-op pool to every logical core by default,
 // so one detection run saturates the whole machine and browse-path work
 // (HTTP handlers, ffmpeg children, the event loop itself) starves at the OS
-// level. Half the cores are reserved for everything else; VIDEOVAULT_FACE_THREADS
-// overrides for machines that want full-speed inference anyway.
+// level. The settings panel value wins; otherwise VIDEOVAULT_FACE_THREADS; the
+// fallback keeps half the cores for everything else.
 export function faceInferenceThreads(): number {
-  const override = Number(process.env.VIDEOVAULT_FACE_THREADS)
-  if (Number.isInteger(override) && override >= 1) return override
+  if (threadOverride !== null) return threadOverride
+  const envOverride = Number(process.env.VIDEOVAULT_FACE_THREADS)
+  if (Number.isInteger(envOverride) && envOverride >= 1) return envOverride
   const cores = os.availableParallelism ? os.availableParallelism() : os.cpus().length
   return Math.max(1, Math.floor(cores / 2))
 }

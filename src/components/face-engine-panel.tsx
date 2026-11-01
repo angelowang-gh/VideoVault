@@ -7,6 +7,41 @@ import { cn } from '@/lib/utils'
 import type { FaceEngineStatus } from '@/lib/types'
 import { Pause, Play, Moon, RefreshCw, ScanFace, Download } from 'lucide-react'
 
+// Uncontrolled numeric field that commits on blur/Enter: polling every 5 s
+// must not overwrite what the user is typing, so the value is re-synced by
+// remounting only when the server value actually changes.
+function NumberField({ label, title, value, min, max, step, disabled, onCommit }: {
+  label: string
+  title: string
+  value: number
+  min: number
+  max: number
+  step: number
+  disabled: boolean
+  onCommit: (next: number) => void
+}) {
+  return (
+    <label className="flex flex-col gap-0.5" title={title}>
+      <span className="text-muted-foreground">{label}</span>
+      <input
+        key={value}
+        type="number"
+        defaultValue={value}
+        min={min}
+        max={max}
+        step={step}
+        disabled={disabled}
+        onBlur={event => {
+          const next = Number(event.target.value)
+          if (Number.isFinite(next) && next >= min && next <= max && next !== value) onCommit(next)
+        }}
+        onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }}
+        className="h-7 w-full rounded-md border border-border bg-surface px-1.5 text-foreground tabular-nums focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-40"
+      />
+    </label>
+  )
+}
+
 // Live status of the server-side face pipeline: model download, queue
 // progress, pause/resume and the whole-library re-analysis escape hatch.
 // The pipeline itself never depends on this component (or on any browser) —
@@ -58,6 +93,34 @@ export function FaceEnginePanel({ className }: { className?: string }) {
       }))
     } catch (err) {
       toast(`Could not ${nightOnly ? 'enable' : 'disable'} the night schedule: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // Clustering bars, night window and the inference cap share the pause
+  // endpoint; `paused` and `nightOnly` ride along so a settings tweak never
+  // flips the manual pause state.
+  const saveConfig = async (patch: {
+    nightStart?: number
+    nightEnd?: number
+    joinSimilarity?: number
+    anchorJoinSimilarity?: number
+    reclusterSimilarity?: number
+    threads?: number | null
+  }) => {
+    setBusy(true)
+    try {
+      setStatus(await api.setFaceEngineConfig({
+        paused: status?.paused ?? false,
+        nightOnly: status?.nightOnly ?? false,
+        nightStart: status?.nightWindow.start,
+        nightEnd: status?.nightWindow.end,
+        ...patch,
+      }))
+      toast('Face engine settings saved', 'success')
+    } catch (err) {
+      toast(`Could not save face engine settings: ${(err as Error).message}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -160,8 +223,72 @@ export function FaceEnginePanel({ className }: { className?: string }) {
         </div>
       </div>
       <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
-        Detection runs on the server and keeps going with every browser closed. Opening or watching videos never pauses it — only the pause button does. Night only suspends it outside the nightly window and resumes by itself; inference reserves half the CPU cores for interactive use.
+        Detection runs on the server and keeps going with every browser closed. Opening or watching videos never pauses it — only the pause button does. Night only suspends it outside the nightly window and resumes by itself; inference runs on {status ? `${status.threads} thread(s)` : 'a capped thread pool'} so browsing stays responsive. Raise the clustering bars when different people get merged together, lower them when one person keeps splitting into new clusters.
       </p>
+      {status && (
+        <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-xs sm:grid-cols-3">
+          <NumberField
+            label="Night start (hour)"
+            title="Hour the nightly window opens, server local time (0–23)"
+            value={status.nightWindow.start}
+            min={0} max={23} step={1}
+            disabled={busy}
+            onCommit={nightStart => void saveConfig({ nightStart })}
+          />
+          <NumberField
+            label="Night end (hour)"
+            title="Hour the nightly window closes, server local time (0–23). Same start and end means always inside the window."
+            value={status.nightWindow.end}
+            min={0} max={23} step={1}
+            disabled={busy}
+            onCommit={nightEnd => void saveConfig({ nightEnd })}
+          />
+          <label className="flex flex-col gap-0.5" title="Inference threads. Leave empty for auto: half the logical cores.">
+            <span className="text-muted-foreground">Inference threads</span>
+            <input
+              key={status.threads}
+              type="number"
+              defaultValue={status.threads}
+              min={1}
+              max={64}
+              step={1}
+              disabled={busy}
+              onBlur={event => {
+                const raw = event.target.value.trim()
+                if (raw === '') { void saveConfig({ threads: null }); return }
+                const next = Number(raw)
+                if (Number.isInteger(next) && next >= 1 && next <= 64 && next !== status.threads) void saveConfig({ threads: next })
+              }}
+              onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }}
+              className="h-7 w-full rounded-md border border-border bg-surface px-1.5 text-foreground tabular-nums focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-40"
+            />
+          </label>
+          <NumberField
+            label="Auto-join similarity"
+            title="Minimum similarity for a new face to join an existing person. Raise it if different people are merged; lower it if one person splits into many clusters."
+            value={status.thresholds.joinSimilarity}
+            min={0.2} max={0.9} step={0.01}
+            disabled={busy}
+            onCommit={joinSimilarity => void saveConfig({ joinSimilarity })}
+          />
+          <NumberField
+            label="Confirmed-person join"
+            title="Bar for joining a person you confirmed by name. Usually slightly above the auto-join bar."
+            value={status.thresholds.anchorJoinSimilarity}
+            min={0.2} max={0.9} step={0.01}
+            disabled={busy}
+            onCommit={anchorJoinSimilarity => void saveConfig({ anchorJoinSimilarity })}
+          />
+          <NumberField
+            label="Auto-merge similarity"
+            title="Average-linkage bar for the periodic whole-library merge pass. Raise it to keep clusters apart."
+            value={status.thresholds.reclusterSimilarity}
+            min={0.2} max={0.9} step={0.01}
+            disabled={busy}
+            onCommit={reclusterSimilarity => void saveConfig({ reclusterSimilarity })}
+          />
+        </div>
+      )}
       {status && (
         <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-3">
           <div>

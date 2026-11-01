@@ -422,7 +422,12 @@ export const api = {
   // One round trip for the panel's pipeline controls; `paused` is required by
   // the endpoint and must echo the current value so a schedule tweak never
   // silently resumes a manually paused pipeline.
-  setFaceEngineConfig: (config: { paused: boolean; nightOnly: boolean; nightStart?: number; nightEnd?: number }) =>
+  setFaceEngineConfig: (config: {
+    paused: boolean; nightOnly: boolean; nightStart?: number; nightEnd?: number
+    joinSimilarity?: number; anchorJoinSimilarity?: number; reclusterSimilarity?: number
+    /** null restores the automatic half-core cap. */
+    threads?: number | null
+  }) =>
     request<FaceEngineStatus>('/faces/engine/pause', { method: 'POST', body: JSON.stringify(config) }),
   reanalyzeFaces: (videoIds?: string[]) =>
     request<{ queued: number }>('/faces/engine/reanalyze', {
