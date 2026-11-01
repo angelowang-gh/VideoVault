@@ -62,7 +62,7 @@ export function ConvertSection() {
             <select
               value={encoder}
               onChange={e => setEncoder(e.target.value)}
-              className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus:border-primary focus:outline-none"
+              className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none"
             >
               {settings.encoders.map(option => (
                 <option key={option.id} value={option.id} disabled={option.available === false}>

@@ -106,7 +106,7 @@ export function MetaSuggestDialog({ videos, onClose }: {
                     value={row.title}
                     placeholder="Description (parsed title, search only)"
                     onChange={e => setRows(prev => new Map(prev).set(video.id, { ...row, title: e.target.value }))}
-                    className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                    className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
                   />
                   <input
                     type="text"
@@ -114,7 +114,7 @@ export function MetaSuggestDialog({ videos, onClose }: {
                     placeholder="Year"
                     inputMode="numeric"
                     onChange={e => setRows(prev => new Map(prev).set(video.id, { ...row, year: e.target.value.replace(/[^\d]/g, '') }))}
-                    className="h-8 w-20 shrink-0 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                    className="h-8 w-20 shrink-0 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
                   />
                 </div>
               </div>

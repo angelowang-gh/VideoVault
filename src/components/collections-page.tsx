@@ -131,7 +131,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
             onKeyDown={e => e.key === 'Enter' && handleRename(collection.id)}
             onClick={e => e.stopPropagation()}
             autoFocus
-            className="h-8 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
+            className="h-8 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary transition-smooth"
           />
           <div className="flex gap-2">
             <Button size="sm" onClick={() => handleRename(collection.id)}>Save</Button>
@@ -299,7 +299,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
               onChange={e => setNewName(e.target.value)}
               onKeyDown={e => e.key === 'Enter' && handleCreate()}
               autoFocus
-              className="h-9 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
+              className="h-9 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary transition-smooth"
             />
             <div className="flex gap-2">
               <Button size="sm" onClick={handleCreate} disabled={!newName.trim()}>

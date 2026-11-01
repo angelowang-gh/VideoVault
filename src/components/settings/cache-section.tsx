@@ -134,7 +134,7 @@ export function CacheSection() {
             <select
               value={String(stats.cacheLimitBytes)}
               onChange={e => void setLimits({ limitBytes: Number(e.target.value) })}
-              className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus:border-primary focus:outline-none"
+              className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none"
             >
               {withCurrentOption(CACHE_LIMIT_OPTIONS, stats.cacheLimitBytes).map(option => (
                 <option key={option.value} value={String(option.value)}>{option.label}</option>
@@ -153,7 +153,7 @@ export function CacheSection() {
             <select
               value={String(stats.shotsCacheLimitBytes)}
               onChange={e => void setLimits({ shotsLimitBytes: Number(e.target.value) })}
-              className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus:border-primary focus:outline-none"
+              className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none"
             >
               {withCurrentOption(SHOTS_LIMIT_OPTIONS, stats.shotsCacheLimitBytes).map(option => (
                 <option key={option.value} value={String(option.value)}>{option.label}</option>

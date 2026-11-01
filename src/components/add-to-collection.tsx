@@ -168,7 +168,7 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
                     if (e.key === 'Escape') setOpen(false)
                   }}
                   placeholder="New collection name"
-                  className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                  className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
                 />
                 <Button
                   size="sm"

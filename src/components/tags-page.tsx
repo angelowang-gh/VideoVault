@@ -129,7 +129,7 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
             onChange={e => setEditName(e.target.value)}
             onKeyDown={e => e.key === 'Enter' && handleUpdate(tag.id)}
             autoFocus
-            className="h-8 min-w-40 flex-1 rounded-md border border-border bg-background px-3 text-sm text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
+            className="h-8 min-w-40 flex-1 rounded-md border border-border bg-background px-3 text-sm text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary transition-smooth"
           />
           <ColorPicker value={editColor} onChange={setEditColor} />
           <Button size="sm" onClick={() => handleUpdate(tag.id)}>Save</Button>
@@ -202,7 +202,7 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
               onChange={e => setNewName(e.target.value)}
               onKeyDown={e => e.key === 'Enter' && handleCreate()}
               autoFocus
-              className="h-9 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
+              className="h-9 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary transition-smooth"
             />
             <ColorPicker value={newColor} onChange={setNewColor} />
             <div className="flex gap-2">

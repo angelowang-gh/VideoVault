@@ -1011,7 +1011,7 @@ function PersonCard({ cluster, editMode, editing, onStartEdit, onStopEdit, onOpe
           if (e.key === 'Escape') onStopEdit()
         }}
         onClick={e => e.stopPropagation()}
-        className="h-7 w-28 rounded-md border border-primary bg-surface px-2 text-center text-sm text-foreground focus:outline-none"
+        className="h-7 w-28 rounded-md border border-primary bg-surface px-2 text-center text-sm text-foreground focus-visible:outline-none"
       />
       <button
         onClick={e => { e.stopPropagation(); commit() }}

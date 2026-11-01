@@ -122,3 +122,29 @@
     overflow: hidden;
   }
 }
+
+@layer base {
+  /* One keyboard-focus ring for elements that carry no focus style of their
+     own (bare buttons in the settings screens). Mouse clicks do not draw it. */
+  :focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
+  }
+  :focus:not(:focus-visible) {
+    outline: none;
+  }
+}
+
+/* Vestibular safety: honour the OS "reduce motion" setting. Every entrance and
+   ambient animation (fade-in, scale-in, slide-in-right, shimmer, accordion,
+   spin, and the hover transitions) collapses to an instant state change. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

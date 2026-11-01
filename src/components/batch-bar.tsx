@@ -292,7 +292,7 @@ function BatchCollectionDialog({ count, videoIds, onClose, onDone }: {
             onChange={e => { setNewName(e.target.value); if (e.target.value) setSelectedId('') }}
             onKeyDown={e => e.key === 'Enter' && submit()}
             placeholder="Or create a new collection"
-            className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+            className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
           />
         </div>
         <div className="mt-5 flex justify-end gap-2">
@@ -383,7 +383,7 @@ function MetaSelect({ label, options, disabled, onPick }: {
         if (next === '') return
         onPick(next === '__clear__' ? '' : next)
       }}
-      className="h-8 max-w-28 rounded-lg border border-border bg-background px-2 text-xs text-foreground focus:border-primary focus:outline-none disabled:opacity-40"
+      className="h-8 max-w-28 rounded-lg border border-border bg-background px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none disabled:opacity-40"
     >
       <option value="">{label}…</option>
       <option value="__clear__">(clear)</option>

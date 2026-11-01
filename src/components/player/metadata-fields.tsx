@@ -93,7 +93,7 @@ export function MetaSelect({
                       if (e.key === 'Escape') setOpen(false)
                     }}
                     placeholder={`New ${placeholder.toLowerCase()}`}
-                    className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                    className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
                   />
                   <button
                     type="button"
@@ -251,7 +251,7 @@ export function PersonSelect({
                       if (e.key === 'Escape') setOpen(false)
                     }}
                     placeholder="New person"
-                    className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                    className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
                   />
                   <button
                     type="button"
@@ -335,7 +335,7 @@ export function CastField({ cast, onChange }: { cast: string[]; onChange: (cast:
             if (e.key === 'Escape') { setDraft(''); setAdding(false) }
           }}
           placeholder="Name"
-          className="h-6 w-28 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+          className="h-6 w-28 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:outline-none"
         />
       ) : (
         <button onClick={() => setAdding(true)} className="rounded-full border border-dashed border-muted-foreground/30 px-2 py-0.5 text-xs text-muted-foreground transition-smooth hover:border-primary hover:text-primary">
@@ -366,7 +366,7 @@ export function SynopsisField({ synopsis, onSave }: { synopsis?: string; onSave:
         }}
         rows={4}
         placeholder="Synopsis"
-        className="w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+        className="w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:outline-none"
       />
     )
   }

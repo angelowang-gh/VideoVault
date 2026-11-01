@@ -115,7 +115,7 @@ export function PersonNameSuggestionsDialog({ video, onClose }: { video: VideoFi
                   maxLength={20000}
                   onChange={e => { setText(e.target.value); setName(''); setSaveError('') }}
                   placeholder={'e.g. Cast: Alice Smith, Bob Jones\n主演: 张三, 李四'}
-                  className="mt-2 min-h-24 w-full resize-y rounded-md border border-border bg-background px-3 py-2 text-sm focus:border-primary focus:outline-none"
+                  className="mt-2 min-h-24 w-full resize-y rounded-md border border-border bg-background px-3 py-2 text-sm focus-visible:border-primary focus-visible:outline-none"
                 />
               </label>
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -159,7 +159,7 @@ export function PersonNameSuggestionsDialog({ video, onClose }: { video: VideoFi
                 <fieldset disabled={saving} className="mt-4 space-y-3 border-t border-border pt-4">
                   <label className="block text-xs">
                     Confirm the name (editable)
-                    <input value={name} maxLength={80} onChange={e => { setName(e.target.value); setSaveError('') }} className="mt-2 h-9 w-full rounded-md border border-border bg-background px-3 text-sm focus:border-primary focus:outline-none" />
+                    <input value={name} maxLength={80} onChange={e => { setName(e.target.value); setSaveError('') }} className="mt-2 h-9 w-full rounded-md border border-border bg-background px-3 text-sm focus-visible:border-primary focus-visible:outline-none" />
                   </label>
                   <label className="block text-xs">
                     Also rename a people album (optional, your choice)

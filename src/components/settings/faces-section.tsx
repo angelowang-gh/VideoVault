@@ -108,7 +108,7 @@ export function FaceManagementSection({
                   onChange={e => setEditName(e.target.value)}
                   onKeyDown={e => e.key === 'Enter' && handleRename(c.id)}
                   autoFocus
-                  className="h-9 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
+                  className="h-9 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary transition-smooth"
                 />
                 <div className="flex gap-2">
                   <Button size="sm" onClick={() => handleRename(c.id)}>Save</Button>
@@ -154,7 +154,7 @@ export function FaceManagementSection({
                       value={mergeTarget}
                       disabled={mergeBusy}
                       onChange={e => setMergeTarget(e.target.value)}
-                      className="h-8 flex-1 rounded-md border border-border bg-surface px-2 text-sm text-foreground focus:border-primary focus:outline-none"
+                      className="h-8 flex-1 rounded-md border border-border bg-surface px-2 text-sm text-foreground focus-visible:border-primary focus-visible:outline-none"
                     >
                       <option value="">Select person to merge into…</option>
                       {clusters.filter(o => o.id !== c.id).map(o => (

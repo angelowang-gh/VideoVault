@@ -315,17 +315,23 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
 function MiniStars({ rating, inherited }: { rating: number; inherited?: boolean }) {
   if (rating === 0) return null
   return (
-    <div className="flex items-center gap-px" title={inherited ? 'Rating inherited from the folder default' : undefined}>
+    <div
+      role="img"
+      aria-label={`${rating} of 5 stars, ${inherited ? 'inherited from the folder default' : 'rated by hand'}`}
+      title={inherited ? 'Rating inherited from the folder default' : undefined}
+      className="flex items-center gap-px"
+    >
       {[1, 2, 3, 4, 5].map(i => (
         <Star
           key={i}
           className={cn(
             "h-3 w-3",
-            // Folder-default stars render dimmed until someone rates the
-            // video by hand.
+            // Folder-default stars are both dimmed and dashed; the dashed
+            // outline is the non-colour cue, so the source stays readable for
+            // colour-blind users.
             i <= rating
               ? inherited
-                ? "fill-yellow-400/40 text-yellow-400/60"
+                ? "fill-yellow-400/40 text-yellow-400/60 [stroke-dasharray:1.5_1.5]"
                 : "fill-yellow-400 text-yellow-400"
               : "text-muted-foreground/30"
           )}
@@ -1069,7 +1075,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
                   type="text"
                   value={titleDraft}
                   onChange={event => setTitleDraft(event.target.value)}
-                  className="h-8 w-full min-w-0 rounded-md border border-border bg-surface px-2 text-xs text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                  className="h-8 w-full min-w-0 rounded-md border border-border bg-surface px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
                 />
               </label>
               <label className="min-w-0 space-y-1">
@@ -1079,7 +1085,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
                   inputMode="numeric"
                   value={yearDraft}
                   onChange={event => setYearDraft(event.target.value.replace(/[^\d]/g, ''))}
-                  className="h-8 w-full min-w-0 rounded-md border border-border bg-surface px-2 text-xs text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                  className="h-8 w-full min-w-0 rounded-md border border-border bg-surface px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
                 />
               </label>
             </div>
@@ -1097,7 +1103,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
                     <select
                       value={value}
                       onChange={event => setMetaDraft(draft => ({ ...draft, [field.key]: field.key === 'rating' ? Number(event.target.value) : event.target.value }))}
-                      className="h-8 w-full min-w-0 rounded-md border border-border bg-surface px-2 text-xs text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                      className="h-8 w-full min-w-0 rounded-md border border-border bg-surface px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
                     >
                       {field.key !== 'rating' && <option value="" disabled={!optionalLabel}>{optionalLabel ? 'None' : 'Not detected'}</option>}
                       {options.filter(Boolean).map(option => <option key={option} value={option}>{field.labels?.[option] ?? option}</option>)}
@@ -1132,7 +1138,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
               value={tagQuery}
               disabled={busy}
               onChange={event => setTagQuery(event.target.value)}
-              className="h-8 min-w-0 flex-1 rounded-md border border-border bg-surface px-2.5 text-xs focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+              className="h-8 min-w-0 flex-1 rounded-md border border-border bg-surface px-2.5 text-xs focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
             />
             <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">{filteredTags.length}/{tags.length}</span>
           </div>
@@ -1148,7 +1154,7 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
                     value={editor.name}
                     onChange={event => setEditor({ ...editor, name: event.target.value })}
                     autoFocus
-                    className="h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                    className="h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
                   />
                 </div>
                 <div role="group" aria-label="Tag color">

@@ -87,7 +87,7 @@ export function AccessSection() {
               onChange={e => setPassword(e.target.value)}
               placeholder={enabled ? 'New password' : 'Password (min 4 characters)'}
               autoComplete="new-password"
-              className="h-8 w-44 rounded-md border border-border bg-background px-2 text-xs text-foreground focus:border-primary focus:outline-none"
+              className="h-8 w-44 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none"
             />
             <input
               type="password"
@@ -95,7 +95,7 @@ export function AccessSection() {
               onChange={e => setConfirm(e.target.value)}
               placeholder="Repeat password"
               autoComplete="new-password"
-              className="h-8 w-44 rounded-md border border-border bg-background px-2 text-xs text-foreground focus:border-primary focus:outline-none"
+              className="h-8 w-44 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none"
             />
             <Button size="sm" disabled={busy || password.length === 0} onClick={submit}>
               {enabled ? 'Change password' : 'Enable protection'}
