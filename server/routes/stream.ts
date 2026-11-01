@@ -18,6 +18,7 @@ import {
   type FfmpegPriority,
 } from '../core/media'
 import { isLocalControlRequest } from '../core/access'
+import { clearJob, journalJob, readJob } from '../core/job-journal'
 
 // --- Video streaming ---
 app.get('/video-stream/:videoId', async (req, res) => {
@@ -1335,11 +1336,26 @@ let convertRunning = false
 // ineligible; the queue indicator surfaces them with a retry action.
 const convertFailures: Array<{ videoId: string; name: string; reason: string; at: number }> = []
 
+const CONVERT_QUEUE_KIND = 'convert-queue'
+
+// Queue membership is journaled at job boundaries (enqueue / start / finish),
+// never from the progress callback. A force-killed server used to forget the
+// whole queue; the next start now resumes it instead of leaving the floating
+// indicator to silently disappear.
+function persistConvertQueue(): void {
+  if (!convertCurrent && convertPending.length === 0) {
+    clearJob(CONVERT_QUEUE_KIND)
+    return
+  }
+  journalJob(CONVERT_QUEUE_KIND, { current: convertCurrent, pending: convertPending })
+}
+
 function enqueueConvert(item: ConvertQueueItem): void {
   fs.mkdirSync(path.dirname(item.tmpPath), { recursive: true })
   const failureIndex = convertFailures.findIndex(entry => entry.videoId === item.videoId)
   if (failureIndex >= 0) convertFailures.splice(failureIndex, 1)
   convertPending.push(item)
+  persistConvertQueue()
   pumpConvertQueue()
 }
 
@@ -1349,6 +1365,7 @@ function pumpConvertQueue(): void {
   if (!item) return
   convertRunning = true
   convertCurrent = item
+  persistConvertQueue()
   void (async () => {
     // The probe, the transcode and the progress write all sit inside the guard
     // because any of them can throw. convertRunning gates the whole queue, so
@@ -1389,9 +1406,46 @@ function pumpConvertQueue(): void {
     } finally {
       convertRunning = false
       convertCurrent = null
+      persistConvertQueue()
       pumpConvertQueue()
     }
   })()
+}
+
+// Startup hook: re-queue what a force-killed run left behind. Entries whose
+// source vanished or whose output already exists are retired instead of retried.
+export function restoreConvertQueue(): void {
+  const entry = readJob<{ current?: ConvertQueueItem | null; pending?: ConvertQueueItem[] }>(CONVERT_QUEUE_KIND)
+  if (!entry) return
+  clearJob(CONVERT_QUEUE_KIND)
+  const saved = [...(entry.data?.current ? [entry.data.current] : []), ...(entry.data?.pending ?? [])]
+  const keepTmpFiles = new Set<string>()
+  for (const item of saved) {
+    if (!item
+      || typeof item.videoId !== 'string'
+      || typeof item.srcPath !== 'string'
+      || typeof item.outPath !== 'string'
+      || typeof item.tmpPath !== 'string') continue
+    if (!fs.existsSync(item.srcPath) || fs.existsSync(item.outPath)) continue
+    if (convertPending.some(queued => queued.videoId === item.videoId)) continue
+    convertPending.push(item)
+    keepTmpFiles.add(item.tmpPath)
+  }
+  // A killed transcode leaves a half-written data/convert/<id>.mp4 behind.
+  // Restored jobs rewrite theirs from scratch (-y); the rest would leak.
+  try {
+    for (const name of fs.readdirSync(path.join(DATA_DIR, 'convert'))) {
+      const filePath = path.join(DATA_DIR, 'convert', name)
+      if (!keepTmpFiles.has(filePath)) fs.rmSync(filePath, { force: true })
+    }
+  } catch { /* the directory only exists after a first conversion */ }
+  if (convertPending.length === 0) {
+    clearJob(CONVERT_QUEUE_KIND)
+    return
+  }
+  console.log(`[convert-queue] resuming ${convertPending.length} conversion(s) interrupted by the last shutdown`)
+  persistConvertQueue()
+  pumpConvertQueue()
 }
 
 function convertQueueSnapshot() {

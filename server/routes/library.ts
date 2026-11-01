@@ -21,6 +21,7 @@ import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, g
 import { captureProbeMeta, probeVideoInfoCached, isDecodeFailureCached } from '../core/media'
 import { getVideoMetaDeltaSince, getMetaVersion, getFacetVersion } from '../core/library-version'
 import { getMetaBackfillStatus, setMetaBackfillPaused } from '../core/meta-backfill'
+import { clearJob, journalJob, readJob } from '../core/job-journal'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { hasPassword } from '../core/auth'
 import { parseSearchQuery, ratingMatches } from '../../src/lib/search-query'
@@ -1481,8 +1482,19 @@ interface CacheRebuildState {
   failed: number
   startedAt: number
   finishedAt: number | null
+  // Set when the previous run was cut off by a server restart. The progress
+  // endpoint still answers (so the settings panel can say so) but nothing is
+  // running: the operator starts a fresh rebuild explicitly.
+  interrupted?: boolean
 }
 let cacheRebuild: CacheRebuildState | null = null
+
+// The rebuild outlives neither a taskkill nor a crash, and a half-rebuilt cache
+// is invisible without a trace: the progress panel would just show "never run".
+// The journal records the counters at job boundaries so the next start can
+// report that a rebuild was interrupted.
+const CACHE_REBUILD_KIND = 'cache-rebuild'
+const CACHE_REBUILD_CHECKPOINT_EVERY = 25
 
 app.get('/api/library/cache-stats', (_req, res) => {
   const caches = collectCacheStats()
@@ -1623,6 +1635,7 @@ app.get('/api/library/cache-rebuild/progress', (_req, res) => {
 
 async function runCacheRebuild(): Promise<void> {
   cacheRebuild = { running: true, total: 0, done: 0, failed: 0, startedAt: Date.now(), finishedAt: null }
+  journalJob(CACHE_REBUILD_KIND, cacheRebuild)
   try {
     const data = loadData(true)
     const all: VideoInfo[] = []
@@ -1643,9 +1656,35 @@ async function runCacheRebuild(): Promise<void> {
         cacheRebuild.failed++
       }
       cacheRebuild.done++
+      if (cacheRebuild.done % CACHE_REBUILD_CHECKPOINT_EVERY === 0) journalJob(CACHE_REBUILD_KIND, cacheRebuild)
     }
   } finally {
     if (cacheRebuild) cacheRebuild.running = false
     if (cacheRebuild) cacheRebuild.finishedAt = Date.now()
+    clearJob(CACHE_REBUILD_KIND)
   }
+}
+
+// Called once on production start, after listening. A journal entry means the
+// previous process died mid-rebuild: the counters are kept as a finished,
+// interrupted snapshot so the settings panel reports it instead of showing
+// "last rebuild" from before the crash. Nothing is resumed automatically —
+// thumbnails and shots regenerate on demand anyway, and resuming a bulk pass
+// unasked would repeat exactly the kind of silent background load this
+// journal exists to surface.
+export function restoreInterruptedCacheRebuild(): void {
+  const entry = readJob<CacheRebuildState>(CACHE_REBUILD_KIND)
+  if (!entry) return
+  clearJob(CACHE_REBUILD_KIND)
+  const saved = entry.data
+  cacheRebuild = {
+    running: false,
+    total: saved?.total ?? 0,
+    done: saved?.done ?? 0,
+    failed: saved?.failed ?? 0,
+    startedAt: saved?.startedAt ?? entry.at,
+    finishedAt: entry.at,
+    interrupted: true,
+  }
+  console.log(`[cache-rebuild] the previous rebuild was interrupted at ${cacheRebuild.done}/${cacheRebuild.total}`)
 }

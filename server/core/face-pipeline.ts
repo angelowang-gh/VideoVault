@@ -5,10 +5,11 @@ import { v4 as uuidv4 } from 'uuid'
 import type { AppData, FaceCluster, VideoInfo } from './types'
 import {
   FACE_ENGINE_ID, FACE_JOIN_SIMILARITY, FACE_VIDEO_DEDUPE_SIMILARITY, FACE_SUPPRESS_SIMILARITY,
-  getFaceEngine, getFaceModelStatus, ensureFaceModels, hasFaceModels, type EngineDetection, type FaceEngine,
+  getFaceEngine, getFaceModelStatus, hasFaceModels, type EngineDetection, type FaceEngine,
 } from './face-engine'
 import { FACE_RECLUSTER_SIMILARITY, reclusterAndPersist, isUserNamedCluster } from './face-recluster'
 import { FACES_DIR, FACE_FRAMES_DIR } from './paths'
+import { clearJob, journalJob, readJob } from './job-journal'
 import { loadData, getSettingValue, persistFaces, persistSettingScalar } from './data'
 import { findVideo, getActiveVideoIds, isProductionListening } from './scan'
 import {
@@ -338,6 +339,7 @@ async function extractFaceFrames(video: VideoInfo): Promise<string[] | null> {
 
 // --- Queue ---
 
+const FACE_JOB_KIND = 'face-job'
 let processing = false
 let currentVideoId: string | null = null
 let lastError: string | null = null
@@ -536,12 +538,11 @@ async function tick(): Promise<void> {
   // Night-only hold: unlike `paused` this opens by itself, at most one tick
   // (15s) after the window starts.
   if (isScheduledHold()) return
-  if (!hasFaceModels()) {
-    // A library with folders is a real install: fetch the models once. Test
-    // sandboxes never configure scan paths, so they stay fully offline.
-    void ensureFaceModels().catch(() => { /* surfaced through the model status */ })
-    return
-  }
+  // A missing model is a visible state, not a background surprise: adding a
+  // folder used to start a ~280 MB GitHub download on its own. The panel's
+  // Download button calls ensureFaceModels() explicitly; until then the queue
+  // simply holds.
+  if (!hasFaceModels()) return
   let nextId = priorityQueue.shift() ?? null
   if (!nextId) nextId = pending[0] ?? null
   if (!nextId) return
@@ -549,6 +550,9 @@ async function tick(): Promise<void> {
   if (!video) return
   processing = true
   currentVideoId = nextId
+  // Journal the in-flight video: a force-killed run otherwise leaves no trace
+  // and the video silently waits for the next library sweep.
+  journalJob(FACE_JOB_KIND, { videoId: nextId })
   try {
     await processVideo(video)
     lastError = null
@@ -562,6 +566,7 @@ async function tick(): Promise<void> {
   } finally {
     processing = false
     currentVideoId = null
+    clearJob(FACE_JOB_KIND)
   }
 }
 
@@ -590,6 +595,24 @@ export function startFacePipeline(): void {
   ticker = setInterval(() => { void tick() }, 15_000)
   ticker.unref?.()
   void tick()
+}
+
+// Startup handoff left by a force-killed run: the video it was analyzing goes
+// to the front of the queue instead of waiting for the next pending sweep.
+// Returns 1 when an interrupted job was found and re-queued.
+export function resumeInterruptedFaceJob(): number {
+  const entry = readJob<{ videoId?: string }>(FACE_JOB_KIND)
+  if (!entry) return 0
+  clearJob(FACE_JOB_KIND)
+  const data = loadData()
+  const videoId = entry.data?.videoId
+  // Already processed means the crash landed after the verdict was saved;
+  // re-running would repeat that video's ffmpeg pass for nothing.
+  if (!videoId || !findVideo(data, videoId) || data.faceProcessed[videoId]) return 0
+  if (!priorityQueue.includes(videoId)) priorityQueue.push(videoId)
+  console.log('[face-pipeline] resuming the video interrupted by the last shutdown:', videoId)
+  void tick()
+  return 1
 }
 
 export { analyzeFrames, removeFacesOfVideo, computePending, isPaused as isFacePipelinePaused }

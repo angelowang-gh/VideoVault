@@ -491,3 +491,84 @@ test('a 10-bit HEVC source transcodes into an 8-bit segment browsers can decode'
   assert.match(probe.stderr, /yuv420p[(,]/, 'the output must be plain 8-bit yuv420p, not High10')
   assert.doesNotMatch(probe.stderr, /yuv420p10le/, 'no 10-bit may leak into the segments')
 })
+
+// --- Crash recovery: the queues used to be memory-only ---
+
+test('a force-killed conversion queue is resumed from the journal on the next start', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-convert-resume-'))
+  const dirA = path.join(root, 'library-a')
+  fs.mkdirSync(dirA)
+  const seedDir = path.join(os.tmpdir(), 'convert-resume-seed')
+  fs.mkdirSync(seedDir, { recursive: true })
+  const seed = makeMpeg4Avi(seedDir, 'seed.avi')
+  fs.copyFileSync(seed, path.join(dirA, 'legacy.avi'))
+  fs.rmSync(seed, { force: true })
+  let server = await startServer(root)
+  t.after(async () => {
+    try { await server?.stop() } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+  assert.equal((await server.request('POST', '/api/scan-paths', { body: { path: dirA } })).status, 200)
+  assert.equal((await server.request('GET', '/api/videos')).status, 200)
+  const srcPath = path.join(dirA, 'legacy.avi')
+  const videoId = generateVideoId(srcPath)
+  const outPath = path.join(dirA, 'legacy.resumed.mp4')
+  const dataDir = path.join(root, 'data')
+  const tmpPath = path.join(dataDir, 'convert', `${videoId}.mp4`)
+  await server.stop()
+
+  // Exactly what taskkill leaves behind: the journal entry, the half-written
+  // copy of the interrupted job, and an orphaned tmp file from an older one.
+  fs.mkdirSync(path.dirname(tmpPath), { recursive: true })
+  fs.writeFileSync(tmpPath, 'partial')
+  fs.writeFileSync(path.join(dataDir, 'convert', 'stale.mp4'), 'stale')
+  const journalPath = path.join(dataDir, 'job-journal.json')
+  fs.writeFileSync(journalPath, JSON.stringify({
+    'convert-queue': {
+      at: Date.now(),
+      data: { current: null, pending: [{ videoId, name: 'legacy.avi', srcPath, outPath, tmpPath }] },
+    },
+  }))
+
+  server = await startServer(root)
+  // The harness stubs app.listen, so production startup recovery never runs:
+  // drive the same hook the listen callback uses.
+  server.state.jobRecovery.convert()
+  await pollUntil(
+    () => server.request('GET', '/api/videos/convert-queue').then(r => JSON.parse(r.text).data),
+    data => !data.running && data.pending.length === 0,
+  )
+  assert.ok(fs.existsSync(outPath), 'the interrupted conversion was re-run to completion')
+  assert.equal(fs.existsSync(path.join(dataDir, 'convert', 'stale.mp4')), false,
+    'a tmp file no restored job owns is removed instead of leaking')
+  assert.equal(fs.existsSync(journalPath), false, 'the journal is cleared once the queue is empty')
+})
+
+test('an interrupted cache rebuild is reported after a restart instead of vanishing', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-rebuild-resume-'))
+  let server = await startServer(root)
+  t.after(async () => {
+    try { await server?.stop() } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+  const journalPath = path.join(root, 'data', 'job-journal.json')
+  fs.writeFileSync(journalPath, JSON.stringify({
+    'cache-rebuild': {
+      at: Date.now(),
+      data: { running: true, total: 12, done: 5, failed: 1, startedAt: 100, finishedAt: null },
+    },
+  }))
+
+  server.state.jobRecovery.cacheRebuild()
+  const progress = JSON.parse((await server.request('GET', '/api/library/cache-rebuild/progress')).text).data
+  assert.equal(progress.running, false, 'nothing resumes on its own')
+  assert.equal(progress.interrupted, true, 'the panel must be able to say the run was cut off')
+  assert.equal(progress.total, 12)
+  assert.equal(progress.done, 5)
+  assert.equal(progress.failed, 1)
+  assert.ok(progress.finishedAt > 0, 'the report needs a timestamp for when it stopped')
+  assert.equal(fs.existsSync(journalPath), false, 'the report consumes the journal entry')
+})
+

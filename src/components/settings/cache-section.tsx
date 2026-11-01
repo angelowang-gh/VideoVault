@@ -185,7 +185,12 @@ export function CacheSection() {
             {progress.done}/{progress.total} videos ({pct}%){progress.failed > 0 ? ` · ${progress.failed} failed` : ''}
           </span>
         )}
-        {progress && !progress.running && progress.finishedAt ? (
+        {progress && !progress.running && progress.interrupted && (
+          <span className="text-xs text-muted-foreground">
+            Last rebuild was interrupted by a server restart at {progress.done}/{progress.total} — press the button to continue
+          </span>
+        )}
+        {progress && !progress.running && !progress.interrupted && progress.finishedAt ? (
           <span className="text-xs text-muted-foreground">Last rebuild finished</span>
         ) : null}
       </div>

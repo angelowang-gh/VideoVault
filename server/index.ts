@@ -11,13 +11,13 @@ import {
 } from './core/data'
 import { syncLibraryWatchers, markProductionListening } from './core/scan'
 import { HLS_DIR } from './core/paths'
-import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, enforceDerivedCacheLimit } from './routes/stream'
+import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, enforceDerivedCacheLimit, restoreConvertQueue } from './routes/stream'
 import { startDlna, stopDlna } from './routes/dlna'
 import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode } from './routes/stream'
 import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, activeFfmpegCount, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT } from './core/media'
 import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
-import { startFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, configureFacePipeline, isWithinNightWindow, getNightWindow, reanalyzeFaces, isAcceptableFaceDetection } from './core/face-pipeline'
+import { startFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, configureFacePipeline, isWithinNightWindow, getNightWindow, reanalyzeFaces, isAcceptableFaceDetection, resumeInterruptedFaceJob } from './core/face-pipeline'
 import { startMetaBackfill, getMetaBackfillStatus, __drainMetaBackfillForTests, __resetMetaBackfillForTests } from './core/meta-backfill'
 import { facePoseMetrics, alignedSharpness } from './core/face-engine'
 import { isUserNamedCluster, planClusterMerges } from './core/face-recluster'
@@ -25,7 +25,7 @@ import { isUserNamedCluster, planClusterMerges } from './core/face-recluster'
 // Route modules register their handlers on import; the order mirrors the
 // original single-file registration order.
 import './routes/library'
-import { __countsComputationsForTests } from './routes/library'
+import { __countsComputationsForTests, restoreInterruptedCacheRebuild } from './routes/library'
 import './routes/duplicates'
 import './routes/meta'
 import './routes/collections'
@@ -115,6 +115,16 @@ function sweepOrphanFfmpeg(staleHlsDirs: number): void {
 
 app.listen(PORT, () => {
   markProductionListening()
+  // A force-killed run leaves its queues in an in-memory void. Three
+  // subsystems keep a small journal for exactly this moment; the rest
+  // recover on their own and deliberately have none: HLS/remux progress is
+  // request-scoped (the next playback re-plans it), meta-backfill re-derives
+  // its pending set on every tick, and duplicate scans restart from a first
+  // client request. Order matters only in that the queue resume happens after
+  // markProductionListening so its jobs see production state.
+  restoreConvertQueue()
+  resumeInterruptedFaceJob()
+  restoreInterruptedCacheRebuild()
   sweepOrphanFfmpeg(staleHlsDirs)
   // Restarts must resume watching the configured folders without waiting for
   // a first client request; resyncs afterwards are no-op key comparisons.
@@ -195,6 +205,14 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     // while an ffmpeg child is alive).
     hlsStopAll: stopAllHlsJobs,
     hlsWaitIdle: waitHlsIdle,
+    // The startup recovery hooks normally run inside the listen callback, which
+    // the test harness never invokes. Tests drive them explicitly against a
+    // planted journal.
+    jobRecovery: {
+      convert: restoreConvertQueue,
+      face: resumeInterruptedFaceJob,
+      cacheRebuild: restoreInterruptedCacheRebuild,
+    },
     // The hash cache flushes on an idle timer; tests flush explicitly.
     hashFlushNow: flushHashWrites,
     // Pure planner for the live transcode: exercised directly by tests.

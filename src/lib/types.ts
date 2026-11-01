@@ -148,6 +148,8 @@ export interface CacheRebuildProgress {
   failed: number
   startedAt: number
   finishedAt: number | null
+  // The run was cut off by a server restart; nothing is running now.
+  interrupted?: boolean
 }
 
 // Live state of the background metadata prober that fills duration/
