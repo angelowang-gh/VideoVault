@@ -294,6 +294,39 @@ test('the facet census memoizes per version: repeats are free, watch edits recom
   assert.equal(computations(), afterFirst + 1, 'the post-edit memo serves the next request')
 })
 
+test('progress ticks inside one facet bucket never invalidate the census', async t => {
+  const f = await fixture(t)
+  const computations = () => f.server.state.countsComputations()
+  await f.api('GET', '/api/videos')
+  const baseline = computations()
+  const target = (await f.api('GET', '/api/videos?limit=1')).videos[0]
+  const progress = position => f.api('PUT', `/api/videos/${target.id}/progress`, { position, duration: 600 })
+
+  await progress(60)
+  const started = await f.api('GET', '/api/videos')
+  assert.equal(computations(), baseline + 1, 'starting a video flips the continue facet once')
+  assert.equal(started.counts.continueCount, 1)
+
+  // The player reports every few seconds; positions inside the same bucket
+  // (started, unfinished) must not invalidate the whole-library census.
+  for (const position of [61, 75, 120, 300, 480]) await progress(position)
+  const mid = await f.api('GET', '/api/videos')
+  assert.equal(computations(), baseline + 1, 'progress ticks reuse the census memo')
+  assert.equal(mid.counts.continueCount, 1)
+
+  // Finishing is a real facet change (continue -> watched).
+  await progress(570)
+  const done = await f.api('GET', '/api/videos')
+  assert.equal(computations(), baseline + 2, 'completion costs exactly one recompute')
+  assert.equal(done.counts.continueCount, 0)
+  assert.equal(done.counts.watched, 1)
+
+  // Late reports after completion keep the watched flag; still no recompute.
+  await progress(590)
+  await f.api('GET', '/api/videos')
+  assert.equal(computations(), baseline + 2)
+})
+
 test('folder defaults and imported state rebuild the memo without a file change', async t => {  const f = await fixture(t)
   await f.api('GET', '/api/videos')
   const before = f.server.scan.memo()

@@ -556,6 +556,7 @@ function resyncMemoryFromDb(): void {
   try {
     data = loadAllData()
     loadRecentlyDeleted()
+    refreshWatchFacetSignatures()
   } catch (err) {
     console.error('[data] could not re-sync in-memory state from the database:', err)
   }
@@ -690,8 +691,41 @@ export function persistVideoMetas(videoIds: string[]): void {
   for (const videoId of videoIds) noteVideoMetaChanged(videoId)
 }
 
+// The library census reads only three coarse facts out of a watch row: the
+// record exists, it is marked watched, and it counts as an unfinished resume
+// point (position > 0, or >= 15s and not complete). A progress report moves
+// `position` every few seconds without changing any of them — bumping the
+// facet version on those made every page turn during playback pay a
+// whole-library census plus a parseSeriesInfo pass per row. Compare the
+// derived signature and invalidate only when one of the counted facts flips.
+const watchFacetSignatures = new Map<string, string>()
+
+function watchFacetSignature(watch: WatchState | null): string {
+  if (!watch) return '-'
+  // Mirrors buildLibraryCounts (routes/library.ts) exactly: a row that is
+  // watched contributes only to `watched`; otherwise it contributes to
+  // inProgress (position > 0) and continueCount (>= 15s and unfinished).
+  const watched = watch.watched === true
+  const incomplete = !(watch.duration > 0)
+    || !(watch.position / watch.duration >= 0.95 || watch.duration - watch.position <= 5)
+  const inProgress = !watched && watch.position > 0
+  const continuing = !watched && watch.position >= 15 && incomplete
+  return `${watched ? 1 : 0}${inProgress ? 1 : 0}${continuing ? 1 : 0}`
+}
+
+function refreshWatchFacetSignatures(): void {
+  watchFacetSignatures.clear()
+  for (const [videoId, watch] of Object.entries(data.watchState)) {
+    watchFacetSignatures.set(videoId, watchFacetSignature(watch))
+  }
+}
+
 function persistWatch(videoId: string): void {
-  noteFacetsChanged()
+  const signature = watchFacetSignature(data.watchState[videoId] ?? null)
+  if (watchFacetSignatures.get(videoId) !== signature) {
+    watchFacetSignatures.set(videoId, signature)
+    noteFacetsChanged()
+  }
   guardedPersist(() => {
     const watch = data.watchState[videoId]
     if (watch) {
@@ -711,6 +745,7 @@ function clearWatchRows(): void {
     db.prepare('DELETE FROM watch_state').run()
     db.prepare('DELETE FROM play_events').run()
   })
+  watchFacetSignatures.clear()
 }
 
 // --- Play events (per-session watch statistics) ---
@@ -974,6 +1009,11 @@ const persistVideoMigrationTx = () => db.transaction((oldId: string, newId: stri
 
 function persistVideoMigration(oldId: string, newId: string): void {
   persistVideoMigrationTx()(oldId, newId)
+  // The census signature travels with the row so a rename is not mistaken for
+  // a fresh "resume point appeared" flip (or a lost one).
+  const signature = watchFacetSignatures.get(oldId)
+  watchFacetSignatures.delete(oldId)
+  if (signature !== undefined) watchFacetSignatures.set(newId, signature)
 }
 
 function deleteVideoMergeHistory(database: Database.Database, videoIds: string[]): void {
@@ -1006,6 +1046,7 @@ const persistVideoPurgeTx = () => db.transaction((videoId: string, affectedClust
 
 function persistVideoPurge(videoId: string, affectedClusterIds: string[], suppressedFaceIds: string[] = []): void {
   persistVideoPurgeTx()(videoId, affectedClusterIds, suppressedFaceIds)
+  watchFacetSignatures.delete(videoId)
   persistCollections()
 }
 
@@ -1309,6 +1350,7 @@ function openAndLoadDatabase(): boolean {
   }
   data = loadAllData()
   loadRecentlyDeleted()
+  refreshWatchFacetSignatures()
   lastBackupCheckAt = Date.now()
   migrateRatingProvenance()
   // Scan snapshots of paths no longer configured would resurrect as phantom
@@ -1661,6 +1703,7 @@ export function seedState(next: AppData): void {
   const normalized = applyDataMigrations(JSON.parse(JSON.stringify(next)))
   persistAllData(normalized)
   data = loadAllData()
+  refreshWatchFacetSignatures()
 }
 
 // Accessors for module-private state that domain modules must read or replace
@@ -1668,9 +1711,16 @@ export function seedState(next: AppData): void {
 // single-writer model of the in-memory state.
 export function getRecentlyDeleted(): DeletedVideoRecord[] { return recentlyDeleted }
 export function setRecentlyDeleted(list: DeletedVideoRecord[]): void { recentlyDeleted = list }
-export function replaceState(next: AppData): void { data = next; lastBackupCheckAt = Date.now() }
+export function replaceState(next: AppData): void {
+  data = next
+  refreshWatchFacetSignatures()
+  lastBackupCheckAt = Date.now()
+}
 export function getState(): AppData { return data }
-export function reloadData(): void { data = loadAllData() }
+export function reloadData(): void {
+  data = loadAllData()
+  refreshWatchFacetSignatures()
+}
 export function execSql(sql: string, ...params: unknown[]): unknown { return db.prepare(sql).run(...params) }
 export function selectSql<T>(sql: string, ...params: unknown[]): T[] { return db.prepare(sql).all(...params) as T[] }
 

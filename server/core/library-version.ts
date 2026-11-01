@@ -41,17 +41,16 @@ export function getVideoMetaDeltaSince(since: number): { reset: boolean; current
 }
 
 // Sidebar counts also read watch state, collection membership and tag
-// membership — none of which is a per-video meta edit. Watch saves in
-// particular fire every few seconds during playback, so logging each as a
-// meta change would flood the delta ring for no client benefit. Those writes
-// bump this counter instead; the whole-library counts memoization keys on it.
+// membership — none of which is a per-video meta edit. Those writes bump this
+// counter instead; the whole-library counts memoization keys on it. Progress
+// reports only bump it when the coarse facts the census reads actually flip
+// (started / unfinished / watched), not on every few-second position tick.
 let facetVersion = 0
 export function noteFacetsChanged(): void { facetVersion++ }
 export function getFacetVersion(): number { return facetVersion }
 
-// Collections are their own facet. Watch writes already bump facetVersion every
-// few seconds during playback, so clients key their collection refresh on this
-// counter instead of polling a version that never settles.
+// Collections are their own facet, so clients key their collection refresh on
+// this counter instead of on facetVersion (which watch edits also bump).
 let collectionsVersion = 0
 export function noteCollectionsChanged(): void { collectionsVersion++ }
 export function getCollectionsVersion(): number { return collectionsVersion }
