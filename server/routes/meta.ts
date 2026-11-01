@@ -1,10 +1,11 @@
 import express from 'express'
 import { v4 as uuidv4 } from 'uuid'
-import type { Tag, VideoMeta } from '../core/types'
+import type { AppData, Tag, VideoMeta } from '../core/types'
 import { app } from '../app'
 import { defaultMeta, loadData, persistSetting, persistTags, persistDeletedTag, persistVideoTags, persistVideoMeta } from '../core/data'
 import { findVideo } from '../core/scan'
 import { isTrustedWriteRequest } from '../core/access'
+import { previewToken, verifyPreviewToken } from '../core/preview-token'
 
 // --- Shared write guards ---
 // Every route in this module mutates library state, so they all pass through
@@ -151,12 +152,51 @@ app.put('/api/tags/:id', (req, res) => {
   res.json({ success: true, data: tag })
 })
 
+// Deleting a tag removes it from every video that carries it, across the whole
+// library — not just the folder window the client happens to have loaded — and
+// there is no undo. The impact endpoint reports that real scope and returns the
+// token the delete requires, so the count is seen before the act and a stale
+// preview (another tab tagged more videos meanwhile) is refused.
+const TAG_DELETE_SCOPE = 'tag-delete'
+
+function tagImpact(data: AppData, tagId: string): number {
+  let affectedVideos = 0
+  for (const videoId of Object.keys(data.videoTags)) {
+    if (data.videoTags[videoId].includes(tagId)) affectedVideos++
+  }
+  return affectedVideos
+}
+
+app.get('/api/tags/:id/impact', (req, res) => {
+  const data = loadData()
+  const tag = data.tags.find(t => t.id === req.params.id)
+  if (!tag) { res.status(404).json({ success: false, error: 'Tag not found' }); return }
+  const affectedVideos = tagImpact(data, tag.id)
+  res.json({
+    success: true,
+    data: {
+      tag,
+      affectedVideos,
+      previewToken: previewToken(`${TAG_DELETE_SCOPE}:${tag.id}`, { affectedVideos }),
+    },
+  })
+})
+
 app.delete('/api/tags/:id', (req, res) => {
   if (!guardWrite(req, res)) return
   const { id } = req.params
   const data = loadData()
   if (!data.tags.some(t => t.id === id)) {
     res.status(404).json({ success: false, error: 'Tag not found' })
+    return
+  }
+  const affectedVideos = tagImpact(data, id)
+  const token = req.body?.previewToken ?? req.query.previewToken
+  if (!verifyPreviewToken(`${TAG_DELETE_SCOPE}:${id}`, { affectedVideos }, token)) {
+    res.status(409).json({
+      success: false,
+      error: `Deleting this tag would remove it from ${affectedVideos} video(s) and cannot be undone. Fetch /api/tags/${id}/impact and confirm with its previewToken.`,
+    })
     return
   }
   data.tags = data.tags.filter(t => t.id !== id)

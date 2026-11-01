@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { api } from '@/lib/api'
 import { useApp } from '@/lib/store'
 import {
   BookmarkPlus, ChevronDown, ChevronRight, ChevronUp, ListVideo,
@@ -6,6 +7,7 @@ import {
 } from 'lucide-react'
 import { Thumbnail } from './video-card'
 import { Button } from './ui/button'
+import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { useIsTouchDevice } from '@/lib/use-touch'
 import { cn } from '@/lib/utils'
@@ -21,11 +23,11 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
     createCollection, renameCollection, deleteCollection,
     removeFromCollection, setCollectionOrder,
   } = useApp()
+  const { confirm, dialog } = useConfirm()
   const [showCreate, setShowCreate] = useState(false)
   const [newName, setNewName] = useState('')
   const [editId, setEditId] = useState<string | null>(null)
   const [editName, setEditName] = useState('')
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [expandedId, setExpandedId] = useState<string | null>(null)
   // Touch devices have no hover: row actions must stay visible.
   const isTouch = useIsTouchDevice()
@@ -60,11 +62,19 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
     }
   }
 
-  const handleDelete = async (id: string) => {
+  // Deleting a collection drops every item row with it (the table cascades),
+  // so the confirmation names the entry count from the server — the loaded
+  // window cannot be trusted to know how big the list really is.
+  const handleDelete = async (collection: Collection) => {
     try {
-      await deleteCollection(id)
-      setConfirmDeleteId(null)
-      toast('Collection deleted (video files are untouched)', 'info')
+      const impact = await api.getCollectionImpact(collection.id)
+      const items = impact.itemCount === 1 ? '1 entry' : `${impact.itemCount} entries`
+      const ok = await confirm(
+        `Delete the collection "${impact.name}"?\n${items} will be removed with it and cannot be restored (video files are untouched).`
+      )
+      if (!ok) return
+      await deleteCollection(collection.id, impact.previewToken)
+      toast(`Collection "${impact.name}" deleted with ${items} (video files are untouched)`, 'info')
     } catch (err) {
       toast(`Delete failed: ${(err as Error).message}`, 'error')
     }
@@ -172,40 +182,28 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
               <Play className="h-3 w-3" />
               Play all
             </Button>
-            {confirmDeleteId === collection.id ? (
-              <button
-                type="button"
-                onClick={e => { e.stopPropagation(); handleDelete(collection.id) }}
-                className="rounded-md px-1.5 py-1 text-xs font-medium text-destructive hover:bg-destructive/10 transition-smooth"
-              >
-                Delete?
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  title="Rename collection"
-                  onClick={e => { e.stopPropagation(); setEditId(collection.id); setEditName(collection.name); setConfirmDeleteId(null) }}
-                  className={cn(
-                    'rounded-md p-1.5 text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth focus-visible:opacity-100',
-                    isTouch ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
-                  )}
-                >
-                  <Pencil className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title="Delete collection"
-                  onClick={e => { e.stopPropagation(); setConfirmDeleteId(collection.id) }}
-                  className={cn(
-                    'rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth focus-visible:opacity-100',
-                    isTouch ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
-                  )}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </>
-            )}
+            <button
+              type="button"
+              title="Rename collection"
+              onClick={e => { e.stopPropagation(); setEditId(collection.id); setEditName(collection.name) }}
+              className={cn(
+                'rounded-md p-1.5 text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth focus-visible:opacity-100',
+                isTouch ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+              )}
+            >
+              <Pencil className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              title="Delete collection"
+              onClick={e => { e.stopPropagation(); void handleDelete(collection) }}
+              className={cn(
+                'rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth focus-visible:opacity-100',
+                isTouch ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+              )}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
           </span>
         </div>
 
@@ -324,7 +322,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
           </div>
         )}
       </div>
-
+      {dialog}
     </div>
   )
 }

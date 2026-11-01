@@ -206,7 +206,10 @@ test('P0-1: purging several videos clears every row from every backup', async t 
   }
   f.state.exec('DELETE FROM library_snapshot WHERE video_id IN (?, ?)', ...doomed)
 
-  const cleaned = await f.api('POST', '/api/library/orphans/cleanup', { ids: doomed })
+  // Cleanup scrubs the backups too, so the write only runs against the scope
+  // a preview reported; the preview also proves the ids really are orphaned.
+  const preview = await f.api('POST', '/api/library/orphans/cleanup/preview', { ids: doomed })
+  const cleaned = await f.api('POST', '/api/library/orphans/cleanup', { ids: doomed, previewToken: preview.data.previewToken })
   assert.equal(cleaned.data.cleaned, 2, JSON.stringify(cleaned.data))
   assert.ok(cleaned.data.backupsScrubbed > 0, 'at least one backup should have been scrubbed')
 
@@ -278,7 +281,10 @@ test('P0-3: a deleted tag does not come back after a restart', async t => {
   const before = await f.api('GET', '/api/tags')
   assert.ok(before.data.some(t => t.id === tagId), 'the tag should exist before deletion')
 
-  const deleted = await f.api('DELETE', `/api/tags/${tagId}`)
+  const impact = await f.api('GET', `/api/tags/${tagId}/impact`)
+  assert.equal(impact.data.affectedVideos >= 2, true,
+    'the impact endpoint should report every video carrying the tag')
+  const deleted = await f.api('DELETE', `/api/tags/${tagId}`, { previewToken: impact.data.previewToken })
   assert.ok(deleted.data.affectedVideos >= 2,
     'the delete should report every video it retired the tag from')
 

@@ -185,8 +185,22 @@ test('cleanup removes the orphan records and caches, skipping live videos', asyn
   const orphanId = 'v_orphan1'
   plantOrphan(f, orphanId)
 
-  const response = await f.server.request('POST', '/api/library/orphans/cleanup', {
+  // The write is irreversible and scrubs the backups, so it needs the token
+  // the preview issued for exactly this impact.
+  const bare = await f.server.request('POST', '/api/library/orphans/cleanup', {
     body: { ids: [orphanId, f.id] },
+  })
+  assert.equal(bare.status, 409, bare.text)
+
+  const preview = await f.server.request('POST', '/api/library/orphans/cleanup/preview', {
+    body: { ids: [orphanId, f.id] },
+  })
+  assert.equal(preview.status, 200, preview.text)
+  assert.equal(preview.body.data.targets, 1, 'only the missing file is a target')
+  assert.equal(preview.body.data.live, 1, 'the live id is excluded from the impact')
+
+  const response = await f.server.request('POST', '/api/library/orphans/cleanup', {
+    body: { ids: [orphanId, f.id], previewToken: preview.body.data.previewToken },
   })
   assert.equal(response.status, 200, response.text)
   assert.equal(response.body.data.cleaned, 1, 'the live video must be skipped')

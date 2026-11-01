@@ -255,8 +255,13 @@ export const api = {
     request<null>(`/trash/${videoId}/reveal`, { method: 'POST', body: JSON.stringify({}) }),
   getOrphans: () => request<{ entries: OrphanEntry[]; scanHealth: { complete: boolean; paths: ScanPathHealth[] } }>('/library/orphans'),
   getScanHealth: () => request<{ complete: boolean; paths: ScanPathHealth[] }>('/library/scan-health'),
-  cleanupOrphans: (ids: string[]) =>
+  cleanupOrphans: (ids: string[], previewToken: string) =>
     request<{ cleaned: number; backupsScrubbed: number }>('/library/orphans/cleanup', {
+      method: 'POST',
+      body: JSON.stringify({ ids, previewToken }),
+    }),
+  previewOrphanCleanup: (ids: string[]) =>
+    request<{ targets: number; live: number; entries: OrphanEntry[]; previewToken: string }>('/library/orphans/cleanup/preview', {
       method: 'POST',
       body: JSON.stringify({ ids }),
     }),
@@ -266,16 +271,25 @@ export const api = {
     request<Tag>('/tags', { method: 'POST', body: JSON.stringify({ name, color }) }),
   updateTag: (id: string, name: string, color: string) =>
     request<Tag>(`/tags/${id}`, { method: 'PUT', body: JSON.stringify({ name, color }) }),
-  deleteTag: (id: string) =>
-    request<void>(`/tags/${id}`, { method: 'DELETE' }),
+  // Deleting needs the scope the impact endpoint reported: it counts videos
+  // across the whole library, not just the window the page has loaded.
+  getTagImpact: (id: string) =>
+    request<{ tag: Tag; affectedVideos: number; previewToken: string }>(`/tags/${id}/impact`),
+  deleteTag: (id: string, previewToken: string) =>
+    request<void>(`/tags/${id}`, { method: 'DELETE', body: JSON.stringify({ previewToken }) }),
 
   getCollections: () => request<Collection[]>('/collections'),
   createCollection: (name: string) =>
     request<Collection>('/collections', { method: 'POST', body: JSON.stringify({ name }) }),
   renameCollection: (id: string, name: string) =>
     request<Collection>(`/collections/${id}`, { method: 'PUT', body: JSON.stringify({ name }) }),
-  deleteCollection: (id: string) =>
-    request<void>(`/collections/${id}`, { method: 'DELETE' }),
+  getCollectionImpact: (id: string) =>
+    request<{ id: string; name: string; itemCount: number; previewToken: string }>(`/collections/${id}/impact`),
+  deleteCollection: (id: string, previewToken: string) =>
+    request<{ id: string; name: string; itemCount: number }>(`/collections/${id}`, {
+      method: 'DELETE',
+      body: JSON.stringify({ previewToken }),
+    }),
   addToCollection: (id: string, videoIds: string[]) =>
     request<Collection>(`/collections/${id}/videos`, { method: 'POST', body: JSON.stringify({ videoIds }) }),
   removeFromCollection: (id: string, videoIds: string[]) =>

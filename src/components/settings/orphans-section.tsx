@@ -28,14 +28,27 @@ export function OrphanDataSection() {
     }
   }
 
-  const clean = async (ids: string[], label: string) => {
-    const ok = await confirm(`Permanently clean ${label} from the library?\nTheir metadata (tags, ratings, watch progress, faces) and cached images will be removed. This cannot be undone.`)
-    if (!ok) return
+  // The write is irreversible and also scrubs these ids from the daily
+  // backups, so the server demands a preview token: ask for the current
+  // impact first, name it in the confirmation, then clean exactly those ids.
+  const clean = async (ids: string[]) => {
     setCleaning(ids.join(','))
     try {
-      await api.cleanupOrphans(ids)
-      setEntries(e => (e ? e.filter(entry => !ids.includes(entry.id)) : e))
-      toast(`Cleaned ${ids.length} orphaned entr${ids.length === 1 ? 'y' : 'ies'}`, 'success')
+      const preview = await api.previewOrphanCleanup(ids)
+      if (preview.targets === 0) {
+        toast('Nothing to clean — those records belong to live videos now', 'info')
+        return
+      }
+      const targets = preview.entries.map(entry => entry.id)
+      const count = preview.targets
+      const ok = await confirm(
+        `Permanently clean ${count} orphaned entr${count === 1 ? 'y' : 'ies'}?\n`
+        + 'Their metadata (tags, ratings, watch progress, faces) and cached images will be removed, and those records are also scrubbed from the daily backups. This cannot be undone.',
+      )
+      if (!ok) return
+      const { cleaned } = await api.cleanupOrphans(targets, preview.previewToken)
+      setEntries(e => (e ? e.filter(entry => !targets.includes(entry.id)) : e))
+      toast(`Cleaned ${cleaned} orphaned entr${cleaned === 1 ? 'y' : 'ies'}`, 'success')
     } catch (err) {
       toast(`Cleanup failed: ${(err as Error).message}`, 'error')
     } finally {
@@ -64,7 +77,7 @@ export function OrphanDataSection() {
             className="text-destructive hover:text-destructive"
             disabled={cleaning !== null || unreachable.length > 0}
             title={unreachable.length > 0 ? 'Cleanup is blocked while some folders are unreachable' : undefined}
-            onClick={() => clean(entries.map(entry => entry.id), `all ${entries.length} orphaned entries`)}
+            onClick={() => clean(entries.map(entry => entry.id))}
           >
             {cleaning === entries.map(entry => entry.id).join(',') ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1 h-3.5 w-3.5" />}
             Clean all {entries.length}
@@ -110,7 +123,7 @@ export function OrphanDataSection() {
                 className="text-destructive hover:text-destructive shrink-0"
                 disabled={cleaning !== null || unreachable.length > 0}
                 title={unreachable.length > 0 ? 'Cleanup is blocked while some folders are unreachable' : 'Clean this orphaned entry'}
-                onClick={() => clean([entry.id], `"${entry.name}"`)}
+                onClick={() => clean([entry.id])}
               >
                 {cleaning === entry.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
               </Button>

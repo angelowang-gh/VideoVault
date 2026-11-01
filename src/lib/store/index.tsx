@@ -401,8 +401,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setState(s => ({ ...s, collections: s.collections.map(c => c.id === id ? collection : c) }))
   }, [])
 
-  const deleteCollection = useCallback(async (id: string) => {
-    await api.deleteCollection(id)
+  const deleteCollection = useCallback(async (id: string, previewToken: string) => {
+    await api.deleteCollection(id, previewToken)
     setState(s => ({
       ...s,
       collections: s.collections.filter(c => c.id !== id),
@@ -565,7 +565,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const tag = await api.updateTag(id, name, color)
     setState(s => ({ ...s, tags: s.tags.map(t => t.id === id ? tag : t) }))
   }, [])
-  const deleteTag = useCallback(async (id: string) => { await api.deleteTag(id); await refreshTags(); await refreshVideos() }, [refreshTags, refreshVideos])
+  const deleteTag = useCallback(async (id: string, previewToken: string) => { await api.deleteTag(id, previewToken); await refreshTags(); await refreshVideos() }, [refreshTags, refreshVideos])
 
   const updateVideoTags = useCallback(async (videoId: string, tagIds: string[]) => {
     await api.updateVideoTags(videoId, tagIds)

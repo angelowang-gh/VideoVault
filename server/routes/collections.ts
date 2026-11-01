@@ -4,6 +4,7 @@ import type { AppData, Collection, CollectionItem } from '../core/types'
 import { app } from '../app'
 import { loadData, persistCollections } from '../core/data'
 import { isTrustedWriteRequest } from '../core/access'
+import { previewToken, verifyPreviewToken } from '../core/preview-token'
 
 // --- Collections (ordered manual lists) ---
 
@@ -67,20 +68,51 @@ app.put('/api/collections/:id', (req, res) => {
   res.json({ success: true, data: collection })
 })
 
+// A collection delete takes the list and every entry in it (the database
+// cascades too). No list of that size has an undo, so the client must first
+// learn how many entries it is about to lose — and the token keeps a confirm
+// aimed at a 12-item list from running against a 400-item one.
+const COLLECTION_DELETE_SCOPE = 'collection-delete'
+
+app.get('/api/collections/:id/impact', (req, res) => {
+  const data = loadData()
+  const collection = findCollection(data, req.params.id)
+  if (!collection) { res.status(404).json({ success: false, error: 'Collection not found' }); return }
+  const itemCount = collection.items.length
+  res.json({
+    success: true,
+    data: {
+      id: collection.id,
+      name: collection.name,
+      itemCount,
+      previewToken: previewToken(`${COLLECTION_DELETE_SCOPE}:${collection.id}`, { itemCount }),
+    },
+  })
+})
+
 app.delete('/api/collections/:id', (req, res) => {
   if (!isTrustedWriteRequest(req)) {
     res.status(403).json({ success: false, error: 'Collection changes are only available to the host machine or same-origin clients' })
     return
   }
   const data = loadData()
-  const before = data.collections.length
-  data.collections = data.collections.filter(c => c.id !== req.params.id)
-  if (data.collections.length === before) {
+  const collection = findCollection(data, req.params.id)
+  if (!collection) {
     res.status(404).json({ success: false, error: 'Collection not found' })
     return
   }
+  const itemCount = collection.items.length
+  const token = req.body?.previewToken ?? req.query.previewToken
+  if (!verifyPreviewToken(`${COLLECTION_DELETE_SCOPE}:${collection.id}`, { itemCount }, token)) {
+    res.status(409).json({
+      success: false,
+      error: `Deleting "${collection.name}" removes ${itemCount} entry/entries and cannot be undone. Fetch /api/collections/${collection.id}/impact and confirm with its previewToken.`,
+    })
+    return
+  }
+  data.collections = data.collections.filter(c => c.id !== collection.id)
   persistCollections()
-  res.json({ success: true })
+  res.json({ success: true, data: { id: collection.id, itemCount, name: collection.name } })
 })
 
 // Append videos to the end of a collection, keeping the item order unique.

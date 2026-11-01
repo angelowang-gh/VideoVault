@@ -22,6 +22,7 @@ import { captureProbeMeta, probeVideoInfoCached, isDecodeFailureCached } from '.
 import { getVideoMetaDeltaSince, getMetaVersion, getFacetVersion } from '../core/library-version'
 import { getMetaBackfillStatus, setMetaBackfillPaused } from '../core/meta-backfill'
 import { clearJob, journalJob, readJob } from '../core/job-journal'
+import { previewToken, verifyPreviewToken } from '../core/preview-token'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { hasPassword } from '../core/auth'
 import { parseSearchQuery, ratingMatches } from '../../src/lib/search-query'
@@ -1230,6 +1231,54 @@ app.get('/api/library/scan-health', (_req, res) => {
   res.json({ success: true, data: { complete: isScanComplete(scanHealth), paths: scanHealth } })
 })
 
+// Cleanup cannot be undone and it also scrubs the daily backups, so a bare
+// "ids" write was too much power for one request: the preview reports exactly
+// which ids are really orphaned right now (a live id is never a target) and
+// returns the token the write requires. If a file reappears between preview
+// and confirm, the scope changes and the stale token is refused.
+const ORPHAN_CLEANUP_SCOPE = 'orphan-cleanup'
+
+function normalizeCleanupIds(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length === 0) return null
+  if (value.some((id: unknown) => typeof id !== 'string' || !/^v_[a-z0-9]{1,16}$/.test(id))) return null
+  return value as string[]
+}
+
+function cleanupScope(ids: string[]): { ids: string[]; targets: string[] } {
+  const onDisk = listOnDiskVideoIds()
+  return {
+    ids: [...ids].sort(),
+    targets: ids.filter(id => !onDisk.has(id)).sort(),
+  }
+}
+
+app.post('/api/library/orphans/cleanup/preview', (req, res) => {
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Cleanup is only available to the host machine or same-origin clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const ids = normalizeCleanupIds((req.body ?? {}).ids)
+  if (!ids) {
+    res.status(400).json({ success: false, error: 'A non-empty ids array of valid video ids is required' })
+    return
+  }
+  const scope = cleanupScope(ids)
+  const entries = listOrphanEntries().filter(entry => scope.targets.includes(entry.id))
+  res.json({
+    success: true,
+    data: {
+      targets: scope.targets.length,
+      live: scope.ids.length - scope.targets.length,
+      entries,
+      previewToken: previewToken(ORPHAN_CLEANUP_SCOPE, scope),
+    },
+  })
+})
+
 app.post('/api/library/orphans/cleanup', (req, res) => {
   if (!isTrustedWriteRequest(req)) {
     res.status(403).json({ success: false, error: 'Cleanup is only available to the host machine or same-origin clients' })
@@ -1239,9 +1288,8 @@ app.post('/api/library/orphans/cleanup', (req, res) => {
     res.status(415).json({ success: false, error: 'A JSON request is required' })
     return
   }
-  const ids = (req.body ?? {}).ids
-  if (!Array.isArray(ids) || ids.length === 0
-    || ids.some((id: unknown) => typeof id !== 'string' || !/^v_[a-z0-9]{1,16}$/.test(id))) {
+  const ids = normalizeCleanupIds((req.body ?? {}).ids)
+  if (!ids) {
     res.status(400).json({ success: false, error: 'A non-empty ids array of valid video ids is required' })
     return
   }
@@ -1259,10 +1307,18 @@ app.post('/api/library/orphans/cleanup', (req, res) => {
     })
     return
   }
+  const scope = cleanupScope(ids)
+  if (!verifyPreviewToken(ORPHAN_CLEANUP_SCOPE, scope, (req.body ?? {}).previewToken)) {
+    res.status(409).json({
+      success: false,
+      error: `Cleanup removes ${scope.targets.length} orphaned record(s) and scrubs them from the backups; it cannot be undone. Fetch /api/library/orphans/cleanup/preview and confirm with its previewToken.`,
+    })
+    return
+  }
   const data = loadData(true)
   const onDisk = listOnDiskVideoIds()
   const cleaned: string[] = []
-  for (const id of ids as string[]) {
+  for (const id of ids) {
     if (onDisk.has(id)) continue // a live video is never a cleanup target
     purgeVideoData(data, id)
     deleteSnapshotRow(id)

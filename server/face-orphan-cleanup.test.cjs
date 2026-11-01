@@ -1089,7 +1089,9 @@ test('permanent cleanup removes affected merge snapshots from the database and b
   const backups = f.state.listDbBackups()
   assert.ok(backups.length > 0)
   fs.unlinkSync(path.join(library, 'plain.mp4'))
-  const result = await api('POST', '/api/library/orphans/cleanup', { ids: [byName['plain.mp4']] })
+  const preview = await api('POST', '/api/library/orphans/cleanup/preview', { ids: [byName['plain.mp4']] })
+  const result = await api('POST', '/api/library/orphans/cleanup',
+    { ids: [byName['plain.mp4']], previewToken: preview.previewToken })
   assert.equal(result.cleaned, 1)
   assert.equal(result.backupsScrubbed, backups.length)
   assert.deepEqual((await api('GET', HISTORY)).records.map(record => record.id), [kept.id])
@@ -1103,19 +1105,32 @@ test('permanent cleanup removes affected merge snapshots from the database and b
   }
 })
 
-test('import-style seed resets history so undo cannot resurrect pre-import identities', async t => {
+test('an import-style seed keeps merge history; a conflicting seed blocks undo', async t => {
   const { f, api, restart } = await cleanupFixture(t)
   await commitPreview(api, 'POST', MERGE, mergeBody)
   const record = await onlyHistory(api)
-  const imported = json(f.state.getState())
-  f.state.setState(imported) // Intentional import reset, not an ordinary post-merge mutation.
-  assert.deepEqual(await api('GET', HISTORY), { records: [], hasMore: false })
-  const before = storedState(f)
-  await api('POST', `${HISTORY}/${record.id}/undo`, {}, 404)
-  assert.deepEqual(storedState(f), before)
+
+  // A payload without a `datasets` section predates merge history, so the
+  // import must leave that table alone instead of deleting records it never
+  // carried — the old behavior is what made export → import destroy undo.
+  f.state.setState(json(f.state.getState()))
+  const kept = await onlyHistory(api)
+  assert.equal(kept.id, record.id, 'the undo record survives an older-style import')
+  assert.equal(kept.conflict, null)
   await restart()
-  assert.deepEqual(await api('GET', HISTORY), { records: [], hasMore: false })
-  assert.equal(f.state.getState().faceClusters.high, undefined)
+  assert.equal((await api('GET', HISTORY)).records.length, 1,
+    'the undo history survives the import and a restart')
+
+  // A seed that changed the merged identities makes the record stale: the
+  // conflict guard refuses the undo instead of resurrecting pre-import labels.
+  const tampered = json(f.state.getState())
+  tampered.faceClusters.alice.name = 'Renamed after import'
+  f.state.setState(tampered)
+  const stale = await onlyHistory(api)
+  assert.ok(stale.conflict, 'a changed cluster must flag the record as conflicting')
+  const before = storedState(f)
+  await api('POST', `${HISTORY}/${record.id}/undo`, {}, 409)
+  assert.deepEqual(storedState(f), before)
 })
 
 test('cross-origin requests cannot preview, commit or undo merges', async t => {

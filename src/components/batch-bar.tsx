@@ -51,7 +51,7 @@ export function BatchActionBar() {
   })
 
   const applyDelete = () => guard(async () => {
-    const ok = await confirm(`Move ${count} video(s) to the recycle bin?\nThe files leave the disk (restorable from the recycle bin); their ratings, tags, watch history and screenshot caches are cleaned up too.`)
+    const ok = await confirm(`Move ${count} video(s) to the recycle bin?\nThe files leave the disk (restorable from the recycle bin); their ratings, tags, watch history and screenshot caches are cleaned up too.\nFace detections on these videos are removed as well — restoring from the recycle bin brings the file back but not its faces.`)
     if (!ok) return
     const deleted = await deleteVideos(selectedVideoIds)
     const skipped = count - deleted.length

@@ -90,11 +90,11 @@ export interface AppContextType extends AppState {
   refreshTags: () => Promise<void>
   addTag: (name: string, color: string) => Promise<Tag>
   updateTag: (id: string, name: string, color: string) => Promise<void>
-  deleteTag: (id: string) => Promise<void>
+  deleteTag: (id: string, previewToken: string) => Promise<void>
   refreshCollections: () => Promise<void>
   createCollection: (name: string) => Promise<Collection>
   renameCollection: (id: string, name: string) => Promise<void>
-  deleteCollection: (id: string) => Promise<void>
+  deleteCollection: (id: string, previewToken: string) => Promise<void>
   addToCollection: (id: string, videoIds: string[]) => Promise<void>
   removeFromCollection: (id: string, videoIds: string[]) => Promise<void>
   setCollectionOrder: (id: string, videoIds: string[]) => Promise<void>

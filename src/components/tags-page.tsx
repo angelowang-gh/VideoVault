@@ -1,9 +1,11 @@
 import { useState } from 'react'
+import { api } from '@/lib/api'
 import { useApp } from '@/lib/store'
 import { useIsTouchDevice } from '@/lib/use-touch'
 import { ChevronDown, ChevronRight, Pencil, Plus, Tags, Trash2 } from 'lucide-react'
 import { ColorPicker, getTagColorStyle } from './tag-badge'
 import { Button } from './ui/button'
+import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
 import type { Tag } from '@/lib/types'
@@ -43,11 +45,12 @@ function groupTagsAlphabetically(tags: TagWithCount[]): TagGroup[] {
 
 // Full-page tag browser with inline editing: alphabetical collapsible groups,
 // create/edit/delete in place, click-through to the filtered video grid.
-// Video counts are derived from the currently loaded folder videos
-// (state.videos only contains active scan paths), so tag data is isolated per
-// folder exactly like the person clusters on the People page.
+// Counts come from the store's whole-library census (server aggregates while
+// the grid is still streaming pages), so deleting a tag reports how many videos
+// it really touches rather than how many happened to be loaded.
 export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void }) {
-  const { tags, videos, addTag, updateTag, deleteTag } = useApp()
+  const { tags, tagCounts, addTag, updateTag, deleteTag } = useApp()
+  const { confirm, dialog } = useConfirm()
   const [collapsedLetters, setCollapsedLetters] = useState<Set<string>>(new Set())
   const [showCreate, setShowCreate] = useState(false)
   const [newName, setNewName] = useState('')
@@ -55,14 +58,8 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
   const [editId, setEditId] = useState<string | null>(null)
   const [editName, setEditName] = useState('')
   const [editColor, setEditColor] = useState('')
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   // Touch devices have no hover: pill actions must stay visible.
   const isTouch = useIsTouchDevice()
-
-  const tagCounts: Record<string, number> = {}
-  for (const v of videos) {
-    for (const tid of v.tagIds) tagCounts[tid] = (tagCounts[tid] || 0) + 1
-  }
 
   const groups = groupTagsAlphabetically(
     tags.map(tag => ({ tag, count: tagCounts[tag.id] || 0 }))
@@ -93,17 +90,29 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
     toast('Tag updated', 'success')
   }
 
-  const handleDelete = async (id: string) => {
-    await deleteTag(id)
-    setConfirmDeleteId(null)
-    toast('Tag deleted', 'info')
+  // Deleting a tag cascades through every video_tags row. The impact endpoint
+  // reports the library-wide count up front (and hands out the token the write
+  // requires), so the confirmation names the real blast radius instead of a
+  // number derived from whatever page the grid had loaded.
+  const handleDelete = async (tag: Tag) => {
+    try {
+      const impact = await api.getTagImpact(tag.id)
+      const videos = impact.affectedVideos === 1 ? '1 video' : `${impact.affectedVideos} videos`
+      const ok = await confirm(
+        `Delete the tag "${tag.name}"?\nIt is on ${videos} in the library. Removing it untags all of them and cannot be undone — only a backup from before this change can bring it back.`
+      )
+      if (!ok) return
+      await deleteTag(tag.id, impact.previewToken)
+      toast(`Tag "${tag.name}" removed from ${videos}`, 'info')
+    } catch (err) {
+      toast(`Delete failed: ${(err as Error).message}`, 'error')
+    }
   }
 
   const startEdit = (tag: Tag) => {
     setEditId(tag.id)
     setEditName(tag.name)
     setEditColor(tag.color)
-    setConfirmDeleteId(null)
   }
 
   const renderTagCard = ({ tag, count }: TagWithCount) => {
@@ -143,40 +152,28 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
         <span className="text-xs tabular-nums opacity-60">{count}</span>
         {/* Actions surface on hover on desktop, stay visible on touch — there
             is no pointer there to reveal them. */}
-        {confirmDeleteId === tag.id ? (
-          <button
-            type="button"
-            onClick={e => { e.stopPropagation(); handleDelete(tag.id) }}
-            className="rounded px-1 text-xs font-semibold text-destructive hover:bg-destructive/10 transition-smooth"
-          >
-            Confirm?
-          </button>
-        ) : (
-          <>
-            <button
-              type="button"
-              title="Edit tag"
-              onClick={e => { e.stopPropagation(); startEdit(tag) }}
-              className={cn(
-                'rounded p-0.5 hover:bg-surface-hover hover:opacity-100 transition-smooth focus-visible:opacity-100',
-                isTouch ? 'opacity-100' : 'opacity-0 group-hover:opacity-60',
-              )}
-            >
-              <Pencil className="h-3 w-3" />
-            </button>
-            <button
-              type="button"
-              title="Delete tag"
-              onClick={e => { e.stopPropagation(); setConfirmDeleteId(tag.id) }}
-              className={cn(
-                'rounded p-0.5 hover:bg-destructive/10 hover:text-destructive hover:opacity-100 transition-smooth focus-visible:opacity-100',
-                isTouch ? 'opacity-100' : 'opacity-0 group-hover:opacity-60',
-              )}
-            >
-              <Trash2 className="h-3 w-3" />
-            </button>
-          </>
-        )}
+        <button
+          type="button"
+          title="Edit tag"
+          onClick={e => { e.stopPropagation(); startEdit(tag) }}
+          className={cn(
+            'rounded p-0.5 hover:bg-surface-hover hover:opacity-100 transition-smooth focus-visible:opacity-100',
+            isTouch ? 'opacity-100' : 'opacity-0 group-hover:opacity-60',
+          )}
+        >
+          <Pencil className="h-3 w-3" />
+        </button>
+        <button
+          type="button"
+          title="Delete tag"
+          onClick={e => { e.stopPropagation(); void handleDelete(tag) }}
+          className={cn(
+            'rounded p-0.5 hover:bg-destructive/10 hover:text-destructive hover:opacity-100 transition-smooth focus-visible:opacity-100',
+            isTouch ? 'opacity-100' : 'opacity-0 group-hover:opacity-60',
+          )}
+        >
+          <Trash2 className="h-3 w-3" />
+        </button>
       </div>
     )
   }
@@ -258,6 +255,7 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
           </div>
         )}
       </div>
+      {dialog}
     </div>
   )
 }

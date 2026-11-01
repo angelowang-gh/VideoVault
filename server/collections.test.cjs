@@ -178,7 +178,12 @@ test('create, rename and delete collections; missing ids 404 without saving', as
   await f.api('PUT', '/api/collections/v_missing', { name: 'nope' }, 404)
   await f.api('DELETE', '/api/collections/v_missing', undefined, 404)
 
-  await f.api('DELETE', `/api/collections/${created.id}`)
+  // A delete drops the list and its entries, so it only runs against the
+  // scope the impact endpoint reported; a bare call is refused.
+  await f.api('DELETE', `/api/collections/${created.id}`, undefined, 409)
+  const impact = await f.api('GET', `/api/collections/${created.id}/impact`)
+  assert.equal(impact.itemCount, 0)
+  await f.api('DELETE', `/api/collections/${created.id}`, { previewToken: impact.previewToken })
   assert.deepEqual(await listCollections(f), [])
 })
 
