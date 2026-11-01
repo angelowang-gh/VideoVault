@@ -289,8 +289,17 @@ function extractModels(zipPath: string): void {
   // a damaged archive fails here instead of loading a broken ONNX session.
   const zip = new AdmZip(zipPath)
   const names = zip.getEntries().map(entry => entry.entryName)
+  // Strict whitelist instead of a suffix match: the entry is either the bare
+  // file name or `<package-dir>/<file>` where the directory has no `..` and no
+  // further separators, so the accepted name can only resolve inside the
+  // models directory no matter what adm-zip does with entry paths.
+  const matchesModelEntry = (entryName: string, file: string): boolean => {
+    if (entryName === file) return true
+    const parts = entryName.split('/')
+    return parts.length === 2 && parts[0] !== '..' && parts[1] === file
+  }
   for (const file of [DETECTOR_FILE, RECOGNIZER_FILE]) {
-    const entryName = names.find(name => name === file || name.endsWith(`/${file}`))
+    const entryName = names.find(name => matchesModelEntry(name, file))
     if (!entryName) throw new Error(`package is missing ${file}`)
     zip.extractEntryTo(entryName, MODELS_DIR, false, true)
   }
