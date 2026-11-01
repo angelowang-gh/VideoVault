@@ -444,9 +444,11 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
         onClick={e => { e.stopPropagation(); if (e.target === e.currentTarget) setSelectedIndex(null) }}
         className="fixed inset-0 m-auto h-[100dvh] max-h-none w-screen max-w-none border-0 bg-black/95 p-0 text-white backdrop:bg-black/80"
       >
+        {/* The viewer closes through the dialog backdrop, the X button or Esc;
+            the content wrapper below carries no click handler. */}
         {selectedShot && selectedIndex !== null && (
-          <div className="flex h-full flex-col" onClick={() => setSelectedIndex(null)}>
-            <div className="flex shrink-0 items-center justify-between gap-3 px-4 py-3" onClick={e => e.stopPropagation()}>
+          <div className="flex h-full flex-col">
+            <div className="flex shrink-0 items-center justify-between gap-3 px-4 py-3">
               <div className="min-w-0">
                 <p className="truncate text-sm" title={video.name}>{video.name}</p>
                 <p className="mt-1 text-xs text-white/70" aria-live="polite">
@@ -482,7 +484,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
                 aria-label="Previous shot"
                 title="Previous (←)"
                 disabled={shotCount < 2}
-                onClick={e => { e.stopPropagation(); setSelectedIndex(index => index === null ? null : (index - 1 + shotCount) % shotCount) }}
+                onClick={() => setSelectedIndex(index => index === null ? null : (index - 1 + shotCount) % shotCount)}
                 className="absolute left-1 z-10 rounded-full bg-white/10 p-2 transition-colors hover:bg-white/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white disabled:opacity-30 sm:left-4 sm:p-3"
               >
                 <ChevronLeft className="h-6 w-6 sm:h-8 sm:w-8" />
@@ -491,7 +493,6 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
                 src={`${selectedShot.url}?v=${version}`}
                 alt={`Screenshot at ${formatDuration(selectedShot.time)}`}
                 draggable={false}
-                onClick={e => e.stopPropagation()}
                 className="h-full w-full object-contain"
               />
               <button
@@ -499,7 +500,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
                 aria-label="Next shot"
                 title="Next (→)"
                 disabled={shotCount < 2}
-                onClick={e => { e.stopPropagation(); setSelectedIndex(index => index === null ? null : (index + 1) % shotCount) }}
+                onClick={() => setSelectedIndex(index => index === null ? null : (index + 1) % shotCount)}
                 className="absolute right-1 z-10 rounded-full bg-white/10 p-2 transition-colors hover:bg-white/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white disabled:opacity-30 sm:right-4 sm:p-3"
               >
                 <ChevronRight className="h-6 w-6 sm:h-8 sm:w-8" />

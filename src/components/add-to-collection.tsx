@@ -100,7 +100,7 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
   }
 
   return (
-    <div className="relative">
+    <div className="relative" onKeyDown={e => { if (e.key === 'Escape' && open) { e.stopPropagation(); setOpen(false) } }}>
       <button
         ref={buttonRef}
         type="button"
@@ -119,9 +119,10 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
       </button>
       {open && panelPos && createPortal(
         <>
-          <div className="fixed inset-0 z-[60]" onClick={() => setOpen(false)} />
+          <div className="fixed inset-0 z-[60]" aria-hidden="true" onClick={() => setOpen(false)} />
           <div
             ref={panelRef}
+            onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); setOpen(false) } }}
             style={{
               position: 'fixed',
               top: panelPos.top,

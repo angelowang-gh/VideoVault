@@ -53,17 +53,19 @@ export function RatioMenu({
       active ? "text-primary font-medium" : "text-foreground"
     )
   return (
-    <div className="relative">
+    <div className="relative" onKeyDown={e => { if (e.key === 'Escape' && open) { e.stopPropagation(); setOpen(false) } }}>
       <button
         onClick={() => setOpen(!open)}
         title="Aspect ratio / fit mode"
+        aria-haspopup="menu"
+        aria-expanded={open}
         className="rounded-md bg-background/70 p-1.5 text-muted-foreground hover:text-foreground transition-smooth"
       >
         <Scaling className="h-4 w-4" />
       </button>
       {open && (
         <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="fixed inset-0 z-40" aria-hidden="true" onClick={() => setOpen(false)} />
           <div className="absolute right-0 top-full z-50 mt-1 w-40 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
             <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Aspect ratio</p>
             {RATIO_OPTIONS.map(opt => (
@@ -96,17 +98,19 @@ export function SpeedMenu({ rate, onRate }: {
       active ? "text-primary font-medium" : "text-foreground"
     )
   return (
-    <div className="relative">
+    <div className="relative" onKeyDown={e => { if (e.key === 'Escape' && open) { e.stopPropagation(); setOpen(false) } }}>
       <button
         onClick={() => setOpen(!open)}
         title="Playback speed"
+        aria-haspopup="menu"
+        aria-expanded={open}
         className="rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
       >
         {rate}x
       </button>
       {open && (
         <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="fixed inset-0 z-40" aria-hidden="true" onClick={() => setOpen(false)} />
           <div className="absolute right-0 top-full z-50 mt-1 w-28 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
             {SPEED_OPTIONS.map(speed => (
               <button
@@ -144,10 +148,12 @@ export function QualityMenu({ value, onPick }: {
       active ? "text-primary font-medium" : "text-foreground"
     )
   return (
-    <div className="relative">
+    <div className="relative" onKeyDown={e => { if (e.key === 'Escape' && open) { e.stopPropagation(); setOpen(false) } }}>
       <button
         onClick={() => setOpen(!open)}
         title="Playback quality: original file or live-transcode tier"
+        aria-haspopup="menu"
+        aria-expanded={open}
         className="flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
       >
         <Layers className="h-4 w-4" />
@@ -155,7 +161,7 @@ export function QualityMenu({ value, onPick }: {
       </button>
       {open && (
         <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="fixed inset-0 z-40" aria-hidden="true" onClick={() => setOpen(false)} />
           <div className="absolute right-0 top-full z-50 mt-1 w-40 rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
             <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Quality</p>
             <button onClick={() => { onPick('source'); setOpen(false) }} className={itemCls(value === 'source')}>
@@ -193,10 +199,12 @@ export function ChapterMenu({ times, onSeek }: {
   }
   if (times.length === 0) return null
   return (
-    <div className="relative">
+    <div className="relative" onKeyDown={e => { if (e.key === 'Escape' && open) { e.stopPropagation(); setOpen(false) } }}>
       <button
         onClick={() => setOpen(!open)}
         title="Chapters: jump by scene cuts (Shift+←/→ prev/next)"
+        aria-haspopup="menu"
+        aria-expanded={open}
         className="flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
       >
         <Milestone className="h-4 w-4" />
@@ -204,7 +212,7 @@ export function ChapterMenu({ times, onSeek }: {
       </button>
       {open && (
         <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="fixed inset-0 z-40" aria-hidden="true" onClick={() => setOpen(false)} />
           <div className="absolute right-0 top-full z-50 mt-1 max-h-72 w-44 overflow-y-auto scrollbar-thin rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
             <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Scene chapters ({times.length})</p>
             {times.map((time, i) => (
