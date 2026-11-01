@@ -1,10 +1,11 @@
 import { useMemo } from 'react'
 import { Tag, Star, Heart, Globe, Clapperboard, Users, Film, Circle, CircleCheck } from 'lucide-react'
 import { useApp } from '@/lib/store'
-import type { Rating, VideoFile } from '@/lib/types'
+import type { Rating, VideoFile, VideoMeta } from '@/lib/types'
 import { TagBadge } from '../tag-badge'
 import { MetaSelect, PersonSelect, AddTagDropdown, CastField, SynopsisField } from './metadata-fields'
 import { useConfirm } from '../ui/confirm'
+import { toast } from '../ui/toast'
 import { cn } from '@/lib/utils'
 
 // Bottom panel of the player: watch/favorite toggles, rating, classification
@@ -28,28 +29,50 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
   const videoTags = tags.filter(t => video.tagIds.includes(t.id))
   const availableTags = tags.filter(t => !video.tagIds.includes(t.id))
 
+  // Every control here saves in the background. A failed write has to be
+  // visible — otherwise the panel keeps showing the edit as if it were stored.
+  const saveMeta = async (patch: Partial<VideoMeta>) => {
+    try {
+      await updateVideoMeta(video.id, patch)
+    } catch (err) {
+      toast(err instanceof Error ? `Couldn't save: ${err.message}` : "Couldn't save this change", 'error')
+    }
+  }
+
+  const saveTags = async (tagIds: string[]) => {
+    try {
+      await updateVideoTags(video.id, tagIds)
+    } catch (err) {
+      toast(err instanceof Error ? `Couldn't save tags: ${err.message}` : "Couldn't save tags", 'error')
+    }
+  }
+
   const handleAddTag = async (tagId: string) => {
     const tag = tags.find(t => t.id === tagId)
     const ok = await confirm(`Add tag "${tag?.name}" to this video?`)
     if (!ok) return
-    await updateVideoTags(video.id, [...video.tagIds, tagId])
+    await saveTags([...video.tagIds, tagId])
   }
 
   const handleRemoveTag = async (tagId: string) => {
     const tag = tags.find(t => t.id === tagId)
     const ok = await confirm(`Remove tag "${tag?.name}" from this video?`)
     if (!ok) return
-    await updateVideoTags(video.id, video.tagIds.filter(id => id !== tagId))
+    await saveTags(video.tagIds.filter(id => id !== tagId))
   }
 
   const handleSetRating = async (rating: Rating) => {
-    await updateVideoMeta(video.id, { rating })
+    await saveMeta({ rating })
   }
 
   const handleToggleWatched = async () => {
     const nextWatched = !video.watch?.watched
     if (!nextWatched) onUnwatch()
-    await setVideoWatched(video.id, nextWatched)
+    try {
+      await setVideoWatched(video.id, nextWatched)
+    } catch (err) {
+      toast(err instanceof Error ? `Couldn't update watch state: ${err.message}` : "Couldn't update watch state", 'error')
+    }
   }
 
   return (
@@ -79,7 +102,7 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
           <div className="flex items-center gap-2">
             <span className="text-xs text-muted-foreground">Favorite:</span>
             <button
-              onClick={() => void updateVideoMeta(video.id, { favorite: !video.meta.favorite })}
+              onClick={() => void saveMeta({ favorite: !video.meta.favorite })}
               title={video.meta.favorite ? 'Remove from favorites' : 'Add to favorites'}
               className="transition-smooth hover:scale-110"
             >
@@ -121,7 +144,7 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
               value={video.meta.country}
               options={countries}
               placeholder="Country"
-              onChange={country => void updateVideoMeta(video.id, { country })}
+              onChange={country => void saveMeta({ country })}
               onAddOption={updateCountries}
             />
           </div>
@@ -133,7 +156,7 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
               value={video.meta.scene}
               options={scenes}
               placeholder="Scene"
-              onChange={scene => void updateVideoMeta(video.id, { scene })}
+              onChange={scene => void saveMeta({ scene })}
               onAddOption={updateScenes}
             />
           </div>
@@ -145,7 +168,7 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
               video={video}
               clusters={faceClusters}
               customPersons={persons}
-              onChange={person => void updateVideoMeta(video.id, { person })}
+              onChange={person => void saveMeta({ person })}
               onAddPersons={updatePersons}
             />
           </div>
@@ -157,14 +180,14 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
               value={video.meta.studio ?? ''}
               options={studioOptions}
               placeholder="Studio"
-              onChange={studio => void updateVideoMeta(video.id, { studio })}
+              onChange={studio => void saveMeta({ studio })}
             />
           </div>
 
           {/* Cast */}
           <div className="flex items-center gap-2">
             <span className="text-xs text-muted-foreground">Cast:</span>
-            <CastField cast={video.meta.cast ?? []} onChange={cast => void updateVideoMeta(video.id, { cast })} />
+            <CastField cast={video.meta.cast ?? []} onChange={cast => void saveMeta({ cast })} />
           </div>
         </div>
 
@@ -192,7 +215,7 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
 
       {/* Synopsis row */}
       <div className="mt-2 border-t border-border/60 pt-2">
-        <SynopsisField synopsis={video.meta.synopsis} onSave={synopsis => void updateVideoMeta(video.id, { synopsis })} />
+        <SynopsisField synopsis={video.meta.synopsis} onSave={synopsis => void saveMeta({ synopsis })} />
       </div>
       {dialog}
     </div>
