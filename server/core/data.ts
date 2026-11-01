@@ -143,7 +143,13 @@ CREATE TABLE IF NOT EXISTS collections (
   position INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS collection_items (
-  collection_id TEXT NOT NULL,
+  -- Collection membership is the one relation with its parent row living in
+  -- the same database and never being rewritten by a library rescan, so it is
+  -- the one place a real foreign key is both safe and useful. Video-scoped
+  -- tables deliberately stay FK-free: the videos table is a scan snapshot that
+  -- is deleted and rebuilt wholesale, and cascading from it would wipe faces
+  -- and metadata on every rescan.
+  collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
   video_id TEXT NOT NULL,
   position INTEGER NOT NULL,
   added_at INTEGER NOT NULL,
@@ -198,9 +204,78 @@ function openDatabase(): Database.Database {
   // avoiding an fsync per progress report; a power loss may lose only the
   // last transactions, never corrupt the database.
   opened.pragma('synchronous = NORMAL')
-  migrateFaceProcessedEngine(opened)
-  opened.exec(DB_SCHEMA)
+  // Without this, a second writer (an external sqlite tool, a second server
+  // instance) makes the first competing statement fail instantly with
+  // SQLITE_BUSY. Waiting briefly is always better than a spurious write error.
+  opened.pragma('busy_timeout = 5000')
+  // Migrations rebuild tables (drop + rename), which must not run under FK
+  // enforcement; the connection turns enforcement on right afterwards.
+  opened.pragma('foreign_keys = OFF')
+  try {
+    migrateDatabase(opened)
+  } catch (err) {
+    // A refused (newer-version) database must not leave its handle open: the
+    // caller reports the error and the file has to stay deletable/movable.
+    opened.close()
+    throw err
+  }
+  opened.pragma('foreign_keys = ON')
   return opened
+}
+
+// --- Schema versioning ---
+// user_version records which shape the file is in, so a migration is applied
+// exactly once and a database written by a newer build is refused instead of
+// being silently reinterpreted. Each entry upgrades the version by one; index
+// i upgrades from i to i + 1. New schema changes append an entry and bump
+// SCHEMA_VERSION — never edit a migration that has already shipped.
+const SCHEMA_VERSION = 2
+const SCHEMA_MIGRATIONS: Array<(database: Database.Database) => void> = [
+  migrateFaceProcessedEngine,
+  addCollectionItemsForeignKey,
+]
+
+// A file written by a newer build is a downgrade, not a corrupt database:
+// recovery must not rename it aside or replace it with an older backup. This
+// error type exists so initializePersistence can tell the two apart.
+class SchemaVersionError extends Error {}
+
+function migrateDatabase(database: Database.Database): void {
+  const version = database.pragma('user_version', { simple: true }) as number
+  if (version > SCHEMA_VERSION) {
+    // Rolling back to an older build must not silently drop columns it does
+    // not know about; the caller refuses to start instead of recovering.
+    throw new SchemaVersionError(`database schema version ${version} is newer than this build supports (${SCHEMA_VERSION})`)
+  }
+  database.exec(DB_SCHEMA)
+  for (let from = version; from < SCHEMA_VERSION; from++) {
+    SCHEMA_MIGRATIONS[from](database)
+    database.pragma(`user_version = ${from + 1}`)
+  }
+}
+
+// collection_items gained a real foreign key in version 2. SQLite cannot add a
+// constraint to an existing table, so older files get the table rebuilt: orphan
+// membership rows (whose collection is gone) are dropped first, because the
+// constraint would refuse them at commit time anyway.
+function addCollectionItemsForeignKey(database: Database.Database): void {
+  const foreignKeys = database.prepare('PRAGMA foreign_key_list(collection_items)').all()
+  if (foreignKeys.length > 0) return
+  const write = database.transaction(() => {
+    database.prepare('DELETE FROM collection_items WHERE collection_id NOT IN (SELECT id FROM collections)').run()
+    database.exec(`CREATE TABLE collection_items_new (
+      collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+      video_id TEXT NOT NULL,
+      position INTEGER NOT NULL,
+      added_at INTEGER NOT NULL,
+      PRIMARY KEY (collection_id, video_id)
+    )`)
+    database.exec('INSERT INTO collection_items_new (collection_id, video_id, position, added_at) '
+      + 'SELECT collection_id, video_id, position, added_at FROM collection_items')
+    database.exec('DROP TABLE collection_items')
+    database.exec('ALTER TABLE collection_items_new RENAME TO collection_items')
+  })
+  write()
 }
 
 // face_processed predates multi-engine support: it was keyed by video alone.
@@ -989,6 +1064,12 @@ function initializePersistence(): void {
       restoreDatabaseBackup()
     }
   } catch (firstErr) {
+    // A database written by a newer build is not recoverable by this one: the
+    // generic recovery below would rename it aside and replace it with an older
+    // backup, which turns a downgrade into data loss. Refuse to start instead.
+    if (firstErr instanceof SchemaVersionError) {
+      throw new Error(`${firstErr.message} — update the server, or move the database aside manually to start empty`)
+    }
     // A database that fails to open, fails its integrity check or cannot be
     // loaded must not brick the server: set the unusable files aside, fall
     // back to the newest daily backup and retry. Only when even that fails
