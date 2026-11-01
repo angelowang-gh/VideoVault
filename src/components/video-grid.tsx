@@ -513,7 +513,17 @@ export function VideoGrid() {
 
   return (
     <div className="relative min-h-0 flex-1">
-      <div ref={attachScroll} onScroll={handleLibraryScroll} className="h-full overflow-y-auto scrollbar-thin p-3">
+      {/* Off-screen rows are not mounted, so keyboard users reach them by
+          scrolling: the focused region scrolls with arrow/PageUp/Down, and Tab
+          then moves into the cards that just mounted. */}
+      <div
+        ref={attachScroll}
+        onScroll={handleLibraryScroll}
+        tabIndex={0}
+        role="region"
+        aria-label="Video library"
+        className="h-full overflow-y-auto scrollbar-thin p-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+      >
         <div
           ref={attachList}
           style={{ height: virtualizer.getTotalSize(), position: 'relative', width: '100%' }}
