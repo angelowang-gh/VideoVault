@@ -370,6 +370,8 @@ export const api = {
 
   // --- Server-side face engine (detection never runs in the browser) ---
   getFaceEngineStatus: () => request<FaceEngineStatus>('/faces/engine/status'),
+  // The explicit model download: nothing downloads until this is called.
+  downloadFaceModel: () => request<FaceEngineStatus>('/faces/engine/model-download', { method: 'POST', body: JSON.stringify({}) }),
   setFaceEnginePaused: (paused: boolean) =>
     request<FaceEngineStatus>('/faces/engine/pause', { method: 'POST', body: JSON.stringify({ paused }) }),
   // One round trip for the panel's pipeline controls; `paused` is required by

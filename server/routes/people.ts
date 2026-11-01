@@ -9,7 +9,7 @@ import { FACES_DIR, getFaceThumbPath, saveFaceThumb } from '../core/paths'
 import { getActiveVideoIds, scanDirectory, findVideo } from '../core/scan'
 import { streamFile } from '../core/media'
 import { ANCHOR_JOIN_SIMILARITY, getFacePipelineStatus, configureFacePipeline, reanalyzeFaces } from '../core/face-pipeline'
-import { FACE_ENGINE_ID, FACE_MERGE_SUGGESTION_SIMILARITY, cosineSimilarity, isValidFaceDescriptorForEngine } from '../core/face-engine'
+import { FACE_ENGINE_ID, FACE_MERGE_SUGGESTION_SIMILARITY, cosineSimilarity, ensureFaceModels, hasFaceModels, isValidFaceDescriptorForEngine } from '../core/face-engine'
 import { FACE_MERGE_EXCLUSIONS_KEY, reclusterFaceClusters } from '../core/face-recluster'
 import { getFaceVersion, noteFacesChanged } from '../core/library-version'
 import { isTrustedWriteRequest } from '../core/access'
@@ -1588,6 +1588,16 @@ app.post('/api/face-clusters/merge-history/:id/undo', (req, res, next) => {
 // --- Face engine (server pipeline) management ---
 
 app.get('/api/faces/engine/status', (_req, res) => {
+  res.json({ success: true, data: getFacePipelineStatus() })
+})
+
+// The only path that reaches the network for model weights. Adding a scan
+// folder no longer starts a silent ~280 MB download; the operator asks here
+// (the settings panel asks for confirmation first) and follows progress on the
+// status endpoint.
+app.post('/api/faces/engine/model-download', (req, res) => {
+  if (!guardWrite(req, res)) return
+  if (!hasFaceModels()) void ensureFaceModels({ force: true }).catch(() => { /* surfaced in the model state */ })
   res.json({ success: true, data: getFacePipelineStatus() })
 })
 

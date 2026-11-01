@@ -1,7 +1,14 @@
 import fs from 'fs'
+import http from 'http'
+import https from 'https'
 import os from 'os'
 import path from 'path'
+import tls from 'tls'
+import { pipeline } from 'stream/promises'
+import { Transform } from 'stream'
 import { createRequire } from 'node:module'
+import type { Socket } from 'net'
+import { URL } from 'url'
 import type { InferenceSession, Tensor } from 'onnxruntime-node'
 import { MODELS_DIR, ensureDataDir } from './paths'
 
@@ -9,8 +16,9 @@ import { MODELS_DIR, ensureDataDir } from './paths'
 // Detection (SCRFD-10GF) and recognition (ArcFace r50) run fully on the server
 // through onnxruntime-node: the browser is never involved, so closing every
 // tab (or watching a video) cannot stop the pipeline. The two models come from
-// the official insightface buffalo_l release; they are downloaded once on
-// demand into data/models/.
+// the official insightface buffalo_l release; they are downloaded once into
+// data/models/ when the operator explicitly asks for it (the settings panel's
+// download button), never silently from a background tick.
 
 // The require is built at call time so merely importing this module never
 // loads onnxruntime (the VM test harness stubs half the world and must not
@@ -78,8 +86,30 @@ export function hasFaceModels(): boolean {
 }
 
 // --- One-time model download ---
-// Runs only when the library actually has folders to scan, so fresh installs
-// (and the test harness, which never configures scan paths) stay offline.
+// The archive is ~280 MB, so it is streamed to a temporary file (never held in
+// memory), its length is asserted against the server's Content-Length, and the
+// request gets an inactivity timeout plus retries. A proxy is honored through
+// HTTPS_PROXY/HTTP_PROXY (+ NO_PROXY) for installations whose only route to
+// GitHub is an explicit proxy. Nothing here runs unless ensureFaceModels() is
+// called — the pipeline tick never downloads on its own.
+
+const MODEL_DOWNLOAD_ATTEMPTS = 3
+const MODEL_DOWNLOAD_RETRY_DELAY_MS = 5_000
+// Inactivity, not total duration: a slow-but-alive download may take minutes.
+const MODEL_DOWNLOAD_IDLE_TIMEOUT_MS = 60_000
+const MODEL_DOWNLOAD_MAX_REDIRECTS = 5
+const MIN_ARCHIVE_BYTES = 1 * 1024 * 1024
+const MIN_MODEL_BYTES = 1 * 1024 * 1024
+const MODEL_DOWNLOAD_HEADERS: http.OutgoingHttpHeaders = {
+  'user-agent': 'VideoVault/0.1 (+insightface buffalo_l download)',
+  accept: 'application/octet-stream',
+}
+
+class DownloadError extends Error {
+  constructor(message: string, readonly retryable: boolean = true) {
+    super(message)
+  }
+}
 
 let download: Promise<void> | null = null
 const modelStatus: FaceModelStatus = { state: hasModels() ? 'ready' : 'missing', receivedBytes: 0, totalBytes: 0 }
@@ -96,45 +126,209 @@ export function getFaceModelStatus(): FaceModelStatus {
   return { ...modelStatus }
 }
 
+// Honors the conventional proxy environment variables; only plain HTTP
+// proxies are supported (CONNECT tunneling), which is what corporate and
+// local proxy clients expose.
+function proxyForTarget(target: URL): URL | null {
+  const raw = process.env.https_proxy || process.env.HTTPS_PROXY
+    || process.env.http_proxy || process.env.HTTP_PROXY
+  if (!raw) return null
+  const noProxy = process.env.no_proxy || process.env.NO_PROXY
+  if (noProxy) {
+    const hostname = target.hostname.toLowerCase()
+    for (const rule of noProxy.split(',')) {
+      const pattern = rule.trim().toLowerCase()
+      if (!pattern) continue
+      if (pattern === '*') return null
+      const suffix = pattern.replace(/^\./, '').split(':')[0]
+      if (hostname === suffix || hostname.endsWith(`.${suffix}`)) return null
+    }
+  }
+  try {
+    const proxy = new URL(raw)
+    return proxy.protocol === 'http:' ? proxy : null
+  } catch {
+    return null
+  }
+}
+
+function openTunnel(target: URL, proxy: URL): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    const authority = `${target.hostname}:${target.port || 443}`
+    const headers: http.OutgoingHttpHeaders = { host: authority }
+    if (proxy.username || proxy.password) {
+      const credentials = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`
+      headers['proxy-authorization'] = `Basic ${Buffer.from(credentials).toString('base64')}`
+    }
+    const req = http.request({
+      host: proxy.hostname,
+      port: Number(proxy.port) || 80,
+      method: 'CONNECT',
+      path: authority,
+      headers,
+      setHost: false,
+    })
+    req.setTimeout(MODEL_DOWNLOAD_IDLE_TIMEOUT_MS, () => {
+      req.destroy(new DownloadError('proxy CONNECT timed out'))
+    })
+    req.once('connect', (response, socket) => {
+      if ((response.statusCode ?? 0) !== 200) {
+        socket.destroy()
+        reject(new DownloadError(`proxy CONNECT failed: HTTP ${response.statusCode}`, false))
+        return
+      }
+      resolve(socket)
+    })
+    req.once('error', reject)
+    req.end()
+  })
+}
+
+// One HTTP GET, following redirects (GitHub releases redirect to a CDN host),
+// with an inactivity timeout on the request and on the response body.
+function requestOnce(target: URL, redirects: number): Promise<http.IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    const onResponse = (response: http.IncomingMessage): void => {
+      const status = response.statusCode ?? 0
+      const location = response.headers.location
+      if (status >= 300 && status < 400 && location && redirects < MODEL_DOWNLOAD_MAX_REDIRECTS) {
+        response.resume()
+        resolve(requestOnce(new URL(location, target), redirects + 1))
+        return
+      }
+      if (status !== 200) {
+        response.resume()
+        reject(new DownloadError(`HTTP ${status} from ${target.hostname}`, status >= 500 || status === 408 || status === 429))
+        return
+      }
+      response.setTimeout(MODEL_DOWNLOAD_IDLE_TIMEOUT_MS, () => {
+        response.destroy(new DownloadError('model download stalled (no data for 60 s)'))
+      })
+      resolve(response)
+    }
+    const start = (transport: typeof http | typeof https, agent?: http.Agent): void => {
+      const request = (url: URL, options: http.RequestOptions, callback: (res: http.IncomingMessage) => void): http.ClientRequest => (
+        transport === https ? https.request(url, options, callback) : http.request(url, options, callback)
+      )
+      const req = request(target, { headers: MODEL_DOWNLOAD_HEADERS, ...(agent ? { agent } : {}) }, onResponse)
+      req.setTimeout(MODEL_DOWNLOAD_IDLE_TIMEOUT_MS, () => {
+        req.destroy(new DownloadError('model download timed out (no connection activity for 60 s)'))
+      })
+      req.once('error', reject)
+      req.end()
+    }
+    const proxy = proxyForTarget(target)
+    if (!proxy || target.protocol !== 'https:') {
+      start(target.protocol === 'https:' ? https : http)
+      return
+    }
+    void (async () => {
+      try {
+        const socket = await openTunnel(target, proxy)
+        const tlsSocket = tls.connect({
+          socket,
+          servername: target.hostname,
+          ALPNProtocols: ['http/1.1'],
+        })
+        await new Promise<void>((resolved, failed) => {
+          tlsSocket.once('secureConnect', resolved)
+          tlsSocket.once('error', failed)
+        })
+        // The tunnel already owns the connected TLS socket; the agent hands it
+        // to the request instead of opening a second connection.
+        const agent = new https.Agent({ keepAlive: false })
+        ;(agent as unknown as { createConnection: () => tls.TLSSocket }).createConnection = () => tlsSocket
+        start(https, agent)
+      } catch (err) {
+        reject(err as Error)
+      }
+    })()
+  })
+}
+
+// Streams the archive to `<zip>.part`, then atomically promotes it once the
+// received byte count matches the advertised Content-Length.
+async function downloadArchive(zipPath: string): Promise<number> {
+  const partPath = `${zipPath}.part`
+  fs.rmSync(partPath, { force: true })
+  const response = await requestOnce(new URL(MODEL_PACKAGE_URL), 0)
+  const total = Number(response.headers['content-length'] || 0)
+  setModelState('downloading', { receivedBytes: 0, totalBytes: total })
+  let received = 0
+  const counter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      received += chunk.length
+      modelStatus.receivedBytes = received
+      callback(null, chunk)
+    },
+  })
+  try {
+    await pipeline(response, counter, fs.createWriteStream(partPath))
+  } catch (err) {
+    fs.rmSync(partPath, { force: true })
+    throw err
+  }
+  if (total > 0 && received !== total) {
+    fs.rmSync(partPath, { force: true })
+    throw new DownloadError(`download truncated: ${received} of ${total} bytes`)
+  }
+  if (received < MIN_ARCHIVE_BYTES) {
+    fs.rmSync(partPath, { force: true })
+    throw new DownloadError(`download is implausibly small: ${received} bytes`)
+  }
+  fs.renameSync(partPath, zipPath)
+  return received
+}
+
+function extractModels(zipPath: string): void {
+  const AdmZip = lazyRequire()('adm-zip') as new (data: string) => {
+    getEntries: () => Array<{ entryName: string }>
+    extractEntryTo: (entryName: string, targetPath: string, maintainEntryPath: boolean, overwrite: boolean) => boolean
+  }
+  // adm-zip inflates through zlib, which rejects corrupted deflate streams, so
+  // a damaged archive fails here instead of loading a broken ONNX session.
+  const zip = new AdmZip(zipPath)
+  const names = zip.getEntries().map(entry => entry.entryName)
+  for (const file of [DETECTOR_FILE, RECOGNIZER_FILE]) {
+    const entryName = names.find(name => name === file || name.endsWith(`/${file}`))
+    if (!entryName) throw new Error(`package is missing ${file}`)
+    zip.extractEntryTo(entryName, MODELS_DIR, false, true)
+  }
+  for (const file of [DETECTOR_FILE, RECOGNIZER_FILE]) {
+    const size = fs.statSync(modelPath(file)).size
+    if (size < MIN_MODEL_BYTES) throw new Error(`${file} looks truncated (${size} bytes)`)
+  }
+}
+
 async function downloadModels(): Promise<void> {
   ensureDataDir()
   fs.mkdirSync(MODELS_DIR, { recursive: true })
   const zipPath = path.join(MODELS_DIR, 'buffalo_l.zip')
   setModelState('downloading', { receivedBytes: 0, totalBytes: 0 })
-  try {
-    const response = await fetch(MODEL_PACKAGE_URL, { redirect: 'follow' })
-    if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`)
-    const total = Number(response.headers.get('content-length') || 0)
-    setModelState('downloading', { receivedBytes: 0, totalBytes: total })
-    const chunks: Buffer[] = []
-    let received = 0
-    for await (const chunk of response.body) {
-      const buffer = chunk as Buffer
-      chunks.push(buffer)
-      received += buffer.length
-      modelStatus.receivedBytes = received
-      if (total > 0) modelStatus.totalBytes = total
+  let lastError: Error | null = null
+  for (let attempt = 1; attempt <= MODEL_DOWNLOAD_ATTEMPTS; attempt++) {
+    try {
+      const received = await downloadArchive(zipPath)
+      extractModels(zipPath)
+      fs.rmSync(zipPath, { force: true })
+      setModelState('ready', { receivedBytes: received, totalBytes: received })
+      return
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err))
+      fs.rmSync(zipPath, { force: true })
+      fs.rmSync(`${zipPath}.part`, { force: true })
+      const retryable = err instanceof DownloadError ? err.retryable : true
+      if (attempt < MODEL_DOWNLOAD_ATTEMPTS && retryable) {
+        console.error(`[face-engine] model download attempt ${attempt} failed — retrying:`, lastError.message)
+        await new Promise(resolve => setTimeout(resolve, MODEL_DOWNLOAD_RETRY_DELAY_MS))
+        setModelState('downloading', { receivedBytes: 0, totalBytes: 0 })
+        continue
+      }
+      break
     }
-    fs.writeFileSync(zipPath, Buffer.concat(chunks))
-    const AdmZip = lazyRequire()('adm-zip') as new (data: Buffer) => {
-      getEntries: () => Array<{ entryName: string }>
-      extractEntryTo: (entryName: string, targetPath: string, maintainEntryPath: boolean, overwrite: boolean) => boolean
-    }
-    const zip = new AdmZip(fs.readFileSync(zipPath))
-    const names = zip.getEntries().map(entry => entry.entryName)
-    for (const file of [DETECTOR_FILE, RECOGNIZER_FILE]) {
-      const entryName = names.find(name => name === file || name.endsWith(`/${file}`))
-      if (!entryName) throw new Error(`package is missing ${file}`)
-      zip.extractEntryTo(entryName, MODELS_DIR, false, true)
-    }
-    if (!hasModels()) throw new Error('models did not land on disk')
-    fs.rmSync(zipPath, { force: true })
-    setModelState('ready', { receivedBytes: received, totalBytes: received })
-  } catch (err) {
-    try { fs.rmSync(zipPath, { force: true }) } catch { /* best effort */ }
-    setModelState('error', { error: err instanceof Error ? err.message : String(err) })
-    throw err
   }
+  setModelState('error', { error: lastError?.message ?? 'model download failed', receivedBytes: 0, totalBytes: 0 })
+  throw lastError ?? new Error('model download failed')
 }
 
 // Kick the download off once; `force` lets the settings panel retry after a
@@ -182,7 +376,8 @@ export function faceInferenceThreads(): number {
 }
 
 async function loadSessions(): Promise<Sessions> {
-  await ensureFaceModels()
+  // No implicit download: the pipeline only reaches this point when the models
+  // are already on disk (the settings panel owns the download).
   const ort = lazyRequire()('onnxruntime-node')
   const threads = faceInferenceThreads()
   const sessionOptions = { graphOptimizationLevel: 'all', intraOpNumThreads: threads }

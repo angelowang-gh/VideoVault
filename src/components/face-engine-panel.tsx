@@ -5,7 +5,7 @@ import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
 import type { FaceEngineStatus } from '@/lib/types'
-import { Pause, Play, Moon, RefreshCw, ScanFace } from 'lucide-react'
+import { Pause, Play, Moon, RefreshCw, ScanFace, Download } from 'lucide-react'
 
 // Live status of the server-side face pipeline: model download, queue
 // progress, pause/resume and the whole-library re-analysis escape hatch.
@@ -58,6 +58,24 @@ export function FaceEnginePanel({ className }: { className?: string }) {
       }))
     } catch (err) {
       toast(`Could not ${nightOnly ? 'enable' : 'disable'} the night schedule: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // The model is ~280 MB and comes from GitHub: the download is an explicit,
+  // confirmed action here instead of a side effect of adding a scan folder.
+  const downloadModel = async () => {
+    const ok = await confirm(
+      'Download the face recognition model (about 280 MB) from GitHub now?\nThe pipeline stays idle until the weights are on disk. Proxy settings are read from HTTPS_PROXY / HTTP_PROXY.'
+    )
+    if (!ok) return
+    setBusy(true)
+    try {
+      setStatus(await api.downloadFaceModel())
+      toast('Model download started — progress appears in this panel', 'success')
+    } catch (err) {
+      toast(`Could not start the model download: ${(err as Error).message}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -123,6 +141,18 @@ export function FaceEnginePanel({ className }: { className?: string }) {
           >
             {status?.paused ? <><Play className="mr-1 h-3.5 w-3.5" />Resume</> : <><Pause className="mr-1 h-3.5 w-3.5" />Pause</>}
           </Button>
+          {(model?.state === 'missing' || model?.state === 'error') && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={busy}
+              title="Download the buffalo_l weights (about 280 MB) from GitHub"
+              onClick={() => void downloadModel()}
+            >
+              <Download className="mr-1 h-3.5 w-3.5" />
+              Download model
+            </Button>
+          )}
           <Button variant="outline" size="sm" disabled={busy} onClick={() => void reanalyzeAll()}>
             <RefreshCw className={cn('mr-1 h-3.5 w-3.5', busy && 'animate-spin')} />
             Re-analyze all
