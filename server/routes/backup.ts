@@ -3,20 +3,99 @@ import path from 'path'
 import express from 'express'
 import type { AppData } from '../core/types'
 import { app } from '../app'
-import { loadData, persistAllData, replaceState, backupDatabaseFile, getState, DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_SHOTS_CACHE_LIMIT_BYTES, listDatabaseBackupsDetailed, restoreDatabaseBackup } from '../core/data'
+import { loadData, persistAllData, replaceState, backupDatabaseFile, getState, DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_SHOTS_CACHE_LIMIT_BYTES, listDatabaseBackupsDetailed, restoreDatabaseBackup, readSupplementalExport } from '../core/data'
+import type { SupplementalExport, DeletedVideoRecord } from '../core/data'
 import { DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS } from '../core/paths'
 import { isLocalControlRequest } from '../core/access'
 
 // --- App data export / import (manual backup for disaster recovery) ---
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === 'object' && !Array.isArray(value)
+
+const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
+const isStringArray = (value: unknown): value is string[] => Array.isArray(value) && value.every(entry => typeof entry === 'string')
+
+// The supplemental datasets are optional: payloads written before they existed
+// import as before, and those tables are then left untouched rather than
+// cleared. Rows that fail shape checks are dropped, never fatal — losing one
+// hash row must not reject an otherwise valid restore.
+function normalizeSupplement(raw: unknown): { supplement?: Partial<SupplementalExport> } | { error: string } {
+  if (raw === undefined) return {}
+  if (!isRecord(raw)) return { error: 'datasets must be an object when present' }
+  const supplement: Partial<SupplementalExport> = {}
+  if (Array.isArray(raw.playEvents)) {
+    supplement.playEvents = raw.playEvents.flatMap(entry => {
+      if (!isRecord(entry) || typeof entry.videoId !== 'string') return []
+      if (!isFiniteNumber(entry.startedAt) || !isFiniteNumber(entry.lastActiveAt)
+        || !isFiniteNumber(entry.lastPosition) || !isFiniteNumber(entry.secondsWatched)) return []
+      return [{
+        videoId: entry.videoId, startedAt: entry.startedAt, lastActiveAt: entry.lastActiveAt,
+        lastPosition: entry.lastPosition, secondsWatched: entry.secondsWatched,
+      }]
+    })
+  }
+  if (Array.isArray(raw.faceMergeHistory)) {
+    supplement.faceMergeHistory = raw.faceMergeHistory.flatMap(entry => {
+      if (!isRecord(entry) || typeof entry.id !== 'string' || !isFiniteNumber(entry.createdAt)) return []
+      // `data` is the stored JSON blob; an export may carry it parsed or raw.
+      const blob = typeof entry.data === 'string' ? entry.data
+        : isRecord(entry.data) || Array.isArray(entry.data) ? JSON.stringify(entry.data) : null
+      if (!blob) return []
+      return [{
+        id: entry.id,
+        createdAt: entry.createdAt,
+        undoneAt: isFiniteNumber(entry.undoneAt) ? entry.undoneAt : null,
+        data: blob,
+      }]
+    })
+  }
+  if (Array.isArray(raw.recentlyDeleted)) {
+    supplement.recentlyDeleted = raw.recentlyDeleted.flatMap(entry => {
+      if (!isRecord(entry) || typeof entry.videoId !== 'string' || typeof entry.path !== 'string'
+        || typeof entry.name !== 'string' || !isFiniteNumber(entry.size) || !isFiniteNumber(entry.deletedAt)) return []
+      const record: DeletedVideoRecord = {
+        videoId: entry.videoId,
+        path: entry.path,
+        name: entry.name,
+        size: entry.size,
+        deletedAt: entry.deletedAt,
+        meta: isRecord(entry.meta) ? (entry.meta as unknown as DeletedVideoRecord['meta']) : null,
+        tagIds: isStringArray(entry.tagIds) ? entry.tagIds : [],
+        watch: isRecord(entry.watch) ? (entry.watch as unknown as DeletedVideoRecord['watch']) : null,
+        collectionIds: isStringArray(entry.collectionIds) ? entry.collectionIds : [],
+      }
+      return [record]
+    })
+  }
+  if (Array.isArray(raw.librarySnapshot)) {
+    supplement.librarySnapshot = raw.librarySnapshot.flatMap(entry => {
+      if (!isRecord(entry) || typeof entry.videoId !== 'string' || typeof entry.path !== 'string'
+        || typeof entry.name !== 'string' || !isFiniteNumber(entry.size)) return []
+      return [{ videoId: entry.videoId, path: entry.path, name: entry.name, size: entry.size }]
+    })
+  }
+  if (Array.isArray(raw.duplicateHashes)) {
+    supplement.duplicateHashes = raw.duplicateHashes.flatMap(entry => {
+      if (!isRecord(entry) || typeof entry.statKey !== 'string' || !isFiniteNumber(entry.updatedAt)) return []
+      return [{
+        statKey: entry.statKey,
+        sample: typeof entry.sample === 'string' ? entry.sample : null,
+        full: typeof entry.full === 'string' ? entry.full : null,
+        updatedAt: entry.updatedAt,
+      }]
+    })
+  }
+  return { supplement }
+}
+
 // Structural gate for imports: a file missing core keys is rejected instead of
 // silently replacing live data with defaults. Optional sections are normalized.
-function validateImportedAppData(raw: unknown): { data: AppData } | { error: string } {
+function validateImportedAppData(raw: unknown): { data: AppData; supplement?: Partial<SupplementalExport> } | { error: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { error: 'The import must be a JSON object' }
   }
   const value = raw as Record<string, unknown>
-  const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
   if (!Array.isArray(value.tags)) return { error: 'Missing tags array' }
   if (value.tags.some(t => !isRecord(t) || typeof t.id !== 'string' || typeof t.name !== 'string')) {
     return { error: 'tags entries need string id and name' }
@@ -77,7 +156,9 @@ function validateImportedAppData(raw: unknown): { data: AppData } | { error: str
         })
       : [],
   }
-  return { data }
+  const normalized = normalizeSupplement(value.datasets)
+  if ('error' in normalized) return normalized
+  return { data, supplement: normalized.supplement }
 }
 
 app.get('/api/app-data/export', (req, res) => {
@@ -86,10 +167,13 @@ app.get('/api/app-data/export', (req, res) => {
     return
   }
   const data = loadData(true)
+  // formatVersion marks payloads that carry the supplemental tables; older
+  // exports import fine and simply leave those tables untouched.
+  const payload = { formatVersion: 2, ...data, datasets: readSupplementalExport() }
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
   res.setHeader('Content-Type', 'application/json; charset=utf-8')
   res.setHeader('Content-Disposition', `attachment; filename="app-data-${stamp}.json"`)
-  res.send(JSON.stringify(data, null, 2))
+  res.send(JSON.stringify(payload, null, 2))
 })
 
 app.post('/api/app-data/import', (req, res) => {
@@ -104,7 +188,7 @@ app.post('/api/app-data/import', (req, res) => {
   }
   // The pre-import backup means a bad import is always recoverable.
   const backupPath = backupDatabaseFile()
-  persistAllData(result.data)
+  persistAllData(result.data, result.supplement)
   replaceState(result.data)
   const imported = result.data
   res.json({
@@ -116,6 +200,9 @@ app.post('/api/app-data/import', (req, res) => {
         faces: Object.keys(imported.faces).length,
         watchRecords: Object.keys(imported.watchState).length,
       },
+      // What the payload actually replaced, so the UI can tell a full
+      // disaster-recovery restore from a metadata-only one.
+      datasets: result.supplement ? Object.fromEntries(Object.entries(result.supplement).map(([key, rows]) => [key, rows.length])) : null,
       backup: backupPath ? path.basename(backupPath) : null,
     },
   })

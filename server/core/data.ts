@@ -934,17 +934,66 @@ function persistVideoPurge(videoId: string, affectedClusterIds: string[], suppre
   persistCollections()
 }
 
+// --- Supplemental datasets ---
+// AppData is the *metadata* model. Five tables live outside it: the session
+// log, the recycle-bin stash, the merge undo history, the rows of the last
+// completed scan and the duplicate hash cache. A manual export that omitted
+// them advertised "disaster recovery" while dropping exactly the records a
+// restore cannot re-derive — and an import used to wipe face_merge_history
+// even when the payload never carried it.
+export interface SupplementalExport {
+  playEvents: Array<{ videoId: string; startedAt: number; lastActiveAt: number; lastPosition: number; secondsWatched: number }>
+  recentlyDeleted: DeletedVideoRecord[]
+  faceMergeHistory: Array<{ id: string; createdAt: number; undoneAt: number | null; data: string }>
+  librarySnapshot: Array<{ videoId: string; path: string; name: string; size: number }>
+  duplicateHashes: Array<{ statKey: string; sample: string | null; full: string | null; updatedAt: number }>
+}
+
+export function readSupplementalExport(): SupplementalExport {
+  const playEvents = (db.prepare(
+    'SELECT video_id, started_at, last_active_at, last_position, seconds_watched FROM play_events ORDER BY started_at, id'
+  ).all() as Array<{ video_id: string; started_at: number; last_active_at: number; last_position: number; seconds_watched: number }>)
+    .map(row => ({
+      videoId: row.video_id, startedAt: row.started_at, lastActiveAt: row.last_active_at,
+      lastPosition: row.last_position, secondsWatched: row.seconds_watched,
+    }))
+  const faceMergeHistory = (db.prepare(
+    'SELECT id, created_at, undone_at, data FROM face_merge_history ORDER BY created_at, id'
+  ).all() as Array<{ id: string; created_at: number; undone_at: number | null; data: string }>)
+    .map(row => ({ id: row.id, createdAt: row.created_at, undoneAt: row.undone_at, data: row.data }))
+  const duplicateHashes = (db.prepare(
+    'SELECT stat_key, sample, full, updated_at FROM duplicate_hashes ORDER BY stat_key'
+  ).all() as Array<{ stat_key: string; sample: string | null; full: string | null; updated_at: number }>)
+    .map(row => ({ statKey: row.stat_key, sample: row.sample, full: row.full, updatedAt: row.updated_at }))
+  const librarySnapshot = Object.entries(readLibrarySnapshotRows())
+    .map(([videoId, entry]) => ({ videoId, path: entry.path, name: entry.name, size: entry.size }))
+  return {
+    playEvents,
+    recentlyDeleted: recentlyDeleted.map(record => ({ ...record })),
+    faceMergeHistory,
+    librarySnapshot,
+    duplicateHashes,
+  }
+}
+
 // Replace every table from an AppData-shaped object (import + legacy JSON
 // migration). Runs in one transaction so an interrupted import leaves the
-// previous state untouched.
-function persistAllData(next: AppData): void {
+// previous state untouched. Tables covered only by `supplement` are left
+// alone when the payload predates them: an older export must not silently
+// delete history it never contained.
+function persistAllData(next: AppData, supplement?: Partial<SupplementalExport>): void {
   const write = db.transaction(() => {
-    // library_snapshot is deliberately untouched: the snapshot tracks the last
-    // on-disk scan and is independent of the imported metadata, exactly like
-    // the legacy import never rewrote library-snapshot.json.
-    for (const table of ['settings', 'tags', 'video_tags', 'video_meta', 'face_processed', 'faces', 'face_clusters', 'face_merge_history', 'face_suppressed', 'watch_state', 'collections', 'collection_items']) {
+    // library_snapshot stays untouched unless the payload carries it: the
+    // snapshot tracks the last on-disk scan and is independent of imported
+    // metadata, exactly like the legacy import never rewrote it.
+    for (const table of ['settings', 'tags', 'video_tags', 'video_meta', 'face_processed', 'faces', 'face_clusters', 'face_suppressed', 'watch_state', 'collections', 'collection_items']) {
       db.prepare(`DELETE FROM ${table}`).run()
     }
+    if (supplement?.faceMergeHistory) db.prepare('DELETE FROM face_merge_history').run()
+    if (supplement?.playEvents) db.prepare('DELETE FROM play_events').run()
+    if (supplement?.recentlyDeleted) db.prepare('DELETE FROM recently_deleted').run()
+    if (supplement?.librarySnapshot) db.prepare('DELETE FROM library_snapshot').run()
+    if (supplement?.duplicateHashes) db.prepare('DELETE FROM duplicate_hashes').run()
     const insertSetting = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)')
     insertSetting.run('scanPaths', JSON.stringify(next.scanPaths))
     insertSetting.run('countries', JSON.stringify(next.countries))
@@ -990,9 +1039,48 @@ function persistAllData(next: AppData): void {
         insertItem.run(collection.id, item.videoId, itemIndex, item.addedAt)
       })
     })
+    if (supplement?.playEvents) {
+      const insertEvent = db.prepare('INSERT INTO play_events (video_id, started_at, last_active_at, last_position, seconds_watched) VALUES (?, ?, ?, ?, ?)')
+      for (const event of supplement.playEvents) {
+        insertEvent.run(event.videoId, event.startedAt, event.lastActiveAt, event.lastPosition, event.secondsWatched)
+      }
+    }
+    if (supplement?.faceMergeHistory) {
+      const insertHistory = db.prepare('INSERT INTO face_merge_history (id, created_at, undone_at, data) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO NOTHING')
+      for (const entry of supplement.faceMergeHistory) {
+        insertHistory.run(entry.id, entry.createdAt, entry.undoneAt ?? null, entry.data)
+      }
+    }
+    if (supplement?.recentlyDeleted) {
+      const insertDeleted = upsertDeletedRow()
+      for (const record of supplement.recentlyDeleted) {
+        insertDeleted.run(
+          record.videoId, record.path, record.name, record.size, record.deletedAt,
+          record.meta ? JSON.stringify(record.meta) : null,
+          JSON.stringify(record.tagIds ?? []),
+          record.watch ? JSON.stringify(record.watch) : null,
+          JSON.stringify(record.collectionIds ?? []),
+        )
+      }
+    }
+    if (supplement?.librarySnapshot) {
+      const insertSnapshot = db.prepare('INSERT INTO library_snapshot (video_id, path, name, size) VALUES (?, ?, ?, ?) ON CONFLICT(video_id) DO UPDATE SET path = excluded.path, name = excluded.name, size = excluded.size')
+      for (const row of supplement.librarySnapshot) {
+        insertSnapshot.run(row.videoId, row.path, row.name, row.size)
+      }
+    }
+    if (supplement?.duplicateHashes) {
+      const insertHash = db.prepare('INSERT INTO duplicate_hashes (stat_key, sample, full, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(stat_key) DO UPDATE SET sample = excluded.sample, full = excluded.full, updated_at = excluded.updated_at')
+      for (const row of supplement.duplicateHashes) {
+        insertHash.run(row.statKey, row.sample, row.full, row.updatedAt)
+      }
+    }
     db.prepare("INSERT INTO settings (key, value) VALUES ('initialized', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run()
   })
   write()
+  // The recycle-bin stash is memory-backed; the rows above were written in
+  // the transaction, so re-imported records are visible without a restart.
+  if (supplement?.recentlyDeleted) recentlyDeleted = [...supplement.recentlyDeleted].sort((a, b) => b.deletedAt - a.deletedAt)
 }
 // --- Legacy JSON migration (one-time, runs only while app-data.json exists) ---
 
@@ -1289,12 +1377,40 @@ export function restoreDatabaseBackup(name?: string): DatabaseRestoreResult {
 
   closeDatabase()
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+  const movedAside: Array<['' | '-wal' | '-shm', string]> = []
   for (const suffix of ['', '-wal', '-shm'] as const) {
-    try { fs.renameSync(DB_FILE + suffix, `${DB_FILE}${suffix}.pre-restore-${stamp}`) } catch { /* not present */ }
+    const archived = `${DB_FILE}${suffix}.pre-restore-${stamp}`
+    try {
+      fs.renameSync(DB_FILE + suffix, archived)
+      movedAside.push([suffix, archived])
+    } catch { /* not present */ }
   }
   fs.copyFileSync(stagedPath, DB_FILE)
   fs.rmSync(stagedPath, { force: true })
-  openAndLoadDatabase()
+  try {
+    openAndLoadDatabase()
+  } catch (err) {
+    // The chosen backup cannot be opened by this build (typically a schema
+    // version from a newer release). Leaving the live database in that state
+    // would demand manual file surgery, so the previous files are put back
+    // automatically and the caller reports why.
+    closeDatabase()
+    for (const suffix of ['', '-wal', '-shm'] as const) {
+      try { fs.rmSync(DB_FILE + suffix, { force: true }) } catch { /* absent */ }
+    }
+    const restoredToPrevious = movedAside.length > 0
+    for (const [suffix, archived] of movedAside) {
+      try { fs.renameSync(archived, DB_FILE + suffix) } catch { /* best effort */ }
+    }
+    let reopened = false
+    if (restoredToPrevious) {
+      try { openAndLoadDatabase(); reopened = true } catch (reopenErr) {
+        console.error('[data] the previous database could not be reopened after a failed restore:', reopenErr)
+      }
+    }
+    throw new Error(`restore from ${target} failed: ${(err as Error).message}`
+      + (reopened ? ' — the previous database was put back' : ' — the previous files were left as .pre-restore snapshots'))
+  }
   console.error(`[data] database restored from backup ${target}${safetyBackup ? ` (previous state saved as ${path.basename(safetyBackup)})` : ''}`)
 
   const cacheDiff: Record<string, CacheTierDiff> = {}
