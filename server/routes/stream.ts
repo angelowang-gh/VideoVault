@@ -17,7 +17,7 @@ import {
   acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch,
   type FfmpegPriority,
 } from '../core/media'
-import { isLocalControlRequest } from '../core/access'
+import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { clearJob, journalJob, readJob } from '../core/job-journal'
 
 // --- Video streaming ---
@@ -1023,6 +1023,13 @@ function readShotsVersion(videoId: string): number {
 }
 
 app.put('/api/videos/:videoId/cover', (req, res) => {
+  // Same guard as every other metadata write: a foreign page cannot make a
+  // visitor's browser overwrite a cover, and in password-less deployments the
+  // trusted-write rule is what separates the LAN SPA from arbitrary scripts.
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Cover selection is not allowed from this client' })
+    return
+  }
   const { videoId } = req.params
   if (!/^\w+$/.test(videoId)) {
     res.status(400).json({ success: false, error: 'Invalid video id' })
@@ -1082,13 +1089,17 @@ app.get('/api/thumbnails/:videoId', async (req, res) => {
   }
   const coverPath = getCoverPath(videoId)
   const thumbPath = getThumbPath(videoId)
+  // A GET that fills the cache is still a write (ffmpeg job + meta row). Only
+  // clients already trusted for writes may start it; an untrusted caller gets
+  // whatever is cached, never a new job.
+  const trusted = isTrustedWriteRequest(req)
 
   // Every visible card passes here; opportunistically fill in the codec once
   // so the legacy-codec badge can appear without a full-library scan. Only
-  // remux-list containers need the annotation — native containers (mp4...)
+  // remux-list containers need the annotation — native containers (mp4...) 
   // never fall back.
   const probedMeta = loadData().videoMeta[videoId]
-  if (typeof probedMeta?.codec !== 'string') {
+  if (trusted && typeof probedMeta?.codec !== 'string') {
     const video = findVideo(loadData(), videoId)
     if (video && REMUX_EXTENSIONS.has(video.extension)) void captureProbeMeta(videoId, video.path)
   }
@@ -1100,7 +1111,7 @@ app.get('/api/thumbnails/:videoId', async (req, res) => {
       res.status(404).json({ success: false, error: 'Video not found' })
       return
     }
-    await ensureThumbnail(video)
+    if (trusted) await ensureThumbnail(video)
   }
 
   // A cover selected while automatic generation was awaiting must still win.
@@ -1117,10 +1128,29 @@ app.get('/api/thumbnails/:videoId', async (req, res) => {
   }
 })
 
+// Upper bound for an uploaded thumbnail. The data URL arrives base64-encoded,
+// so the decoded image is what lands on disk; 8 MB is far above a real
+// thumbnail (~20 KB) and far below the body limit, which is what keeps a
+// password-less LAN client from filling the disk by replaying this route.
+const MAX_THUMBNAIL_BYTES = 8 * 1024 * 1024
+
 app.post('/api/thumbnails/:videoId', (req, res) => {
+  // This route writes a file, so it carries the same guard as metadata writes:
+  // without it any LAN script could overwrite every thumbnail and fill the
+  // disk with junk files named after ids that do not exist.
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Thumbnail upload is not allowed from this client' })
+    return
+  }
   const { videoId } = req.params
   if (!/^\w+$/.test(videoId)) {
     res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  // Only real library entries may own a thumbnail: an unknown id must not turn
+  // this endpoint into an arbitrary-name file writer.
+  if (!findVideo(loadData(), videoId)) {
+    res.status(404).json({ success: false, error: 'Video not found' })
     return
   }
   const { dataUrl } = req.body
@@ -1131,8 +1161,24 @@ app.post('/api/thumbnails/:videoId', (req, res) => {
   ensureDataDir()
   const base64 = dataUrl.split(',')[1]
   if (!base64) { res.status(400).json({ success: false, error: 'Invalid data URL' }); return }
+  const bytes = Buffer.from(base64, 'base64')
+  if (bytes.length === 0 || bytes.length > MAX_THUMBNAIL_BYTES) {
+    res.status(413).json({ success: false, error: `Thumbnail must be between 1 byte and ${MAX_THUMBNAIL_BYTES} bytes` })
+    return
+  }
+  // Write beside the target and rename: a failed or truncated upload must not
+  // leave a half-written JPEG in the cache under the final name.
   const thumbPath = getThumbPath(videoId)
-  fs.writeFileSync(thumbPath, Buffer.from(base64, 'base64'))
+  const tmpPath = `${thumbPath}.${uuidv4()}.tmp`
+  try {
+    fs.writeFileSync(tmpPath, bytes)
+    fs.renameSync(tmpPath, thumbPath)
+  } catch (err) {
+    try { fs.rmSync(tmpPath, { force: true }) } catch { /* best effort */ }
+    console.error('[thumbnail upload]', err)
+    res.status(500).json({ success: false, error: 'Thumbnail could not be saved' })
+    return
+  }
   res.json({ success: true })
 })
 // Pollable remux progress for the player's "Preparing a compatible stream"
@@ -1682,10 +1728,23 @@ async function handleShotsRequest(req: express.Request, res: express.Response, r
     res.status(400).json({ success: false, error: 'Invalid video id' })
     return
   }
+  // Generating screenshots is an ffmpeg pass; the read-only GET may only fill
+  // an empty cache for a trusted caller (the SPA itself), and the explicit
+  // regenerate POST is a write and needs the write guard.
+  const trusted = isTrustedWriteRequest(req)
+  if (regenerate && !trusted) {
+    res.status(403).json({ success: false, error: 'Screenshot regeneration is not allowed from this client' })
+    return
+  }
   const data = loadData()
   const video = findVideo(data, videoId)
   if (!video || !fs.existsSync(video.path)) {
     res.status(404).json({ success: false, error: 'Video not found' })
+    return
+  }
+  if (!regenerate && !trusted && !fs.existsSync(getShotsDir(videoId))) {
+    // Nothing cached and this caller may not start the job.
+    res.status(404).json({ success: false, error: 'Screenshots have not been generated yet' })
     return
   }
   const generation = regenerate ? await regenerateShots(video) : await ensureShots(video)

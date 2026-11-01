@@ -279,6 +279,39 @@ test('file-touching routes stay restricted to the host machine', async t => {
   assert.match(response.body.error, /only available to local clients/)
 })
 
+test('thumbnail uploads and cover selection stay behind the trusted-write guard', async t => {
+  const f = await fixture(t)
+  const thumbPath = path.join(f.root, 'data', 'thumbnails', `${f.id}.jpg`)
+  const upload = `data:image/jpeg;base64,${Buffer.alloc(32, 7).toString('base64')}`
+
+  // A LAN script cannot create the thumbnail file...
+  const forgedUpload = await f.server.request('POST', `/api/thumbnails/${f.id}`, {
+    body: { dataUrl: upload }, remoteAddress: LAN_CLIENT, headers: { Origin: 'http://evil.example' },
+  })
+  assert.equal(forgedUpload.status, 403, forgedUpload.text)
+  // ...nor repoint a cover, which also persists metadata.
+  const forgedCover = await f.server.request('PUT', `/api/videos/${f.id}/cover`, {
+    body: { shotIndex: 1, shotVersion: 1 }, remoteAddress: LAN_CLIENT, headers: { Origin: 'http://evil.example' },
+  })
+  assert.equal(forgedCover.status, 403, forgedCover.text)
+  assert.equal(fs.existsSync(thumbPath), false, 'a rejected upload must not write a file')
+  assert.equal(f.server.state.getState().videoMeta[f.id], undefined)
+
+  // An unknown id is not an arbitrary file name for a trusted caller either.
+  const unknown = await f.server.request('POST', '/api/thumbnails/v_unknown', { body: { dataUrl: upload } })
+  assert.equal(unknown.status, 404, unknown.text)
+  assert.equal(fs.existsSync(path.join(f.root, 'data', 'thumbnails', 'v_unknown.jpg')), false)
+
+  // A trusted upload lands, but an oversized body is refused before any write.
+  const accepted = await f.server.request('POST', `/api/thumbnails/${f.id}`, { body: { dataUrl: upload } })
+  assert.equal(accepted.status, 200, accepted.text)
+  assert.deepEqual(fs.readFileSync(thumbPath), Buffer.alloc(32, 7))
+  const huge = `data:image/jpeg;base64,${Buffer.alloc(8 * 1024 * 1024 + 1, 1).toString('base64')}`
+  const oversized = await f.server.request('POST', `/api/thumbnails/${f.id}`, { body: { dataUrl: huge } })
+  assert.equal(oversized.status, 413, oversized.text)
+  assert.deepEqual(fs.readFileSync(thumbPath), Buffer.alloc(32, 7), 'the oversized upload must not replace the file')
+})
+
 test('filesystem enumeration and scan-path changes stay host-only', async t => {
   const f = await fixture(t)
   const browse = await f.server.request('GET', '/api/browse-dir', { remoteAddress: LAN_CLIENT })
