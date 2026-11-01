@@ -75,9 +75,14 @@ export const api = {
       body: JSON.stringify(input),
       signal,
     }),
-  setVideoDuplicatesPaused: (paused: boolean, signal?: AbortSignal) => request<{ paused: boolean }>('/video-duplicates/state', {
+  setVideoDuplicatesPaused: (paused: boolean, signal?: AbortSignal) => request<{ paused: boolean; prefixMb: number }>('/video-duplicates/state', {
     method: 'POST',
     body: JSON.stringify({ paused }),
+    signal,
+  }),
+  setVideoDuplicatesPrefix: (prefixMb: number, signal?: AbortSignal) => request<{ paused: boolean; prefixMb: number }>('/video-duplicates/state', {
+    method: 'POST',
+    body: JSON.stringify({ prefixMb }),
     signal,
   }),
   revealVideoFile: (videoId: string) => request<null>(`/videos/${videoId}/reveal`, {

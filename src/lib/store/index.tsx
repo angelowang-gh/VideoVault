@@ -139,7 +139,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setDuplicateResult,
     setControlError: setDuplicateControlError,
     duplicatesByVideoId, duplicateScan, duplicateError,
-    duplicateControlBusy, duplicateScopeBusy, duplicateControlError, setDuplicateScanPaused,
+    duplicateControlBusy, duplicatePrefixBusy, duplicateScopeBusy, duplicateControlError, setDuplicateScanPaused,
+    setDuplicatePrefixMb,
     duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
     registerVisibleDuplicateVideo, checkAllDuplicates,
   } = useDuplicatesEngine({
@@ -729,7 +730,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   return (
     <AppContext.Provider value={{
       ...state, duplicatesByVideoId, duplicateScan, duplicateError,
-      duplicateControlBusy, duplicateScopeBusy, duplicateControlError, setDuplicateScanPaused,
+      duplicateControlBusy, duplicatePrefixBusy, duplicateScopeBusy, duplicateControlError, setDuplicateScanPaused,
+      setDuplicatePrefixMb,
       duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
       registerVisibleDuplicateVideo, checkAllDuplicates, ...view,
       setFilter, applyFilters, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,

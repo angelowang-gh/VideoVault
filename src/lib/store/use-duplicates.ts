@@ -37,6 +37,7 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
     checkAll: () => void
   } | null>(null)
   const [duplicateControlBusy, setDuplicateControlBusy] = useState(false)
+  const [duplicatePrefixBusy, setDuplicatePrefixBusy] = useState(false)
   const [duplicateScopeBusy, setDuplicateScopeBusy] = useState(false)
   const [duplicateControlError, setDuplicateControlError] = useState<string | null>(null)
   const [duplicateQueueError, setDuplicateQueueError] = useState<string | null>(null)
@@ -388,9 +389,42 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
     }
   }, [duplicateScan, duplicateScopeBusy, scanPaths, refreshingLibrary, libraryRevision])
 
+  // Comparison depth is a server-side setting; changing it rebuilds the run, so
+  // local state is dropped first and the next poll re-syncs a fresh generation.
+  const setDuplicatePrefixMb = useCallback(async (prefixMb: number) => {
+    if (refreshingLibrary.current || duplicateControlPending.current) return
+    const revision = libraryRevision.current
+    const controller = new AbortController()
+    duplicateControlController.current = controller
+    ++duplicateRequestRevision.current
+    duplicateControlPending.current = true
+    setDuplicatePrefixBusy(true)
+    setDuplicateControlError(null)
+    duplicateQueue.current?.reset()
+    try {
+      const result = await api.setVideoDuplicatesPrefix(prefixMb, controller.signal)
+      if (controller.signal.aborted || revision !== libraryRevision.current) return
+      setDuplicateResult(previous => previous?.data
+        ? { ...previous, data: { ...previous.data, prefixMb: result.prefixMb } }
+        : previous)
+    } catch (error) {
+      if (!controller.signal.aborted && revision === libraryRevision.current) {
+        setDuplicateControlError(`Comparison depth update failed: ${(error as Error).message}`)
+      }
+    } finally {
+      duplicateControlPending.current = false
+      duplicateControlController.current = null
+      if (!controller.signal.aborted) {
+        setDuplicatePrefixBusy(false)
+        duplicateQueue.current?.refresh()
+      }
+    }
+  }, [refreshingLibrary, libraryRevision])
+
   return {
     duplicatesByVideoId, duplicateScan, duplicateError,
-    duplicateControlBusy, duplicateScopeBusy, duplicateControlError, setDuplicateScanPaused,
+    duplicateControlBusy, duplicatePrefixBusy, duplicateScopeBusy, duplicateControlError, setDuplicateScanPaused,
+    setDuplicatePrefixMb,
     duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
     registerVisibleDuplicateVideo, checkAllDuplicates,
     /** Library refreshes reach the engine through these three handles. */

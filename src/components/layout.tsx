@@ -663,14 +663,17 @@ function FilterChip({ label, onRemove }: { label: string; onRemove: () => void }
 
 function DuplicateControls() {
   const {
-    scanPaths, duplicateScan, duplicateError, duplicateControlBusy, duplicateScopeBusy, duplicateControlError,
-    setDuplicateScanPaused, duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
+    scanPaths, duplicateScan, duplicateError, duplicateControlBusy, duplicatePrefixBusy, duplicateScopeBusy,
+    duplicateControlError, setDuplicateScanPaused, setDuplicatePrefixMb,
+    duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
     checkAllDuplicates, duplicateScopeCount,
   } = useApp()
 
   if (!scanPaths.length) return null
 
   const progress = `${duplicateScan?.processed ?? 0}/${duplicateScan?.total ?? 0}`
+  const prefixMb = duplicateScan?.prefixMb ?? 0
+  const prefixLabel = prefixMb ? `first ${prefixMb} MB` : 'the whole file'
   const stateLabel = !duplicateScan?.generation ? 'Waiting for library snapshot'
     : duplicateScan.paused ? 'Paused'
     : duplicateScan.running ? 'Scanning'
@@ -682,6 +685,7 @@ function DuplicateControls() {
     duplicateScan?.scope === 'all'
       ? `Manual full-library check over ${duplicateScan.libraryTotal} video(s).`
       : `Same-size candidates within the current scope only (${duplicateScopeCount} video(s)); the duplicate filter never shrinks the check scope.`,
+    `Comparison depth: hashes ${prefixLabel} of each same-size candidate.`,
     duplicateScan?.failed ? `${duplicateScan.failed} file(s) could not be checked` : '',
     !('IntersectionObserver' in window) ? 'This browser only supports manual check-all' : '',
     errors,
@@ -704,6 +708,26 @@ function DuplicateControls() {
         {progress}
         {!!duplicateScan?.failed && <span className="ml-1.5 text-amber-300">{duplicateScan.failed}</span>}
       </span>
+      <select
+        aria-label="Duplicate comparison depth"
+        title={duplicatePrefixBusy ? 'Updating comparison depth'
+          : `Comparison depth: hashes ${prefixLabel} of each same-size candidate. ${prefixMb
+            ? 'Fast, but identical prefixes are not proof of identical files.'
+            : 'Slowest and exact.'}`}
+        value={prefixMb}
+        disabled={duplicatePrefixBusy || duplicateControlBusy || !duplicateScan?.generation}
+        onChange={event => {
+          const value = Number(event.target.value)
+          if (value !== prefixMb) void setDuplicatePrefixMb(value)
+        }}
+        className="h-7 shrink-0 cursor-pointer rounded-md bg-transparent px-1 text-[11px] tabular-nums text-muted-foreground transition-smooth hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-40"
+      >
+        {[0, 16, 64, 256, 1024, 4096].map(value => (
+          <option key={value} value={value} className="bg-surface text-foreground">
+            {value ? `${value}MB` : 'Full'}
+          </option>
+        ))}
+      </select>
       <button
         type="button"
         disabled={duplicateControlBusy || !duplicateScan?.generation || (duplicateScan.paused && (duplicateScopeBusy || !duplicateScopeCount))}
@@ -855,7 +879,7 @@ export function TopBar({ nav }: { nav?: SidebarNav }) {
             + 'country:Japan, scene:Beach, person:smith, #tagname — partial matches'}
           value={filters.searchQuery}
           onChange={e => setFilter('searchQuery', e.target.value)}
-          className="h-9 w-full rounded-lg border border-border bg-surface pl-10 pr-9 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary transition-smooth"
+          className="h-9 w-full rounded-lg border border-border bg-surface pl-10 pr-9 text-sm text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary transition-smooth"
         />
         {/* A title tooltip is invisible on touch, so the syntax also has a
             tappable entry point here. */}

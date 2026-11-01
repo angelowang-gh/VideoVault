@@ -228,6 +228,8 @@ export interface VideoDuplicatesResult {
   // Candidates in the submitted size groups, not necessarily the whole library.
   total: number
   failed: number
+  // 0 compares whole files; N > 0 compares only the first N MB.
+  prefixMb: number
 }
 
 export type VideoDuplicatesCheckRequest = { generation: string } & (

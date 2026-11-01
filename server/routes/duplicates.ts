@@ -4,7 +4,7 @@ import { createHash } from 'crypto'
 import express from 'express'
 import { app } from '../app'
 import { v4 as uuidv4 } from 'uuid'
-import { loadData, execSql, selectSql } from '../core/data'
+import { loadData, execSql, selectSql, getSettingValue, persistSettingScalar } from '../core/data'
 import { VIDEO_EXTENSIONS } from '../core/paths'
 import { generateVideoId } from '../core/scan'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
@@ -46,6 +46,17 @@ let duplicateCheckAll = false
 let duplicateAllowedIds: Set<string> | null = null
 const duplicateRequestedIds = new Set<string>()
 const DUPLICATE_SAMPLE_BYTES = 64 * 1024
+// A large library can hold dozens of multi-GB same-size files; hashing every
+// byte is the dominant cost. "Compare the first N MB" trades certainty for
+// speed and, unlike the sample hash, still catches same-size files whose first
+// bytes differ. 0 keeps the historical full-file comparison.
+const DUPLICATE_PREFIX_SETTING = 'duplicatesPrefixMb'
+const MAX_DUPLICATE_PREFIX_MB = 4096
+function normalizeDuplicatePrefixMb(value: unknown): number {
+  const mb = typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : 0
+  return Math.min(MAX_DUPLICATE_PREFIX_MB, Math.max(0, mb))
+}
+let duplicatePrefixMb = normalizeDuplicatePrefixMb(getSettingValue<number>(DUPLICATE_PREFIX_SETTING, 0))
 const duplicateHashes = new Map<string, { sample?: string; full?: string }>()
 // Memory map is the hot cache; the database survives restarts so large
 // libraries do not re-hash unchanged files after every relaunch. The key
@@ -240,7 +251,11 @@ async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, sample:
   await waitForDuplicateResume(run)
   await validateDuplicateFile(file)
   requireCurrentDuplicateRun(run)
-  const cached = lookupCachedHashes(file.key)
+  // A truncated digest is not a full-file digest: never mix the two in one cache
+  // entry, or a later full check would accept a prefix hash as full-file proof.
+  const prefixBytes = duplicatePrefixMb * 1024 * 1024
+  const truncated = !sample && prefixBytes > 0 && file.size > prefixBytes
+  const cached = truncated ? undefined : lookupCachedHashes(file.key)
   const digest = sample ? cached?.sample : cached?.full
   if (digest !== undefined) return digest
   const handle = await fs.promises.open(file.path,
@@ -266,7 +281,8 @@ async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, sample:
         hash.update(buffer)
       }
     } else if (file.size > 0) {
-      const stream = handle.createReadStream({ autoClose: false, start: 0, end: file.size - 1, highWaterMark: 256 * 1024 })
+      const limit = truncated ? prefixBytes : file.size
+      const stream = handle.createReadStream({ autoClose: false, start: 0, end: limit - 1, highWaterMark: 256 * 1024 })
       run.stream = stream
       let bytes = 0
       try {
@@ -275,7 +291,7 @@ async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, sample:
           bytes += chunk.length
           hash.update(chunk)
         }
-        if (bytes !== file.size) throw new Error('Video changed')
+        if (bytes !== limit) throw new Error('Video changed')
       } finally {
         run.stream = undefined
       }
@@ -290,9 +306,11 @@ async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, sample:
     await handle.close()
   }
   requireCurrentDuplicateRun(run)
-  const entry = { ...cached, [sample ? 'sample' : 'full']: result }
-  duplicateHashes.set(file.key, entry)
-  hashWriteQueue.set(file.key, entry)
+  if (!truncated) {
+    const entry = { ...cached, [sample ? 'sample' : 'full']: result }
+    duplicateHashes.set(file.key, entry)
+    hashWriteQueue.set(file.key, entry)
+  }
   return result
 }
 
@@ -435,6 +453,7 @@ app.get('/api/video-duplicates', async (_req, res) => {
       res.json({ success: true, data: {
         groups: [], running: false, paused: duplicatePaused, processed: 0, total: 0, failed: 0,
         generation: '', scope: duplicateCheckAll ? 'all' : duplicateAllowedIds ? 'filtered' : 'visible', libraryTotal: 0,
+        prefixMb: duplicatePrefixMb,
       } })
       return
     }
@@ -459,6 +478,7 @@ app.get('/api/video-duplicates', async (_req, res) => {
       res.json({ success: true, data: {
         groups: [], running: false, paused: duplicatePaused, processed: 0, total: 0, failed: 0,
         generation: '', scope: duplicateCheckAll ? 'all' : duplicateAllowedIds ? 'filtered' : 'visible', libraryTotal: 0,
+        prefixMb: duplicatePrefixMb,
       } })
       return
     }
@@ -475,6 +495,7 @@ app.get('/api/video-duplicates', async (_req, res) => {
       generation: run.generation,
       scope: duplicateCheckAll ? 'all' : duplicateAllowedIds ? 'filtered' : 'visible',
       libraryTotal: snapshot.files.length + snapshot.rejected.length,
+      prefixMb: duplicatePrefixMb,
     } })
   } catch {
     res.status(500).json({ success: false, error: 'Video duplicates could not be read' })
@@ -575,17 +596,30 @@ app.post('/api/video-duplicates/state', (req, res) => {
     return
   }
   const body = req.body
-  if (!body || typeof body !== 'object' || Array.isArray(body)
-    || Object.keys(body).length !== 1 || typeof body.paused !== 'boolean') {
-    res.status(400).json({ success: false, error: 'Provide a paused boolean' })
+  if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 1
+    || !(typeof body.paused === 'boolean'
+      || (Number.isInteger(body.prefixMb) && body.prefixMb >= 0 && body.prefixMb <= MAX_DUPLICATE_PREFIX_MB))) {
+    res.status(400).json({ success: false, error: `Provide a paused boolean or a prefixMb integer between 0 and ${MAX_DUPLICATE_PREFIX_MB}` })
     return
   }
-  duplicatePaused = body.paused
-  if (!duplicatePaused) {
-    duplicateRun?.resume?.()
-    startDuplicateWorker()
+  if (typeof body.paused === 'boolean') {
+    duplicatePaused = body.paused
+    if (!duplicatePaused) {
+      duplicateRun?.resume?.()
+      startDuplicateWorker()
+    }
+  } else {
+    const prefixMb = normalizeDuplicatePrefixMb(body.prefixMb)
+    if (prefixMb !== duplicatePrefixMb) {
+      duplicatePrefixMb = prefixMb
+      persistSettingScalar(DUPLICATE_PREFIX_SETTING, duplicatePrefixMb)
+      // Confirmed groups were computed under the old comparison depth; rebuild
+      // the run so later polls see a new generation. Snapshot metadata is
+      // unaffected and stays cached.
+      cancelDuplicateRun()
+    }
   }
-  res.json({ success: true, data: { paused: duplicatePaused } })
+  res.json({ success: true, data: { paused: duplicatePaused, prefixMb: duplicatePrefixMb } })
 })
 
 export { syncDuplicatePaths, isInsideVideoRoot, videoStatKey, scanPathsKey, validateDuplicateFile, cancelDuplicateRun }

@@ -425,7 +425,7 @@ async function startServer(root, { platform = 'win32', paused = false } = {}) {
           // Drain only already requested work. Never use fullSnapshot/check(all)
           // here: cleanup must not silently expand a visible-only IO scope.
           const resumed = await harness.request('POST', duplicateStateRoute, { paused: false })
-          assert.deepEqual(resumed, { status: 200, body: { success: true, data: { paused: false } } })
+          assert.deepEqual(resumed, { status: 200, body: { success: true, data: { paused: false, prefixMb: 0 } } })
           await until(async () => {
             const response = await harness.request('GET', duplicateRoute)
             assert.equal(response.status, 200)
@@ -539,7 +539,7 @@ async function fixture(t, files = {}, options = {}) {
     },
     async setPaused(paused, requestOptions) {
       const response = await f.request('POST', duplicateStateRoute, { paused }, requestOptions)
-      assert.deepEqual(response, { status: 200, body: { success: true, data: { paused } } })
+      assert.deepEqual(response, { status: 200, body: { success: true, data: { paused, prefixMb: 0 } } })
     },
     async finish() {
       // A completed response must already contain the final groups. Do not mask
@@ -589,14 +589,14 @@ async function fixture(t, files = {}, options = {}) {
 
 function assertDuplicateShape(data) {
   assert.deepEqual(Object.keys(data).sort(),
-    ['failed', 'generation', 'groups', 'libraryTotal', 'paused', 'processed', 'running', 'scope', 'total'])
+    ['failed', 'generation', 'groups', 'libraryTotal', 'paused', 'prefixMb', 'processed', 'running', 'scope', 'total'])
   assert.equal(typeof data.generation, 'string')
   if (data.generation !== '') assert.match(data.generation, uuidPattern)
   assert.ok(['visible', 'filtered', 'all'].includes(data.scope))
   assert.equal(typeof data.running, 'boolean')
   assert.equal(typeof data.paused, 'boolean')
   assert.equal(data.running && data.paused, false, 'paused workers are not reported as running')
-  for (const key of ['processed', 'total', 'failed', 'libraryTotal']) {
+  for (const key of ['processed', 'total', 'failed', 'libraryTotal', 'prefixMb']) {
     assert.ok(Number.isInteger(data[key]) && data[key] >= 0, key)
   }
   assert.ok(data.processed <= data.total)
@@ -635,13 +635,13 @@ function assertIdleVisible(data, libraryTotal, paused = false) {
   assertDuplicateShape(data)
   assert.match(data.generation, uuidPattern)
   assert.deepEqual(data, { generation: data.generation, scope: 'visible', libraryTotal,
-    groups: [], running: false, paused, processed: 0, total: 0, failed: 0 })
+    groups: [], running: false, paused, prefixMb: 0, processed: 0, total: 0, failed: 0 })
 }
 function assertIdleFiltered(data, libraryTotal, paused = false) {
   assertDuplicateShape(data)
   assert.match(data.generation, uuidPattern)
   assert.deepEqual(data, { generation: data.generation, scope: 'filtered', libraryTotal,
-    groups: [], running: false, paused, processed: 0, total: 0, failed: 0 })
+    groups: [], running: false, paused, prefixMb: 0, processed: 0, total: 0, failed: 0 })
 }
 async function assertStaleDuplicateControls(f, generation, id) {
   for (const [route, selection] of [
@@ -1661,7 +1661,7 @@ test('only explicit check all removes a filtered bound, rotates its generation a
     assert.equal(f.io.metadata.some(entry => /^readdir/.test(entry.method)), false)
     const queued = await f.snapshot()
     assert.deepEqual(queued, { generation: all.generation, scope: 'all', libraryTotal: 7,
-      groups: [], running: false, paused: true, processed: 0, total: 7, failed: 0 })
+      groups: [], running: false, paused: true, prefixMb: 0, processed: 0, total: 7, failed: 0 })
     await assertStaleDuplicateControls(f, scoped.generation, f.ids[names[0]])
     assert.deepEqual(await f.snapshot(), queued)
     assertNoMediaIO(f.io)
@@ -1784,7 +1784,7 @@ test('filtered metadata generations inherit only exact allowed IDs and requested
     const replacement = await f.snapshot()
     assert.notEqual(replacement.generation, scoped.generation)
     assert.deepEqual(replacement, { generation: replacement.generation, scope: 'filtered', libraryTotal: 8,
-      groups: [], running: false, paused: true, processed: 0, total: 2, failed: 0 })
+      groups: [], running: false, paused: true, prefixMb: 0, processed: 0, total: 2, failed: 0 })
     await assertStaleDuplicateControls(f, scoped.generation, f.ids[selected[0]])
     await f.check(replacement.generation, { videoIds: [f.ids[name]] })
     assert.deepEqual(await f.snapshot(), replacement, 'new same-size files do not enter the old exact range')
@@ -2019,7 +2019,7 @@ test('paused startup and repeated polls read no media; resume completes with rea
   await f.readOnly(async () => {
     const paused = await f.fullSnapshot()
     assert.deepEqual(paused, { generation: paused.generation, scope: 'all', libraryTotal: 3,
-      groups: [], running: false, paused: true, processed: 0, total: 3, failed: 0 })
+      groups: [], running: false, paused: true, prefixMb: 0, processed: 0, total: 3, failed: 0 })
     const polls = await Promise.all(Array.from({ length: 8 }, () => f.fullSnapshot()))
     for (const poll of polls) assert.deepEqual(poll, paused)
     assert.equal((await f.api('GET', '/api/videos')).total, 3)
@@ -2428,7 +2428,7 @@ for (const stage of ['full', 'sample']) {
     await f.readOnly(async () => {
       const empty = await f.fullSnapshot()
       assert.deepEqual(empty, { generation: empty.generation, scope: 'all', libraryTotal: 0,
-        groups: [], running: false, paused: true, processed: 0, total: 0, failed: 0 })
+        groups: [], running: false, paused: true, prefixMb: 0, processed: 0, total: 0, failed: 0 })
       await until(() => f.io.openFiles.length === 0 && f.io.activeReads === 0,
         'cancelled paused worker to close without needing resume')
       await assertPausedStable(f, empty)
@@ -2473,7 +2473,7 @@ for (const stage of ['full', 'sample']) {
     await f.readOnly(async () => {
       const replacement = await f.fullSnapshot()
       assert.deepEqual(replacement, { generation: replacement.generation, scope: 'all', libraryTotal: 3,
-        groups: [], running: false, paused: true, processed: 0, total: 3, failed: 0 })
+        groups: [], running: false, paused: true, prefixMb: 0, processed: 0, total: 3, failed: 0 })
       await until(() => f.io.openFiles.length === 0 && f.io.activeReads === 0,
         'changed snapshot to cancel the paused handle before resume')
       await assertPausedStable(f, replacement)

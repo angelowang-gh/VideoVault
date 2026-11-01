@@ -68,6 +68,7 @@ export interface AppContextType extends AppState {
   duplicateScan: VideoDuplicatesResult | null
   duplicateError: string | null
   duplicateControlBusy: boolean
+  duplicatePrefixBusy: boolean
   duplicateScopeBusy: boolean
   duplicateControlError: string | null
   duplicateQueueError: string | null
@@ -76,6 +77,7 @@ export interface AppContextType extends AppState {
   registerVisibleDuplicateVideo: (videoId: string) => () => void
   checkAllDuplicates: () => void
   setDuplicateScanPaused: (paused: boolean) => Promise<void>
+  setDuplicatePrefixMb: (prefixMb: number) => Promise<void>
   setFilter: <K extends keyof Filters>(key: K, value: Filters[K]) => void
   applyFilters: (patch: Partial<Filters>) => void
   clearFilters: () => void
