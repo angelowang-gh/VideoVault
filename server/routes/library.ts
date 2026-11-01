@@ -27,10 +27,15 @@ import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { hasPassword } from '../core/auth'
 import { parseSearchQuery, ratingMatches } from '../../src/lib/search-query'
 import { parseSeriesInfo } from '../../src/lib/series'
-import { getPinyinKeys } from '../../src/lib/pinyin'
+import { getPinyinKeys, warmPinyin } from '../../src/lib/pinyin'
 import { ensureThumbnail, ensureShots, enforceDerivedCacheLimit } from './stream'
 import { startDlna, stopDlna } from './dlna'
 import { syncDuplicatePaths, isInsideVideoRoot, videoStatKey, scanPathsKey, validateDuplicateFile } from './duplicates'
+
+// The query path is synchronous, so the dictionary must already be in memory
+// when the first Chinese query arrives: warm it once at import instead of
+// per request.
+void warmPinyin()
 
 app.get('/api/library-version', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store')

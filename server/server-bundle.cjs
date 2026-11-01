@@ -23,6 +23,9 @@ function compileServer() {
     platform: 'node',
     format: 'cjs',
     target: 'es2022',
+    // The sandbox has no dynamic import(), so lower `import()` (used for the
+    // on-demand pinyin dictionary) into a promise-wrapped require().
+    supported: { 'dynamic-import': false },
     packages: 'external',
     write: false,
     logLevel: 'silent',

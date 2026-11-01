@@ -12,6 +12,11 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
   </React.StrictMode>,
 )
 
+// Pinyin search data is ~317 KB and only needed once the user actually types a
+// Chinese query, so it lives in its own async chunk. Warming it after the first
+// render keeps it off the first-screen critical path.
+void import('./lib/pinyin').then(module => module.warmPinyin())
+
 // App-shell service worker, production only — in dev it would fight vite's
 // HMR. Registration must never break the app, hence the silent catch.
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {

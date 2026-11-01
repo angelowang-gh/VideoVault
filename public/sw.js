@@ -22,11 +22,18 @@ const STATIC_PREFIXES = ['/assets/', '/icons/', '/images/', '/models/']
 const NEVER_CACHE_PREFIXES = ['/api/', '/video-stream', '/dlna', '/auth']
 
 self.addEventListener('install', event => {
-  event.waitUntil(
-    caches.open(SHELL_CACHE)
-      .then(cache => cache.add('/'))
-      .then(() => self.skipWaiting()),
-  )
+  event.waitUntil((async () => {
+    // A failed precache must not fail the install: if the server is briefly
+    // unreachable the worker would never register at all, and the app would
+    // have no shell for the next offline reload. Registration matters more
+    // than the cache entry, so swallow the miss and let the fetch handler fill
+    // it on the next successful navigation.
+    try {
+      const cache = await caches.open(SHELL_CACHE)
+      await cache.add('/')
+    } catch { /* shell gets cached by the first successful navigation instead */ }
+    await self.skipWaiting()
+  })())
 })
 
 self.addEventListener('activate', event => {

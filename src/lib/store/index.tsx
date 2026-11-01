@@ -18,6 +18,7 @@ function initialFiltersFromLocation(): Partial<Filters> {
   }
 }
 import { filterVideos, computeView } from './derive-view'
+import { onPinyinReady } from '../pinyin'
 import { useDuplicatesEngine } from './use-duplicates'
 
 export type { WatchFilter, Filters } from './types'
@@ -123,6 +124,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const loadedCountRef = useRef(0)
   useEffect(() => { loadedCountRef.current = state.videos.length }, [state.videos])
 
+  // The pinyin dictionary loads on demand; re-filter once it lands so a query
+  // typed during that window is not stuck on raw-text matching.
+  const [pinyinReady, setPinyinReady] = useState(false)
+  useEffect(() => onPinyinReady(() => setPinyinReady(true)), [])
+
   const filtered = useMemo(() => filterVideos({
     videos: state.videos,
     filters,
@@ -130,7 +136,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     tagNamesById,
     seriesInfoByVideoId,
     collectionIndexes,
-  }), [state.videos, filters, state.faceClusters, tagNamesById, seriesInfoByVideoId, collectionIndexes])
+  }), [state.videos, filters, state.faceClusters, tagNamesById, seriesInfoByVideoId, collectionIndexes, pinyinReady])
 
   const {
     // Library refreshes reach the engine through these three handles — all

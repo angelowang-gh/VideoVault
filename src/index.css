@@ -1,4 +1,7 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
+/* Inter is loaded from index.html instead of @import here: a CSS @import at the
+   top of the stylesheet makes the browser fetch the remote sheet before it can
+   even apply this one, which serialises the first paint behind a cross-origin
+   request — and this app is often used on a LAN with no internet. */
 
 @tailwind base;
 @tailwind components;

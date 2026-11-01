@@ -26,6 +26,8 @@ const compiled = esbuild.buildSync({
   platform: 'node',
   format: 'cjs',
   target: 'es2022',
+  // Same lowering as the other harnesses: the VM has no dynamic import().
+  supported: { 'dynamic-import': false },
   packages: 'external',
   external: ['./api', '../api', './series', '../series', '../../components/ui/toast'],
   write: false,

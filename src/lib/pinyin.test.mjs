@@ -17,8 +17,8 @@ const bundle = esbuild.buildSync({
   stdin: {
     contents: [
       "import { filterVideos } from './store/derive-view'",
-      "import { getPinyinKeys, pinyinCacheSize } from './pinyin'",
-      'export { filterVideos, getPinyinKeys, pinyinCacheSize }',
+      "import { getPinyinKeys, pinyinCacheSize, warmPinyin } from './pinyin'",
+      'export { filterVideos, getPinyinKeys, pinyinCacheSize, warmPinyin }',
     ].join('\n'),
     sourcefile: 'pinyin-test-entry.ts',
     loader: 'ts',
@@ -28,6 +28,9 @@ const bundle = esbuild.buildSync({
   platform: 'node',
   format: 'cjs',
   target: 'es2022',
+  // The VM sandbox has no dynamic import(); lower `import('pinyin-pro')` into a
+  // promise-wrapped require() so the on-demand load works there too.
+  supported: { 'dynamic-import': false },
   packages: 'external',
   write: false,
   logLevel: 'silent',
@@ -35,7 +38,7 @@ const bundle = esbuild.buildSync({
 
 const sandbox = { exports: {}, module: { exports: {} }, require: id => projectRequire(id), console }
 vm.runInNewContext(bundle, sandbox, { filename: 'pinyin-bundle.cjs' })
-const { filterVideos, pinyinCacheSize } = sandbox.module.exports
+const { filterVideos, pinyinCacheSize, warmPinyin } = sandbox.module.exports
 
 // The search predicate must convert a row's texts to pinyin only when the raw
 // haystack missed — a raw hit answers without paying any conversion — and the
@@ -91,7 +94,10 @@ const input = {
   collectionIndexes: new Map(),
 }
 
-test('a raw haystack hit never converts pinyin; a miss converts exactly once', () => {
+test('a raw haystack hit never converts pinyin; a miss converts exactly once', async () => {
+  // The dictionary loads on demand; wait for it like the app does before the
+  // first Chinese keystroke.
+  await warmPinyin()
   const startSize = pinyinCacheSize()
   const hits = filterVideos(input)
   assert.deepEqual(hits.map(v => v.id), ['v_ascii'], 'the ASCII row matches through the raw haystack')
@@ -101,7 +107,8 @@ test('a raw haystack hit never converts pinyin; a miss converts exactly once', (
   assert.equal(pinyinCacheSize(), startSize + 1, 'only the raw-missed row was converted')
 })
 
-test('pinyin matching answers Chinese queries through the cached keys', () => {
+test('pinyin matching answers Chinese queries through the cached keys', async () => {
+  await warmPinyin()
   const before = pinyinCacheSize()
   const hits = filterVideos({ ...input, filters: minimalFilters('nihao') })
   assert.deepEqual(hits.map(v => v.id), ['v_cn'], 'the Chinese row matches via full pinyin')
@@ -110,7 +117,8 @@ test('pinyin matching answers Chinese queries through the cached keys', () => {
   assert.equal(pinyinCacheSize(), before + 1, 'only the not-yet-cached row converts')
 })
 
-test('the conversion cache makes repeated keystrokes free', () => {
+test('the conversion cache makes repeated keystrokes free', async () => {
+  await warmPinyin()
   const before = pinyinCacheSize()
   filterVideos(input)
   filterVideos({ ...input, filters: minimalFilters('nihao') })
