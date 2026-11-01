@@ -178,6 +178,9 @@ function authGate(req: express.Request, res: express.Response, next: express.Nex
   if (isLocalControlRequest(req)) { next(); return }
   if (req.path === '/auth' || req.path.startsWith('/auth/')) { next(); return }
   if (req.path.startsWith('/dlna')) { next(); return }
+  // Health is the one API a monitor must reach without credentials; it exposes
+  // no library data, only whether the service is alive and its dependencies are.
+  if (req.path === '/api/health') { next(); return }
   if (requestAuthenticated(req)) { next(); return }
 
   const apiSurface = req.path.startsWith('/api') || req.path.startsWith('/video-stream')

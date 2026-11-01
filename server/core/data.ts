@@ -565,9 +565,37 @@ function guardedPersist(write: () => void): void {
   try {
     write()
   } catch (err) {
-    console.error('[data] persist failed — re-syncing in-memory state from the database:', err)
+    // Disk-full is an operational fact, not a generic write error: distinguish
+    // it so the health endpoint and the log can say what actually happened
+    // instead of mixing it with SQLITE_BUSY or corruption.
+    const code = (err as { code?: unknown })?.code
+    if (code === 'ENOSPC' || code === 'SQLITE_FULL') {
+      lastDiskFullAt = Date.now()
+      console.error(`${new Date().toISOString()} [data] disk full — the database write was rejected:`, err)
+    } else {
+      console.error('[data] persist failed — re-syncing in-memory state from the database:', err)
+    }
     resyncMemoryFromDb()
     throw err
+  }
+}
+
+// Timestamp of the last rejected write caused by a full disk, surfaced by
+// /api/health so an operator can tell "disk full" from "database broken".
+let lastDiskFullAt: number | null = null
+export function getLastDiskFullAt(): number | null { return lastDiskFullAt }
+
+// Proves the database accepts writes without changing anything: BEGIN
+// IMMEDIATE takes the write lock, ROLLBACK releases it. A read-only or
+// exhausted volume fails here, which is exactly what a health check should
+// report.
+export function getDatabaseHealth(): { writable: boolean; error?: string } {
+  try {
+    db.exec('BEGIN IMMEDIATE')
+    db.exec('ROLLBACK')
+    return { writable: true }
+  } catch (err) {
+    return { writable: false, error: err instanceof Error ? err.message : String(err) }
   }
 }
 // --- Persist helpers ---

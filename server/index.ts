@@ -38,6 +38,7 @@ import './routes/stream'
 import './routes/backup'
 import './routes/dlna'
 import './routes/auth'
+import './routes/health'
 
 // --- API error envelope ---
 // Registered after every route, so a handler that throws lands here instead of

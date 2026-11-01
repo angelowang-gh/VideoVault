@@ -2,9 +2,22 @@ import express from 'express'
 import compression from 'compression'
 import { isLocalControlRequest } from './core/access'
 import { authGate } from './core/auth'
+import { logInfo } from './core/logger'
 
 const app = express()
 const PORT = 3001
+
+// Request log: one line per API call with status and duration. Registered
+// before the routes (and before auth) so rejected and failed requests are
+// logged too — a diagnosis problem should not need a reproduction.
+app.use((req, res, next) => {
+  if (!req.path.startsWith('/api') && !req.path.startsWith('/video-stream')) { next(); return }
+  const startedAt = Date.now()
+  res.on('finish', () => {
+    logInfo(`${req.method} ${req.originalUrl} ${res.statusCode} ${Date.now() - startedAt}ms`)
+  })
+  next()
+})
 
 // The access-password gate runs before everything: body parsing included, so
 // unauthenticated write attempts never reach a parser. With no password set
