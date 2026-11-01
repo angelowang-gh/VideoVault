@@ -1,7 +1,7 @@
 import express from 'express'
 import type { WatchState } from '../core/types'
 import { app } from '../app'
-import { loadData, persistWatch, clearWatchRows, recordPlayEvent, getPlayStats } from '../core/data'
+import { loadData, persistWatch, clearWatchRows, clearPlayEvents, recordPlayEvent, getPlayStats } from '../core/data'
 import { isTrustedWriteRequest } from '../core/access'
 
 // --- Watch state (progress + watched) ---
@@ -128,5 +128,22 @@ app.post('/api/watch-state/clear', (req, res) => {
     data.watchState = {}
     clearWatchRows()
   }
+  res.json({ success: true, data: { cleared } })
+})
+
+// Log-only reset: the statistics history goes away, every resume position and
+// watched flag stays. Without this the only way to reset stats also wipes the
+// user's progress, which is exactly what Clear history does.
+app.post('/api/watch-events/clear', (req, res) => {
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Watch log changes are only available to the host machine or same-origin clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const cleared = getPlayStats(1).totals.plays
+  clearPlayEvents()
   res.json({ success: true, data: { cleared } })
 })

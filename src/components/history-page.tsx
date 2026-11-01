@@ -6,6 +6,7 @@ import type { VideoFile, PlayStats } from '@/lib/types'
 import { History, Trash2, X, Loader2, BarChart3 } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
+import { toast } from './ui/toast'
 import { Thumbnail } from './video-card'
 import { cn } from '@/lib/utils'
 
@@ -21,6 +22,7 @@ export function HistoryPage() {
   const { videos, clearWatchHistory, setVideoWatched } = useApp()
   const { confirm, dialog } = useConfirm()
   const [busy, setBusy] = useState(false)
+  const [statsBusy, setStatsBusy] = useState(false)
   const [stats, setStats] = useState<PlayStats | null>(null)
 
   const refreshStats = useCallback(() => {
@@ -50,6 +52,25 @@ export function HistoryPage() {
     }
   }
 
+  // The statistics log and the resume positions are separate datasets. This
+  // clears only the log, so the bar chart and totals start over while every
+  // video keeps its progress and watched flag.
+  const handleClearStats = async () => {
+    if (statsBusy) return
+    const ok = await confirm('Clear the watch statistics log?\nThe daily chart and totals reset to zero. Video progress and watched flags are kept. This cannot be undone.')
+    if (!ok) return
+    setStatsBusy(true)
+    try {
+      const { cleared } = await api.clearWatchLog()
+      toast(`${cleared} recorded session${cleared === 1 ? '' : 's'} removed`, 'info')
+      refreshStats()
+    } catch (err) {
+      toast(err instanceof Error ? `Couldn't clear the log: ${err.message}` : "Couldn't clear the log", 'error')
+    } finally {
+      setStatsBusy(false)
+    }
+  }
+
   const removeEntry = async (video: VideoFile) => {
     if (busy) return
     const ok = await confirm(`Remove "${video.name}" from history?\nIts watch progress and watched flag will be cleared.`)
@@ -71,15 +92,27 @@ export function HistoryPage() {
           <h2 className="text-sm font-semibold text-foreground">Play History</h2>
           <span className="text-xs text-muted-foreground">{entries.length} entries</span>
         </div>
-        <Button
-          variant={entries.length > 0 ? 'outline' : 'ghost'}
-          size="sm"
-          disabled={busy || entries.length === 0}
-          onClick={handleClear}
-        >
-          {busy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1 h-3.5 w-3.5" />}
-          Clear history
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={statsBusy || !stats || stats.totals.plays === 0}
+            title="Reset the statistics log and keep every video's progress"
+            onClick={() => void handleClearStats()}
+          >
+            {statsBusy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <BarChart3 className="mr-1 h-3.5 w-3.5" />}
+            Clear stats only
+          </Button>
+          <Button
+            variant={entries.length > 0 ? 'outline' : 'ghost'}
+            size="sm"
+            disabled={busy || entries.length === 0}
+            onClick={handleClear}
+          >
+            {busy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1 h-3.5 w-3.5" />}
+            Clear history
+          </Button>
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto scrollbar-thin p-6">
@@ -127,7 +160,7 @@ function WatchStats({ stats, videos }: { stats: PlayStats; videos: VideoFile[] }
         <StatCard label="Sessions" value={String(stats.totals.plays)} hint="recorded plays" />
       </div>
       <div className="mt-4">
-        <p className="mb-2 text-xs text-muted-foreground">Last {daily.length} days · actual watch time</p>
+        <p className="mb-2 text-xs text-muted-foreground">Last {daily.length} days · actual watch time · sessions older than a year are pruned automatically</p>
         <div className="flex h-24 items-stretch gap-1">
           {daily.map((day, i) => {
             const label = day.day.slice(5).replace('-', '/')

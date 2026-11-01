@@ -229,6 +229,24 @@ test('unwatching one video and clearing history remove the session log too', asy
   assert.deepEqual(f.events(), [], 'clearing history wipes play_events in the same stroke')
 })
 
+test('log-only clear resets statistics but keeps progress and watched flags', async t => {
+  const f = await fixture(t)
+  await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 100, duration: 600 })
+  await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 120, duration: 600 })
+  const before = await f.api('GET', '/api/watch-stats?days=7')
+  assert.equal(before.totals.plays, 1)
+
+  const cleared = await f.api('POST', '/api/watch-events/clear', {})
+  assert.equal(cleared.cleared, 1)
+  assert.deepEqual(f.events(), [], 'the session log is empty')
+
+  const videos = (await f.api('GET', '/api/videos')).videos
+  assert.equal(videos[0].watch.position, 120, 'resume position survives a stats-only clear')
+  const after = await f.api('GET', '/api/watch-stats?days=7')
+  assert.equal(after.totals.plays, 0)
+  assert.equal(after.totals.all, 0)
+})
+
 test('rejected progress requests never create session rows', async t => {
   const f = await fixture(t)
   await f.api('PUT', `/api/videos/${f.id}/progress`, { position: -1, duration: 600 }, 400)

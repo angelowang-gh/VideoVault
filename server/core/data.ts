@@ -687,10 +687,37 @@ const PLAY_SESSION_GAP_MS = 10 * 60 * 1000
 // Position jumps beyond this are seeks, not watch time; backwards jumps
 // (rewinds) simply credit nothing.
 const PLAY_EVENT_MAX_CREDIT_S = 60
+// The session log has no natural end: without a retention window it grows for
+// as long as the library is used, and every statistics query scans it. One
+// year keeps year-over-year comparisons possible while bounding the table.
+const PLAY_EVENT_RETENTION_DAYS = 365
+// Pruning is cheap (one indexed range delete) but not free; run it at most once
+// per day instead of on every progress report.
+const PLAY_EVENT_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000
+let lastPlayEventPruneAt = 0
+
+function prunePlayEvents(now = Date.now()): void {
+  if (now - lastPlayEventPruneAt < PLAY_EVENT_PRUNE_INTERVAL_MS) return
+  lastPlayEventPruneAt = now
+  guardedPersist(() => {
+    db.prepare('DELETE FROM play_events WHERE started_at < ?')
+      .run(now - PLAY_EVENT_RETENTION_DAYS * 86400000)
+  })
+}
+
+// Clearing the log alone: the watch_state rows (progress and watched flags)
+// stay, so statistics reset without losing resume positions. The history page
+// offers this next to the destructive full clear.
+function clearPlayEvents(): void {
+  guardedPersist(() => {
+    db.prepare('DELETE FROM play_events').run()
+  })
+}
 
 // Records one progress report into the session log: extends the open session
 // while reports keep arriving, otherwise opens a new one.
 function recordPlayEvent(videoId: string, position: number): void {
+  prunePlayEvents()
   guardedPersist(() => {
     const now = Date.now()
     const open = db.prepare(
@@ -708,7 +735,7 @@ function recordPlayEvent(videoId: string, position: number): void {
 }
 
 // Watch statistics over the session log. `days` scopes the daily curve; the
-// all-time total and the top list always cover the whole table.
+// all-time total and the top list cover whatever the retention window kept.
 function getPlayStats(days: number): PlayStats {
   const now = new Date()
   const dayKey = (ts: number) => {
@@ -734,14 +761,24 @@ function getPlayStats(days: number): PlayStats {
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
   const weekStart = todayStart - ((now.getDay() + 6) % 7) * 86400000
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime()
-  let today = 0, week = 0, month = 0, all = 0, plays = 0
-  for (const row of db.prepare('SELECT started_at, seconds_watched FROM play_events').all() as Array<{ started_at: number; seconds_watched: number }>) {
-    all += row.seconds_watched
-    plays += 1
-    if (row.started_at >= todayStart) today += row.seconds_watched
-    if (row.started_at >= weekStart) week += row.seconds_watched
-    if (row.started_at >= monthStart) month += row.seconds_watched
-  }
+  // Each window is an indexed range query against play_events_started_at_idx
+  // instead of one full-table pass whose cost grows with the whole log. The
+  // all-time pair still reads the table, but retention keeps it bounded to one
+  // year of sessions.
+  const windowTotals = (since: number) => db.prepare(
+    'SELECT COALESCE(SUM(seconds_watched), 0) AS seconds, COUNT(*) AS plays FROM play_events WHERE started_at >= ?'
+  ).get(since) as { seconds: number; plays: number }
+  const todayTotals = windowTotals(todayStart)
+  const weekTotals = windowTotals(weekStart)
+  const monthTotals = windowTotals(monthStart)
+  const allTotals = db.prepare(
+    'SELECT COALESCE(SUM(seconds_watched), 0) AS seconds, COUNT(*) AS plays FROM play_events'
+  ).get() as { seconds: number; plays: number }
+  const today = todayTotals.seconds
+  const week = weekTotals.seconds
+  const month = monthTotals.seconds
+  const all = allTotals.seconds
+  const plays = allTotals.plays
   const top = (db.prepare(
     'SELECT video_id, SUM(seconds_watched) AS seconds, COUNT(*) AS plays FROM play_events GROUP BY video_id ORDER BY seconds DESC LIMIT 5'
   ).all() as Array<{ video_id: string; seconds: number; plays: number }>)
@@ -1685,7 +1722,7 @@ export function resetCacheStatsMemo(): void { cacheStatsMemo = null }
 export {
   applyDataMigrations, looksLikeAppData, loadAllData, backupDatabaseFile, listDbBackups,
   closeDatabase, persistSetting, persistTags, persistVideoTags, persistVideoMeta, persistWatch,
-  clearWatchRows, saveLibrarySnapshot, readLibrarySnapshotRows, persistCollections, persistFaces,
+  clearWatchRows, clearPlayEvents, saveLibrarySnapshot, readLibrarySnapshotRows, persistCollections, persistFaces,
   persistSuppressedFaces,
   persistVideoMigration, persistVideoPurge, persistAllData, listLegacyBackups, readLegacyAppData,
   readLegacySnapshot, renameMigratedFile, loadData, stashDeletedVideo, persistDeletedRecord,

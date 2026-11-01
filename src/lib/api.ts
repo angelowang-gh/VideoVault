@@ -188,6 +188,11 @@ export const api = {
   clearWatchHistory: () =>
     request<{ cleared: number }>('/watch-state/clear', { method: 'POST', body: JSON.stringify({}) }),
 
+  // Statistics only: the session log goes away, resume positions and watched
+  // flags stay. The destructive clear above is the one that removes those.
+  clearWatchLog: () =>
+    request<{ cleared: number }>('/watch-events/clear', { method: 'POST', body: JSON.stringify({}) }),
+
   getWatchStats: (days = 30) => request<PlayStats>(`/watch-stats?days=${days}`),
 
   // Downloads the full app-data through a temporary object URL.
