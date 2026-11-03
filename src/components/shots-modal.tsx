@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { deferWhileHidden } from '@/lib/use-poll'
 import { createPortal } from 'react-dom'
 import { api } from '@/lib/api'
 import { useApp } from '@/lib/store'
@@ -77,7 +78,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     let cancelled = false
     const poll = async () => {
       for (let i = 0; i < 200 && !cancelled; i++) {
-        await new Promise(resolve => setTimeout(resolve, 2500))
+        await deferWhileHidden(2500)
         if (cancelled) return
         try {
           const status = await api.getFaceEngineStatus()

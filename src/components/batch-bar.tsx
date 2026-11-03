@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
 import { CheckSquare, Tag, Star, X, Loader2, FolderInput, Trash2, BookmarkPlus, Sparkles, MonitorPlay } from 'lucide-react'
@@ -7,7 +7,7 @@ import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { MetaSuggestDialog } from './meta-suggest-dialog'
 import { isLegacyCodec } from '@/lib/types'
-import type { VideoClassification } from '@/lib/types'
+import type { VideoFile, VideoClassification, VideoMeta } from '@/lib/types'
 
 export function BatchActionBar() {
   const {
@@ -26,7 +26,8 @@ export function BatchActionBar() {
 
   const count = selectedVideoIds.length
   // Legacy-codec selection members that the batch converter can actually use.
-  const legacySelected = videos.filter(v => selectedVideoIds.includes(v.id) && isLegacyCodec(v.meta.codec))
+  const selectedVideos = videos.filter(v => selectedVideoIds.includes(v.id))
+  const legacySelected = selectedVideos.filter(v => isLegacyCodec(v.meta.codec))
 
   const batchConvertLegacy = () => guard(async () => {
     if (legacySelected.length === 0) return
@@ -43,7 +44,26 @@ export function BatchActionBar() {
   }
 
   const applyMeta = (field: keyof VideoClassification, value: unknown, label: string) => guard(async () => {
-    const ok = await confirm(`Set ${label} of ${count} video(s) to "${value || '(clear)'}"?\nThis overwrites each video's existing value.`)
+    const target = value === 0 || value === null ? '' : String(value ?? '')
+    // Impact preview: "this overwrites each video's existing value" is true but
+    // useless — what the user needs is how many of the selected videos actually
+    // carry something else that this will destroy.
+    let overwritten = 0
+    const lost = new Map<string, number>()
+    for (const video of selectedVideos) {
+      const current = video.meta[field as keyof VideoMeta]
+      if (current === undefined || current === null || current === '' || current === 0) continue
+      if (String(current) === target) continue
+      overwritten++
+      lost.set(String(current), (lost.get(String(current)) ?? 0) + 1)
+    }
+    const samples = [...lost.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3)
+      .map(([entry, n]) => `${entry}${field === 'rating' ? '★' : ''} (${n})`)
+      .join(', ')
+    const impact = overwritten === 0
+      ? `None of the selected videos currently carry a ${label}, so nothing is lost.`
+      : `${overwritten} of them already carry a different ${label} that this replaces${samples ? `: ${samples}` : ''}.`
+    const ok = await confirm(`Set ${label} of ${count} video(s) to "${value || '(clear)'}"?\nThis overwrites each video's existing value.\n${impact}`)
     if (!ok) return
     await batchUpdateMeta(Object.fromEntries(selectedVideoIds.map(id => [id, { [field]: value }])))
     setSelectedVideoIds([])
@@ -150,6 +170,7 @@ export function BatchActionBar() {
         <BatchTagsDialog
           count={count}
           tags={tags}
+          selectedVideos={selectedVideos}
           busy={busy}
           onClose={() => setShowTagDialog(false)}
           onSubmit={async (mode, tagIds) => guard(async () => {
@@ -392,9 +413,10 @@ function MetaSelect({ label, options, disabled, onPick }: {
   )
 }
 
-function BatchTagsDialog({ count, tags, busy, onClose, onSubmit }: {
+function BatchTagsDialog({ count, tags, selectedVideos, busy, onClose, onSubmit }: {
   count: number
   tags: Array<{ id: string; name: string; color: string }>
+  selectedVideos: VideoFile[]
   busy: boolean
   onClose: () => void
   onSubmit: (mode: 'add' | 'replace', tagIds: string[]) => Promise<void>
@@ -403,15 +425,39 @@ function BatchTagsDialog({ count, tags, busy, onClose, onSubmit }: {
   const [selected, setSelected] = useState<string[]>([])
   const [mode, setMode] = useState<'add' | 'replace'>('add')
 
+  // Replacing is the destructive mode: everything not ticked is dropped, and
+  // the confirm box used to say only "existing tags not selected will be
+  // removed". Count what that actually means before the user commits.
+  const impact = useMemo(() => {
+    if (mode !== 'replace') return null
+    const keep = new Set(selected)
+    const dropped = new Map<string, number>()
+    let affected = 0
+    for (const video of selectedVideos) {
+      const losing = video.tagIds.filter(id => !keep.has(id))
+      if (losing.length === 0) continue
+      affected++
+      for (const id of losing) dropped.set(id, (dropped.get(id) ?? 0) + 1)
+    }
+    const top = [...dropped.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3)
+      .map(([id, n]) => `${tags.find(t => t.id === id)?.name ?? id} (${n})`)
+    return { affected, top }
+  }, [mode, selected, selectedVideos, tags])
+
   const toggle = (tagId: string) => {
     setSelected(prev => prev.includes(tagId) ? prev.filter(id => id !== tagId) : [...prev, tagId])
   }
 
   const submit = async () => {
     const names = tags.filter(t => selected.includes(t.id)).map(t => t.name).join(', ') || '(none)'
+    const impactLine = impact
+      ? impact.affected === 0
+        ? 'None of them carry other tags, so nothing is lost.'
+        : `This drops existing tags from ${impact.affected} of them${impact.top.length ? `: ${impact.top.join(', ')}` : ''}.`
+      : ''
     const message = mode === 'add'
       ? `Add tags to ${count} video(s): ${names}?`
-      : `Replace tags of ${count} video(s) with: ${names}?\n${selected.length === 0 ? 'No tags selected = clear all tags on these videos.' : 'Existing tags not selected will be removed.'}`
+      : `Replace tags of ${count} video(s) with: ${names}?\n${selected.length === 0 ? 'No tags selected = clear all tags on these videos.' : 'Existing tags not selected will be removed.'}${impactLine ? `\n${impactLine}` : ''}`
     const ok = await confirm(message)
     if (!ok) return
     await onSubmit(mode, selected)
@@ -439,6 +485,13 @@ function BatchTagsDialog({ count, tags, busy, onClose, onSubmit }: {
             Replace all tags
           </label>
         </fieldset>
+        {impact && (
+          <p className="mt-3 rounded-lg border border-border bg-surface-hover/50 p-2.5 text-xs leading-relaxed text-muted-foreground">
+            {impact.affected === 0
+              ? 'None of the selected videos carry tags that this would drop.'
+              : <>Drops existing tags from <span className="font-medium text-foreground">{impact.affected}</span> of the {count} selected video(s){impact.top.length ? <> — most affected: {impact.top.join(', ')}</> : null}.</>}
+          </p>
+        )}
         <div className="mt-4 max-h-64 space-y-1.5 overflow-y-auto scrollbar-thin">
           {tags.map(tag => (
             <label key={tag.id} className="flex cursor-pointer items-center gap-2 rounded-lg border border-border p-2.5 text-sm hover:border-primary">

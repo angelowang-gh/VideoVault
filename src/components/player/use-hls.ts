@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, getHlsManifestUrl } from '@/lib/api'
+import { usePoll } from '@/lib/use-poll'
 import type { HlsQuality, HlsTranscodeStatus } from '@/lib/types'
 
 // On-the-fly HLS playback for codecs the browser cannot decode — and for any
@@ -42,27 +43,32 @@ export function useHlsPlayback(
 
   // Live-transcode status: drives the progress chip, and the polling itself is
   // what keeps the server-side transcode alive (it stops when nobody watches).
-  useEffect(() => {
-    if (!hlsMode || !videoId) { setHlsStatus(null); return }
-    let stopped = false
-    let timer: number | null = null
-    const poll = () => {
-      api.getHlsStatus(videoId, quality)
-        .then(s => {
-          if (stopped) return
-          setHlsStatus(s)
-          if (s.done && timer !== null) { clearInterval(timer); timer = null }
-          if (s.error) {
-            setLastError(s.error)
-            markUnplayable()
-          }
-        })
-        .catch(() => {})
-    }
-    poll()
-    timer = window.setInterval(poll, 1000)
-    return () => { stopped = true; if (timer !== null) clearInterval(timer) }
-  }, [hlsMode, videoId, quality, markUnplayable])
+  // Keeps the status poll alive only until the transcode reports done; once
+  // settled there is nothing left to watch.
+  const [hlsSettled, setHlsSettled] = useState(false)
+  useEffect(() => { setHlsSettled(false) }, [hlsMode, videoId, quality])
+  useEffect(() => { if (!hlsMode || !videoId) setHlsStatus(null) }, [hlsMode, videoId])
+
+  const pollHlsStatus = () => {
+    if (!hlsMode || !videoId) return
+    api.getHlsStatus(videoId, quality)
+      .then(s => {
+        setHlsStatus(s)
+        if (s.done) setHlsSettled(true)
+        if (s.error) {
+          setLastError(s.error)
+          markUnplayable()
+        }
+      })
+      .catch(() => {})
+  }
+  usePoll(pollHlsStatus, 1000, {
+    enabled: hlsMode && !!videoId && !hlsSettled,
+    // This poll is also the keepalive: the server abandons a transcode after
+    // ~90s without a status request. A hidden tab still plays audio, so the
+    // poll may only stop once the element is actually paused.
+    pauseWhenHidden: () => videoRef.current?.paused !== false,
+  })
 
   // Attach hls.js once the transcode stream exists. The first manifest fetch
   // both starts the server-side transcode and waits for the first segment, so

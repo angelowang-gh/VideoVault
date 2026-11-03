@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api } from '@/lib/api'
+import { usePoll } from '@/lib/use-poll'
 import { Trash2, Image, RefreshCw, Loader2, DatabaseBackup, Undo2 } from 'lucide-react'
 import { Button } from '../ui/button'
 import { formatFileSize } from '@/lib/utils'
@@ -42,19 +43,14 @@ export function CacheSection() {
   const [starting, setStarting] = useState(false)
   const [evicting, setEvicting] = useState(false)
 
-  useEffect(() => {
-    let stopped = false
-    const loadStats = () => api.getCacheStats().then(data => { if (!stopped) setStats(data) }).catch(() => {})
-    void loadStats()
-    const timer = setInterval(() => {
-      api.getCacheRebuildProgress().then(data => {
-        if (stopped) return
-        setProgress(data)
-        if (!data.running) loadStats()
-      }).catch(() => {})
-    }, 1500)
-    return () => { stopped = true; clearInterval(timer) }
-  }, [])
+  const loadStats = () => api.getCacheStats().then(data => setStats(data)).catch(() => {})
+  const pollProgress = () => api.getCacheRebuildProgress().then(data => {
+    setProgress(data)
+    // A rebuild finishing changes the census, so it is re-read once the
+    // progress stops reporting work.
+    if (!data.running) loadStats()
+  }).catch(() => {})
+  usePoll(pollProgress, 1500)
 
   const start = async () => {
     setStarting(true)

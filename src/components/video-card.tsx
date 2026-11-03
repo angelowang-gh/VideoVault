@@ -12,6 +12,7 @@ import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
 import { api, getThumbnailUrl, isLocalClient } from '@/lib/api'
 import { useVideoDevice } from '@/lib/device'
+import { usePoll } from '@/lib/use-poll'
 import { ShotsModal } from './shots-modal'
 import { AddToCollectionButton } from './add-to-collection'
 
@@ -478,28 +479,21 @@ function LegacyCodecBadge({ video, variant }: { video: VideoFile; variant: 'card
   }, [video.id])
 
   // Poll while converting; settle on done/error.
-  useEffect(() => {
-    if (!converting) return
-    let stopped = false
-    const poll = () => {
-      api.getRemuxProgress(video.id).then(p => {
-        if (stopped) return
-        setProgress({ percent: p.percent, speed: p.speed })
-        if (!p.running) {
-          setConverting(false)
-          if (p.error) {
-            toast(`Conversion failed: ${p.error}`, 'error')
-          } else {
-            toast(`Converted "${video.name}" — the (web).mp4 copy is ready`, 'success')
-            void refreshVideos()
-          }
+  const pollRemux = () => {
+    api.getRemuxProgress(video.id).then(p => {
+      setProgress({ percent: p.percent, speed: p.speed })
+      if (!p.running) {
+        setConverting(false)
+        if (p.error) {
+          toast(`Conversion failed: ${p.error}`, 'error')
+        } else {
+          toast(`Converted "${video.name}" — the (web).mp4 copy is ready`, 'success')
+          void refreshVideos()
         }
-      }).catch(() => {})
-    }
-    poll()
-    const timer = setInterval(poll, 1000)
-    return () => { stopped = true; clearInterval(timer) }
-  }, [converting, video.id, video.name, refreshVideos])
+      }
+    }).catch(() => {})
+  }
+  usePoll(pollRemux, 1000, { enabled: converting })
 
   const convert = async (e: ReactMouseEvent) => {
     e.preventDefault()

@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { api } from '@/lib/api'
+import { usePoll } from '@/lib/use-poll'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
@@ -51,22 +52,13 @@ export function FaceEnginePanel({ className }: { className?: string }) {
   const [status, setStatus] = useState<FaceEngineStatus | null>(null)
   const [busy, setBusy] = useState(false)
 
-  useEffect(() => {
-    let cancelled = false
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const poll = async () => {
-      try {
-        const next = await api.getFaceEngineStatus()
-        if (!cancelled) setStatus(next)
-      } catch { /* transient; keep the last snapshot */ }
-      if (!cancelled) timer = setTimeout(poll, 5000)
-    }
-    void poll()
-    return () => {
-      cancelled = true
-      if (timer) clearTimeout(timer)
-    }
-  }, [])
+  const poll = async () => {
+    try {
+      const next = await api.getFaceEngineStatus()
+      setStatus(next)
+    } catch { /* transient; keep the last snapshot */ }
+  }
+  usePoll(poll, 5000)
 
   const setPaused = async (paused: boolean) => {
     setBusy(true)

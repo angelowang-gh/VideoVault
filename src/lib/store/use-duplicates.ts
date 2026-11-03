@@ -139,6 +139,13 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
 
     async function poll() {
       if (disposed) return
+      // The scan itself runs server-side; this only observes it. A hidden tab
+      // re-arms instead of requesting, and catches up on the next tick after
+      // it comes back to the foreground.
+      if (typeof document !== 'undefined' && document.hidden) {
+        pollTimer = setTimeout(() => void poll(), 5000)
+        return
+      }
       if (blocked()) {
         pollTimer = setTimeout(() => void poll(), 1000)
         return

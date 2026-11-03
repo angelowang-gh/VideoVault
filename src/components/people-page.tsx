@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
+import { usePoll } from '@/lib/use-poll'
 import { Pencil, Check, X, Users, User, Film, Merge, RefreshCw, Sparkles, Wand2, UserX, LayoutGrid, ChevronDown, ChevronRight, Trash2, Loader2 } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
@@ -530,7 +531,6 @@ function MergeSuggestions() {
   const [refreshing, setRefreshing] = useState(false)
   const [selected, setSelected] = useState<FaceMergeSuggestion | null>(null)
   const [message, setMessage] = useState<{ paths: string[]; text: string } | null>(null)
-  const pollRef = useRef<number | null>(null)
 
   // Manual trigger by design: the pairwise suggestion scan is quadratic in the
   // cluster count, so it must not run just because the page mounted or the
@@ -539,29 +539,21 @@ function MergeSuggestions() {
   // answers instantly with its last snapshot and computing:true while its
   // chunked background scan grinds; poll until the fresh page lands.
   const fetchSuggestions = useCallback(async () => {
-    if (pollRef.current !== null) {
-      window.clearTimeout(pollRef.current)
-      pollRef.current = null
-    }
     setSelected(null)
     setExtraPages([])
     setRefreshing(true)
     try {
       const data = await api.getFaceMergeSuggestions()
       setResult({ data })
-      if (data.computing) {
-        pollRef.current = window.setTimeout(() => { void fetchSuggestions() }, 2000)
-      }
     } catch (err) {
       setResult({ error: (err as Error).message })
     } finally {
       setRefreshing(false)
     }
   }, [])
-
-  useEffect(() => () => {
-    if (pollRef.current !== null) window.clearTimeout(pollRef.current)
-  }, [])
+  // While the server is still grinding, keep asking for the fresh page — but
+  // only while somebody is looking at it.
+  usePoll(() => { void fetchSuggestions() }, 2000, { enabled: result?.data?.computing === true })
 
   const suggestions = result?.data?.suggestions ?? []
   const shown = [...suggestions, ...extraPages]

@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
+import { usePoll } from '@/lib/use-poll'
 import { BarChart3, Loader2, Pause, Play } from 'lucide-react'
 import { formatFileSize } from '@/lib/utils'
 import { Button } from '../ui/button'
@@ -14,13 +15,8 @@ export function StatsSection() {
 
   // The backfill strip is only interesting while coverage is below 100% or a
   // drain is running; a slow poll keeps it fresh without any load.
-  useEffect(() => {
-    let stopped = false
-    const load = () => api.getMetaBackfillStatus().then(data => { if (!stopped) setBackfill(data) }).catch(() => {})
-    void load()
-    const timer = setInterval(load, 5000)
-    return () => { stopped = true; clearInterval(timer) }
-  }, [])
+  const load = () => api.getMetaBackfillStatus().then(data => setBackfill(data)).catch(() => {})
+  usePoll(load, 5000)
 
   const stats = useMemo(() => {
     // The grid only holds the cursor window it has scrolled through. While

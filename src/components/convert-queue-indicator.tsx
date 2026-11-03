@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { api } from '@/lib/api'
+import { usePoll } from '@/lib/use-poll'
 import { Loader2, MonitorPlay, RotateCcw, TriangleAlert } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
@@ -22,37 +23,31 @@ export function ConvertQueueIndicator() {
   const [retrying, setRetrying] = useState<string | null>(null)
   const wasActiveRef = useRef(false)
 
-  useEffect(() => {
-    let stopped = false
-    const poll = () => {
-      api.getConvertQueue().then(queue => {
-        if (stopped) return
-        const failed = (queue.failed ?? []).map(({ videoId, name, reason }) => ({ videoId, name, reason }))
-        const active = queue.running || queue.pending.length > 0 || failed.length > 0
-        const next: QueuePoll = {
-          running: queue.running,
-          pendingCount: queue.pending.length,
-          name: queue.current?.name ?? null,
-          percent: queue.current?.percent ?? 0,
-          speed: queue.current?.speed ?? null,
-          error: queue.current?.error ?? null,
-          failed,
-        }
-        if (wasActiveRef.current && !active) {
-          // The queue just drained; keep the pill for a moment via the error
-          // state only when the last video failed, otherwise disappear.
-          if (next.error || next.failed.length) setState(next)
-          else setState({ running: false, pendingCount: 0, name: null, percent: 0, speed: null, error: null, failed: [] })
-        } else {
-          setState(next)
-        }
-        wasActiveRef.current = active
-      }).catch(() => { /* server unreachable; retry on the next tick */ })
-    }
-    poll()
-    const timer = setInterval(poll, 2000)
-    return () => { stopped = true; clearInterval(timer) }
-  }, [])
+  const poll = () => {
+    api.getConvertQueue().then(queue => {
+      const failed = (queue.failed ?? []).map(({ videoId, name, reason }) => ({ videoId, name, reason }))
+      const active = queue.running || queue.pending.length > 0 || failed.length > 0
+      const next: QueuePoll = {
+        running: queue.running,
+        pendingCount: queue.pending.length,
+        name: queue.current?.name ?? null,
+        percent: queue.current?.percent ?? 0,
+        speed: queue.current?.speed ?? null,
+        error: queue.current?.error ?? null,
+        failed,
+      }
+      if (wasActiveRef.current && !active) {
+        // The queue just drained; keep the pill for a moment via the error
+        // state only when the last video failed, otherwise disappear.
+        if (next.error || next.failed.length) setState(next)
+        else setState({ running: false, pendingCount: 0, name: null, percent: 0, speed: null, error: null, failed: [] })
+      } else {
+        setState(next)
+      }
+      wasActiveRef.current = active
+    }).catch(() => { /* server unreachable; retry on the next tick */ })
+  }
+  usePoll(poll, 2000)
 
   const handleRetry = async (videoId: string) => {
     setRetrying(videoId)

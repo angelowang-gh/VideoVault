@@ -12,6 +12,7 @@ import { RatioMenu, SpeedMenu, ChapterMenu, QualityMenu, RATIO_VALUES, SPEED_OPT
 import type { FitMode, RatioOption, QualityChoice } from './player/controls'
 import { pickRecommendations, ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, RecommendationsOverlay } from './player/overlays'
 import { useHlsPlayback } from './player/use-hls'
+import { usePoll } from '@/lib/use-poll'
 import { useChromecast } from './player/use-chromecast'
 import { useTimelinePreview } from './player/use-timeline-preview'
 import { usePlaybackShortcuts } from './player/use-playback-shortcuts'
@@ -196,18 +197,14 @@ export function VideoPlayerPage() {
   }, [id, videos])
 
   // Live feedback while the server converts the container.
-  useEffect(() => {
-    if (!remuxing || !video) { setRemuxStatus(null); return }
-    let stopped = false
-    const poll = () => {
-      api.getRemuxProgress(video.id)
-        .then(p => { if (!stopped) setRemuxStatus({ percent: p.percent, speed: p.speed }) })
-        .catch(() => {})
-    }
-    poll()
-    const timer = setInterval(poll, 1000)
-    return () => { stopped = true; clearInterval(timer) }
-  }, [remuxing, videoId])
+  useEffect(() => { if (!remuxing || !video) setRemuxStatus(null) }, [remuxing, videoId])
+  const pollRemux = () => {
+    if (!video) return
+    api.getRemuxProgress(video.id)
+      .then(p => setRemuxStatus({ percent: p.percent, speed: p.speed }))
+      .catch(() => {})
+  }
+  usePoll(pollRemux, 1000, { enabled: remuxing && !!video })
 
   const revealFolder = async () => {
     if (!video || !isLocalClient) return

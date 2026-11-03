@@ -35,6 +35,48 @@ const AppContext = createContext<AppContextType | null>(null)
 const STRUCTURE_REFRESH_MIN_INTERVAL_MS = 5000
 const LIBRARY_POLL_INTERVAL_MS = 5000
 
+// Single-value metadata fields. Tags, watch progress and collections merge
+// incrementally across clients, but these are last-write-wins: another tab or
+// phone overwriting one is silent and, weeks later, looks like "my edit never
+// stuck". Watching them costs a Map entry per edit, not a conflict UI.
+const MERGE_WATCHED_FIELDS = ['rating', 'country', 'scene', 'person', 'title', 'year', 'favorite'] as const
+type MergeWatchedField = typeof MERGE_WATCHED_FIELDS[number]
+const MERGE_WATCHED_LABELS: Record<MergeWatchedField, string> = {
+  rating: '评分', country: '国家 / 地区', scene: '场景', person: '人物',
+  title: '标题', year: '年份', favorite: '收藏',
+}
+// A local edit that never comes back as a delta (server restart drops the ring,
+// or the video left the loaded window) must not stay armed forever.
+const MERGE_ECHO_TIMEOUT_MS = 120_000
+
+type PendingMetaEdit = { at: number; fields: Map<MergeWatchedField, unknown> }
+
+// Consumes the delta echo of this tab's own metadata edits and reports the ones
+// another client overwrote. A delta carrying the value we wrote is our own
+// write coming back; anything else for an armed field is a remote overwrite.
+function consumePendingMetaEdits(
+  pending: Map<string, PendingMetaEdit>,
+  entries: Array<{ id: string; meta: VideoMeta }>,
+): MergeWatchedField[] {
+  const now = Date.now()
+  for (const [videoId, record] of pending) {
+    if (now - record.at > MERGE_ECHO_TIMEOUT_MS) pending.delete(videoId)
+  }
+  if (pending.size === 0) return []
+  const overwritten = new Set<MergeWatchedField>()
+  for (const entry of entries) {
+    const record = pending.get(entry.id)
+    if (!record) continue
+    const incoming = entry.meta as unknown as Record<string, unknown>
+    for (const [field, wrote] of [...record.fields]) {
+      record.fields.delete(field)
+      if (incoming[field] !== wrote) overwritten.add(field)
+    }
+    if (record.fields.size === 0) pending.delete(entry.id)
+  }
+  return [...overwritten]
+}
+
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AppState>({
     videos: [],
@@ -467,10 +509,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Merges per-video changes (edits from another client, probe write-backs)
   // into the loaded pages without resetting pagination or the duplicate queue.
+  // Fields this tab wrote and is waiting to see echoed back by meta-delta.
+  const pendingMetaEdits = useRef(new Map<string, PendingMetaEdit>())
+  const rememberMetaEdit = useCallback((videoId: string, patch: Partial<VideoMeta>) => {
+    const fields = new Map<MergeWatchedField, unknown>()
+    for (const field of MERGE_WATCHED_FIELDS) {
+      if (!(field in patch)) continue
+      fields.set(field, (patch as Record<string, unknown>)[field])
+    }
+    if (fields.size === 0) return
+    pendingMetaEdits.current.set(videoId, { at: Date.now(), fields })
+  }, [])
+
   // The payload carries tag membership too, so card badges follow another
   // tab's tag edits. Sidebar counts stay stale until the next full refresh.
   const patchVideosInPlace = useCallback((entries: Array<{ id: string; meta: VideoMeta; tagIds: string[] }>) => {
     if (entries.length === 0) return
+    const overwritten = consumePendingMetaEdits(pendingMetaEdits.current, entries)
     setState(s => {
       const entryById = new Map(entries.map(entry => [entry.id, entry]))
       let touched = false
@@ -482,6 +537,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       })
       return touched ? { ...s, videos } : s
     })
+    if (overwritten.length > 0) {
+      const labels = overwritten.map(field => MERGE_WATCHED_LABELS[field]).join('、')
+      toast(`另一台设备覆盖了本机的修改（${labels}）`, 'info')
+    }
   }, [])
 
   // Follow server-side library changes (folder watching, deletes, moves): poll
@@ -500,6 +559,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     let collectionsBaseline: number | null = null
     let lastStructureRefreshAt = 0
     const tick = async () => {
+      // A hidden tab must not spend a request on this: the baselines are
+      // frozen below anyway, so skipping here costs nothing and the next
+      // foreground tick catches up.
+      if (disposed || (typeof document !== 'undefined' && document.hidden)) {
+        if (!disposed) timer = setTimeout(() => { void tick() }, LIBRARY_POLL_INTERVAL_MS)
+        return
+      }
       try {
         const versions = await api.getLibraryVersion()
         if (disposed) return
@@ -591,13 +657,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const updateVideoClassification = useCallback(async (videoId: string, tagChanges: VideoTagChanges, meta: Partial<VideoClassification>) => {
     const updated = await api.updateVideoClassification(videoId, tagChanges, meta)
+    rememberMetaEdit(videoId, meta)
     setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, tagIds: updated.tagIds, meta: updated.meta } : v) }))
-  }, [])
+  }, [rememberMetaEdit])
 
   const updateVideoMeta = useCallback(async (videoId: string, meta: Partial<VideoMeta>) => {
     const updated = await api.updateVideoMeta(videoId, meta)
+    rememberMetaEdit(videoId, meta)
     setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, meta: updated } : v) }))
-  }, [])
+  }, [rememberMetaEdit])
 
   const setVideoCover = useCallback(async (videoId: string, shotIndex: number, shotVersion: number) => {
     const cover = await api.setVideoCover(videoId, shotIndex, shotVersion)
@@ -608,6 +676,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const revision = libraryRevision.current
     const result = await api.confirmPersonName(videoId, confirmation)
     if (revision === libraryRevision.current) {
+      rememberMetaEdit(videoId, { person: result.person })
       ++faceRequestRevision.current
       setState(s => ({
         ...s,
@@ -617,15 +686,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }))
     }
     return result
-  }, [])
+  }, [rememberMetaEdit])
 
   const batchUpdateMeta = useCallback(async (updates: Record<string, Partial<VideoMeta>>) => {
     await api.batchUpdateMeta(updates)
+    for (const [videoId, patch] of Object.entries(updates)) rememberMetaEdit(videoId, patch)
     setState(s => ({
       ...s,
       videos: s.videos.map(v => { const u = updates[v.id]; return u ? { ...v, meta: { ...v.meta, ...u } } : v }),
     }))
-  }, [])
+  }, [rememberMetaEdit])
 
   const batchUpdateTags = useCallback(async (videoIds: string[], mode: 'add' | 'replace', tagIds: string[]) => {
     const result = await api.batchUpdateTags(videoIds, mode, tagIds)

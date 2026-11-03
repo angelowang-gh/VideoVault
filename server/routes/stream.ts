@@ -219,24 +219,34 @@ function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number 
     // (bitmap subtitles such as PGS/DVD cannot become mov_text).
     let withSubtitles = true
     const ok = await new Promise<boolean>(resolve => {
-      const launch = () => {
-        if (!acquireFfmpegSlot()) {
-          deferFfmpegLaunch(launch)
-          return
-        }
-        if (!ffmpegPath) { releaseFfmpegSlot(); resolve(false); return }
+      let settled = false
+      function finish(ok: boolean) {
+        // `error` precedes `close` on a failed spawn; both reach this handler,
+        // so releasing the shared ffmpeg slot twice would lift the cap.
+        if (settled) return
+        settled = true
+        releaseFfmpegSlot()
+        resolve(ok)
+      }
+      // Runs one ffmpeg attempt. The caller already holds a pool slot, and the
+      // subtitle retry reuses it: acquiring a second slot per attempt would
+      // leak one every time a bitmap-subtitle file is remuxed, and a handful
+      // of those would starve every other ffmpeg job in the app.
+      const spawnAttempt = () => {
+        if (!ffmpegPath) { finish(false); return }
         let buffer = ''
-        let settled = false
         // Map every video and audio stream explicitly: the default stream
         // selection keeps only one of each, so a dual-language file lost its
-        // second track on remux. Text subtitles come along as mov_text (the
-        // only subtitle format MP4 carries) — bitmap subtitles cannot be
-        // converted, so a failure retries without them instead of losing the
-        // whole remux. Attachments and data streams stay out on purpose; the
-        // MP4 muxer rejects them.
+        // second track on remux. Capital -map 0:V matters — ffmpeg reports
+        // embedded cover art as a real "Video: mjpeg (attached pic)" stream,
+        // so a lowercase 0:v muxes the poster in as a second video track.
+        // Text subtitles come along as mov_text (the only subtitle format MP4
+        // carries) — bitmap subtitles cannot be converted, so a failure retries
+        // without them instead of losing the whole remux. Attachments and data
+        // streams stay out on purpose; the MP4 muxer rejects them.
         const streamArgs = withSubtitles
-          ? ['-map', '0:v', '-map', '0:a?', '-map', '0:s?', '-c', 'copy', '-c:s', 'mov_text']
-          : ['-map', '0:v', '-map', '0:a?', '-sn', '-dn', '-c', 'copy']
+          ? ['-map', '0:V', '-map', '0:a?', '-map', '0:s?', '-c', 'copy', '-c:s', 'mov_text']
+          : ['-map', '0:V', '-map', '0:a?', '-sn', '-dn', '-c', 'copy']
         // faststart moves the index to the head so playback starts from the
         // first range request; -progress reports out_time for the UI.
         const proc = spawn(ffmpegPath, [
@@ -267,7 +277,7 @@ function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number 
             withSubtitles = false
             remuxProgress.set(videoId, { percent: 0, speed: null, running: true })
             console.log('[remux] subtitle pass failed, retrying without subtitles:', videoId)
-            launch()
+            spawnAttempt()
             return
           }
           remuxProgress.set(videoId, {
@@ -282,14 +292,13 @@ function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number 
           remuxProgress.delete(videoId)
           finish(false)
         })
-        function finish(ok: boolean) {
-          // `error` precedes `close` on a failed spawn; both reach this handler,
-          // so releasing the shared ffmpeg slot twice would lift the cap.
-          if (settled) return
-          settled = true
-          releaseFfmpegSlot()
-          resolve(ok)
+      }
+      const launch = () => {
+        if (!acquireFfmpegSlot()) {
+          deferFfmpegLaunch(launch)
+          return
         }
+        spawnAttempt()
       }
       launch()
     })
@@ -628,7 +637,10 @@ function startHlsTranscode(videoId: string, quality: HlsQuality, srcPath: string
       '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
       ...activePlan.inputColorArgs,
       '-i', toExternalPath(srcPath),
-      '-map', '0:v:0', '-map', '0:a:0?',
+      // Capital -map 0:V:0 for the same reason as the remux path: embedded
+      // cover art is a real "Video: mjpeg (attached pic)" stream, and a file
+      // that puts it first would get its poster transcoded instead.
+      '-map', '0:V:0', '-map', '0:a:0?',
       ...activePlan.videoArgs,
       '-vf', activePlan.filterChain ?? LIVE_SCALE_CAP,
       ...activePlan.audioArgs,
