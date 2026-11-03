@@ -1,0 +1,183 @@
+import { spawn } from 'child_process'
+import ffmpegPath from 'ffmpeg-static'
+
+// ── Pure transcode decision logic ──
+// Everything in this file is a *decision*: which encoder to use, how to
+// build the ffmpeg arguments, how to cap resolution, whether HDR needs tone
+// mapping. None of it touches job state, file paths outside the given
+// inputs, or the HTTP layer — the stateful orchestration (queueing, pool
+// slots, retry with a software fallback) lives in routes/stream.ts.
+//
+// Split out of routes/stream.ts so the HLS / convert paths can be reasoned
+// about without scrolling through routing and job bookkeeping.
+
+// 'auto' picks the first working hardware encoder and falls back to libx264;
+// an explicit pick falls back the same way when the hardware disappears.
+export const HW_ENCODER_CANDIDATES = [
+  { id: 'h264_nvenc', label: 'NVIDIA NVENC' },
+  { id: 'h264_qsv', label: 'Intel QSV' },
+  { id: 'h264_amf', label: 'AMD AMF' },
+  { id: 'h264_mf', label: 'Media Foundation (Windows)' },
+] as const
+
+let encoderProbe: { probedAt: number; available: string[]; probing: Promise<string[]> | null } | null = null
+
+// Probe by really encoding three frames: an encoder listed by -encoders still
+// fails at runtime without the hardware present. The single 256x256 sample is
+// intentionally cheap; runtime failures on real inputs are covered by the
+// libx264 fallback in the close handler rather than by a slower probe.
+export function probeEncoders(force = false): Promise<string[]> {
+  if (!force && encoderProbe && Date.now() - encoderProbe.probedAt < 5 * 60_000) return Promise.resolve(encoderProbe.available)
+  if (encoderProbe?.probing) return encoderProbe.probing
+  const probing = (async () => {
+    const available: string[] = []
+    const ff = ffmpegPath
+    if (!ff) return available
+    for (const candidate of HW_ENCODER_CANDIDATES) {
+      const ok = await new Promise<boolean>(resolve => {
+        const child = spawn(ff, [
+          '-hide_banner', '-loglevel', 'error', '-y',
+          '-f', 'lavfi', '-i', 'testsrc=duration=0.3:size=256x256:rate=10', '-frames:v', '3',
+          '-c:v', candidate.id, '-f', 'null', '-',
+        ], { windowsHide: true })
+        const timer = setTimeout(() => { try { child.kill() } catch { /* already gone */ } resolve(false) }, 10_000)
+        child.on('close', code => { clearTimeout(timer); resolve(code === 0) })
+        child.on('error', () => { clearTimeout(timer); resolve(false) })
+      })
+      if (ok) available.push(candidate.id)
+    }
+    encoderProbe = { probedAt: Date.now(), available, probing: null }
+    return available
+  })()
+  encoderProbe = { probedAt: encoderProbe?.probedAt ?? 0, available: encoderProbe?.available ?? [], probing }
+  return probing
+}
+
+// Last probe result without re-probing. Callers that only want "what did we
+// already learn" use this instead of awaiting probeEncoders() again.
+export function cachedEncoders(): string[] {
+  return encoderProbe?.available ?? []
+}
+
+export function resolveConvertEncoder(encoder: string, available: string[]): string {
+  if (encoder === 'auto') return available[0] ?? 'libx264'
+  if (encoder === 'libx264') return 'libx264'
+  return available.includes(encoder) ? encoder : 'libx264'
+}
+
+// Filter availability is probed once: the HDR tone-mapping chain needs
+// zscale + tonemap, which not every ffmpeg build ships.
+let filterProbe: { zscale: boolean; tonemap: boolean } | null = null
+export function probeFilterSupport(): Promise<{ zscale: boolean; tonemap: boolean }> {
+  if (filterProbe) return Promise.resolve(filterProbe)
+  const ff = ffmpegPath
+  if (!ff) return Promise.resolve({ zscale: false, tonemap: false })
+  return new Promise(resolve => {
+    const child = spawn(ff, ['-hide_banner', '-filters'], { windowsHide: true })
+    let out = ''
+    child.stdout?.on('data', (d: Buffer) => { out += d.toString() })
+    const timer = setTimeout(() => { try { child.kill() } catch { /* already gone */ } }, 15_000)
+    child.on('close', () => {
+      clearTimeout(timer)
+      filterProbe = { zscale: /zscale/.test(out), tonemap: /tonemap/.test(out) }
+      resolve(filterProbe)
+    })
+    child.on('error', () => { clearTimeout(timer); filterProbe = { zscale: false, tonemap: false }; resolve(filterProbe) })
+  })
+}
+
+// ── Live-transcode plan ──
+// Pure decision logic for the HLS path: picks the encoder (settings + probe),
+// caps resolution, tone maps HDR/10-bit sources to 8-bit SDR when the build
+// supports it, and copies already-compatible audio instead of re-encoding.
+// Everything the spawn needs is decided here so the ffmpeg command stays a
+// flat assembly of plan pieces.
+export interface LiveTranscodeInput {
+  encoder: string
+  availableEncoders: string[]
+  quality: number
+  // Long-side resolution cap in pixels; defaults to the 1080p tier (1920).
+  maxSize?: number
+  pixFmt?: string
+  colorTransfer?: string
+  audioCodec?: string
+  filters: { zscale: boolean; tonemap: boolean }
+}
+
+export interface LiveTranscodePlan {
+  encoder: string
+  inputColorArgs: string[]
+  videoArgs: string[]
+  filterChain: string | null
+  audioArgs: string[]
+}
+
+// The two-scale chain caps the video's long side (landscape width, portrait
+// height) at `maxSize` without ever upscaling (mirrors the convert queue).
+// 1920 is the historical 1080p default; manual tiers pass their own cap.
+export function liveScaleCap(maxSize: number): string {
+  return `scale=w='trunc(min(iw,${maxSize})/2)*2':h=-2,scale=w=-2:h='trunc(min(ih,${maxSize})/2)*2'`
+}
+export const LIVE_SCALE_CAP = liveScaleCap(1920)
+const HDR_TEN_BIT_RE = /10le|12le|p010/
+const HDR_TRANSFER_RE = /smpte2084|arib-std-b67/
+// AAC and MP3 ride inside MPEG-TS and decode in every browser — anything else
+// (eac3, dts, flac, pcm...) is re-encoded to AAC stereo.
+const TS_COPY_AUDIO_CODECS = new Set(['aac', 'mp3'])
+
+export function planLiveTranscode(input: LiveTranscodeInput): LiveTranscodePlan {
+  const encoder = resolveConvertEncoder(input.encoder, input.availableEncoders)
+  const videoArgs = videoEncoderArgs(encoder, input.quality)
+  const scaleCap = liveScaleCap(input.maxSize ?? 1920)
+  const hdr = HDR_TRANSFER_RE.test(input.colorTransfer ?? '')
+  const tenBit = HDR_TEN_BIT_RE.test(input.pixFmt ?? '')
+
+  let filterChain: string | null = null
+  let inputColorArgs: string[] = []
+  if (hdr && input.filters.zscale && input.filters.tonemap) {
+    // HDR10 / HLG → SDR: linearize, tone map (Hable), convert to bt709 — then
+    // the resolution cap runs on plain 8-bit frames. The pre-input color args
+    // pin the source metadata so untagged-but-HDR streams behave identically.
+    filterChain = [
+      'zscale=t=linear:npl=100',
+      'format=gbrpf32le',
+      'zscale=p=bt709',
+      'tonemap=tonemap=hable:desat=0',
+      'zscale=t=bt709:m=bt709:r=tv',
+      'format=yuv420p',
+      scaleCap,
+    ].join(',')
+    const isHlg = /arib-std-b67/.test(input.colorTransfer ?? '')
+    inputColorArgs = isHlg
+      ? ['-color_primaries', 'bt2020', '-color_trc', 'arib-std-b67', '-colorspace', 'bt2020nc']
+      : ['-color_primaries', 'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc']
+    videoArgs.push('-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709')
+  } else {
+    filterChain = scaleCap
+  }
+
+  const audioArgs = TS_COPY_AUDIO_CODECS.has(input.audioCodec ?? '')
+    ? ['-c:a', 'copy']
+    : ['-c:a', 'aac', '-b:a', '128k', '-ac', '2']
+
+  return { encoder, inputColorArgs, videoArgs, filterChain, audioArgs }
+}
+
+// Quality maps to each encoder's native rate control: CRF for x264, CQ/QP
+// equivalents for the hardware blocks.
+export function videoEncoderArgs(encoder: string, quality: number): string[] {
+  switch (encoder) {
+    case 'h264_nvenc':
+      return ['-c:v', 'h264_nvenc', '-rc', 'vbr', '-cq', String(quality), '-b:v', '0', '-pix_fmt', 'yuv420p']
+    case 'h264_qsv':
+      return ['-c:v', 'h264_qsv', '-global_quality', String(quality), '-pix_fmt', 'nv12']
+    case 'h264_amf':
+      return ['-c:v', 'h264_amf', '-rc', 'cqp', '-qp_i', String(quality), '-qp_p', String(quality + 2), '-pix_fmt', 'nv12']
+    case 'h264_mf':
+      return ['-c:v', 'h264_mf', '-pix_fmt', 'yuv420p']
+    default:
+      // yuv420p must be explicit: libx264 accepts 10-bit input, which would
+      // produce High10 H.264 no browser can decode.
+      return ['-c:v', 'libx264', '-crf', String(quality), '-preset', 'veryfast', '-pix_fmt', 'yuv420p']
+  }
+}

@@ -12,9 +12,21 @@ data/
 # Qoder internal
 .qoder/
 
+# Zcode internal (session plans)
+.zcode/
+.zcodeignore
+
 # Screenshots and generated images
 screenshot*.png
 vibe_images/
 
 # Build cache
 *.tsbuildinfo
+
+# Local test / debug scratch
+test-*.log
+build.log
+tmp-*.mjs
+tmp-*.txt
+vv-*.mjs
+vv-*.json

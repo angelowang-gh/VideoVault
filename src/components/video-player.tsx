@@ -236,7 +236,9 @@ export function VideoPlayerPage() {
   // reaches it through the ref below.
   const cancelUpNext = () => {
     setUpNext(null)
-    const current = videos.find(v => v.id === videoId)
+    // Same deep-link caveat as the resume prompt: `videos` is only the loaded
+    // window, so fall back to the by-id fetch or there are no recommendations.
+    const current = video
     if (current) {
       setRecommendList(pickRecommendations(current, videos, faceClusters))
       setShowRecommend(true)
@@ -298,7 +300,10 @@ export function VideoPlayerPage() {
 
   useEffect(() => {
     if (!videoId) return
-    const watch = videos.find(v => v.id === videoId)?.watch
+    // Read the resolved record, not the store window: on a deep link (refresh,
+    // bookmark, new tab) the video is the by-id fetch and `videos` does not
+    // contain it, so a store lookup silently drops the saved position.
+    const watch = video?.watch
     if (watch && !watch.watched && watch.position >= 15) {
       resumePendingRef.current = true
       setResumeInfo({ position: watch.position, duration: watch.duration })
@@ -742,7 +747,7 @@ export function VideoPlayerPage() {
               videos={recommendList}
               onClose={() => setShowRecommend(false)}
               onShuffle={() => {
-                const current = videos.find(v => v.id === videoId)
+                const current = video
                 if (current) setRecommendList(pickRecommendations(current, videos, faceClusters))
               }}
               onPlay={v => navigate(`/video/${v.id}`)}
