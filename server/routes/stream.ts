@@ -34,76 +34,85 @@ export type { LiveTranscodeInput, LiveTranscodePlan }
 
 // --- Video streaming ---
 app.get('/video-stream/:videoId', async (req, res) => {
-  const { videoId } = req.params
-  // Hot path: an index lookup plus one stat — no full scan walk, no entry
-  // decoration, no ensureDataDir or defaults write.
-  const resolved = lookupVideoRaw(videoId)
-  if (!resolved) {
-    res.status(404).json({ success: false, error: 'Video not found' })
-    return
-  }
-
-  let servePath = resolved.path
-  const mimeTypes: Record<string, string> = {
-    mp4: 'video/mp4', mkv: 'video/x-matroska', avi: 'video/x-msvideo',
-    mov: 'video/quicktime', wmv: 'video/x-ms-wmv', flv: 'video/x-flv',
-    webm: 'video/webm', m4v: 'video/x-m4v', mpg: 'video/mpeg',
-    mpeg: 'video/mpeg', '3gp': 'video/3gpp', ts: 'video/mp2t',
-  }
-  let contentType = mimeTypes[resolved.extension] || 'video/mp4'
-
-  // A generated MP4 twin always beats the original container; ?remux=1 asks
-  // for one to be created on the spot (the browser retries with this flag
-  // after the native container failed to decode).
-  const remuxedPath = getRemuxPath(videoId)
-  if (REMUX_EXTENSIONS.has(resolved.extension) && fs.existsSync(remuxedPath)) {
-    servePath = remuxedPath
-    contentType = 'video/mp4'
-    bumpCacheAccess(remuxedPath)
-  } else if (req.query.remux === '1') {
-    if (!REMUX_EXTENSIONS.has(resolved.extension)) {
-      res.status(409).json({ success: false, error: 'This file already uses a browser-friendly container; remuxing cannot help' })
+  // Express 4 does not forward async-handler rejections to error middleware:
+  // a throw here (TOCTOU between existsSync and statSync, a probe or remux
+  // failure, ENOSPC during a meta write) would hang this response forever.
+  try {
+    const { videoId } = req.params
+    // Hot path: an index lookup plus one stat — no full scan walk, no entry
+    // decoration, no ensureDataDir or defaults write.
+    const resolved = lookupVideoRaw(videoId)
+    if (!resolved) {
+      res.status(404).json({ success: false, error: 'Video not found' })
       return
     }
-    // A legacy codec survives any remux — refuse fast instead of converting
-    // gigabytes into another unplayable file.
-    if (typeof loadData().videoMeta[videoId]?.codec !== 'string') await captureProbeMeta(videoId, resolved.path)
-    const codec = loadData().videoMeta[videoId]?.codec
-    if (typeof codec === 'string' && LEGACY_VIDEO_CODECS.has(codec)) {
-      res.status(409).json({ success: false, error: `The video codec (${codec.toUpperCase()}) cannot be decoded by browsers, so remuxing cannot help — use the system player` })
+
+    let servePath = resolved.path
+    const mimeTypes: Record<string, string> = {
+      mp4: 'video/mp4', mkv: 'video/x-matroska', avi: 'video/x-msvideo',
+      mov: 'video/quicktime', wmv: 'video/x-ms-wmv', flv: 'video/x-flv',
+      webm: 'video/webm', m4v: 'video/x-m4v', mpg: 'video/mpeg',
+      mpeg: 'video/mpeg', '3gp': 'video/3gpp', ts: 'video/mp2t',
+    }
+    let contentType = mimeTypes[resolved.extension] || 'video/mp4'
+
+    // A generated MP4 twin always beats the original container; ?remux=1 asks
+    // for one to be created on the spot (the browser retries with this flag
+    // after the native container failed to decode).
+    const remuxedPath = getRemuxPath(videoId)
+    if (REMUX_EXTENSIONS.has(resolved.extension) && fs.existsSync(remuxedPath)) {
+      servePath = remuxedPath
+      contentType = 'video/mp4'
+      bumpCacheAccess(remuxedPath)
+    } else if (req.query.remux === '1') {
+      if (!REMUX_EXTENSIONS.has(resolved.extension)) {
+        res.status(409).json({ success: false, error: 'This file already uses a browser-friendly container; remuxing cannot help' })
+        return
+      }
+      // A legacy codec survives any remux — refuse fast instead of converting
+      // gigabytes into another unplayable file.
+      if (typeof loadData().videoMeta[videoId]?.codec !== 'string') await captureProbeMeta(videoId, resolved.path)
+      const codec = loadData().videoMeta[videoId]?.codec
+      if (typeof codec === 'string' && LEGACY_VIDEO_CODECS.has(codec)) {
+        res.status(409).json({ success: false, error: `The video codec (${codec.toUpperCase()}) cannot be decoded by browsers, so remuxing cannot help — use the system player` })
+        return
+      }
+      const duration = loadData().videoMeta[videoId]?.duration
+      const ok = await remuxToMp4(videoId, resolved.path, duration)
+      if (!ok) {
+        res.status(409).json({ success: false, error: 'The streams in this file cannot be remuxed into a browser-compatible container' })
+        return
+      }
+      servePath = remuxedPath
+      contentType = 'video/mp4'
+    }
+
+    const fileSize = fs.statSync(servePath).size
+    const range = parseRangeHeader(req.headers.range, fileSize)
+    if (range === 'unsatisfiable') {
+      res.writeHead(416, { 'Content-Range': `bytes */${fileSize}`, 'Accept-Ranges': 'bytes' })
+      res.end()
       return
     }
-    const duration = loadData().videoMeta[videoId]?.duration
-    const ok = await remuxToMp4(videoId, resolved.path, duration)
-    if (!ok) {
-      res.status(409).json({ success: false, error: 'The streams in this file cannot be remuxed into a browser-compatible container' })
-      return
+
+    if (range) {
+      const { start, end } = range
+      const chunkSize = end - start + 1
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': chunkSize,
+        'Content-Type': contentType,
+      })
+      streamFile(servePath, res, { start, end })
+    } else {
+      res.writeHead(200, { 'Content-Length': fileSize, 'Content-Type': contentType })
+      streamFile(servePath, res)
     }
-    servePath = remuxedPath
-    contentType = 'video/mp4'
-  }
-
-  const fileSize = fs.statSync(servePath).size
-  const range = parseRangeHeader(req.headers.range, fileSize)
-  if (range === 'unsatisfiable') {
-    res.writeHead(416, { 'Content-Range': `bytes */${fileSize}`, 'Accept-Ranges': 'bytes' })
-    res.end()
-    return
-  }
-
-  if (range) {
-    const { start, end } = range
-    const chunkSize = end - start + 1
-    res.writeHead(206, {
-      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-      'Accept-Ranges': 'bytes',
-      'Content-Length': chunkSize,
-      'Content-Type': contentType,
-    })
-    streamFile(servePath, res, { start, end })
-  } else {
-    res.writeHead(200, { 'Content-Length': fileSize, 'Content-Type': contentType })
-    streamFile(servePath, res)
+  } catch (err) {
+    console.error('[video-stream] failed:', err)
+    if (!res.headersSent) res.status(500).json({ success: false, error: 'Video stream unavailable' })
+    else res.destroy()
   }
 })
 // --- HLS live-transcode playback ---
@@ -113,7 +122,13 @@ app.get('/video-stream/:videoId', async (req, res) => {
 // what proves somebody is still watching.
 
 app.get('/video-stream/:videoId/hls/index.m3u8', (req, res) => {
-  void requestHlsManifest(res, req.params.videoId, parseHlsQuality(req.query.q))
+  // Express 4 leaves an async rejection unanswered (no error middleware hop),
+  // and the fire-and-forget form below hides it as an unhandledRejection —
+  // attach a terminal catch so the player gets a real 500 instead of hanging.
+  requestHlsManifest(res, req.params.videoId, parseHlsQuality(req.query.q)).catch(err => {
+    console.error('[hls-manifest] failed:', err)
+    if (!res.headersSent) res.status(500).json({ success: false, error: 'HLS manifest unavailable' })
+  })
 })
 
 app.get('/video-stream/:videoId/hls/:file', (req, res) => {
@@ -207,7 +222,8 @@ const remuxProgress = new Map<string, { percent: number; speed: number | null; r
 
 const remuxJobs = new Map<string, Promise<boolean>>()
 
-function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number | undefined): Promise<boolean> {
+// Exported for the spawn-failure leak regression tests (ffmpeg-pool.test.cjs).
+export function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number | undefined): Promise<boolean> {
   const pending = remuxJobs.get(videoId)
   if (pending) return pending
   const job = (async () => {
@@ -270,6 +286,11 @@ function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number 
           }
         })
         proc.on('close', code => {
+          // A failed spawn reaches `error` (which already settled the job)
+          // *and* then `close`; the guard lives here at the entry — not only
+          // inside finish() — so the subtitle retry can never re-spawn after
+          // the job is over, racing the caller's tmp-file cleanup slot-free.
+          if (settled) return
           if (code !== 0 && withSubtitles) {
             // The subtitle pass is the only new failure mode the remux can
             // hit: bitmap subtitles (PGS, DVD, DVB) have no mov_text form.
@@ -1483,7 +1504,8 @@ async function buildConvertItem(data: AppData, videoId: string): Promise<Convert
   }
 }
 
-function runTranscode(videoId: string, srcPath: string, outPath: string, durationSeconds: number | undefined, audioCodec?: string): Promise<void> {
+// Exported for the spawn-failure leak regression tests (ffmpeg-pool.test.cjs).
+export function runTranscode(videoId: string, srcPath: string, outPath: string, durationSeconds: number | undefined, audioCodec?: string): Promise<void> {
   return new Promise(resolve => {
     // `useSoftware` is flipped by the runtime fallback below; `hwFailureTail`
     // keeps the first attempt's ffmpeg complaint so a final error can name both.
@@ -1546,6 +1568,11 @@ function runTranscode(videoId: string, srcPath: string, outPath: string, duratio
         stderrTail = (stderrTail + d.toString()).slice(-2000)
       })
       proc.on('close', code => {
+        // A failed spawn reaches `error` (which ran finish above) *and* then
+        // `close`; entering the fallback then would double-release the slot
+        // and re-run the whole transcode whose finish() could never release
+        // the retry's slot — a permanent leak of one of the four.
+        if (finished) return
         if (code === 0) {
           remuxProgress.set(videoId, { percent: 100, speed: null, running: false, done: true })
           finish()

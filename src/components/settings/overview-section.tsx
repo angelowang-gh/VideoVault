@@ -6,16 +6,21 @@ import { BarChart3, Loader2, Pause, Play } from 'lucide-react'
 import { formatFileSize } from '@/lib/utils'
 import { Button } from '../ui/button'
 import { toast } from '../ui/toast'
-import type { MetaBackfillStatus } from '@/lib/types'
+import type { HealthStatus, MetaBackfillStatus } from '@/lib/types'
 
 export function StatsSection() {
   const { videos, libraryCounts, videosFullyLoaded } = useApp()
   const [backfill, setBackfill] = useState<MetaBackfillStatus | null>(null)
+  const [health, setHealth] = useState<HealthStatus | null>(null)
   const [toggling, setToggling] = useState(false)
 
-  // The backfill strip is only interesting while coverage is below 100% or a
-  // drain is running; a slow poll keeps it fresh without any load.
-  const load = () => api.getMetaBackfillStatus().then(data => setBackfill(data)).catch(() => {})
+  // The backfill strip and the health block are only interesting while
+  // coverage is below 100%, a drain is running, or a dependency (database,
+  // disk, ffmpeg) is failing; a slow poll keeps both fresh without any load.
+  const load = () => {
+    api.getMetaBackfillStatus().then(data => setBackfill(data)).catch(() => {})
+    api.getHealth().then(data => setHealth(data)).catch(() => {})
+  }
   usePoll(load, 5000)
 
   const stats = useMemo(() => {
@@ -104,6 +109,37 @@ export function StatsSection() {
           sub={`${stats.watchedPct}% · ${stats.inProgress} in progress`}
         />
       </div>
+      {health && (
+        <div className="mt-3 rounded-lg border border-border p-3">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <p className="text-xs text-muted-foreground">System health</p>
+            {health.status === 'degraded' && <p className="text-[11px] text-destructive">Degraded</p>}
+          </div>
+          <div className="space-y-1.5">
+            <HealthRow
+              label="Database"
+              alert={!health.database.writable}
+              value={health.database.writable ? 'Writable' : health.database.error || 'Not writable'}
+            />
+            {health.database.lastDiskFullAt && (
+              <p className="text-[11px] text-destructive">
+                A write was rejected with the disk full at {new Date(health.database.lastDiskFullAt).toLocaleString()} — free up space before expecting saves to succeed.
+              </p>
+            )}
+            <HealthRow
+              label="Disk"
+              value={health.disk ? `${formatFileSize(health.disk.freeBytes)} free of ${formatFileSize(health.disk.totalBytes)}` : 'Unknown'}
+            />
+            <HealthRow label="ffmpeg" alert={!health.ffmpeg.available} value={health.ffmpeg.available ? 'Ready' : 'Missing'} />
+            <HealthRow label="Face models" value={health.faceModels.ready ? 'Ready' : 'Not loaded'} />
+            <HealthRow
+              label="Scan paths"
+              alert={!health.scanPaths.complete}
+              value={health.scanPaths.complete ? 'All online' : `${health.scanPaths.unreachable} of ${health.scanPaths.total} unreachable`}
+            />
+          </div>
+        </div>
+      )}
       <div className="mt-3 rounded-lg border border-border p-3">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <p className="text-xs text-muted-foreground">Metadata coverage</p>
@@ -129,6 +165,9 @@ export function StatsSection() {
             </div>
           )}
         </div>
+        {backfill?.lastError && (
+          <p className="mb-2 break-words text-[11px] text-destructive">Last probe error: {backfill.lastError}</p>
+        )}
         <div className="space-y-1.5">
           {(['duration', 'resolution', 'codec'] as const).map(fact => {
             const entry = stats.coverage[fact]
@@ -184,6 +223,15 @@ function StatTile({ label, value, sub }: { label: string; value: string; sub?: s
       <p className="text-xs text-muted-foreground">{label}</p>
       <p className="mt-1 text-lg font-semibold text-foreground">{value}</p>
       {sub && <p className="mt-0.5 text-[10px] text-muted-foreground">{sub}</p>}
+    </div>
+  )
+}
+
+function HealthRow({ label, value, alert }: { label: string; value: string; alert?: boolean }) {
+  return (
+    <div className="flex items-center gap-2 text-xs">
+      <span className="w-20 shrink-0 text-muted-foreground">{label}</span>
+      <span className={alert ? 'break-words text-destructive' : 'text-foreground'}>{value}</span>
     </div>
   )
 }

@@ -176,6 +176,21 @@ export interface MetaBackfillStatus {
   lastError: string | null
 }
 
+// One snapshot of everything the server can actually fail on — the payload of
+// GET /api/health. The endpoint answers 503 (with this full payload) while
+// degraded, so clients read it through a wrapper that tolerates non-OK
+// responses instead of the throwing request helper.
+export interface HealthStatus {
+  status: 'ok' | 'degraded'
+  uptimeSeconds: number
+  database: { writable: boolean; error?: string; lastDiskFullAt: number | null }
+  disk: { freeBytes: number; totalBytes: number } | null
+  ffmpeg: { available: boolean }
+  faceModels: { ready: boolean }
+  scanPaths: { complete: boolean; total: number; unreachable: number }
+  queues: { faces: FaceEngineStatus; metadata: MetaBackfillStatus }
+}
+
 // Live state of the on-the-fly HLS transcode ("transcode while playing") that
 // backs playback of codecs the browser cannot decode.
 // Directory listing behind the folder picker: drives at the root, then

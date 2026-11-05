@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult } from './types'
 
 const BASE = '/api'
 
@@ -121,6 +121,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ paused }),
     }),
+
+  // Degraded still answers with the full payload (`success: true`, status 503),
+  // so this bypasses request(), which throws on any non-OK response before the
+  // caller could read the actual health signals.
+  getHealth: async (): Promise<HealthStatus> => {
+    const res = await fetch(`${BASE}/health`, { headers: { 'Content-Type': 'application/json' } })
+    if (res.status === 401) redirectToSignIn()
+    const json: ApiResponse<HealthStatus> = await res.json().catch(() => {
+      throw new ApiError(`Request failed (${res.status})`, res.status)
+    })
+    if (!json.success) throw new ApiError(json.error || 'Request failed', res.status)
+    return json.data as HealthStatus
+  },
 
   updateVideoTags: (videoId: string, tagIds: string[]) =>
     request<{ id: string; tagIds: string[] }>(`/videos/${videoId}/tags`, {

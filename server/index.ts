@@ -11,10 +11,11 @@ import {
 } from './core/data'
 import { syncLibraryWatchers, markProductionListening } from './core/scan'
 import { HLS_DIR } from './core/paths'
-import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, enforceDerivedCacheLimit, restoreConvertQueue } from './routes/stream'
+import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, enforceDerivedCacheLimit, restoreConvertQueue, remuxToMp4, runTranscode } from './routes/stream'
 import { startDlna, stopDlna } from './routes/dlna'
 import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode } from './routes/stream'
+import { seedEncoderProbeForTests } from './core/transcode-plan'
 import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, activeFfmpegCount, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT } from './core/media'
 import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
 import { startFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, configureFacePipeline, isWithinNightWindow, getNightWindow, reanalyzeFaces, isAcceptableFaceDetection, resumeInterruptedFaceJob } from './core/face-pipeline'
@@ -280,5 +281,11 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     // Lets a test assert every slot came back after a job ended, which is the
     // invariant the ffmpeg timeout exists to protect.
     ffmpegActive: activeFfmpegCount,
+    // Spawn-failure leak regression hooks: a fake ffmpeg path makes `spawn`
+    // fail, which Node reports as `error` *and* `close` — the double event the
+    // close-entry guards must survive without leaking a slot or relaunching.
+    seedEncoderProbe: seedEncoderProbeForTests,
+    remuxToMp4,
+    runTranscode,
   }
 }

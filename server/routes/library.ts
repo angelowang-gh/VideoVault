@@ -1601,47 +1601,55 @@ function pruneLibrarySnapshot(scanPath: string) {
 // On-demand server-side thumbnail generation with ffmpeg.
 // --- Capture device (EXIF make/model) ---
 app.get('/api/videos/:videoId/device', async (req, res) => {
-  const { videoId } = req.params
-  const data = loadData()
-  const video = findVideo(data, videoId)
-  if (!video || !fs.existsSync(video.path)) {
-    res.status(404).json({ success: false, error: 'Video not found' })
-    return
-  }
-
-  const existing = data.videoMeta[videoId]?.device
-  if (typeof existing === 'string') {
-    // Device already probed; the codec may still be missing on older entries.
-    if (typeof data.videoMeta[videoId]?.codec !== 'string' && isTrustedWriteRequest(req)) {
-      void captureProbeMeta(videoId, video.path)
+  // Express 4 does not forward async-handler rejections to error middleware —
+  // a probe or persist failure (disk full: guardedPersist rethrows) would hang
+  // this response forever, so catch at the handler boundary.
+  try {
+    const { videoId } = req.params
+    const data = loadData()
+    const video = findVideo(data, videoId)
+    if (!video || !fs.existsSync(video.path)) {
+      res.status(404).json({ success: false, error: 'Video not found' })
+      return
     }
-    res.json({ success: true, data: { device: existing || null } })
-    return
-  }
 
-  // The probe writes meta. A read route may only start it for a client that
-  // is already trusted for writes; everyone else gets "not probed yet" and
-  // the SPA can retry when it is the one asking.
-  if (!isTrustedWriteRequest(req)) {
-    res.json({ success: true, data: { device: null } })
-    return
-  }
+    const existing = data.videoMeta[videoId]?.device
+    if (typeof existing === 'string') {
+      // Device already probed; the codec may still be missing on older entries.
+      if (typeof data.videoMeta[videoId]?.codec !== 'string' && isTrustedWriteRequest(req)) {
+        void captureProbeMeta(videoId, video.path)
+      }
+      res.json({ success: true, data: { device: existing || null } })
+      return
+    }
 
-  const info = await probeVideoInfoCached(videoId, video.path)
-  // Fill codec/dimensions/duration (with classifications) before the device write
-  await captureProbeMeta(videoId, video.path)
-  // Re-read after the probe: other writes may have landed while it ran
-  const fresh = loadData()
-  const meta = { ...(fresh.videoMeta[videoId] || { ...defaultMeta }) }
-  meta.device = info.device || ''
-  if (info.codec && typeof meta.codec !== 'string') meta.codec = info.codec
-  if (!meta.duration && info.duration) {
-    meta.duration = info.duration
-    meta.durationCategory = classifyDuration(info.duration)
+    // The probe writes meta. A read route may only start it for a client that
+    // is already trusted for writes; everyone else gets "not probed yet" and
+    // the SPA can retry when it is the one asking.
+    if (!isTrustedWriteRequest(req)) {
+      res.json({ success: true, data: { device: null } })
+      return
+    }
+
+    const info = await probeVideoInfoCached(videoId, video.path)
+    // Fill codec/dimensions/duration (with classifications) before the device write
+    await captureProbeMeta(videoId, video.path)
+    // Re-read after the probe: other writes may have landed while it ran
+    const fresh = loadData()
+    const meta = { ...(fresh.videoMeta[videoId] || { ...defaultMeta }) }
+    meta.device = info.device || ''
+    if (info.codec && typeof meta.codec !== 'string') meta.codec = info.codec
+    if (!meta.duration && info.duration) {
+      meta.duration = info.duration
+      meta.durationCategory = classifyDuration(info.duration)
+    }
+    fresh.videoMeta[videoId] = meta
+    persistVideoMeta(videoId)
+    res.json({ success: true, data: { device: info.device || null } })
+  } catch (err) {
+    console.error('[device] failed:', err)
+    if (!res.headersSent) res.status(500).json({ success: false, error: 'Device info could not be read' })
   }
-  fresh.videoMeta[videoId] = meta
-  persistVideoMeta(videoId)
-  res.json({ success: true, data: { device: info.device || null } })
 })
 
 

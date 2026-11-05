@@ -59,6 +59,14 @@ export function cachedEncoders(): string[] {
   return encoderProbe?.available ?? []
 }
 
+// The probe really encodes sample frames, which a sandboxed test against a
+// fake ffmpeg binary can never do. Seeding the cache directly lets the
+// spawn-failure leak tests reach the hardware-encoder fallback branch — the
+// only path where a settled job used to relaunch unmanaged.
+export function seedEncoderProbeForTests(available: string[]): void {
+  encoderProbe = { probedAt: Date.now(), available, probing: null }
+}
+
 export function resolveConvertEncoder(encoder: string, available: string[]): string {
   if (encoder === 'auto') return available[0] ?? 'libx264'
   if (encoder === 'libx264') return 'libx264'

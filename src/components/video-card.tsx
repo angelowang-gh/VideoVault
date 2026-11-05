@@ -1003,9 +1003,27 @@ function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => 
     setError('')
     try {
       const folder = video.path.replace(/[\\/][^\\/]*$/, '')
-      const { videos: all } = await api.getVideos()
-      const siblings = all.filter(item => item.id !== video.id
-        && item.path.replace(/[\\/][^\\/]*$/, '') === folder)
+      // The char right after the folder is the separator this path actually
+      // uses; the server's selectedPath filter is a raw starts-with, so the
+      // separator must be part of the prefix — `C:\Foo\` must not also match
+      // `C:\FooBar\`. Siblings still come out of a paged fetch (500 a page,
+      // like the library window) instead of the whole-library legacy payload;
+      // the strict dirname equality keeps the direct-children-only semantics.
+      const folderPrefix = folder.length < video.path.length ? video.path.slice(0, folder.length + 1) : undefined
+      const siblings: VideoFile[] = []
+      let cursor: string | undefined
+      for (let guard = 0; guard < 40; guard++) {
+        const { videos, nextCursor } = await api.getVideos({
+          cursor,
+          limit: 500,
+          query: folderPrefix ? { selectedPath: folderPrefix } : undefined,
+        })
+        for (const item of videos) {
+          if (item.id !== video.id && item.path.replace(/[\\/][^\\/]*$/, '') === folder) siblings.push(item)
+        }
+        if (!nextCursor) break
+        cursor = nextCursor
+      }
       if (siblings.length === 0) {
         toast('No other videos in this folder', 'info')
         return
