@@ -2756,3 +2756,31 @@ for (const outcome of ['error', 'throw']) {
     })
   })
 }
+
+test('prefix mode prefilter never confirms a prefix collision as a duplicate', async t => {
+  // Three same-size files: the twins are byte-identical, the cousin differs
+  // only in a middle region no 64KB sample chunk (head/mid/tail) and not the
+  // 1MB prefix window covers — so all three share one sample group and one
+  // truncated prefix digest, and the confirmation stage's full-file re-read
+  // is the only thing that can tell them apart. Pins the regression where the
+  // confirmation call returned the same truncated digest and the cousin
+  // confirmed as a duplicate of the twins.
+  const size = 2.5 * 1024 * 1024
+  const flipAt = 1.5 * 1024 * 1024
+  const flipLength = 4096
+  const base = Buffer.alloc(size, 7)
+  const cousin = Buffer.from(base)
+  cousin.fill(9, flipAt, flipAt + flipLength)
+  const f = await fixture(t, {
+    'library/twin-a.mp4': base,
+    'library/twin-b.mp4': base,
+    'library/cousin.mp4': cousin,
+  })
+  await f.api('POST', duplicateStateRoute, { prefixMb: 1 })
+  const data = await f.finishAll()
+  assert.equal(data.prefixMb, 1)
+  assert.equal(data.total, 3)
+  assertGroups(f, data, [['library/twin-a.mp4', 'library/twin-b.mp4']])
+  // The fixture's teardown asserts the idle state route; drop the override.
+  await f.api('POST', duplicateStateRoute, { prefixMb: 0 })
+})

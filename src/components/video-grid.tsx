@@ -190,10 +190,12 @@ export function VideoGrid() {
   // "Select all" covers the whole current scope, not just the pages the scroll
   // has pulled so far: with pages still on the server, finish loading first
   // (the grid is virtualized, so the extra rows cost nothing to render), then
-  // select every row. The ref mirror keeps the loop honest — the closure's
-  // state value would stay stale across awaits.
+  // select every row. Both reads below go through ref mirrors — the closure's
+  // state and memo values would stay stale across the loading awaits.
   const videosFullyLoadedRef = useRef(videosFullyLoaded)
   videosFullyLoadedRef.current = videosFullyLoaded
+  const displayVideosRef = useRef(displayVideos)
+  displayVideosRef.current = displayVideos
   const [selectAllBusy, setSelectAllBusy] = useState(false)
   const selectAll = async () => {
     if (selectAllBusy) return
@@ -208,7 +210,7 @@ export function VideoGrid() {
         setSelectAllBusy(false)
       }
     }
-    setSelectedVideoIds(displayVideos.map(v => v.id))
+    setSelectedVideoIds(displayVideosRef.current.map(v => v.id))
   }
 
   const cols = listWidth > 0
