@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult } from './types'
 
 const BASE = '/api'
 
@@ -212,6 +212,10 @@ export const api = {
     request<{ cleared: number }>('/watch-events/clear', { method: 'POST', body: JSON.stringify({}) }),
 
   getWatchStats: (days = 30) => request<PlayStats>(`/watch-stats?days=${days}`),
+
+  // The whole-library play history (watch records + snapshot names), so the
+  // History page is not bounded by the grid's paginated window.
+  getWatchHistory: () => request<{ entries: WatchHistoryEntry[] }>('/watch-history'),
 
   // Downloads the full app-data through a temporary object URL.
   exportAppData: async (): Promise<{ filename: string; size: number }> => {

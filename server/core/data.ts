@@ -481,7 +481,19 @@ function backupDatabaseFile(): string | null {
   db.pragma('wal_checkpoint(TRUNCATE)')
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
   const backupPath = `${DB_FILE}.bak-${stamp}`
-  fs.copyFileSync(DB_FILE, backupPath)
+  // Copy under a staging name first, then rename into place: a crash mid-copy
+  // must not leave a truncated file posing as a restorable backup. The staging
+  // name never matches DB_BACKUP_NAME_RE, so a leftover from a hard kill is
+  // invisible to the list/restore/prune paths (and reused on the next backup).
+  const stagedPath = `${backupPath}.tmp`
+  fs.copyFileSync(DB_FILE, stagedPath)
+  try {
+    fs.renameSync(stagedPath, backupPath)
+  } catch {
+    // Same-second collision (a forced second backup): overwrite is fine.
+    fs.copyFileSync(stagedPath, backupPath)
+    try { fs.unlinkSync(stagedPath) } catch { /* best effort */ }
+  }
   try {
     const manifest = { createdAt: Date.now(), caches: collectCacheStats() }
     fs.writeFileSync(`${backupPath}.manifest.json`, JSON.stringify(manifest, null, 2))
@@ -1370,13 +1382,28 @@ function initializePersistence(): void {
     // does the server start from an empty database.
     console.error('[data] database failed to open or load — attempting recovery:',
       firstErr instanceof Error ? firstErr.message : firstErr)
-    try {
-      setAsideUnusableDatabase()
-      restoreNewestDatabaseBackup()
-      openAndLoadDatabase()
-    } catch (secondErr) {
-      console.error('[data] backup restore is unusable too — starting with an empty database:',
-        secondErr instanceof Error ? secondErr.message : secondErr)
+    // Backups are plain file copies, so the newest one can itself be truncated
+    // (a crash mid-copy): try every candidate newest-first. openAndLoadDatabase
+    // is the validator — a candidate that fails its quick_check or the full
+    // load lands in the catch below and the next older backup gets its turn.
+    // Only when every backup fails does the server start from an empty one.
+    let restoredFrom: string | null = null
+    for (const candidate of listDbBackups().reverse()) {
+      try {
+        setAsideUnusableDatabase()
+        fs.copyFileSync(path.join(DATA_DIR, candidate), DB_FILE)
+        openAndLoadDatabase()
+        restoredFrom = candidate
+        break
+      } catch (candidateErr) {
+        console.error(`[data] backup ${candidate} is unusable too:`,
+          candidateErr instanceof Error ? candidateErr.message : candidateErr)
+      }
+    }
+    if (restoredFrom) {
+      console.error(`[data] restored database from backup ${restoredFrom}`)
+    } else {
+      console.error('[data] no usable backup exists — starting with an empty database')
       setAsideUnusableDatabase()
       openAndLoadDatabase()
     }
@@ -1487,17 +1514,6 @@ function setAsideUnusableDatabase(): void {
   for (const suffix of ['', '-wal', '-shm'] as const) {
     try { fs.renameSync(DB_FILE + suffix, `${DB_FILE}${suffix}.corrupt-${stamp}`) } catch { /* not present */ }
   }
-}
-
-function restoreNewestDatabaseBackup(): void {
-  const backups = listDbBackups()
-  const latest = backups[backups.length - 1]
-  if (!latest) {
-    console.error('[data] no database backup exists — continuing with an empty database')
-    return
-  }
-  fs.copyFileSync(path.join(DATA_DIR, latest), DB_FILE)
-  console.error(`[data] restored database from backup ${latest}`)
 }
 
 // --- Backup list + user-facing restore (the "claims" path) ---

@@ -351,23 +351,62 @@ async function detectDuplicates(run: DuplicateRun): Promise<void> {
         run.processed.add(candidates[0].path)
         continue
       }
-      for (const file of candidates) {
-        try {
-          const digest = await hashDuplicateFile(file, run, false)
-          await waitForDuplicateResume(run)
-          const key = `${file.size}:${digest}`
-          const group = confirmed.get(key) || []
-          group.push(file)
-          confirmed.set(key, group)
-          run.processed.add(file.path)
-          run.groups = [...confirmed.values()]
-            .map(members => members.filter(member => !run.failed.has(member.path)))
-            .filter(members => members.length > 1)
-            .map(members => members.sort((a, b) => compareStableIds(a.id, b.id)))
-            .sort((a, b) => compareStableIds(a[0].id, b[0].id))
-        } catch {
-          requireCurrentDuplicateRun(run)
-          rejectDuplicateFile(run, file)
+      // Prefix mode is a prefilter, never a verdict: a truncated digest that
+      // is unique within a same-size group proves the full digests differ too
+      // (the prefix is part of the full hash input), so those files skip the
+      // expensive full read. Only prefix collisions advance to the full
+      // SHA-256 comparison — the step the README promises before anything is
+      // reported as a confirmed duplicate. Without the setting every file
+      // goes straight to the full comparison as before.
+      const prefixBytes = duplicatePrefixMb * 1024 * 1024
+      const digestOf = new Map<DuplicateFile, string>()
+      const pool: DuplicateFile[][] = []
+      if (prefixBytes > 0 && candidates.some(file => file.size > prefixBytes)) {
+        const byPrefix = new Map<string, DuplicateFile[]>()
+        for (const file of candidates) {
+          try {
+            const digest = await hashDuplicateFile(file, run, false)
+            digestOf.set(file, digest)
+            const group = byPrefix.get(digest) || []
+            group.push(file)
+            byPrefix.set(digest, group)
+          } catch {
+            requireCurrentDuplicateRun(run)
+            rejectDuplicateFile(run, file)
+          }
+        }
+        for (const group of byPrefix.values()) pool.push(group)
+      } else {
+        pool.push(candidates)
+      }
+      for (const group of pool) {
+        if (group.length < 2) {
+          run.processed.add(group[0].path)
+          continue
+        }
+        for (const file of group) {
+          try {
+            const prefixDigest = digestOf.get(file)
+            // A stored prefix digest must not confirm anything: re-hash the
+            // full file whenever the prefilter only read the first N MB.
+            const digest = prefixDigest !== undefined && file.size <= prefixBytes
+              ? prefixDigest
+              : await hashDuplicateFile(file, run, false)
+            await waitForDuplicateResume(run)
+            const key = `${file.size}:${digest}`
+            const members = confirmed.get(key) || []
+            members.push(file)
+            confirmed.set(key, members)
+            run.processed.add(file.path)
+            run.groups = [...confirmed.values()]
+              .map(members => members.filter(member => !run.failed.has(member.path)))
+              .filter(members => members.length > 1)
+              .map(members => members.sort((a, b) => compareStableIds(a.id, b.id)))
+              .sort((a, b) => compareStableIds(a[0].id, b[0].id))
+          } catch {
+            requireCurrentDuplicateRun(run)
+            rejectDuplicateFile(run, file)
+          }
         }
       }
     }

@@ -135,9 +135,9 @@ function existingScanPaths(): string[] {
 
 interface TreeEntry { videoId: string; name: string; size: number; segments: string[] }
 
-function libraryEntries(scanPath: string): TreeEntry[] {
+function libraryEntries(scanPath: string, snapshotRows: SnapshotRows): TreeEntry[] {
   const entries: TreeEntry[] = []
-  for (const [videoId, row] of Object.entries(readLibrarySnapshotRows())) {
+  for (const [videoId, row] of Object.entries(snapshotRows)) {
     let rel: string
     try { rel = path.relative(scanPath, row.path) } catch { continue }
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue
@@ -148,11 +148,11 @@ function libraryEntries(scanPath: string): TreeEntry[] {
 
 // Children of a container: the videos directly inside plus one container per
 // distinct next-level subfolder.
-function browseContainerChildren(scanPath: string, relDir: string): { subFolders: string[]; videos: TreeEntry[] } {
+function browseContainerChildren(scanPath: string, relDir: string, snapshotRows: SnapshotRows): { subFolders: string[]; videos: TreeEntry[] } {
   const depth = relDir ? relDir.split('/').length : 0
   const subFolders = new Set<string>()
   const videos: TreeEntry[] = []
-  for (const entry of libraryEntries(scanPath)) {
+  for (const entry of libraryEntries(scanPath, snapshotRows)) {
     if (entry.segments.length < depth) continue
     if (relDir && entry.segments.slice(0, depth).join('/') !== relDir) continue
     if (entry.segments.length === depth + 1) {
@@ -203,15 +203,20 @@ const DIDL_HEADER = '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Li
 
 // Snapshot lookup for virtual containers: items only need name/size/extension
 // here, and play-time lookups re-validate against the live library anyway.
-function snapshotEntry(videoId: string): { name: string; size: number; extension: string } | null {
-  const row = readLibrarySnapshotRows()[videoId]
+// Every helper below takes the caller's snapshot rows: browse() reads the
+// table exactly once per Browse — re-reading it per entry (an 8000-item
+// container meant ~8000 full SELECTs) made large libraries unusable on TVs.
+type SnapshotRows = ReturnType<typeof readLibrarySnapshotRows>
+
+function snapshotEntry(videoId: string, snapshotRows: SnapshotRows): { name: string; size: number; extension: string } | null {
+  const row = snapshotRows[videoId]
   if (!row) return null
   return { name: row.name, size: row.size, extension: path.extname(row.name).slice(1) }
 }
 
-function virtualVideoIds(key: Exclude<VirtualKey, 'collections'>): string[] {
+function virtualVideoIds(key: Exclude<VirtualKey, 'collections'>, snapshotRows: SnapshotRows): string[] {
   const data = loadData()
-  const rows = readLibrarySnapshotRows()
+  const rows = snapshotRows
   const ids: string[] = []
   for (const videoId of Object.keys(rows)) {
     if (key === 'unwatched' ? !data.watchState[videoId]?.watched : data.videoMeta[videoId]?.favorite === true) {
@@ -221,25 +226,28 @@ function virtualVideoIds(key: Exclude<VirtualKey, 'collections'>): string[] {
   return ids.sort((a, b) => rows[a].name.localeCompare(rows[b].name))
 }
 
-function containerChildrenCount(index: number, relDir: string): number {
+function containerChildrenCount(index: number, relDir: string, snapshotRows: SnapshotRows): number {
   const scanPath = existingScanPaths()[index]
   if (!scanPath) return 0
-  const { subFolders, videos } = browseContainerChildren(scanPath, relDir)
+  const { subFolders, videos } = browseContainerChildren(scanPath, relDir, snapshotRows)
   return subFolders.length + videos.length
 }
 
 function browse(rawId: string, flag: string, startIndex: number, requestedCount: number, base: string): { result: string; returned: number; total: number } {
   const target = resolveBrowsable(rawId)
   if (!target) throw new DlnaBrowseError(710, 'No such container')
+  // Exactly one snapshot read per Browse — every branch below used to re-read
+  // the whole table per entry or per child container (see SnapshotRows above).
+  const snapshotRows = readLibrarySnapshotRows()
   const children: string[] = []
   if (target.kind === 'root') {
     // Curated views first — TVs bury deep folder trees, so the filters a
     // viewer actually wants sit at the top. Empty ones are omitted.
-    const unwatched = virtualVideoIds('unwatched')
+    const unwatched = virtualVideoIds('unwatched', snapshotRows)
     if (unwatched.length > 0) {
       children.push(containerXml('virtual:unwatched', '0', 'Unwatched', unwatched.length))
     }
-    const favorites = virtualVideoIds('favorites')
+    const favorites = virtualVideoIds('favorites', snapshotRows)
     if (favorites.length > 0) {
       children.push(containerXml('virtual:favorites', '0', 'Favorites', favorites.length))
     }
@@ -248,7 +256,7 @@ function browse(rawId: string, flag: string, startIndex: number, requestedCount:
       children.push(containerXml('virtual:collections', '0', 'Collections', collections.length))
     }
     existingScanPaths().forEach((scanPath, index) => {
-      children.push(containerXml(containerId(index, ''), '0', path.basename(scanPath), containerChildrenCount(index, '')))
+      children.push(containerXml(containerId(index, ''), '0', path.basename(scanPath), containerChildrenCount(index, '', snapshotRows)))
     })
   } else if (target.kind === 'virtual') {
     if (target.key === 'collections') {
@@ -256,8 +264,8 @@ function browse(rawId: string, flag: string, startIndex: number, requestedCount:
         children.push(containerXml(`collection:${collection.id}`, 'virtual:collections', collection.name, collection.items.length))
       }
     } else {
-      for (const videoId of virtualVideoIds(target.key)) {
-        const entry = snapshotEntry(videoId)
+      for (const videoId of virtualVideoIds(target.key, snapshotRows)) {
+        const entry = snapshotEntry(videoId, snapshotRows)
         if (entry) children.push(itemXml(videoId, entry.name, entry.size, entry.extension, `virtual:${target.key}`, base))
       }
     }
@@ -265,17 +273,17 @@ function browse(rawId: string, flag: string, startIndex: number, requestedCount:
     const collection = loadData().collections.find(entry => entry.id === target.id)
     if (!collection) throw new DlnaBrowseError(710, 'No such container')
     for (const item of collection.items) {
-      const entry = snapshotEntry(item.videoId)
+      const entry = snapshotEntry(item.videoId, snapshotRows)
       if (entry) children.push(itemXml(item.videoId, entry.name, entry.size, entry.extension, `collection:${collection.id}`, base))
     }
   } else if (target.kind === 'container') {
     const scanPath = existingScanPaths()[target.index]
     if (!scanPath) throw new DlnaBrowseError(710, 'No such container')
     const id = containerId(target.index, target.relDir)
-    const { subFolders, videos } = browseContainerChildren(scanPath, target.relDir)
+    const { subFolders, videos } = browseContainerChildren(scanPath, target.relDir, snapshotRows)
     for (const folder of subFolders) {
       const folderRel = target.relDir ? `${target.relDir}/${folder}` : folder
-      children.push(containerXml(containerId(target.index, folderRel), id, folder, containerChildrenCount(target.index, folderRel)))
+      children.push(containerXml(containerId(target.index, folderRel), id, folder, containerChildrenCount(target.index, folderRel, snapshotRows)))
     }
     for (const video of videos) {
       children.push(itemXml(video.videoId, video.name, video.size, path.extname(video.name).slice(1), id, base))

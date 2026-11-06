@@ -1,7 +1,7 @@
 import express from 'express'
 import type { WatchState } from '../core/types'
 import { app } from '../app'
-import { loadData, persistWatch, clearWatchRows, clearPlayEvents, recordPlayEvent, getPlayStats } from '../core/data'
+import { loadData, persistWatch, clearWatchRows, clearPlayEvents, recordPlayEvent, getPlayStats, readLibrarySnapshotRows } from '../core/data'
 import { isTrustedWriteRequest } from '../core/access'
 
 // --- Watch state (progress + watched) ---
@@ -110,6 +110,22 @@ app.get('/api/watch-stats', (req, res) => {
   const parsed = Number.parseInt(String(req.query.days ?? ''), 10)
   const days = Number.isFinite(parsed) ? Math.min(365, Math.max(1, parsed)) : 30
   res.json({ success: true, data: getPlayStats(days) })
+})
+
+// The full play history as the server sees it, independent of the client's
+// paginated grid window: every watch record joined with the snapshot's
+// name/size, newest first. Records whose file has left the library snapshot
+// stay out of the list — they belong to the orphan report, not to history.
+app.get('/api/watch-history', (req, res) => {
+  const data = loadData()
+  const snapshot = readLibrarySnapshotRows()
+  const entries = Object.entries(data.watchState)
+    .flatMap(([videoId, watch]) => {
+      const row = snapshot[videoId]
+      return row ? [{ id: videoId, name: row.name, size: row.size, watch }] : []
+    })
+    .sort((a, b) => b.watch.lastPlayedAt - a.watch.lastPlayedAt)
+  res.json({ success: true, data: { entries } })
 })
 
 // Clear the entire play history: every position, watched flag and timestamp.

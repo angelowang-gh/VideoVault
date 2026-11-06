@@ -1424,18 +1424,35 @@ function loadLibrarySnapshot(): LibrarySnapshot {
   return readLibrarySnapshotRows()
 }
 
-function nameSimilarity(a: string, b: string): number {
+// Similarity of two already-normalized names. `cutoff` lets the caller stop
+// early: pairs that provably score below it return a value < cutoff without
+// finishing the DP (the exact number is never needed for a rejected pair).
+// The default keeps the exact legacy score.
+function nameSimilarity(a: string, b: string, cutoff = 0): number {
   if (a === b) return 1
   if (!a.length || !b.length) return 0
+  const maxLen = Math.max(a.length, b.length)
+  // The edit distance is at least the length difference, so a large enough
+  // gap already proves similarity < cutoff — no DP needed.
+  if (Math.abs(a.length - b.length) > (1 - cutoff) * maxLen) return cutoff - 1
+  // Largest distance that can still reach the cutoff: similarity >= cutoff
+  // requires dist <= (1 - cutoff) * maxLen.
+  const allow = Math.floor((1 - cutoff) * maxLen)
   let prev = Array.from({ length: b.length + 1 }, (_, i) => i)
   for (let i = 1; i <= a.length; i++) {
     const curr = [i]
+    let rowMin = i
     for (let j = 1; j <= b.length; j++) {
       curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+      if (curr[j] < rowMin) rowMin = curr[j]
     }
+    // An optimal edit path passes through every row and its cost never
+    // decreases, so a row whose minimum is already beyond `allow` cannot
+    // finish at or below it.
+    if (rowMin > allow) return cutoff - 1
     prev = curr
   }
-  return 1 - prev[b.length] / Math.max(a.length, b.length)
+  return 1 - prev[b.length] / maxLen
 }
 
 function migrateVideoData(data: AppData, oldId: string, newId: string) {
@@ -1510,22 +1527,41 @@ function reconcileLibrary(data: AppData, current: RawVideoEntry[], offlinePaths?
   if (!offlinePaths?.length && disappeared.length && added.length) {
     const norm = (s: string) => s.trim().toLowerCase()
     const candidates = new Map<string, Array<{ oldId: string; score: number; sameName: boolean }>>()
+    // Equal size is a hard requirement, so bucket both sides by size first:
+    // pairing only runs inside buckets, which turns a 10k-file refresh from
+    // an added × disappeared full cross product into O(n) map inserts plus
+    // small per-size loops.
+    const bySize = new Map<number, { added: RawVideoEntry[]; gone: string[] }>()
     for (const addedVideo of added) {
-      for (const oldId of disappeared) {
-        const entry = snapshot[oldId]
-        if (entry.size !== addedVideo.size) continue
-        const nameA = norm(entry.name)
-        const nameB = norm(addedVideo.name)
-        const sameName = nameA === nameB
-        const similarity = nameSimilarity(nameA, nameB)
-        if (!sameName && similarity < 0.5) continue
-        let score = sameName ? 2 : similarity
-        const oldDuration = data.videoMeta[oldId]?.duration
-        const newDuration = data.videoMeta[addedVideo.id]?.duration
-        if (oldDuration && newDuration && Math.abs(oldDuration - newDuration) < 2) score += 1
-        const list = candidates.get(addedVideo.id) ?? []
-        list.push({ oldId, score, sameName })
-        candidates.set(addedVideo.id, list)
+      const bucket = bySize.get(addedVideo.size) ?? { added: [], gone: [] }
+      bucket.added.push(addedVideo)
+      bySize.set(addedVideo.size, bucket)
+    }
+    for (const oldId of disappeared) {
+      const size = snapshot[oldId].size
+      const bucket = bySize.get(size) ?? { added: [], gone: [] }
+      bucket.gone.push(oldId)
+      bySize.set(size, bucket)
+    }
+    for (const { added: addedBucket, gone: goneBucket } of bySize.values()) {
+      for (const addedVideo of addedBucket) {
+        for (const oldId of goneBucket) {
+          const entry = snapshot[oldId]
+          const nameA = norm(entry.name)
+          const nameB = norm(addedVideo.name)
+          const sameName = nameA === nameB
+          // Equal names are exact matches with no DP at all; anything else
+          // can bail out inside nameSimilarity once the 0.5 gate is hopeless.
+          const similarity = sameName ? 1 : nameSimilarity(nameA, nameB, 0.5)
+          if (!sameName && similarity < 0.5) continue
+          let score = sameName ? 2 : similarity
+          const oldDuration = data.videoMeta[oldId]?.duration
+          const newDuration = data.videoMeta[addedVideo.id]?.duration
+          if (oldDuration && newDuration && Math.abs(oldDuration - newDuration) < 2) score += 1
+          const list = candidates.get(addedVideo.id) ?? []
+          list.push({ oldId, score, sameName })
+          candidates.set(addedVideo.id, list)
+        }
       }
     }
     // A rename can land beyond any name similarity (clip01.mp4 → 最终版.mp4):

@@ -155,7 +155,12 @@ function analyzeFrames(data: AppData, videoId: string, faces: AnalyzableFace[]):
   const existingClusterIds = new Set(
     Object.values(data.faces).filter(face => face && face.videoId === videoId).map(face => face.clusterId)
   )
-  const activeClusters = (): FaceCluster[] => Object.values(data.faceClusters)
+  // Derived once instead of per face×cluster step: the old closure re-ran
+  // Object.values plus a 512-dim engine classification for every comparison,
+  // which on clustered libraries turned each video's analysis into a
+  // multi-second event-loop stall. The loop below appends clusters it
+  // creates, so this list stays exactly what the per-step derivation saw.
+  const activeClusterList: FaceCluster[] = Object.values(data.faceClusters)
     .filter(cluster => cluster && (cluster.engine || faceEngineOf({ descriptor: cluster.centroid })) === FACE_ENGINE_ID)
 
   let created = 0
@@ -164,7 +169,7 @@ function analyzeFrames(data: AppData, videoId: string, faces: AnalyzableFace[]):
     let bestSimilarity = -Infinity
     let bestAnchoredCluster: FaceCluster | null = null
     let bestAnchoredSimilarity = -Infinity
-    for (const cluster of activeClusters()) {
+    for (const cluster of activeClusterList) {
       if (cluster.centroid.length !== 512) continue
       const similarity = cosine(face.descriptor, cluster.centroid)
       if (similarity > bestSimilarity) {
@@ -214,6 +219,7 @@ function analyzeFrames(data: AppData, videoId: string, faces: AnalyzableFace[]):
         engine: FACE_ENGINE_ID,
       }
       data.faceClusters[clusterId] = cluster
+      activeClusterList.push(cluster)
       data.faces[faceId] = { id: faceId, videoId, clusterId, descriptor: face.descriptor, createdAt: Date.now(), engine: FACE_ENGINE_ID }
       existingClusterIds.add(clusterId)
       touchedFaces.add(faceId)
@@ -513,7 +519,10 @@ async function processVideo(video: VideoInfo): Promise<void> {
     for (const framePath of frames) {
       let image: { data: Uint8Array; width: number; height: number }
       try {
-        image = jpeg.decode(fs.readFileSync(framePath), { useTArray: true, formatAsRGBA: true })
+        // Async read: it is a real yield point, so pending I/O and HTTP
+        // responses interleave between frames instead of queuing behind the
+        // whole video's decode burst.
+        image = jpeg.decode(await fs.promises.readFile(framePath), { useTArray: true, formatAsRGBA: true })
       } catch {
         continue
       }

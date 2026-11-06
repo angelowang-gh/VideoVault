@@ -30,6 +30,16 @@ export interface PlayStats {
   top: Array<{ videoId: string; seconds: number; plays: number }>
 }
 
+// One row of the server-side play history (GET /api/watch-history): the
+// whole-library watch records joined with the snapshot's name/size, so the
+// History page never depends on the grid's paginated window.
+export interface WatchHistoryEntry {
+  id: string
+  name: string
+  size: number
+  watch: WatchState
+}
+
 export interface VideoMeta {
   cover?: VideoCover
   width?: number

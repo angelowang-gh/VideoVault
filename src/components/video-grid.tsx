@@ -187,6 +187,30 @@ export function VideoGrid() {
   const fullCountMap = useMemo(() => new Map(fullGroups.map(g => [g.key, g.videos.length])), [fullGroups])
   const displayVideos = useMemo(() => fullGroups.flatMap(g => g.videos), [fullGroups])
 
+  // "Select all" covers the whole current scope, not just the pages the scroll
+  // has pulled so far: with pages still on the server, finish loading first
+  // (the grid is virtualized, so the extra rows cost nothing to render), then
+  // select every row. The ref mirror keeps the loop honest — the closure's
+  // state value would stay stale across awaits.
+  const videosFullyLoadedRef = useRef(videosFullyLoaded)
+  videosFullyLoadedRef.current = videosFullyLoaded
+  const [selectAllBusy, setSelectAllBusy] = useState(false)
+  const selectAll = async () => {
+    if (selectAllBusy) return
+    if (!videosFullyLoadedRef.current) {
+      setSelectAllBusy(true)
+      try {
+        // The guard bounds a pathological server that keeps handing out cursors.
+        for (let page = 0; page < 200 && !videosFullyLoadedRef.current; page++) {
+          await loadMoreVideos()
+        }
+      } catch { /* partial loading still selects what arrived */ } finally {
+        setSelectAllBusy(false)
+      }
+    }
+    setSelectedVideoIds(displayVideos.map(v => v.id))
+  }
+
   const cols = listWidth > 0
     ? Math.max(1, Math.floor((listWidth + GRID_GAP) / (MIN_CARD_WIDTH + GRID_GAP)))
     : 1
@@ -427,11 +451,12 @@ export function VideoGrid() {
       {selectionMode && (
         <span className="flex items-center gap-1">
           <button
-            onClick={() => setSelectedVideoIds(displayVideos.map(v => v.id))}
-            className="flex items-center gap-1 rounded-md bg-primary/15 px-2 py-1 text-[11px] font-medium text-primary transition-smooth hover:bg-primary/25"
+            onClick={() => void selectAll()}
+            disabled={selectAllBusy}
+            className="flex items-center gap-1 rounded-md bg-primary/15 px-2 py-1 text-[11px] font-medium text-primary transition-smooth hover:bg-primary/25 disabled:opacity-60"
           >
-            <CheckSquare className="h-3 w-3" />
-            Select all {displayVideos.length}
+            {selectAllBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <CheckSquare className="h-3 w-3" />}
+            {selectAllBusy ? 'Loading all…' : `Select all ${displayVideos.length}`}
           </button>
           <button
             onClick={() => setSelectedVideoIds([])}

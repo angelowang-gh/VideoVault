@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api } from '@/lib/api'
 import { useApp } from '@/lib/store'
 import {
@@ -11,7 +11,7 @@ import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { useIsTouchDevice } from '@/lib/use-touch'
 import { cn } from '@/lib/utils'
-import type { Collection } from '@/lib/types'
+import type { Collection, VideoFile } from '@/lib/types'
 
 // Full-page collection browser: create/rename/delete collections, expand one
 // to reorder or remove its items, click a card to browse the collection in the
@@ -34,6 +34,48 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
   const [busyId, setBusyId] = useState<string | null>(null)
 
   const byId = useMemo(() => new Map(videos.map(v => [v.id, v])), [videos])
+  // The grid window only holds a paginated slice, so an expanded collection
+  // must fetch its real contents: one server query per expand returns the
+  // whole collection in stored order (paged until exhausted). Entries still
+  // missing after that genuinely have left the library. The cache invalidates
+  // on edits made from this page; changes made elsewhere show up on the next
+  // expand.
+  const [expandedVideos, setExpandedVideos] = useState<Record<string, VideoFile[] | null>>({})
+  useEffect(() => {
+    const id = expandedId
+    if (!id || expandedVideos[id]) return
+    let cancelled = false
+    void (async () => {
+      const list: VideoFile[] = []
+      let cursor: string | undefined
+      try {
+        do {
+          const page = await api.getVideos({ cursor, query: { collectionId: id } })
+          list.push(...page.videos)
+          cursor = page.nextCursor ?? undefined
+        } while (cursor)
+        if (!cancelled) setExpandedVideos(prev => ({ ...prev, [id]: list }))
+      } catch {
+        if (!cancelled) setExpandedVideos(prev => ({ ...prev, [id]: [] }))
+      }
+    })()
+    return () => { cancelled = true }
+  }, [expandedId, expandedVideos])
+  const invalidateExpanded = (id: string) => {
+    setExpandedVideos(prev => {
+      if (!(id in prev)) return prev
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+  }
+  const resolvedById = useMemo(() => {
+    const map = new Map(byId)
+    for (const list of Object.values(expandedVideos)) {
+      for (const video of list ?? []) if (!map.has(video.id)) map.set(video.id, video)
+    }
+    return map
+  }, [byId, expandedVideos])
   const sorted = useMemo(() =>
     [...collections].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })),
   [collections])
@@ -89,6 +131,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
     setBusyId(collection.id)
     try {
       await setCollectionOrder(collection.id, videoIds)
+      invalidateExpanded(collection.id)
     } catch (err) {
       toast(`Reorder failed: ${(err as Error).message}`, 'error')
     } finally {
@@ -101,6 +144,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
     setBusyId(collection.id)
     try {
       await removeFromCollection(collection.id, [videoId])
+      invalidateExpanded(collection.id)
       toast(`Removed "${name}" from "${collection.name}"`, 'success')
     } catch (err) {
       toast(`Remove failed: ${(err as Error).message}`, 'error')
@@ -110,12 +154,28 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
   }
 
   const playAll = (collection: Collection) => {
-    const first = collection.items.map(item => byId.get(item.videoId)).find(Boolean)
-    if (!first) {
-      toast('This collection has no playable videos', 'info')
-      return
-    }
-    window.open(`/video/${first.id}?collection=${collection.id}`, '_blank', 'noopener')
+    void (async () => {
+      // The first LOADED item is not necessarily the head of the collection:
+      // the grid window may have already scrolled past it. Prefer the expanded
+      // full fetch, then ask the server for one row in collection order —
+      // "Play all" must start at the actual first entry.
+      const headId = collection.items[0]?.videoId
+      let first = headId ? resolvedById.get(headId) : undefined
+      if (!first && headId) {
+        try {
+          const page = await api.getVideos({ limit: 1, query: { collectionId: collection.id } })
+          first = page.videos[0]
+        } catch (err) {
+          toast(`Could not load the collection: ${(err as Error).message}`, 'error')
+          return
+        }
+      }
+      if (!first) {
+        toast('This collection has no playable videos', 'info')
+        return
+      }
+      window.open(`/video/${first.id}?collection=${collection.id}`, '_blank', 'noopener')
+    })()
   }
 
   const renderCollectionCard = (collection: Collection) => {
@@ -216,11 +276,12 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
             ) : (
               <ol className="space-y-1.5">
                 {collection.items.map((item, index) => {
-                  const video = byId.get(item.videoId)
+                  const video = resolvedById.get(item.videoId)
                   if (!video) {
+                    const fetching = expandedVideos[collection.id] === undefined
                     return (
                       <li key={`${item.videoId}-${index}`} className="flex items-center gap-2 rounded-md border border-dashed border-border px-2 py-1.5 text-[11px] text-muted-foreground/60">
-                        #{index + 1} — video no longer in the library
+                        #{index + 1} — {fetching ? 'loading…' : 'video no longer in the library'}
                       </li>
                     )
                   }

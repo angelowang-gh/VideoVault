@@ -216,11 +216,12 @@ export function VideoPlayerPage() {
     }
   }
 
-  // The <video> element is remounted per video (key), so re-apply the rate.
+  // The <video> element is remounted per video, decode retry or quality-tier
+  // switch (the key), so re-apply the rate on exactly those identity changes.
   useEffect(() => {
     const el = videoRef.current
     if (el) el.playbackRate = playbackRate
-  }, [playbackRate, videoId])
+  }, [playbackRate, videoId, decodeRetry, hlsMode])
 
   useEffect(() => {
     setShowRecommend(false)
@@ -314,6 +315,10 @@ export function VideoPlayerPage() {
   }, [videoId])
 
   // Periodically persist playback progress; keepalive covers tab close and route changes.
+  // The <video> element is remounted whenever its key changes — decode retry or
+  // quality-tier switch — so the deps must track that same identity: otherwise
+  // the interval, the pause listener and the keepalive handlers stay bound to
+  // the detached element and progress silently stops saving after the switch.
   useEffect(() => {
     const currentId = videoId
     const el = videoRef.current
@@ -347,7 +352,7 @@ export function VideoPlayerPage() {
       document.removeEventListener('visibilitychange', onVisibility)
       onHide()
     }
-  }, [videoId, saveProgress])
+  }, [videoId, saveProgress, decodeRetry, hlsMode])
 
   const resumePlayback = () => {
     const el = videoRef.current

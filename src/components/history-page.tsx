@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
 import { formatFileSize, formatDuration } from '@/lib/utils'
-import type { VideoFile, PlayStats } from '@/lib/types'
+import type { VideoFile, PlayStats, WatchHistoryEntry } from '@/lib/types'
 import { History, Trash2, X, Loader2, BarChart3 } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
@@ -30,14 +30,25 @@ export function HistoryPage() {
     // history entry is removed, so refetch after every mutation too.
     api.getWatchStats(30).then(setStats).catch(() => {})
   }, [])
+  // History itself must cover the whole library: the store only holds the
+  // grid's paginated window, so deriving entries from it silently drops every
+  // record beyond the first loaded page. null until the first fetch answers —
+  // the window slice below is the fallback while loading or when it fails.
+  const [remoteEntries, setRemoteEntries] = useState<WatchHistoryEntry[] | null>(null)
+  const refreshHistory = useCallback(() => {
+    api.getWatchHistory().then(result => setRemoteEntries(result.entries)).catch(() => setRemoteEntries(null))
+  }, [])
   useEffect(() => { refreshStats() }, [refreshStats])
+  useEffect(() => { refreshHistory() }, [refreshHistory])
 
-  const entries = useMemo(
-    () => videos
+  const loadedById = useMemo(() => new Map(videos.map(v => [v.id, v])), [videos])
+  const entries = useMemo<WatchHistoryEntry[]>(() => {
+    if (remoteEntries) return remoteEntries
+    return videos
       .filter(v => v.watch !== null)
-      .sort((a, b) => (b.watch?.lastPlayedAt ?? 0) - (a.watch?.lastPlayedAt ?? 0)),
-    [videos],
-  )
+      .sort((a, b) => (b.watch?.lastPlayedAt ?? 0) - (a.watch?.lastPlayedAt ?? 0))
+      .map(v => ({ id: v.id, name: v.name, size: v.size, watch: v.watch! }))
+  }, [remoteEntries, videos])
 
   const handleClear = async () => {
     if (busy || entries.length === 0) return
@@ -47,6 +58,7 @@ export function HistoryPage() {
     try {
       await clearWatchHistory()
       refreshStats()
+      refreshHistory()
     } finally {
       setBusy(false)
     }
@@ -71,7 +83,7 @@ export function HistoryPage() {
     }
   }
 
-  const removeEntry = async (video: VideoFile) => {
+  const removeEntry = async (video: WatchHistoryEntry) => {
     if (busy) return
     const ok = await confirm(`Remove "${video.name}" from history?\nIts watch progress and watched flag will be cleared.`)
     if (!ok) return
@@ -79,6 +91,7 @@ export function HistoryPage() {
     try {
       await setVideoWatched(video.id, false)
       refreshStats()
+      refreshHistory()
     } finally {
       setBusy(false)
     }
@@ -124,10 +137,16 @@ export function HistoryPage() {
           </div>
         ) : (
           <div className="mx-auto max-w-3xl space-y-6">
-            {stats && <WatchStats stats={stats} videos={videos} />}
+            {stats && <WatchStats stats={stats} videos={videos} history={entries} />}
             <div className="space-y-2">
               {entries.map(video => (
-                <HistoryRow key={video.id} video={video} busy={busy} onRemove={() => removeEntry(video)} />
+                <HistoryRow
+                  key={video.id}
+                  video={video}
+                  coverVersion={loadedById.get(video.id)?.meta.cover?.version}
+                  busy={busy}
+                  onRemove={() => removeEntry(video)}
+                />
               ))}
             </div>
           </div>
@@ -141,8 +160,15 @@ export function HistoryPage() {
 // Overview aggregated from the server's play-event log: real watched time per
 // day/week/month, plus the longest sessions. Falls back silently to nothing
 // while the request is in flight.
-function WatchStats({ stats, videos }: { stats: PlayStats; videos: VideoFile[] }) {
-  const nameById = useMemo(() => new Map(videos.map(v => [v.id, v.name] as const)), [videos])
+function WatchStats({ stats, videos, history }: { stats: PlayStats; videos: VideoFile[]; history: WatchHistoryEntry[] }) {
+  // Names come from the server-side history first (it covers videos the grid
+  // window never loaded), with the loaded rows filling in anything the
+  // snapshot join missed.
+  const nameById = useMemo(() => {
+    const map = new Map(history.map(entry => [entry.id, entry.name] as const))
+    for (const video of videos) if (!map.has(video.id)) map.set(video.id, video.name)
+    return map
+  }, [history, videos])
   const top = stats.top.filter(entry => nameById.has(entry.videoId) && entry.seconds >= 1)
   const daily = stats.daily
   const maxSeconds = Math.max(1, ...daily.map(d => d.seconds))
@@ -189,7 +215,8 @@ function WatchStats({ stats, videos }: { stats: PlayStats; videos: VideoFile[] }
           <p className="mb-2 text-xs text-muted-foreground">Top {top.length} by watch time</p>
           <div className="space-y-1.5">
             {top.map(entry => {
-              const video = videos.find(v => v.id === entry.videoId)!
+              const loaded = videos.find(v => v.id === entry.videoId)
+              const name = loaded?.name ?? nameById.get(entry.videoId)!
               return (
                 <a
                   key={entry.videoId}
@@ -197,9 +224,9 @@ function WatchStats({ stats, videos }: { stats: PlayStats; videos: VideoFile[] }
                   className="flex items-center gap-3 rounded-lg border border-border bg-surface/50 p-1.5 transition-smooth hover:bg-surface-hover"
                 >
                   <span className="relative block h-10 w-16 shrink-0 overflow-hidden rounded-md bg-surface">
-                    <Thumbnail key={`${entry.videoId}:${video.meta.cover?.version ?? 0}`} videoId={entry.videoId} coverVersion={video.meta.cover?.version} />
+                    <Thumbnail key={`${entry.videoId}:${loaded?.meta.cover?.version ?? 0}`} videoId={entry.videoId} coverVersion={loaded?.meta.cover?.version} />
                   </span>
-                  <span className="min-w-0 flex-1 truncate text-xs text-foreground" title={video.name}>{video.name}</span>
+                  <span className="min-w-0 flex-1 truncate text-xs text-foreground" title={name}>{name}</span>
                   <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                     {formatTotalDuration(entry.seconds)} · {entry.plays}×
                   </span>
@@ -223,14 +250,14 @@ function StatCard({ label, value, hint }: { label: string; value: string; hint?:
   )
 }
 
-function HistoryRow({ video, busy, onRemove }: { video: VideoFile; busy: boolean; onRemove: () => void }) {
-  const watch = video.watch!
+function HistoryRow({ video, coverVersion, busy, onRemove }: { video: WatchHistoryEntry; coverVersion?: number; busy: boolean; onRemove: () => void }) {
+  const watch = video.watch
   const playerUrl = `/video/${video.id}`
   const pct = watch.duration > 0 ? Math.min(100, Math.round((watch.position / watch.duration) * 100)) : 0
   return (
     <div className="group flex items-center gap-4 rounded-xl border border-border bg-card p-3 transition-smooth hover:bg-surface-hover">
       <a href={playerUrl} className="relative block h-16 w-28 shrink-0 overflow-hidden rounded-lg bg-surface">
-        <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} />
+        <Thumbnail key={`${video.id}:${coverVersion ?? 0}`} videoId={video.id} coverVersion={coverVersion} />
         {watch.watched && (
           <span className="absolute bottom-1 left-1 z-10 rounded bg-primary/90 px-1 py-0.5 text-[8px] font-bold text-primary-foreground">
             Watched
