@@ -19,6 +19,7 @@ const projectRoot = path.resolve(__dirname, '..')
 const projectRequire = createRequire(path.join(projectRoot, 'package.json'))
 const express = projectRequire('express')
 const sourcePath = path.join(__dirname, 'index.ts')
+const events = require('node:events')
 const compiledServer = require('./server-bundle.cjs')
 
 async function fixture(t) {
@@ -63,7 +64,17 @@ async function fixture(t) {
       if (id === 'express') return wrappedExpress
       if (id === 'chokidar') return { watch: () => ({ on() { return this }, async close() {} }) }
       if (id === 'child_process' || id === 'node:child_process') {
-        return { ...projectRequire('child_process'), spawn: () => { throw new Error('no spawn in shutdown tests') } }
+        return {
+          ...projectRequire('child_process'),
+          spawn: () => {
+            // A controllable fake child: it only closes when killed, so a
+            // held ffmpeg slot stays held until the shutdown drain kills it.
+            const child = new events.EventEmitter()
+            child.unref = () => {}
+            child.kill = () => { child.killed = true; child.emit('close', null, 'SIGTERM') }
+            return child
+          },
+        }
       }
       return projectRequire(id)
     },
@@ -129,4 +140,23 @@ test('SIGTERM drains, closes the database and exits cleanly; a second signal for
   // re-running the sequence against closed resources.
   f.signalHandlers.get('SIGTERM')()
   assert.deepEqual(f.exitCalls, [0, 1], 'the second signal must force-exit with code 1')
+})
+
+test('SIGTERM with an in-flight ffmpeg job drains before closing the database', async t => {
+  const f = await fixture(t)
+  // An in-flight ffmpeg job, represented by a held pool slot: the drain must
+  // wait for the deadline before killing and closing, and the fake child must
+  // receive the kill (the close callbacks settle during the bounded wait).
+  assert.equal(f.state.ffmpegPool.acquire(), true, 'the slot must be free at boot')
+  const started = Date.now()
+  f.signalHandlers.get('SIGTERM')()
+  await until(() => f.exitCalls.length > 0, 'the shutdown with an in-flight job to finish')
+
+  const elapsed = Date.now() - started
+  assert.ok(elapsed >= 1400, `the drain must wait for the in-flight job (only ${elapsed}ms)`)
+  assert.ok(elapsed < 8000, `the drain must be bounded (${elapsed}ms)`)
+  assert.deepEqual(f.exitCalls, [0])
+  assert.equal(fs.existsSync(path.join(f.root, 'data', 'videovault.db-wal')), false,
+    'the database is closed only after the drain')
+  assert.throws(() => f.state.select('SELECT COUNT(*) AS n FROM settings'), /not open/)
 })

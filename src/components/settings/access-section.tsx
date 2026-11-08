@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { getAuthStatus, setAccessPassword } from '@/lib/api'
+import { getAuthStatus, getAllowedHosts, setAccessPassword } from '@/lib/api'
 import { Lock, Loader2 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Button } from '../ui/button'
@@ -12,6 +12,7 @@ import { toast } from '../ui/toast'
 // password also pins DLNA sharing off: the protocol cannot authenticate.
 export function AccessSection() {
   const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [allowedHosts, setAllowedHosts] = useState<string[] | null>(null)
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
   const [busy, setBusy] = useState(false)
@@ -19,6 +20,7 @@ export function AccessSection() {
 
   useEffect(() => {
     getAuthStatus().then(data => setEnabled(data.enabled)).catch(() => setEnabled(null))
+    getAllowedHosts().then(data => setAllowedHosts(data.hosts)).catch(() => setAllowedHosts(null))
   }, [])
 
   const save = async (next: string) => {
@@ -113,6 +115,19 @@ export function AccessSection() {
           <p className="text-xs text-muted-foreground">
             Changes take effect on the host machine only — LAN clients cannot read or change this setting. The server may also boot with a fixed password via the <code className="rounded bg-surface-hover px-1">VIDEOVAULT_PASSWORD</code> environment variable.
           </p>
+        </div>
+      )}
+      {allowedHosts && allowedHosts.length > 0 && (
+        <div className="mt-4 border-t border-border pt-3">
+          <p className="mb-1 text-xs font-medium text-foreground">Addresses this server answers as</p>
+          <p className="mb-2 text-[11px] text-muted-foreground">
+            A browser using a different name (or one resolved from outside) is refused before the sign-in page — that is the DNS-rebinding guard. Extra names can be allowed permanently via <code className="rounded bg-surface-hover px-1">VIDEOVAULT_ALLOWED_HOSTS</code>.
+          </p>
+          <ul className="flex flex-wrap gap-1.5">
+            {allowedHosts.map(host => (
+              <li key={host} className="rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">{host}</li>
+            ))}
+          </ul>
         </div>
       )}
       {dialog}

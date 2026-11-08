@@ -1,6 +1,6 @@
 import express from 'express'
 import compression from 'compression'
-import { isLocalControlRequest, hostAllowed } from './core/access'
+import { isLocalControlRequest, hostAllowed, allowedHostsSummary } from './core/access'
 import { authGate } from './core/auth'
 import { logInfo } from './core/logger'
 import { TRUST_PROXY } from './core/server-config'
@@ -17,8 +17,38 @@ if (TRUST_PROXY) app.set('trust proxy', true)
 // any client addressing the server by its LAN IP. A browser tricked into
 // resolving an attacker-chosen domain at this machine's IP does not — DNS
 // rebinding cannot even probe the API surface, let alone a local-only gate.
+//
+// A blocked DOCUMENT navigation gets a self-contained HTML page that names the
+// requested Host, lists the accepted ones and points at a working URL: the
+// usual cause is the machine's network changing after the whitelist was
+// computed (new Wi-Fi, VPN), and a wall of JSON 403 used to lock the operator
+// out of even the login page. API and stream clients keep the JSON answer.
+const escapeHtml = (value: string) => value
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+
+function hostBlockedPage(requested: string, allowed: string[]): string {
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>VideoVault — wrong address</title></head>
+<body style="font-family: system-ui, sans-serif; background: #101418; color: #e6e6e6; max-width: 640px; margin: 10vh auto; padding: 0 24px;">
+<h1 style="font-size: 20px;">This address does not reach this VideoVault server</h1>
+<p style="line-height: 1.6;">The browser asked for <code style="color:#f87171">${escapeHtml(requested ?? '(no Host header)')}</code>,
+which is not a name of the machine running this server. That pattern is usually
+DNS rebinding, or a network change the server has not seen — try one of these instead:</p>
+<ul style="line-height: 1.8;">${allowed.map(host => `<li><a style="color:#7dd3fc" href="http://${escapeHtml(host)}:${PORT}">http://${escapeHtml(host)}:${PORT}</a></li>`).join('')}</ul>
+<p style="color:#9ca3af; font-size: 13px;">A different domain can be allowed permanently by starting the server with
+VIDEOVAULT_ALLOWED_HOSTS (comma-separated, <code>*.suffix</code> covers subdomains).</p>
+</body></html>`
+}
+
 app.use((req, res, next) => {
-  if (hostAllowed(req.get('Host'))) { next(); return }
+  const host = req.get('Host')
+  if (hostAllowed(host)) { next(); return }
+  const wantsHtml = req.method === 'GET' && String(req.headers.accept ?? '').includes('text/html')
+    && !req.path.startsWith('/api') && !req.path.startsWith('/video-stream')
+  if (wantsHtml) {
+    res.status(403).type('html').send(hostBlockedPage(host ?? '', allowedHostsSummary()))
+    return
+  }
   res.status(403).json({ success: false, error: 'Request Host is not this server' })
 })
 

@@ -26,16 +26,44 @@ function isLocalControlRequest(req: express.Request): boolean {
   }
 }
 
-// The names and addresses this deployment can legitimately be reached by: the
-// loopback aliases, every address of every local interface, and the machine's
-// hostname. The port is deliberately ignored — the identity that matters is
-// the name, which a rebinding attacker does not control. A request whose Host
-// is not on the list either comes from a browser that resolved an
-// attacker-chosen domain at this machine's IP (DNS rebinding) or from a proxy
-// that forwarded without rewriting Host; both are refused before any handler
-// runs.
-let allowedHosts: Set<string> | null = null
+// Operator opt-in extras: VIDEOVAULT_ALLOWED_HOSTS is a comma-separated list
+// of additional Host names this deployment answers as — exact names
+// (media-box.example.net) or `*.suffix` wildcards covering every subdomain
+// (*.media.internal). Everything outside this list plus the machine's own
+// identity is still refused: an attacker cannot widen the set through the
+// environment of the machine they are attacking.
+const envAllowedHosts: Array<{ exact?: string; wildcardSuffix?: string }> = (() => {
+  const raw = process.env.VIDEOVAULT_ALLOWED_HOSTS ?? ''
+  const entries: Array<{ exact?: string; wildcardSuffix?: string }> = []
+  for (const part of raw.split(',')) {
+    const entry = part.trim().toLowerCase()
+    if (!entry) continue
+    if (entry.startsWith('*.')) {
+      const wildcardSuffix = entry.slice(1) // keeps the leading dot
+      if (wildcardSuffix.length > 1) entries.push({ wildcardSuffix })
+    } else {
+      entries.push({ exact: entry })
+    }
+  }
+  return entries
+})()
 
+function hostMatchesExtraEntry(name: string): boolean {
+  return envAllowedHosts.some(entry => entry.exact
+    ? name === entry.exact
+    : name === entry.wildcardSuffix!.slice(1) || name.endsWith(entry.wildcardSuffix!))
+}
+
+// The names and addresses this deployment can legitimately be reached by: the
+// loopback aliases, the machine's hostname, every current interface address,
+// plus the operator's VIDEOVAULT_ALLOWED_HOSTS opt-ins. The set is recomputed
+// per call — os.networkInterfaces() costs microseconds, and a laptop that
+// changes Wi-Fi, renews DHCP or starts a VPN must not 403 until the process
+// restarts. The rebinding defense is indifferent to the cadence: the set is
+// derived exclusively from the machine's own identity, never from a name the
+// attacker controls. The port is deliberately ignored — the identity that
+// matters is the name (a dev server, a test harness on an ephemeral port and
+// a proxy on :80 all target the same machine).
 function computeAllowedHosts(): Set<string> {
   const hosts = new Set<string>()
   const add = (host: string) => { hosts.add(host.toLowerCase()) }
@@ -49,15 +77,13 @@ function computeAllowedHosts(): Set<string> {
       add(address.address.includes(':') ? `[${address.address}]` : address.address)
     }
   }
+  for (const entry of envAllowedHosts) add(entry.exact ?? `*${entry.wildcardSuffix}`)
   return hosts
 }
 
 function hostAllowed(host: string | undefined): boolean {
   if (!host) return false
-  if (!allowedHosts) allowedHosts = computeAllowedHosts()
-  // The Host header carries the port; the whitelist is deliberately port-blind
-  // (a dev server, a test harness on an ephemeral port and a proxy on :80 all
-  // target the same machine).
+  // The Host header carries the port; the whitelist is deliberately port-blind.
   let name = host.toLowerCase()
   if (name.startsWith('[')) {
     const end = name.indexOf(']')
@@ -67,7 +93,13 @@ function hostAllowed(host: string | undefined): boolean {
     // One colon separates name and port; several mean a bare IPv6 address.
     if (colon !== -1 && name.indexOf(':') === colon) name = name.slice(0, colon)
   }
-  return allowedHosts.has(name)
+  return hostMatchesExtraEntry(name) || computeAllowedHosts().has(name)
+}
+
+// The current answer to "which Host names does this server accept" — the
+// host-block error page and the settings section both render this list.
+function allowedHostsSummary(): string[] {
+  return [...computeAllowedHosts()].sort()
 }
 
 // Metadata writes are also trusted from same-origin LAN clients: the SPA
@@ -104,4 +136,4 @@ function isTrustedWriteRequest(req: express.Request): boolean {
   }
 }
 
-export { isLocalControlRequest, isTrustedWriteRequest, hostAllowed }
+export { isLocalControlRequest, isTrustedWriteRequest, hostAllowed, allowedHostsSummary }

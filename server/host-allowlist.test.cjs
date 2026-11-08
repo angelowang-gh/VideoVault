@@ -292,3 +292,45 @@ test('orphan listing hides absolute paths from LAN clients; cleanup is host-only
   assert.equal(hostCleanup.status, 200)
   assert.equal(hostCleanup.body.data.cleaned, 1)
 })
+
+test('VIDEOVAULT_ALLOWED_HOSTS extends the whitelist (exact and wildcard), foreign hosts stay refused', async t => {
+  const f = await fixture(t, { VIDEOVAULT_ALLOWED_HOSTS: 'mybox.example, *.media.internal' })
+  assert.equal((await f.server.request('GET', '/api/videos', { host: 'mybox.example:3001' })).status, 200,
+    'an exact env entry must be allowed')
+  assert.equal((await f.server.request('GET', '/api/videos', { host: 'cam.media.internal:3001' })).status, 200,
+    'a *.wildcard entry must cover its subdomains')
+  assert.equal((await f.server.request('GET', '/api/videos', { host: 'media.internal:3001' })).status, 200,
+    'the wildcard apex name itself must be allowed too')
+  assert.equal((await f.server.request('GET', '/api/videos', { host: 'evil.example:3001' })).status, 403,
+    'the env entry must not widen the gate for unrelated names')
+  assert.equal((await f.server.request('GET', '/api/videos', { host: 'internal:3001' })).status, 403,
+    'a suffix-only lookalike must not match the wildcard')
+})
+
+test('a blocked document navigation gets a diagnosable HTML page instead of JSON', async t => {
+  const f = await fixture(t)
+  const page = await f.server.request('GET', '/', {
+    host: 'evil.example:3001',
+    headers: { Accept: 'text/html,application/xhtml+xml' },
+  })
+  assert.equal(page.status, 403)
+  assert.match(page.headers['content-type'] ?? '', /text\/html/)
+  assert.match(page.text, /evil\.example/, 'the page must name the Host that was refused')
+  assert.match(page.text, /localhost/, 'the page must show a Host that works')
+  // API clients on the same blocked Host keep the machine-readable answer.
+  const apiCall = await f.server.request('GET', '/api/videos', { host: 'evil.example:3001' })
+  assert.equal(apiCall.status, 403)
+  assert.match(apiCall.headers['content-type'] ?? '', /json/)
+})
+
+test('the allowed-hosts listing is host-only, the settings display reads it', async t => {
+  const f = await fixture(t)
+  const hostView = await f.server.request('GET', '/api/access/allowed-hosts')
+  assert.equal(hostView.status, 200)
+  assert.ok(Array.isArray(hostView.body.data.hosts) && hostView.body.data.hosts.length > 0,
+    'the accepted names must be listed')
+  assert.ok(hostView.body.data.hosts.includes('localhost'))
+
+  const lanView = await f.server.request('GET', '/api/access/allowed-hosts', { remoteAddress: '192.168.1.50' })
+  assert.equal(lanView.status, 403, 'this machine\'s own addresses are not a LAN client\'s business')
+})

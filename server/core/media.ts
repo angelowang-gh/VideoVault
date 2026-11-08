@@ -124,6 +124,9 @@ function runFfmpegCollect(args: string[], timeoutMs = 60000, priority: FfmpegPri
     }
     let timer: NodeJS.Timeout | undefined
     const launch = () => {
+      // Shutdown: resolve without spawning (and without touching the counter —
+      // no slot was ever taken).
+      if (launchSuspended) { resolve(''); return }
       if (!canHoldSlot(background)) {
         ffmpegWaiters.push({ run: launch, background })
         return
@@ -169,6 +172,8 @@ function runFfmpeg(args: string[], timeoutMs = 60000, priority: FfmpegPriority =
       resolve(ok)
     }
     const launch = () => {
+      // Shutdown: resolve without spawning (no slot was ever taken).
+      if (launchSuspended) { resolve(false); return }
       if (!canHoldSlot(background)) {
         ffmpegWaiters.push({ run: launch, background })
         return
@@ -259,6 +264,9 @@ function probeVideoInfo(videoPath: string, priority: FfmpegPriority = 'foregroun
   return new Promise(resolve => {
     let settled = false
     const launch = () => {
+      // Shutdown: resolve with the timeout sentinel (short cache TTL) without
+      // spawning; the next boot probes for real.
+      if (launchSuspended) { resolve(PROBE_TIMEOUT_INFO); return }
       if (!canHoldSlot(background)) {
         ffmpegWaiters.push({ run: launch, background })
         return
@@ -395,6 +403,31 @@ const FFMPEG_BACKGROUND_LIMIT = FFMPEG_MAX_CONCURRENT - 2
 export type FfmpegPriority = 'foreground' | 'background'
 interface FfmpegWaiter { run: () => void; background: boolean }
 const ffmpegWaiters: FfmpegWaiter[] = []
+
+// Set by the shutdown sequence in index.ts, before the live children are
+// killed: queued launches resolve as failures instead of spawning fresh
+// ffmpeg children into a process that is closing, and every launch closure
+// checks the flag at entry.
+let launchSuspended = false
+
+export function suspendFfmpegLaunch(): void {
+  launchSuspended = true
+}
+
+// Shutdown drain: wait (bounded) for the live children to settle after the
+// kill, so their close callbacks — pool releases and the last in-flight
+// writes — land while the database is still open.
+export function drainFfmpeg(deadlineMs: number): Promise<void> {
+  const deadline = Date.now() + deadlineMs
+  return new Promise(resolve => {
+    const poll = () => {
+      if (activeFfmpeg === 0 || Date.now() >= deadline) { resolve(); return }
+      const timer = setTimeout(poll, 100)
+      timer.unref?.()
+    }
+    poll()
+  })
+}
 
 const canHoldSlot = (background: boolean): boolean =>
   activeFfmpeg < (background ? FFMPEG_BACKGROUND_LIMIT : FFMPEG_MAX_CONCURRENT)

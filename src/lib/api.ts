@@ -30,6 +30,17 @@ function redirectToSignIn(): never {
 }
 
 // --- Access password (/auth surface, outside the /api prefix) ---
+// Which Host names this deployment answers as (the settings panel's
+// "allowed hosts" display). Host-only endpoint: a LAN client gets 403.
+export async function getAllowedHosts(): Promise<{ hosts: string[] }> {
+  const res = await fetch(`${BASE}/access/allowed-hosts`, { headers: { 'Content-Type': 'application/json' } })
+  const json: ApiResponse<{ hosts: string[] }> = await res.json().catch(() => {
+    throw new ApiError(`Request failed (${res.status})`, res.status)
+  })
+  if (!json.success) throw new ApiError(json.error || 'Request failed', res.status)
+  return json.data as { hosts: string[] }
+}
+
 export async function getAuthStatus(): Promise<{ enabled: boolean; authenticated: boolean }> {
   const res = await fetch('/auth/status')
   const json: ApiResponse<{ enabled: boolean; authenticated: boolean }> = await res.json()

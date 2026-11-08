@@ -1385,6 +1385,9 @@ function enqueueConvert(item: ConvertQueueItem): void {
 
 function pumpConvertQueue(): void {
   if (convertRunning) return
+  // A shutdown kill must not be followed by the next queued conversion: the
+  // journal keeps the pending list and the next boot resumes it.
+  if (streamShuttingDown) return
   const item = convertPending.shift()
   if (!item) return
   convertRunning = true
@@ -1592,7 +1595,7 @@ export function runTranscode(videoId: string, srcPath: string, outPath: string, 
         // Runtime fallback: a hardware encoder that passed probing can still
         // fail on real input. Retry once with libx264 before reporting failure.
         // `-y` on the next launch overwrites the partial MP4 in place.
-        if (!useSoftware && resolvedEncoder !== 'libx264') {
+        if (!useSoftware && !streamShuttingDown && resolvedEncoder !== 'libx264') {
           useSoftware = true
           hwFailureTail = stderrTail.split('\n').filter(Boolean).slice(-3).join(' | ')
           console.warn(`[convert] ${resolvedEncoder} failed (code ${code}); retrying ${videoId} with libx264`)
@@ -1829,8 +1832,22 @@ export function cleanupStaleHlsDirs(): number {
   return wiped
 }
 
+// Set once by the shutdown sequence in index.ts. While it is set, kills are
+// recognisable as shutdowns and nothing may spawn a replacement ffmpeg child.
+let streamShuttingDown = false
+
+export function markShutdown(): void {
+  streamShuttingDown = true
+}
+
 export function killAllHlsTranscodes(): void {
   for (const job of hlsJobs.values()) {
+    if (streamShuttingDown && !job.abortReason) {
+      // A shutdown kill must read as an abandonment to the close handler:
+      // without abortReason it would re-plan with libx264 and spawn a fresh
+      // ffmpeg child into a process that is already closing.
+      job.abortReason = 'Server shutting down'
+    }
     if (job.idleTimer) clearInterval(job.idleTimer)
     try { job.proc?.kill() } catch { /* already gone */ }
   }

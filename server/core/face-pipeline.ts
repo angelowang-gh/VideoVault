@@ -636,14 +636,22 @@ export function reanalyzeFaces(videoIds?: string[]): number {
 
 let ticker: NodeJS.Timeout | null = null
 
+// The in-flight tick, tracked so a shutdown can wait (bounded) for the current
+// analysis instead of killing its ffmpeg children mid-write.
+let activeTick: Promise<void> | null = null
+function runTick(): void {
+  const running = tick().finally(() => { if (activeTick === running) activeTick = null })
+  activeTick = running
+}
+
 export function startFacePipeline(): void {
   if (ticker) return
   // Persisted inference cap lands before the first job, so the sessions are
   // built with the value the panel shows (not the auto half-core default).
   setFaceInferenceThreads(faceThreadsSetting())
-  ticker = setInterval(() => { void tick() }, 15_000)
+  ticker = setInterval(() => { runTick() }, 15_000)
   ticker.unref?.()
-  void tick()
+  runTick()
 }
 
 // Shutdown: an in-flight analysis loses its ffmpeg child to
@@ -651,6 +659,18 @@ export function startFacePipeline(): void {
 // resumeInterruptedFaceJob() replays on the next boot.
 export function stopFacePipeline(): void {
   if (ticker) { clearInterval(ticker); ticker = null }
+}
+
+// Shutdown drain: wait (bounded) for the in-flight analysis to settle so its
+// verdict and meta writes land while the database is still open. The deadline
+// bounds a long detection pass; whatever is unfinished after it is replayed
+// from the job journal on the next boot.
+export function drainFacePipeline(deadlineMs: number): Promise<void> {
+  if (!activeTick) return Promise.resolve()
+  return Promise.race([
+    activeTick.catch(() => { }),
+    new Promise<void>(resolve => { setTimeout(resolve, deadlineMs).unref?.() }),
+  ])
 }
 
 // Startup handoff left by a force-killed run: the video it was analyzing goes

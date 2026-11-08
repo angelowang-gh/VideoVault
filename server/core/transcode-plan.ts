@@ -2,6 +2,7 @@ import fs from 'fs'
 import { spawn } from 'child_process'
 import ffmpegPath from 'ffmpeg-static'
 import { ENCODER_PROBE_FILE } from './paths'
+import { trackFfmpegProcess } from './media'
 
 // ── Pure transcode decision logic ──
 // Everything in this file is a *decision*: which encoder to use, how to
@@ -35,6 +36,7 @@ let encoderProbe: { probedAt: number; available: string[]; probing: Promise<stri
 // is also persisted: the second cold start seeds from the file and plays
 // without any probing at all.
 const ENCODER_PROBE_SEED_TTL_MS = 24 * 60 * 60 * 1000
+const KNOWN_ENCODER_IDS = new Set<string>(HW_ENCODER_CANDIDATES.map(candidate => candidate.id))
 
 function readPersistedProbe(): { probedAt: number; available: string[] } | null {
   try {
@@ -42,7 +44,12 @@ function readPersistedProbe(): { probedAt: number; available: string[] } | null 
     if (!parsed || typeof parsed.probedAt !== 'number' || !Array.isArray(parsed.available)) return null
     if (Date.now() - parsed.probedAt > ENCODER_PROBE_SEED_TTL_MS) return null
     if (!parsed.available.every((id: unknown) => typeof id === 'string')) return null
-    return { probedAt: parsed.probedAt, available: parsed.available.map(String) }
+    // Only ids this build knows can seed the cache; anything else (a
+    // hand-edited file, an older build's hardware) degrades `auto` silently
+    // instead of probing for real.
+    const available = parsed.available.map(String).filter((id: string) => KNOWN_ENCODER_IDS.has(id))
+    if (available.length === 0) return null
+    return { probedAt: parsed.probedAt, available }
   } catch { /* missing or unreadable file — probe for real */ }
   return null
 }
@@ -52,13 +59,26 @@ if (persistedProbe) {
   encoderProbe = { probedAt: persistedProbe.probedAt, available: persistedProbe.available, probing: null }
 }
 
+// An all-fail probe (GPU driver wedge, machine under load, the 10s timeouts)
+// must NOT be persisted: the seed lives for a day, so one transient empty
+// result would disable hardware encoding for a day. The in-memory cache still
+// remembers the empty answer for the 5-minute freshness window, and
+// hasSettledEncoderProbe() below treats an empty answer as unsettled so the
+// play path retries in the background until hardware shows up.
 function persistProbe(available: string[]): void {
+  if (available.length === 0) return
   try {
     const tmpPath = `${ENCODER_PROBE_FILE}.tmp`
     fs.writeFileSync(tmpPath, JSON.stringify({ probedAt: Date.now(), available }))
     fs.renameSync(tmpPath, ENCODER_PROBE_FILE)
   } catch { /* persistence is best-effort; the in-memory cache still works */ }
 }
+
+// Probes run at most two encodes at a time: all four at once compete with the
+// first play's transcode for CPU/GPU, and the results land in the background
+// anyway. Each child is registered with the ffmpeg registry so shutdown can
+// account for it.
+const PROBE_CONCURRENCY = 2
 
 export function probeEncoders(force = false): Promise<string[]> {
   if (!force && encoderProbe && Date.now() - encoderProbe.probedAt < 5 * 60_000) return Promise.resolve(encoderProbe.available)
@@ -69,19 +89,25 @@ export function probeEncoders(force = false): Promise<string[]> {
       encoderProbe = { probedAt: Date.now(), available: [], probing: null }
       return []
     }
-    const results = await Promise.all(HW_ENCODER_CANDIDATES.map(async candidate => {
-      const ok = await new Promise<boolean>(resolve => {
-        const child = spawn(ff, [
-          '-hide_banner', '-loglevel', 'error', '-y',
-          '-f', 'lavfi', '-i', 'testsrc=duration=0.3:size=256x256:rate=10', '-frames:v', '3',
-          '-c:v', candidate.id, '-f', 'null', '-',
-        ], { windowsHide: true })
-        const timer = setTimeout(() => { try { child.kill() } catch { /* already gone */ } resolve(false) }, 10_000)
-        child.on('close', code => { clearTimeout(timer); resolve(code === 0) })
-        child.on('error', () => { clearTimeout(timer); resolve(false) })
-      })
-      return ok ? candidate.id as string : null
-    }))
+    const candidates = [...HW_ENCODER_CANDIDATES]
+    const results: Array<string | null> = []
+    for (let index = 0; index < candidates.length; index += PROBE_CONCURRENCY) {
+      const batch = candidates.slice(index, index + PROBE_CONCURRENCY)
+      results.push(...await Promise.all(batch.map(async candidate => {
+        const ok = await new Promise<boolean>(resolve => {
+          const child = spawn(ff, [
+            '-hide_banner', '-loglevel', 'error', '-y',
+            '-f', 'lavfi', '-i', 'testsrc=duration=0.3:size=256x256:rate=10', '-frames:v', '3',
+            '-c:v', candidate.id, '-f', 'null', '-',
+          ], { windowsHide: true })
+          trackFfmpegProcess(child)
+          const timer = setTimeout(() => { try { child.kill() } catch { /* already gone */ } resolve(false) }, 10_000)
+          child.on('close', code => { clearTimeout(timer); resolve(code === 0) })
+          child.on('error', () => { clearTimeout(timer); resolve(false) })
+        })
+        return ok ? candidate.id as string : null
+      })))
+    }
     const available = results.filter((id): id is string => id !== null)
     encoderProbe = { probedAt: Date.now(), available, probing: null }
     persistProbe(available)
@@ -97,12 +123,15 @@ export function cachedEncoders(): string[] {
   return encoderProbe?.available ?? []
 }
 
-// True when a settled probe result exists (in memory or seeded from the
-// persisted file). First-time callers that see false should start with the
-// libx264 fallback and fire a background probeEncoders() — waiting for the
-// probe in line is what made cold first plays miss the first-segment window.
+// True when a settled, non-empty probe result exists (in memory or seeded
+// from the persisted file). First-time callers that see false should start
+// with the libx264 fallback and fire a background probeEncoders() — waiting
+// for the probe in line is what made cold first plays miss the first-segment
+// window. An EMPTY answer deliberately reads as unsettled: the play path
+// keeps re-probing in the background (bounded by the 5-minute freshness) so
+// hardware that reappears is picked up instead of locked out for a day.
 export function hasSettledEncoderProbe(): boolean {
-  return encoderProbe !== null && !encoderProbe.probing
+  return encoderProbe !== null && !encoderProbe.probing && encoderProbe.available.length > 0
 }
 
 // The probe really encodes sample frames, which a sandboxed test against a
@@ -126,21 +155,33 @@ export function resolveConvertEncoder(encoder: string, available: string[]): str
 // Filter availability is probed once: the HDR tone-mapping chain needs
 // zscale + tonemap, which not every ffmpeg build ships.
 let filterProbe: { zscale: boolean; tonemap: boolean } | null = null
-export function probeFilterSupport(): Promise<{ zscale: boolean; tonemap: boolean }> {
+export function probeFilterSupport(timeoutMs = 15_000): Promise<{ zscale: boolean; tonemap: boolean }> {
   if (filterProbe) return Promise.resolve(filterProbe)
   const ff = ffmpegPath
   if (!ff) return Promise.resolve({ zscale: false, tonemap: false })
   return new Promise(resolve => {
+    let settled = false
+    const settle = (result: { zscale: boolean; tonemap: boolean }) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      filterProbe = result
+      resolve(result)
+    }
     const child = spawn(ff, ['-hide_banner', '-filters'], { windowsHide: true })
     let out = ''
     child.stdout?.on('data', (d: Buffer) => { out += d.toString() })
-    const timer = setTimeout(() => { try { child.kill() } catch { /* already gone */ } }, 15_000)
-    child.on('close', () => {
-      clearTimeout(timer)
-      filterProbe = { zscale: /zscale/.test(out), tonemap: /tonemap/.test(out) }
-      resolve(filterProbe)
-    })
-    child.on('error', () => { clearTimeout(timer); filterProbe = { zscale: false, tonemap: false }; resolve(filterProbe) })
+    // The timeout must RESOLVE, not just kill: a child that ignores SIGTERM
+    // used to leave this promise pending forever, wedging the HLS job (and
+    // its concurrency slot) until eviction. Whatever output arrived before
+    // the deadline is parsed — the retry-on-next-launch contract stays
+    // intact because filterProbe keeps the answer.
+    const timer = setTimeout(() => {
+      try { child.kill() } catch { /* already gone */ }
+      settle({ zscale: /zscale/.test(out), tonemap: /tonemap/.test(out) })
+    }, timeoutMs)
+    child.on('close', () => settle({ zscale: /zscale/.test(out), tonemap: /tonemap/.test(out) }))
+    child.on('error', () => settle({ zscale: false, tonemap: false }))
   })
 }
 

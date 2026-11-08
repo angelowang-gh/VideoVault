@@ -11,16 +11,16 @@ import {
 } from './core/data'
 import { syncLibraryWatchers, closeLibraryWatchers, markProductionListening, verifyCopiedFile } from './core/scan'
 import { HLS_DIR } from './core/paths'
-import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, enforceDerivedCacheLimit, restoreConvertQueue, remuxToMp4, runTranscode } from './routes/stream'
+import { cleanupStaleHlsDirs, killAllHlsTranscodes, markShutdown, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, enforceDerivedCacheLimit, restoreConvertQueue, remuxToMp4, runTranscode } from './routes/stream'
 import { startDlna, stopDlna } from './routes/dlna'
 import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode } from './routes/stream'
-import { seedEncoderProbeForTests, resetEncoderProbeForTests, probeEncoders, cachedEncoders, hasSettledEncoderProbe } from './core/transcode-plan'
-import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, terminateAllFfmpeg, activeFfmpegCount, recordDecodeFailure, isDecodeFailureCached, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT } from './core/media'
+import { seedEncoderProbeForTests, resetEncoderProbeForTests, probeEncoders, cachedEncoders, hasSettledEncoderProbe, probeFilterSupport } from './core/transcode-plan'
+import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, terminateAllFfmpeg, suspendFfmpegLaunch, drainFfmpeg, activeFfmpegCount, recordDecodeFailure, isDecodeFailureCached, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT } from './core/media'
 import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
 import { BIND_LOOPBACK } from './core/server-config'
-import { startFacePipeline, stopFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, configureFacePipeline, isWithinNightWindow, getNightWindow, reanalyzeFaces, isAcceptableFaceDetection, resumeInterruptedFaceJob } from './core/face-pipeline'
-import { startMetaBackfill, stopMetaBackfill, getMetaBackfillStatus, __drainMetaBackfillForTests, __resetMetaBackfillForTests } from './core/meta-backfill'
+import { startFacePipeline, stopFacePipeline, drainFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, configureFacePipeline, isWithinNightWindow, getNightWindow, reanalyzeFaces, isAcceptableFaceDetection, resumeInterruptedFaceJob } from './core/face-pipeline'
+import { startMetaBackfill, stopMetaBackfill, drainMetaBackfill, getMetaBackfillStatus, __drainMetaBackfillForTests, __resetMetaBackfillForTests } from './core/meta-backfill'
 import { facePoseMetrics, alignedSharpness } from './core/face-engine'
 import { isUserNamedCluster, planClusterMerges } from './core/face-recluster'
 import { logError } from './core/logger'
@@ -157,18 +157,27 @@ async function shutdown(): Promise<void> {
     const timer = setTimeout(() => { httpServer.closeAllConnections(); resolve() }, SHUTDOWN_DRAIN_MS)
     timer.unref?.()
   })
-  // 2. Media children — the live HLS transcode plus every other ffmpeg job.
-  // A killed -y writer only ever loses a rebuildable cache artifact.
-  killAllHlsTranscodes()
-  terminateAllFfmpeg()
-  // 3. Background queues and tickers. The duplicate-hash write queue is a
-  // synchronous flush; a face analysis in flight loses its verdict to the job
-  // journal, which resumeInterruptedFaceJob() replays on the next boot.
+  // 2. Stop the tickers and background queues FIRST, then let whatever is in
+  //    flight settle while the database is still open: an in-flight face
+  //    analysis or probe writes its verdict and meta through real handles
+  //    instead of feeding the job journal. The deadlines bound a long pass;
+  //    whatever is unfinished is replayed by the startup resume paths.
+  markShutdown()
+  suspendFfmpegLaunch()
   stopFacePipeline()
   stopMetaBackfill()
   stopWalCheckpointTimer()
+  await drainFacePipeline(2500)
+  await drainMetaBackfill(2500)
+  // 3. Now kill the remaining ffmpeg children (live HLS transcode first —
+  //    its job is marked abandoned so the close handler cannot relaunch —
+  //    then every other ffmpeg job) and wait (bounded) for their close
+  //    callbacks to release the pool and settle.
+  killAllHlsTranscodes()
+  terminateAllFfmpeg()
+  await drainFfmpeg(1500)
+  // 4. Flush and discovery.
   flushHashWrites()
-  // 4. Filesystem watchers and discovery.
   closeLibraryWatchers()
   stopDlna()
   // 5. Database: final WAL checkpoint and handle release.
@@ -307,6 +316,7 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
       cached: cachedEncoders,
       settled: hasSettledEncoderProbe,
       seed: seedEncoderProbeForTests,
+      probeFilters: probeFilterSupport,
     },
     // Backup list + user-facing restore with the manifest cache diff; the
     // restore closes and reopens the module-level handle, so tests must call

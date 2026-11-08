@@ -23,7 +23,7 @@ const HW_CANDIDATE_IDS = ['h264_nvenc', 'h264_qsv', 'h264_amf', 'h264_mf']
 // Compiles the bundle in a VM whose cwd is a fresh temp root (DATA_DIR).
 // Probe-shaped spawns (`testsrc=`) resolve close(0) after spawnDelayMs so the
 // parallel/serial difference is measurable; anything else refuses to spawn.
-function bootSandbox({ spawnDelayMs = 0, seedAvailable, seedProbedAt } = {}) {
+function bootSandbox({ spawnDelayMs = 0, seedAvailable, seedProbedAt, probeExitCode = 0 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-encprobe-'))
   if (seedAvailable !== undefined) {
     fs.mkdirSync(path.join(root, 'data'), { recursive: true })
@@ -42,7 +42,17 @@ function bootSandbox({ spawnDelayMs = 0, seedAvailable, seedProbedAt } = {}) {
         const child = new events.EventEmitter()
         child.unref = () => {}
         child.kill = () => {}
-        setTimeout(() => child.emit('close', 0), spawnDelayMs)
+        setTimeout(() => child.emit('close', probeExitCode), spawnDelayMs)
+        return child
+      }
+      if (Array.isArray(args) && args.includes('-filters')) {
+        // A `-filters` child that streams its listing but NEVER closes: the
+        // probe's timeout must settle the promise from the accumulated output.
+        const child = new events.EventEmitter()
+        child.unref = () => {}
+        child.kill = () => {}
+        child.stdout = new events.EventEmitter()
+        setTimeout(() => child.stdout.emit('data', Buffer.from(' ... zscale ... tonemap ...')), 40)
         return child
       }
       throw new Error('unexpected spawn in encoder-probe test: ' + args.join(' '))
@@ -78,6 +88,7 @@ function bootSandbox({ spawnDelayMs = 0, seedAvailable, seedProbedAt } = {}) {
     reset: () => module.exports.__test.encoderProbeTest.reset(),
     cached: () => module.exports.__test.encoderProbeTest.cached(),
     settled: () => module.exports.__test.encoderProbeTest.settled(),
+    probeFilters: timeoutMs => module.exports.__test.encoderProbeTest.probeFilters(timeoutMs),
     close: () => module.exports.__closeDatabase?.(),
   }
   return hooks
@@ -90,7 +101,7 @@ function teardown(t, hooks) {
   })
 }
 
-test('candidates probe in parallel, the result lands in memory and on disk', async t => {
+test('candidates probe two at a time, the result lands in memory and on disk', async t => {
   const hooks = bootSandbox({ spawnDelayMs: 700 })
   teardown(t, hooks)
   assert.equal(hooks.settled(), false, 'no persisted seed: nothing is settled at boot')
@@ -99,7 +110,8 @@ test('candidates probe in parallel, the result lands in memory and on disk', asy
   const available = await hooks.probe(true)
   const elapsed = Date.now() - started
   assert.deepEqual(Array.from(available).sort(), HW_CANDIDATE_IDS.sort(), 'every candidate answers')
-  assert.ok(elapsed < 2200, `parallel probing must not serialize (${elapsed}ms; serial would be ≥2800ms)`)
+  assert.ok(elapsed >= 1200, `two-lane probing should take both batches (${elapsed}ms)`)
+  assert.ok(elapsed < 2200, `two-lane probing must stay far below the serial bound (${elapsed}ms; serial would be ≥2800ms)`)
   assert.equal(hooks.spawnCalls.length, HW_CANDIDATE_IDS.length, 'one spawn per candidate')
   assert.equal(hooks.settled(), true)
 
@@ -134,4 +146,48 @@ test('a stale persisted seed is ignored and force-probing rewrites the file', as
   const persisted = JSON.parse(fs.readFileSync(path.join(hooks.root, 'data', 'encoder-probe.json'), 'utf8'))
   assert.deepEqual(persisted.available.sort(), HW_CANDIDATE_IDS.sort(), 'the rewritten seed carries the fresh result')
   assert.ok(Date.now() - persisted.probedAt < 60_000, 'the rewritten seed carries a fresh timestamp')
+})
+
+test('an all-fail probe is not persisted and re-probes instead of locking hardware out', async t => {
+  const hooks = bootSandbox({ spawnDelayMs: 30, probeExitCode: 1 })
+  teardown(t, hooks)
+  const available = await hooks.probe(true)
+  assert.deepEqual(Array.from(available), [], 'no candidate survives a failing probe')
+  assert.equal(fs.existsSync(path.join(hooks.root, 'data', 'encoder-probe.json')), false,
+    'an empty result must not be persisted — a transient failure must not disable hardware for a day')
+  assert.equal(hooks.settled(), false, 'an empty answer reads as unsettled so the play path re-probes')
+
+  // The 5-minute in-memory freshness bounds the re-probe: an immediate
+  // low-effort probe answers from the cache without spawning again.
+  const spawnedBefore = hooks.spawnCalls.length
+  await hooks.probe(false)
+  assert.equal(hooks.spawnCalls.length, spawnedBefore, 'the freshness window prevents a probe storm')
+})
+
+test('a persisted seed with unknown encoder ids is rejected', async t => {
+  const hooks = bootSandbox({ seedAvailable: ['h264_superGPU', 'h264_nvenc'] })
+  teardown(t, hooks)
+  // The bogus id is filtered, leaving the known one — partial seeds stay valid,
+  // fully-unknown seeds behave like no seed at all.
+  assert.deepEqual(Array.from(hooks.cached()), ['h264_nvenc'])
+  assert.equal(hooks.settled(), true)
+
+  const allBogus = bootSandbox({ seedAvailable: ['h264_superGPU'] })
+  teardown(t, allBogus)
+  assert.equal(allBogus.settled(), false, 'a seed with no known id must not settle the probe')
+})
+
+test('probeFilterSupport settles on the timeout with the output it already saw', async t => {
+  const hooks = bootSandbox({})
+  teardown(t, hooks)
+  const started = Date.now()
+  const filters = await hooks.probeFilters(200)
+  const elapsed = Date.now() - started
+  assert.equal(filters.zscale, true, 'zscale must be parsed from the accumulated output')
+  assert.equal(filters.tonemap, true, 'tonemap must be parsed from the accumulated output')
+  assert.ok(elapsed < 5000, `the timeout must settle the probe (${elapsed}ms), never leave it pending`)
+  // Settled once: a second call answers from cache without spawning.
+  const before = hooks.spawnCalls.length
+  await hooks.probeFilters(200)
+  assert.equal(hooks.spawnCalls.length, before, 'the filter probe is answered from cache afterwards')
 })

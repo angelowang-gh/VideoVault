@@ -133,17 +133,36 @@ async function tickOnce(): Promise<void> {
   }
 }
 
+// The in-flight tick, tracked so a shutdown can wait (bounded) for the current
+// chunk instead of dropping its writes on a closed handle.
+let activeTick: Promise<void> | null = null
+function runTick(): void {
+  const running = tick().finally(() => { if (activeTick === running) activeTick = null })
+  activeTick = running
+}
+
 export function startMetaBackfill(): void {
   if (ticker) return
-  ticker = setInterval(() => { void tick() }, TICK_MS)
+  ticker = setInterval(() => { runTick() }, TICK_MS)
   ticker.unref?.()
-  void tick()
+  runTick()
 }
 
 // Shutdown: the pending set re-derives from the library on the next boot, so
 // an interrupted tick loses nothing.
 export function stopMetaBackfill(): void {
   if (ticker) { clearInterval(ticker); ticker = null }
+}
+
+// Shutdown drain: wait (bounded) for the in-flight chunk — between chunks the
+// pause checks stop the loop naturally, so the deadline only covers the one
+// running write batch.
+export function drainMetaBackfill(deadlineMs: number): Promise<void> {
+  if (!activeTick) return Promise.resolve()
+  return Promise.race([
+    activeTick.catch(() => { }),
+    new Promise<void>(resolve => { setTimeout(resolve, deadlineMs).unref?.() }),
+  ])
 }
 
 export function getMetaBackfillStatus(): MetaBackfillStatus {

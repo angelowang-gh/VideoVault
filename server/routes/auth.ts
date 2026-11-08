@@ -1,6 +1,6 @@
 import express from 'express'
 import { app } from '../app'
-import { isLocalControlRequest } from '../core/access'
+import { isLocalControlRequest, allowedHostsSummary } from '../core/access'
 import { stopDlna } from './dlna'
 import {
   hasPassword, verifyPassword, setPassword,
@@ -116,6 +116,18 @@ app.post('/auth/logout', (req, res) => {
   destroyRequestSession(req)
   clearSessionCookieHeader(req, res)
   res.json({ success: true, data: {} })
+})
+
+// Which Host names this deployment answers as — backing data for the
+// settings panel's "allowed hosts" display (the host-block error page links
+// the same list). Host-only: the list enumerates this machine's own
+// addresses, which a LAN client has no business reading.
+app.get('/api/access/allowed-hosts', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Allowed hosts are only available to local clients' })
+    return
+  }
+  res.json({ success: true, data: { hosts: allowedHostsSummary() } })
 })
 
 // Public status: the settings panel reads it to render the password section.
