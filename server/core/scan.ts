@@ -640,15 +640,47 @@ function purgeVideoData(data: AppData, videoId: string) {
   persistVideoPurge(videoId, [...affectedClusters], removedSuppressedIds)
 }
 // Cross-device renames fail, so a move falls back to copy + verify + unlink.
+// The verify is a full chunk-by-chunk byte comparison: a size check alone once
+// passed a truncated or mid-write copy (equal sizes, different bytes) and then
+// deleted the only source copy the user had.
+export function verifyCopiedFile(from: string, to: string): void {
+  if (fs.statSync(from).size !== fs.statSync(to).size) {
+    throw new Error('cross-drive copy could not be verified')
+  }
+  const chunkSize = 1024 * 1024
+  const sourceBuffer = Buffer.alloc(chunkSize)
+  const targetBuffer = Buffer.alloc(chunkSize)
+  const sourceFd = fs.openSync(from, 'r')
+  const targetFd = fs.openSync(to, 'r')
+  try {
+    let position = 0
+    for (;;) {
+      const sourceBytes = fs.readSync(sourceFd, sourceBuffer, 0, chunkSize, position)
+      const targetBytes = fs.readSync(targetFd, targetBuffer, 0, chunkSize, position)
+      if (sourceBytes !== targetBytes
+        || !sourceBuffer.subarray(0, sourceBytes).equals(targetBuffer.subarray(0, targetBytes))) {
+        throw new Error('cross-drive copy could not be verified')
+      }
+      if (sourceBytes === 0) return
+      position += sourceBytes
+    }
+  } finally {
+    fs.closeSync(sourceFd)
+    fs.closeSync(targetFd)
+  }
+}
+
 function moveVideoFile(from: string, to: string) {
   try {
     fs.renameSync(from, to)
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err
     fs.copyFileSync(from, to)
-    if (fs.statSync(from).size !== fs.statSync(to).size) {
+    try {
+      verifyCopiedFile(from, to)
+    } catch (err) {
       try { fs.rmSync(to, { force: true }) } catch { /* best effort */ }
-      throw new Error('cross-drive copy could not be verified')
+      throw err
     }
     fs.rmSync(from, { force: true })
   }

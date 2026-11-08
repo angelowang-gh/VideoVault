@@ -249,6 +249,11 @@ function parseProbeOutput(stderr: string): ProbeInfo {
   return result
 }
 
+// The timeout answer, distinguishable by identity in probeVideoInfoCached: a
+// probe that *timed out* (slow network share, healthy file) must not be
+// recorded like a corrupt file — it gets a short TTL and a real retry.
+const PROBE_TIMEOUT_INFO: ProbeInfo = {}
+
 function probeVideoInfo(videoPath: string, priority: FfmpegPriority = 'foreground'): Promise<ProbeInfo> {
   const background = priority === 'background'
   return new Promise(resolve => {
@@ -273,7 +278,7 @@ function probeVideoInfo(videoPath: string, priority: FfmpegPriority = 'foregroun
       let stderr = ''
       proc.stdout?.resume()
       proc.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
-      const timer = setTimeout(() => { try { proc.kill() } catch { /* already gone */ } finish({}) }, 20000)
+      const timer = setTimeout(() => { try { proc.kill() } catch { /* already gone */ } finish(PROBE_TIMEOUT_INFO) }, 20000)
       proc.on('close', () => finish(parseProbeOutput(stderr)))
       proc.on('error', () => finish({}))
     }
@@ -285,27 +290,29 @@ function probeVideoInfo(videoPath: string, priority: FfmpegPriority = 'foregroun
 // A source ffmpeg cannot read at all (corrupt container, dead stream) fails
 // every probe and every capture identically. Without remembering that, each
 // card mount or hover respawns the probe/thumbnail/shot attempts forever —
-// one bad file could pin the whole ffmpeg pool. Failures are remembered for
-// a day; manual shot regeneration is the escape hatch.
+// one bad file could pin the whole ffmpeg pool. Real read failures are
+// remembered for a day; manual shot regeneration is the escape hatch. A
+// FFmpeg *timeout* is a different animal: on a slow network share a perfectly
+// healthy file can exceed the probe budget, so timeouts only get a short TTL
+// (the next card browse retries for real) instead of a day-long CORRUPT badge.
 const DECODE_FAILURE_TTL_MS = 24 * 60 * 60 * 1000
-const decodeFailures = new Map<string, number>()
+export const PROBE_TIMEOUT_TTL_MS = 5 * 60 * 1000
+const decodeFailures = new Map<string, { failedAt: number; ttlMs: number }>()
 
 function isDecodeFailureCached(videoId: string): boolean {
-  const failedAt = decodeFailures.get(videoId)
-  if (failedAt === undefined) return false
-  if (Date.now() - failedAt > DECODE_FAILURE_TTL_MS) {
+  const entry = decodeFailures.get(videoId)
+  if (!entry) return false
+  if (Date.now() - entry.failedAt > entry.ttlMs) {
     decodeFailures.delete(videoId)
     return false
   }
   return true
 }
 
-function recordDecodeFailure(videoId: string): void {
-  if (decodeFailures.has(videoId)) {
-    decodeFailures.set(videoId, Date.now())
-    return
-  }
-  decodeFailures.set(videoId, Date.now())
+function recordDecodeFailure(videoId: string, ttlMs = DECODE_FAILURE_TTL_MS): void {
+  const cached = decodeFailures.has(videoId)
+  decodeFailures.set(videoId, { failedAt: Date.now(), ttlMs })
+  if (cached) return
   // The card badge (meta.undecodable) is derived from this cache, so clients
   // must refresh to pick the new state up.
   noteVideoMetaChanged(videoId)
@@ -329,7 +336,7 @@ function probeVideoInfoCached(videoId: string, videoPath: string, priority: Ffmp
   // clears any stale mark.
   void job.then(info => {
     if (info.codec || info.width || info.duration) clearDecodeFailure(videoId)
-    else recordDecodeFailure(videoId)
+    else recordDecodeFailure(videoId, info === PROBE_TIMEOUT_INFO ? PROBE_TIMEOUT_TTL_MS : DECODE_FAILURE_TTL_MS)
   }, () => recordDecodeFailure(videoId))
   return job
 }
@@ -433,6 +440,11 @@ export function deferFfmpegLaunch(launch: () => void, priority: FfmpegPriority =
 // Lets a test assert the pool is whole again after a job ends — by timeout,
 // spawn failure or normal exit — without reaching into module internals.
 export function activeFfmpegCount(): number { return activeFfmpeg }
+
+// Health surface: how many sources are currently flagged unreadable. A large
+// and growing number points at a systematic problem (offline network share,
+// storage dying) rather than a handful of bad files.
+export function decodeFailureCount(): number { return decodeFailures.size }
 
 export {
   streamFile, parseRangeHeader, THUMB_WIDTH, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT,

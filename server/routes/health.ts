@@ -1,4 +1,5 @@
 import fs from 'fs'
+import { spawn } from 'child_process'
 import express from 'express'
 import ffmpegPath from 'ffmpeg-static'
 import { app } from '../app'
@@ -8,15 +9,42 @@ import { scanPathsHealth } from '../core/scan'
 import { getFacePipelineStatus } from '../core/face-pipeline'
 import { getMetaBackfillStatus } from '../core/meta-backfill'
 import { hasFaceModels } from '../core/face-engine'
+import { activeFfmpegCount, decodeFailureCount } from '../core/media'
+
+// ffmpeg-static only promises a path; a broken install (deleted binary,
+// quarantined by antivirus) would still report "available". Actually running
+// `-version` — cheap, and cached for a minute so monitor polling does not
+// spawn-storm — turns that into a real signal.
+type FfmpegVersionCheck = { outcome: 'ok' | 'failed' | 'timeout'; checkedAt: number }
+let ffmpegVersionCache: FfmpegVersionCheck | null = null
+const FFMPEG_VERSION_CACHE_MS = 60 * 1000
+
+async function checkFfmpegVersion(): Promise<FfmpegVersionCheck> {
+  if (ffmpegVersionCache && Date.now() - ffmpegVersionCache.checkedAt < FFMPEG_VERSION_CACHE_MS) {
+    return ffmpegVersionCache
+  }
+  const outcome = new Promise<FfmpegVersionCheck['outcome']>(resolve => {
+    if (!ffmpegPath) { resolve('failed'); return }
+    const child = spawn(ffmpegPath, ['-version'], { windowsHide: true })
+    const timer = setTimeout(() => { try { child.kill() } catch { /* already gone */ } resolve('timeout') }, 3000)
+    child.on('close', code => { clearTimeout(timer); resolve(code === 0 ? 'ok' : 'failed') })
+    child.on('error', () => { clearTimeout(timer); resolve('failed') })
+  })
+  const check = { outcome: await outcome, checkedAt: Date.now() }
+  ffmpegVersionCache = check
+  return check
+}
 
 // One endpoint an external monitor (or the settings page) can poll. It reports
 // the dependencies a video server actually fails on — a writable database,
-// ffmpeg, the face models, disk headroom and folder reachability — instead of
-// only "the process answers", which the scan-health route already covered.
-app.get('/api/health', (_req, res) => {
+// a working ffmpeg, the face models, disk headroom and folder reachability —
+// instead of only "the process answers", which the scan-health route already
+// covered.
+app.get('/api/health', async (_req, res) => {
   const database = getDatabaseHealth()
   const paths = scanPathsHealth(loadData().scanPaths)
   const offlinePaths = paths.filter(entry => entry.status !== 'online')
+  const ffmpegVersion = await checkFfmpegVersion()
   let disk: { freeBytes: number; totalBytes: number } | null = null
   try {
     const stats = fs.statfsSync(DATA_DIR)
@@ -24,7 +52,9 @@ app.get('/api/health', (_req, res) => {
   } catch { /* statfs unsupported or the data directory is missing */ }
 
   const data = {
-    status: database.writable && ffmpegPath ? (offlinePaths.length > 0 ? 'degraded' : 'ok') : 'degraded',
+    status: database.writable && ffmpegVersion.outcome === 'ok'
+      ? (offlinePaths.length > 0 ? 'degraded' : 'ok')
+      : 'degraded',
     uptimeSeconds: Math.round(process.uptime()),
     database: { ...database, lastDiskFullAt: getLastDiskFullAt() },
     // Wall-clock timestamps of the last published backup and its quick_check
@@ -32,7 +62,12 @@ app.get('/api/health', (_req, res) => {
     // stale value knows the backup pipeline silently stopped.
     backups: getBackupHealth(),
     disk,
-    ffmpeg: { available: !!ffmpegPath },
+    ffmpeg: { available: !!ffmpegPath, versionCheck: ffmpegVersion.outcome, checkedAt: ffmpegVersion.checkedAt },
+    // Workload signals: ffmpeg children in flight and sources currently
+    // flagged unreadable. A climbing decodeFailures number points at a
+    // systematic problem (offline share, storage dying), not a few bad files.
+    ffmpegActive: activeFfmpegCount(),
+    decodeFailures: decodeFailureCount(),
     faceModels: { ready: hasFaceModels() },
     scanPaths: { complete: offlinePaths.length === 0, total: paths.length, unreachable: offlinePaths.length },
     queues: { faces: getFacePipelineStatus(), metadata: getMetaBackfillStatus() },

@@ -85,7 +85,10 @@ function reinstateDeletedVideo(data: AppData, record: DeletedVideoRecord): void 
 // size, time) next to a `$R<id>` content file on the same volume. Matching by
 // name + size and moving the content file back is deterministic, synchronous
 // and language-neutral — no Shell COM dialogs involved.
-function restoreFromRecycleBin(name: string, size: number, targetPath: string): Promise<boolean> {
+// Exported for the batch-delete compensation: an interrupted or rolled-back
+// batch leaves recycled files whose database side must be undone by moving
+// them back out of the recycle bin, exactly like a manual trash restore.
+export async function restoreFromRecycleBin(name: string, size: number, targetPath: string): Promise<boolean> {
   const esc = (value: string) => value.replace(/'/g, "''")
   const script = [
     "$ErrorActionPreference = 'Stop'",

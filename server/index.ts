@@ -9,14 +9,14 @@ import {
   listDatabaseBackupsDetailed, restoreDatabaseBackup, stopWalCheckpointTimer,
   DB_FILE, DATA_DIR, collectCacheStats, resetCacheStatsMemo,
 } from './core/data'
-import { syncLibraryWatchers, closeLibraryWatchers, markProductionListening } from './core/scan'
+import { syncLibraryWatchers, closeLibraryWatchers, markProductionListening, verifyCopiedFile } from './core/scan'
 import { HLS_DIR } from './core/paths'
 import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, enforceDerivedCacheLimit, restoreConvertQueue, remuxToMp4, runTranscode } from './routes/stream'
 import { startDlna, stopDlna } from './routes/dlna'
 import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode } from './routes/stream'
-import { seedEncoderProbeForTests } from './core/transcode-plan'
-import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, terminateAllFfmpeg, activeFfmpegCount, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT } from './core/media'
+import { seedEncoderProbeForTests, resetEncoderProbeForTests, probeEncoders, cachedEncoders, hasSettledEncoderProbe } from './core/transcode-plan'
+import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, terminateAllFfmpeg, activeFfmpegCount, recordDecodeFailure, isDecodeFailureCached, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT } from './core/media'
 import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
 import { BIND_LOOPBACK } from './core/server-config'
 import { startFacePipeline, stopFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, configureFacePipeline, isWithinNightWindow, getNightWindow, reanalyzeFaces, isAcceptableFaceDetection, resumeInterruptedFaceJob } from './core/face-pipeline'
@@ -28,7 +28,9 @@ import { logError } from './core/logger'
 // Route modules register their handlers on import; the order mirrors the
 // original single-file registration order.
 import './routes/library'
+import { completeInterruptedBatchOps } from './routes/library'
 import { __countsComputationsForTests, restoreInterruptedCacheRebuild } from './routes/library'
+import { journalBatchDelete, journalBatchMove } from './routes/batch-ops'
 import './routes/duplicates'
 import './routes/meta'
 import './routes/collections'
@@ -213,6 +215,9 @@ const onListening = () => {
   restoreConvertQueue()
   resumeInterruptedFaceJob()
   restoreInterruptedCacheRebuild()
+  // A batch delete/move interrupted between its file mutations and its
+  // database commit is finished here, before anything watches the folders.
+  completeInterruptedBatchOps()
   sweepOrphanFfmpeg(staleHlsDirs)
   // Restarts must resume watching the configured folders without waiting for
   // a first client request; resyncs afterwards are no-op key comparisons.
@@ -244,6 +249,16 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
   ;(module as { exports: Record<string, unknown> }).exports.__test = {
     backupDatabaseFile, listDbBackups, closeDatabase,
     getState,
+    // Pure fs helper: the cross-drive copy verifier, unit-tested without a
+    // second drive (verifyCopiedFile itself is device-independent).
+    verifyCopiedFile,
+    // Decode-failure TTL test hook: plant a short-TTL mark and watch it age
+    // out (the probe-timeout path is a 5-minute cache, not a day-long badge).
+    recordDecodeFailure, isDecodeFailureCached,
+    // Batch-op journal hooks: plant the interrupted states the startup
+    // recovery finishes, without hand-writing the journal file format.
+    journalBatchDelete, journalBatchMove,
+    completeBatchOps: completeInterruptedBatchOps,
     getSnapshot: () => readLibrarySnapshotRows(),
     // Raw escape hatch for test fixtures that must plant values JSON cannot
     // carry (e.g. Infinity descriptors), followed by a memory reload.
@@ -283,6 +298,16 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
       status: getMetaBackfillStatus,
     },
     mergeSuggestionsTest: __mergeSuggestionsTest(),
+    // Encoder-probe test hooks: drive/reset the cache and read its settled
+    // state without spawning a single ffmpeg (the persistence file lives in
+    // the sandbox cwd's data/ and is the fixture's to plant or remove).
+    encoderProbeTest: {
+      probe: probeEncoders,
+      reset: resetEncoderProbeForTests,
+      cached: cachedEncoders,
+      settled: hasSettledEncoderProbe,
+      seed: seedEncoderProbeForTests,
+    },
     // Backup list + user-facing restore with the manifest cache diff; the
     // restore closes and reopens the module-level handle, so tests must call
     // it through the same surface the route uses.

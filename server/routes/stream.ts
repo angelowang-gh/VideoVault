@@ -21,7 +21,7 @@ import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { clearJob, journalJob, readJob } from '../core/job-journal'
 import {
   HW_ENCODER_CANDIDATES, LIVE_SCALE_CAP, cachedEncoders,
-  planLiveTranscode, probeEncoders, probeFilterSupport,
+  planLiveTranscode, probeEncoders, probeFilterSupport, hasSettledEncoderProbe,
   resolveConvertEncoder, videoEncoderArgs,
   type LiveTranscodeInput, type LiveTranscodePlan,
 } from '../core/transcode-plan'
@@ -605,12 +605,20 @@ function startHlsTranscode(videoId: string, quality: HlsQuality, srcPath: string
     if (job.settled) return // abandoned while queued
     if (!plan) {
       void (async () => {
-        const [availableEncoders, filters, info] = await Promise.all([
-          probeEncoders(),
+        const [filters, info] = await Promise.all([
           probeFilterSupport(),
           probeVideoInfoCached(videoId, srcPath),
         ])
         if (job.settled) return
+        // A settled probe result (in memory, or seeded from the persisted
+        // file) applies immediately. When nothing is settled yet, do NOT wait
+        // in line: a GPU-less cold start burns the whole 30s first-segment
+        // window on probing alone, and the player 503s before ffmpeg even
+        // launches. Start with libx264 (an empty list falls back through
+        // resolveConvertEncoder) and probe in the background so the next play
+        // picks hardware acceleration up.
+        const availableEncoders = hasSettledEncoderProbe() ? cachedEncoders() : []
+        if (!hasSettledEncoderProbe()) void probeEncoders().catch(() => { /* next play re-probes */ })
         const data = loadData()
         planInput = {
           encoder: data.convertEncoder ?? 'auto',

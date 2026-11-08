@@ -36,7 +36,22 @@ const { startServer } = (() => {
         if (id === 'express') return wrappedExpress
         if (id === 'chokidar') return { watch: () => ({ on() { return this }, async close() {} }) }
         if (id === 'child_process' || id === 'node:child_process') {
-          return { ...projectRequire('child_process'), spawn: () => { throw new Error('no spawn in backup tests') } }
+          const events = projectRequire('events')
+          return {
+            ...projectRequire('child_process'),
+            spawn: (command, args, options) => {
+              // The health route's cached `ffmpeg -version` probe is allowed:
+              // it must succeed deterministically without a real binary.
+              if (Array.isArray(args) && args.includes('-version')) {
+                const child = new events.EventEmitter()
+                child.unref = () => {}
+                child.kill = () => {}
+                setImmediate(() => child.emit('close', 0))
+                return child
+              }
+              throw new Error('no spawn in backup tests')
+            },
+          }
         }
         if (id === 'fs' && fsOverride) return fsOverride
         return projectRequire(id)
@@ -329,4 +344,11 @@ test('/api/health reports backup freshness timestamps', async t => {
   assert.ok(after.backups.lastBackupVerifiedAt > 0, 'the verification time must surface')
   assert.ok(after.backups.lastBackupVerifiedAt >= after.backups.lastBackupAt,
     'verification happens at publish time, never before it')
+  // The shallow `!!ffmpegPath` check became a real probe plus workload counts.
+  assert.equal(after.ffmpeg.available, true)
+  assert.equal(after.ffmpeg.versionCheck, 'ok', 'a working ffmpeg must pass its -version probe')
+  assert.ok(Number.isInteger(after.ffmpeg.checkedAt) && after.ffmpeg.checkedAt > 0)
+  assert.equal(typeof after.ffmpegActive, 'number')
+  assert.equal(typeof after.decodeFailures, 'number')
+  assert.ok(after.status === 'ok' || after.status === 'degraded')
 })

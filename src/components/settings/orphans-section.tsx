@@ -115,8 +115,8 @@ export function OrphanDataSection() {
             <div key={entry.id} className="flex items-center gap-3 rounded-lg border border-border bg-surface px-2.5 py-2">
               <div className="min-w-0 flex-1">
                 <p className="truncate text-xs font-medium text-foreground" title={entry.name}>{entry.name}</p>
-                <p className="truncate text-[11px] text-muted-foreground" title={entry.path ?? entry.id}>
-                  {entry.path ?? entry.id}
+                <p className="truncate text-[11px] text-muted-foreground" title={entry.id}>
+                  {entry.id}
                   {entry.size !== null && entry.size > 0 ? ` · ${formatFileSize(entry.size)}` : ''}
                   <span className="ml-2 rounded bg-surface-hover px-1 text-[10px] uppercase">{entry.kinds.join('/')}</span>
                 </p>

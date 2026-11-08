@@ -1,5 +1,7 @@
+import fs from 'fs'
 import { spawn } from 'child_process'
 import ffmpegPath from 'ffmpeg-static'
+import { ENCODER_PROBE_FILE } from './paths'
 
 // ── Pure transcode decision logic ──
 // Everything in this file is a *decision*: which encoder to use, how to
@@ -26,14 +28,48 @@ let encoderProbe: { probedAt: number; available: string[]; probing: Promise<stri
 // fails at runtime without the hardware present. The single 256x256 sample is
 // intentionally cheap; runtime failures on real inputs are covered by the
 // libx264 fallback in the close handler rather than by a slower probe.
+//
+// All candidates probe at once — they are independent processes, and the old
+// serial loop burned up to 4×10s while the HLS first-segment window is 30s,
+// which alone caused first-play 503s on GPU-less machines. The settled result
+// is also persisted: the second cold start seeds from the file and plays
+// without any probing at all.
+const ENCODER_PROBE_SEED_TTL_MS = 24 * 60 * 60 * 1000
+
+function readPersistedProbe(): { probedAt: number; available: string[] } | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(ENCODER_PROBE_FILE, 'utf8'))
+    if (!parsed || typeof parsed.probedAt !== 'number' || !Array.isArray(parsed.available)) return null
+    if (Date.now() - parsed.probedAt > ENCODER_PROBE_SEED_TTL_MS) return null
+    if (!parsed.available.every((id: unknown) => typeof id === 'string')) return null
+    return { probedAt: parsed.probedAt, available: parsed.available.map(String) }
+  } catch { /* missing or unreadable file — probe for real */ }
+  return null
+}
+
+const persistedProbe = readPersistedProbe()
+if (persistedProbe) {
+  encoderProbe = { probedAt: persistedProbe.probedAt, available: persistedProbe.available, probing: null }
+}
+
+function persistProbe(available: string[]): void {
+  try {
+    const tmpPath = `${ENCODER_PROBE_FILE}.tmp`
+    fs.writeFileSync(tmpPath, JSON.stringify({ probedAt: Date.now(), available }))
+    fs.renameSync(tmpPath, ENCODER_PROBE_FILE)
+  } catch { /* persistence is best-effort; the in-memory cache still works */ }
+}
+
 export function probeEncoders(force = false): Promise<string[]> {
   if (!force && encoderProbe && Date.now() - encoderProbe.probedAt < 5 * 60_000) return Promise.resolve(encoderProbe.available)
   if (encoderProbe?.probing) return encoderProbe.probing
   const probing = (async () => {
-    const available: string[] = []
     const ff = ffmpegPath
-    if (!ff) return available
-    for (const candidate of HW_ENCODER_CANDIDATES) {
+    if (!ff) {
+      encoderProbe = { probedAt: Date.now(), available: [], probing: null }
+      return []
+    }
+    const results = await Promise.all(HW_ENCODER_CANDIDATES.map(async candidate => {
       const ok = await new Promise<boolean>(resolve => {
         const child = spawn(ff, [
           '-hide_banner', '-loglevel', 'error', '-y',
@@ -44,9 +80,11 @@ export function probeEncoders(force = false): Promise<string[]> {
         child.on('close', code => { clearTimeout(timer); resolve(code === 0) })
         child.on('error', () => { clearTimeout(timer); resolve(false) })
       })
-      if (ok) available.push(candidate.id)
-    }
+      return ok ? candidate.id as string : null
+    }))
+    const available = results.filter((id): id is string => id !== null)
     encoderProbe = { probedAt: Date.now(), available, probing: null }
+    persistProbe(available)
     return available
   })()
   encoderProbe = { probedAt: encoderProbe?.probedAt ?? 0, available: encoderProbe?.available ?? [], probing }
@@ -59,12 +97,24 @@ export function cachedEncoders(): string[] {
   return encoderProbe?.available ?? []
 }
 
+// True when a settled probe result exists (in memory or seeded from the
+// persisted file). First-time callers that see false should start with the
+// libx264 fallback and fire a background probeEncoders() — waiting for the
+// probe in line is what made cold first plays miss the first-segment window.
+export function hasSettledEncoderProbe(): boolean {
+  return encoderProbe !== null && !encoderProbe.probing
+}
+
 // The probe really encodes sample frames, which a sandboxed test against a
 // fake ffmpeg binary can never do. Seeding the cache directly lets the
 // spawn-failure leak tests reach the hardware-encoder fallback branch — the
 // only path where a settled job used to relaunch unmanaged.
 export function seedEncoderProbeForTests(available: string[]): void {
   encoderProbe = { probedAt: Date.now(), available, probing: null }
+}
+
+export function resetEncoderProbeForTests(): void {
+  encoderProbe = null
 }
 
 export function resolveConvertEncoder(encoder: string, available: string[]): string {

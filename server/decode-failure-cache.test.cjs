@@ -79,6 +79,7 @@ async function startServer(tempRoot) {
   })
   return {
     spawnCalls,
+    state: module.exports.__test,
     async stop() {
       if (typeof module.exports.__test.hlsStopAll === 'function') {
         module.exports.__test.hlsStopAll()
@@ -158,6 +159,7 @@ async function fixture(t) {
   const spawnsFor = file => server.spawnCalls.filter(args => args.includes(file)).length
   return {
     server, spawnsFor,
+    state: server.state,
     healthy: { path: healthy, id: idFor(healthy) },
     brokenA: { path: brokenA, id: idFor(brokenA) },
     brokenB: { path: brokenB, id: idFor(brokenB) },
@@ -268,4 +270,17 @@ test('a failed live transcode is reported and cooled down', async t => {
   const status = await f.server.request('GET', `/api/videos/${f.brokenB.id}/hls-status`)
   assert.equal(status.status, 200)
   assert.ok(status.body.data.error, 'hls-status must carry the failure reason for the player panel')
+})
+
+test('a decode-failure mark with a short TTL ages out on its own', async t => {
+  // The probe-*timeout* path records with a 5-minute TTL instead of the
+  // day-long corrupt badge: on a slow network share a healthy file misses the
+  // probe budget, and the next browse must retry for real instead of the file
+  // staying flagged undecodable for a day.
+  const f = await fixture(t)
+  assert.equal(f.state.isDecodeFailureCached('v_timeouted'), false)
+  f.state.recordDecodeFailure('v_timeouted', 120)
+  assert.equal(f.state.isDecodeFailureCached('v_timeouted'), true, 'the short-TTL mark is live while fresh')
+  await new Promise(resolve => setTimeout(resolve, 200))
+  assert.equal(f.state.isDecodeFailureCached('v_timeouted'), false, 'the mark ages out at its own TTL')
 })

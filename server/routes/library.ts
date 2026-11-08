@@ -30,6 +30,8 @@ import { parseSeriesInfo } from '../../src/lib/series'
 import { getPinyinKeys, warmPinyin } from '../../src/lib/pinyin'
 import { ensureThumbnail, ensureShots, enforceDerivedCacheLimit } from './stream'
 import { startDlna, stopDlna } from './dlna'
+import { journalBatchDelete, clearBatchDelete, journalBatchMove, clearBatchMove, readBatchDeleteJournal, readBatchMoveJournal } from './batch-ops'
+import { restoreFromRecycleBin } from './trash'
 import { syncDuplicatePaths, isInsideVideoRoot, videoStatKey, scanPathsKey, validateDuplicateFile } from './duplicates'
 
 // The query path is synchronous, so the dictionary must already be in memory
@@ -1181,9 +1183,16 @@ app.post('/api/videos/batch-delete', async (req, res) => {
     res.status(501).json({ success: false, error: 'Recycle bin deletion is only supported on Windows' })
     return
   }
+  // Journal the intent before the first file moves: files-first leaves one
+  // dangerous window (recycled, database not committed) and the startup
+  // recovery in routes/batch-ops.ts finishes exactly that state.
+  journalBatchDelete(videos.map(video => ({
+    videoId: video.id, path: path.resolve(video.path), name: video.name, size: video.size,
+  })))
   try {
     await deleteToRecycleBin(videos.map(video => path.resolve(video.path)))
   } catch (err) {
+    clearBatchDelete() // nothing was recycled
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Recycle bin deletion failed' })
     return
   }
@@ -1212,11 +1221,18 @@ app.post('/api/videos/batch-delete', async (req, res) => {
       }
     })
   } catch (err) {
-    // The transaction rolled back, so the database still knows every video;
-    // report instead of hanging the request on an unhandled rejection.
+    // The transaction rolled back, so the database still knows every video —
+    // but the files are already in the recycle bin. Put them back so both
+    // sides agree the deletion did not happen; whatever cannot be restored
+    // stays journaled for the startup recovery, which finishes the database
+    // side for exactly those files.
+    const restored = await Promise.all(videos.map(video =>
+      restoreFromRecycleBin(video.name, video.size, path.resolve(video.path)).catch(() => false)))
+    if (restored.every(ok => ok)) clearBatchDelete()
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Batch delete failed' })
     return
   }
+  clearBatchDelete()
   invalidateScanCache()
   const body = { success: true, data: { deleted, kept } }
   rememberIdempotentBatch(req, 200, body)
@@ -1253,41 +1269,67 @@ app.post('/api/videos/batch-move', (req, res) => {
   }
   const moved: Array<{ oldId: string; newId: string; name: string; path: string }> = []
   const failed: Array<{ id: string; error: string }> = []
+  // Journal the intent before the first file moves, then move the files
+  // OUTSIDE the database transaction: a cross-drive copy of a multi-GB file
+  // must not hold the write lock for minutes, and the journal covers the
+  // crash window (see routes/batch-ops.ts). Per-file failures land in
+  // `failed` exactly as before.
+  journalBatchMove(videos.map(video => ({
+    videoId: video.id, from: path.resolve(video.path), to: path.join(target, video.name),
+    name: video.name, size: video.size,
+  })))
+  const movedFiles: Array<{ oldId: string; from: string; path: string; name: string }> = []
+  for (const video of videos) {
+    const source = path.resolve(video.path)
+    const destination = path.join(target, video.name)
+    try {
+      if (source === destination) throw new Error('already in the target folder')
+      if (fs.existsSync(destination)) throw new Error('a file with the same name exists in the target folder')
+      moveVideoFile(source, destination)
+    } catch (err) {
+      failed.push({ id: video.id, error: err instanceof Error ? err.message : 'move failed' })
+      continue
+    }
+    movedFiles.push({ oldId: video.id, from: source, path: destination, name: video.name })
+  }
   const snapshot = loadLibrarySnapshot()
   let snapshotChanged = false
-  // One transaction for the whole batch, like batch-delete: a failure part-way
-  // rolls every migration back instead of leaving half the ids migrated.
+  // One transaction migrating exactly the files that moved: a failure part-way
+  // rolls every id back instead of leaving half of them migrated.
   try {
     withDbTransaction(() => {
-      for (const video of videos) {
-        const source = path.resolve(video.path)
-        const destination = path.join(target, video.name)
-        try {
-          if (source === destination) throw new Error('already in the target folder')
-          if (fs.existsSync(destination)) throw new Error('a file with the same name exists in the target folder')
-          moveVideoFile(source, destination)
-        } catch (err) {
-          failed.push({ id: video.id, error: err instanceof Error ? err.message : 'move failed' })
-          continue
-        }
-        const newId = generateVideoId(destination)
-        migrateVideoData(data, video.id, newId)
-        if (snapshot[video.id]) {
-          delete snapshot[video.id]
-          snapshot[newId] = { path: destination, name: video.name, size: fs.statSync(destination).size }
+      for (const movedFile of movedFiles) {
+        const newId = generateVideoId(movedFile.path)
+        migrateVideoData(data, movedFile.oldId, newId)
+        if (snapshot[movedFile.oldId]) {
+          delete snapshot[movedFile.oldId]
+          snapshot[newId] = { path: movedFile.path, name: movedFile.name, size: fs.statSync(movedFile.path).size }
           snapshotChanged = true
         }
-        moved.push({ oldId: video.id, newId, name: video.name, path: destination })
+        moved.push({ oldId: movedFile.oldId, newId, name: movedFile.name, path: movedFile.path })
       }
       if (snapshotChanged) {
         saveLibrarySnapshot(snapshot)
       }
     })
   } catch (err) {
-    // Rolled back with the transaction — see batch-delete.
+    // The database rolled back to the old ids — move the files back so both
+    // sides agree the move did not happen. Whatever cannot move back stays
+    // journaled for the startup recovery, which re-runs the migration for
+    // exactly those files.
+    let allRestored = true
+    for (const movedFile of movedFiles) {
+      try {
+        moveVideoFile(movedFile.path, movedFile.from)
+      } catch {
+        allRestored = false
+      }
+    }
+    if (allRestored) clearBatchMove()
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Batch move failed' })
     return
   }
+  clearBatchMove()
   invalidateScanCache()
   const response = { success: true, data: { moved, failed } }
   rememberIdempotentBatch(req, 200, response)
@@ -1297,10 +1339,14 @@ app.post('/api/videos/batch-move', (req, res) => {
 
 app.get('/api/library/orphans', (_req, res) => {
   const scanHealth = scanPathsHealth(loadData().scanPaths)
+  // Every readable client may list orphans, so the entries carry no absolute
+  // filesystem paths — those stay behind the host-only preview, which is the
+  // step that leads to a destructive action.
+  const entries = listOrphanEntries().map(({ path: _path, ...entry }) => entry)
   res.json({
     success: true,
     data: {
-      entries: listOrphanEntries(),
+      entries,
       scanHealth: { complete: isScanComplete(scanHealth), paths: scanHealth },
     },
   })
@@ -1335,8 +1381,12 @@ function cleanupScope(ids: string[]): { ids: string[]; targets: string[] } {
 }
 
 app.post('/api/library/orphans/cleanup/preview', (req, res) => {
-  if (!isTrustedWriteRequest(req)) {
-    res.status(403).json({ success: false, error: 'Cleanup is only available to the host machine or same-origin clients' })
+  // Cleanup erases organization data and scrubs it from the daily backups —
+  // the same destructive class as trash purge, so the same host-only rule
+  // applies (a same-origin LAN client or a no-Origin script must not reach it
+  // even with no access password set).
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Cleanup is only available to local clients' })
     return
   }
   if (!req.is('application/json')) {
@@ -1362,8 +1412,10 @@ app.post('/api/library/orphans/cleanup/preview', (req, res) => {
 })
 
 app.post('/api/library/orphans/cleanup', (req, res) => {
-  if (!isTrustedWriteRequest(req)) {
-    res.status(403).json({ success: false, error: 'Cleanup is only available to the host machine or same-origin clients' })
+  // Host-only, same as the preview (see above) and the trash purge: this
+  // scrubs the backups, so no recovery path remains.
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Cleanup is only available to local clients' })
     return
   }
   if (!req.is('application/json')) {
@@ -1419,6 +1471,60 @@ export interface LibrarySnapshotEntry {
 }
 
 type LibrarySnapshot = Record<string, LibrarySnapshotEntry>
+
+// --- Interrupted batch operations ---
+// See routes/batch-ops.ts for the three-layer design. Files-first leaves one
+// interrupted shape per operation (files mutated, database not committed);
+// ids are path-derived, so finishing the database side is deterministic. A
+// committed purge/migration leaves no old-id records behind — re-running one
+// would downgrade the trash record the commit kept — so only videos whose
+// records are still documented are completed.
+export function completeInterruptedBatchOps(): void {
+  const deleteJournal = readBatchDeleteJournal()
+  if (deleteJournal?.items?.length) {
+    const missing = deleteJournal.items.filter(item => !fs.existsSync(item.path))
+    if (missing.length > 0) {
+      const snapshot = loadLibrarySnapshot()
+      let snapshotChanged = false
+      const data = loadData()
+      withDbTransaction(() => {
+        for (const item of missing) {
+          if (data.videoMeta[item.videoId] === undefined && !snapshot[item.videoId]) continue
+          stashDeletedVideo(data, { id: item.videoId, path: item.path, name: item.name, size: item.size } as VideoInfo)
+          purgeVideoData(data, item.videoId)
+          if (snapshot[item.videoId]) { delete snapshot[item.videoId]; snapshotChanged = true }
+        }
+        if (snapshotChanged) saveLibrarySnapshot(snapshot)
+      })
+      console.log(`[batch-ops] finished the interrupted batch delete: ${missing.length} video(s)`)
+    }
+    clearBatchDelete()
+  }
+  const moveJournal = readBatchMoveJournal()
+  if (moveJournal?.items?.length) {
+    const moved = moveJournal.items.filter(item => fs.existsSync(item.to) && !fs.existsSync(item.from))
+    if (moved.length > 0) {
+      const snapshot = loadLibrarySnapshot()
+      let snapshotChanged = false
+      const data = loadData()
+      withDbTransaction(() => {
+        for (const item of moved) {
+          if (data.videoMeta[item.videoId] === undefined && !snapshot[item.videoId]) continue
+          const newId = generateVideoId(item.to)
+          migrateVideoData(data, item.videoId, newId)
+          if (snapshot[item.videoId]) {
+            delete snapshot[item.videoId]
+            snapshot[newId] = { path: item.to, name: item.name, size: fs.statSync(item.to).size }
+            snapshotChanged = true
+          }
+        }
+        if (snapshotChanged) saveLibrarySnapshot(snapshot)
+      })
+      console.log(`[batch-ops] finished the interrupted batch move: ${moved.length} video(s)`)
+    }
+    clearBatchMove()
+  }
+}
 
 function loadLibrarySnapshot(): LibrarySnapshot {
   return readLibrarySnapshotRows()

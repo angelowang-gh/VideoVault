@@ -6,6 +6,9 @@ import path from 'path'
 // renamed aside.
 const DATA_DIR = path.join(process.cwd(), 'data')
 const DB_FILE = path.join(DATA_DIR, 'videovault.db')
+// Persisted encoder-probe result: the second cold start must not re-pay the
+// hardware probing cost before the first playable segment.
+const ENCODER_PROBE_FILE = path.join(DATA_DIR, 'encoder-probe.json')
 const LEGACY_DATA_FILE = path.join(DATA_DIR, 'app-data.json')
 const LEGACY_SNAPSHOT_FILE = path.join(DATA_DIR, 'library-snapshot.json')
 const THUMB_DIR = path.join(DATA_DIR, 'thumbnails')
@@ -104,7 +107,7 @@ function toExternalArgs(args: string[]): string[] {
 }
 
 export {
-  DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE,
+  DATA_DIR, DB_FILE, ENCODER_PROBE_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE,
   THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, MODELS_DIR, FACE_FRAMES_DIR,
   VIDEO_EXTENSIONS, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS,
   ensureDataDir, getFaceThumbPath, saveFaceThumb, getThumbPath, getCoverPath,

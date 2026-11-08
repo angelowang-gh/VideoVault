@@ -147,7 +147,7 @@ async function fixture(t, env) {
   assert.equal(warm.status, 200)
   const video = warm.body.data.videos.find(entry => entry.path === videoPath)
   assert.ok(video, 'the fixture video must be indexed')
-  return { root, id: video.id, videoPath, server }
+  return { root, id: video.id, videoPath, server, state: server.state }
 }
 
 const REBINDING_HOST = 'evil.example:3001'
@@ -254,4 +254,41 @@ test('session cookies gain the Secure flag when the request arrived over TLS', a
   assert.equal(plainLogin.status, 200)
   assert.doesNotMatch(String(plainLogin.headers['set-cookie']), /Secure/,
     'a plain-HTTP login must not send an unsendable Secure cookie')
+})
+
+test('orphan listing hides absolute paths from LAN clients; cleanup is host-only', async t => {
+  const f = await fixture(t)
+  // A record whose video is gone is an orphan; plant one directly.
+  f.state.exec("INSERT OR IGNORE INTO video_meta (video_id, meta) VALUES ('v_orphan1', '{}')")
+  f.state.reload()
+
+  const lanList = await f.server.request('GET', '/api/library/orphans', { remoteAddress: '192.168.1.50' })
+  assert.equal(lanList.status, 200)
+  const orphan = lanList.body.data.entries.find(entry => entry.id === 'v_orphan1')
+  assert.ok(orphan, 'the planted orphan must be listed')
+  assert.equal('path' in orphan, false, 'the readable listing must not expose absolute paths')
+
+  // Cleanup scrubs the daily backups — the destructive class reserved for the
+  // host machine, so a LAN write-level client (even same-origin, even with no
+  // password set) is refused at both the preview and the write.
+  const lanPreview = await f.server.request('POST', '/api/library/orphans/cleanup/preview', {
+    body: { ids: ['v_orphan1'] }, remoteAddress: '192.168.1.50',
+  })
+  assert.equal(lanPreview.status, 403)
+  const lanCleanup = await f.server.request('POST', '/api/library/orphans/cleanup', {
+    body: { ids: ['v_orphan1'], previewToken: 'x' }, remoteAddress: '192.168.1.50',
+  })
+  assert.equal(lanCleanup.status, 403)
+
+  // The host flow is unchanged: scoped preview, token-checked cleanup.
+  const hostPreview = await f.server.request('POST', '/api/library/orphans/cleanup/preview', {
+    body: { ids: ['v_orphan1'] },
+  })
+  assert.equal(hostPreview.status, 200)
+  assert.equal(hostPreview.body.data.targets, 1)
+  const hostCleanup = await f.server.request('POST', '/api/library/orphans/cleanup', {
+    body: { ids: ['v_orphan1'], previewToken: hostPreview.body.data.previewToken },
+  })
+  assert.equal(hostCleanup.status, 200)
+  assert.equal(hostCleanup.body.data.cleaned, 1)
 })

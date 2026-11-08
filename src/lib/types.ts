@@ -88,11 +88,13 @@ export function isLegacyCodec(codec?: string): boolean {
   return !!codec && LEGACY_VIDEO_CODECS.has(codec)
 }
 
-// A record/cache entry whose video no longer exists on disk.
+// A record/cache entry whose video no longer exists on disk. The list
+// endpoint omits the absolute path (readable by every client); only the
+// host-only cleanup preview still carries it.
 export interface OrphanEntry {
   id: string
   name: string
-  path: string | null
+  path?: string | null
   size: number | null
   kinds: string[]
 }
