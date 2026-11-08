@@ -520,6 +520,17 @@ function syncLibraryWatchers(scanPaths: string[]): void {
   watcher.on('error', (err: unknown) => console.error('[watch]', err instanceof Error ? err.message : err))
   libraryWatcher = watcher
 }
+
+// Shutdown: release the chokidar handles and the debounced version bump, so
+// nothing fires against a draining server. The next syncLibraryWatchers()
+// rebuilds the watch from scratch (the key is reset below on purpose).
+function closeLibraryWatchers(): void {
+  const closing = libraryWatcher
+  libraryWatcher = null
+  libraryWatchedKey = ''
+  if (libraryChangeTimer) { clearTimeout(libraryChangeTimer); libraryChangeTimer = null }
+  void closing?.close().catch(() => {})
+}
 function scanDirectory(
   dirPath: string,
   videoTags: Record<string, string[]>,
@@ -725,7 +736,7 @@ export function getScanFreshnessStamp(scanPaths: string[]): string {
 
 export {
   generateVideoId, classifyDuration, classifyResolution, classifyOrientation, scanDirectoryRaw, invalidateScanCache, scanDirectory,
-  getActiveVideoIds, noteLibraryStructureChanged, syncLibraryWatchers, purgeVideoData, moveVideoFile,
+  getActiveVideoIds, noteLibraryStructureChanged, syncLibraryWatchers, closeLibraryWatchers, purgeVideoData, moveVideoFile,
   lookupVideoRaw, findVideo, scanPathStatus, scanPathsHealth, isScanComplete, scheduleScanRevalidate,
   inferVideoYear, seedScanPathDefaults, applyScanPathDefaults,
 }

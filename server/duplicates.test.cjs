@@ -2784,3 +2784,37 @@ test('prefix mode prefilter never confirms a prefix collision as a duplicate', a
   // The fixture's teardown asserts the idle state route; drop the override.
   await f.api('POST', duplicateStateRoute, { prefixMb: 0 })
 })
+
+test('a failed confirmation re-read never degrades to the prefix digest', async t => {
+  // Twin files share every sample window and the 1MB prefix, so both reach the
+  // confirmation stage. Every hashing phase starts with a read at position 0,
+  // and the worker hashes serially: sample(a), sample(b), prefix(a), prefix(b),
+  // then full(a) — so the third position-0 read on twin-a is exactly the
+  // confirmation re-read's first chunk, with both prefix digests already in
+  // hand. Rewriting twin-a (same bytes, fresh mtime) precisely then makes that
+  // full re-read fail. The video must then land in failed — the stored prefix
+  // digest must never stand in as a verdict, or the twins would confirm as
+  // duplicates again.
+  const size = 2.5 * 1024 * 1024
+  const base = Buffer.alloc(size, 7)
+  const f = await fixture(t, {
+    'library/twin-a.mp4': base,
+    'library/twin-b.mp4': base,
+  })
+  let twinAPositionZeroReads = 0
+  f.io.afterRead = ({ file, position }) => {
+    if (file !== f.paths['library/twin-a.mp4'] || position !== 0) return
+    twinAPositionZeroReads += 1
+    // Fail the re-read from its second chunk on. The file bytes on disk stay
+    // untouched on purpose: a real modification would change the stat identity
+    // and restart the whole run instead of exercising this failure path.
+    if (twinAPositionZeroReads === 3) f.io.failReads.add(file)
+  }
+  await f.api('POST', duplicateStateRoute, { prefixMb: 1 })
+  const data = await f.finishAll()
+  assert.equal(data.failed, 1, 'twin-a must be reported failed, never confirmed')
+  assert.equal(data.processed, 2)
+  assertGroups(f, data, [])
+  // The fixture's teardown asserts the idle state route; drop the override.
+  await f.api('POST', duplicateStateRoute, { prefixMb: 0 })
+})

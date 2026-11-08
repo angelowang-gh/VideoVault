@@ -646,6 +646,13 @@ export function startFacePipeline(): void {
   void tick()
 }
 
+// Shutdown: an in-flight analysis loses its ffmpeg child to
+// terminateAllFfmpeg() and its verdict to the job journal, which
+// resumeInterruptedFaceJob() replays on the next boot.
+export function stopFacePipeline(): void {
+  if (ticker) { clearInterval(ticker); ticker = null }
+}
+
 // Startup handoff left by a force-killed run: the video it was analyzing goes
 // to the front of the queue instead of waiting for the next pending sweep.
 // Returns 1 when an interrupted job was found and re-queued.

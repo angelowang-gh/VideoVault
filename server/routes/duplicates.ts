@@ -247,16 +247,27 @@ async function waitForDuplicateResume(run: DuplicateRun): Promise<void> {
   }
 }
 
-async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, sample: boolean): Promise<string> {
+// The three read modes, kept explicit so no caller can silently read less
+// than it believes: 'sample' hashes three 64KB windows (cheap grouping),
+// 'prefix' is the prefilter and may truncate to the first N MB, 'full' always
+// reads the entire file and is the only mode allowed to confirm duplicates.
+type DuplicateHashMode = 'sample' | 'prefix' | 'full'
+
+async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, mode: DuplicateHashMode): Promise<string> {
   await waitForDuplicateResume(run)
   await validateDuplicateFile(file)
   requireCurrentDuplicateRun(run)
   // A truncated digest is not a full-file digest: never mix the two in one cache
   // entry, or a later full check would accept a prefix hash as full-file proof.
+  // Truncated digests therefore bypass the cache below in both directions, so
+  // the sample/full slots — and the duplicate_hashes table — only ever hold
+  // digests of what their names claim.
   const prefixBytes = duplicatePrefixMb * 1024 * 1024
-  const truncated = !sample && prefixBytes > 0 && file.size > prefixBytes
+  const truncated = mode === 'prefix' && prefixBytes > 0 && file.size > prefixBytes
   const cached = truncated ? undefined : lookupCachedHashes(file.key)
-  const digest = sample ? cached?.sample : cached?.full
+  // 'prefix' on a file at or under the prefix limit reads the whole file, so
+  // its digest genuinely is the full digest and shares the 'full' slot.
+  const digest = mode === 'sample' ? cached?.sample : cached?.full
   if (digest !== undefined) return digest
   const handle = await fs.promises.open(file.path,
     fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0))
@@ -267,7 +278,7 @@ async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, sample:
     await validateDuplicateFile(file)
     requireCurrentDuplicateRun(run)
     const hash = createHash('sha256')
-    if (sample) {
+    if (mode === 'sample') {
       const length = Math.min(file.size, DUPLICATE_SAMPLE_BYTES)
       const buffer = Buffer.alloc(length)
       for (const position of [0, Math.floor((file.size - length) / 2), file.size - length]) {
@@ -307,7 +318,7 @@ async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, sample:
   }
   requireCurrentDuplicateRun(run)
   if (!truncated) {
-    const entry = { ...cached, [sample ? 'sample' : 'full']: result }
+    const entry = { ...cached, [mode === 'sample' ? 'sample' : 'full']: result }
     duplicateHashes.set(file.key, entry)
     hashWriteQueue.set(file.key, entry)
   }
@@ -336,7 +347,7 @@ async function detectDuplicates(run: DuplicateRun): Promise<void> {
     const bySample = new Map<string, DuplicateFile[]>()
     for (const file of files) {
       try {
-        const sample = file.size > DUPLICATE_SAMPLE_BYTES * 3 ? await hashDuplicateFile(file, run, true) : 'small'
+        const sample = file.size > DUPLICATE_SAMPLE_BYTES * 3 ? await hashDuplicateFile(file, run, 'sample') : 'small'
         requireCurrentDuplicateRun(run)
         const group = bySample.get(sample) || []
         group.push(file)
@@ -365,7 +376,7 @@ async function detectDuplicates(run: DuplicateRun): Promise<void> {
         const byPrefix = new Map<string, DuplicateFile[]>()
         for (const file of candidates) {
           try {
-            const digest = await hashDuplicateFile(file, run, false)
+            const digest = await hashDuplicateFile(file, run, 'prefix')
             digestOf.set(file, digest)
             const group = byPrefix.get(digest) || []
             group.push(file)
@@ -387,11 +398,17 @@ async function detectDuplicates(run: DuplicateRun): Promise<void> {
         for (const file of group) {
           try {
             const prefixDigest = digestOf.get(file)
-            // A stored prefix digest must not confirm anything: re-hash the
-            // full file whenever the prefilter only read the first N MB.
+            // A stored prefix digest must not confirm anything: only a digest
+            // that covered the whole file may stand in for the 'full' read,
+            // which is exactly the case when the file fits under the prefix
+            // limit. Everything larger is re-hashed with mode 'full', which
+            // ignores the prefix setting entirely. If that full read fails,
+            // the catch below files the video under run.failed — the prefilter
+            // digest is never used as a verdict, so a truncated hash can never
+            // confirm a duplicate.
             const digest = prefixDigest !== undefined && file.size <= prefixBytes
               ? prefixDigest
-              : await hashDuplicateFile(file, run, false)
+              : await hashDuplicateFile(file, run, 'full')
             await waitForDuplicateResume(run)
             const key = `${file.size}:${digest}`
             const members = confirmed.get(key) || []

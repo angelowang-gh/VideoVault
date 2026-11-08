@@ -6,20 +6,21 @@ import { app, PORT } from './app'
 import {
   loadData, backupDatabaseFile, listDbBackups, closeDatabase, getState,
   readLibrarySnapshotRows, execSql, selectSql, reloadData, resetBackupCheckGate, seedState,
-  listDatabaseBackupsDetailed, restoreDatabaseBackup,
+  listDatabaseBackupsDetailed, restoreDatabaseBackup, stopWalCheckpointTimer,
   DB_FILE, DATA_DIR, collectCacheStats, resetCacheStatsMemo,
 } from './core/data'
-import { syncLibraryWatchers, markProductionListening } from './core/scan'
+import { syncLibraryWatchers, closeLibraryWatchers, markProductionListening } from './core/scan'
 import { HLS_DIR } from './core/paths'
 import { cleanupStaleHlsDirs, killAllHlsTranscodes, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, enforceDerivedCacheLimit, restoreConvertQueue, remuxToMp4, runTranscode } from './routes/stream'
 import { startDlna, stopDlna } from './routes/dlna'
 import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode } from './routes/stream'
 import { seedEncoderProbeForTests } from './core/transcode-plan'
-import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, activeFfmpegCount, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT } from './core/media'
+import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, terminateAllFfmpeg, activeFfmpegCount, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT } from './core/media'
 import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
-import { startFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, configureFacePipeline, isWithinNightWindow, getNightWindow, reanalyzeFaces, isAcceptableFaceDetection, resumeInterruptedFaceJob } from './core/face-pipeline'
-import { startMetaBackfill, getMetaBackfillStatus, __drainMetaBackfillForTests, __resetMetaBackfillForTests } from './core/meta-backfill'
+import { BIND_LOOPBACK } from './core/server-config'
+import { startFacePipeline, stopFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, configureFacePipeline, isWithinNightWindow, getNightWindow, reanalyzeFaces, isAcceptableFaceDetection, resumeInterruptedFaceJob } from './core/face-pipeline'
+import { startMetaBackfill, stopMetaBackfill, getMetaBackfillStatus, __drainMetaBackfillForTests, __resetMetaBackfillForTests } from './core/meta-backfill'
 import { facePoseMetrics, alignedSharpness } from './core/face-engine'
 import { isUserNamedCluster, planClusterMerges } from './core/face-recluster'
 import { logError } from './core/logger'
@@ -119,19 +120,59 @@ if (!process.env.NODE_TEST_CONTEXT) {
 // would keep writing into a directory the next startup wipes as stale.
 process.on('exit', () => {
   killAllHlsTranscodes()
+  terminateAllFfmpeg()
   stopDlna()
 })
 
-// 'exit' only runs on a graceful Node shutdown. Ctrl+C and SIGTERM terminate
-// the process without it, so ffmpeg children would survive them. The handlers
-// cover every signal-led shutdown; a force kill (taskkill /F) cannot run any
-// handler at all — the orphan sweep below reaps what that leaves behind.
+// 'exit' only runs on a graceful Node shutdown. Ctrl+C and SIGTERM used to
+// force an immediate exit: in-flight requests died mid-answer, every ffmpeg
+// child beyond the live HLS transcodes survived, and the database was neither
+// checkpointed nor closed. A signal now runs shutdown() below; a second signal
+// force-exits, and the drain deadline bounds a wedged step. A force kill
+// (taskkill /F) cannot run any handler at all — the orphan sweep in the listen
+// callback reaps what that leaves behind.
+const SHUTDOWN_DRAIN_MS = 5000
+let signalShutdownStarted = false
+
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) {
   process.on(signal, () => {
-    killAllHlsTranscodes()
-    stopDlna()
-    process.exit(0)
+    if (signalShutdownStarted) { process.exit(1); return }
+    signalShutdownStarted = true
+    console.log(`[${signal}] shutting down: draining requests, then media, queues and database`)
+    shutdown().catch(err => {
+      console.error('[shutdown] failed:', err instanceof Error ? err.message : err)
+      process.exit(1)
+    })
   })
+}
+
+async function shutdown(): Promise<void> {
+  // 1. Stop accepting new connections and give in-flight requests a bounded
+  // window; keep-alive sockets would hold server.close() open forever, so the
+  // deadline drops whatever is still open.
+  await new Promise<void>(resolve => {
+    httpServer.close(() => resolve())
+    const timer = setTimeout(() => { httpServer.closeAllConnections(); resolve() }, SHUTDOWN_DRAIN_MS)
+    timer.unref?.()
+  })
+  // 2. Media children — the live HLS transcode plus every other ffmpeg job.
+  // A killed -y writer only ever loses a rebuildable cache artifact.
+  killAllHlsTranscodes()
+  terminateAllFfmpeg()
+  // 3. Background queues and tickers. The duplicate-hash write queue is a
+  // synchronous flush; a face analysis in flight loses its verdict to the job
+  // journal, which resumeInterruptedFaceJob() replays on the next boot.
+  stopFacePipeline()
+  stopMetaBackfill()
+  stopWalCheckpointTimer()
+  flushHashWrites()
+  // 4. Filesystem watchers and discovery.
+  closeLibraryWatchers()
+  stopDlna()
+  // 5. Database: final WAL checkpoint and handle release.
+  closeDatabase()
+  // 6. The 'exit' hook above re-runs the idempotent kills on the way out.
+  process.exit(0)
 }
 
 // A previous run that died by force can leave ffmpeg processes still encoding
@@ -156,7 +197,11 @@ function sweepOrphanFfmpeg(staleHlsDirs: number): void {
   sweep.unref?.()
 }
 
-app.listen(PORT, () => {
+// VIDEOVAULT_BIND=loopback keeps every other machine from even connecting —
+// the strictest stance for a host-only deployment. The handle is retained:
+// the signal handler drains through httpServer.close() before closing the
+// database behind it.
+const onListening = () => {
   markProductionListening()
   // A force-killed run leaves its queues in an in-memory void. Three
   // subsystems keep a small journal for exactly this moment; the rest
@@ -186,7 +231,10 @@ app.listen(PORT, () => {
   console.log(servingDist
     ? `VideoVault running at http://localhost:${PORT} (production, serving dist/)`
     : `VideoVault API server running at http://localhost:${PORT}`)
-})
+}
+const httpServer = BIND_LOOPBACK
+  ? app.listen(PORT, '127.0.0.1', onListening)
+  : app.listen(PORT, onListening)
 
 // Flush pending WAL content and release the file handle. Exported for the
 // VM-based test harness, which must close the database before deleting the

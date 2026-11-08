@@ -140,6 +140,12 @@ export function startMetaBackfill(): void {
   void tick()
 }
 
+// Shutdown: the pending set re-derives from the library on the next boot, so
+// an interrupted tick loses nothing.
+export function stopMetaBackfill(): void {
+  if (ticker) { clearInterval(ticker); ticker = null }
+}
+
 export function getMetaBackfillStatus(): MetaBackfillStatus {
   const queue = computePending(false)
   const missing = computePending(true)

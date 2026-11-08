@@ -108,13 +108,13 @@ app.post('/auth/login', express.json({ limit: '8kb' }), (req, res) => {
     return
   }
   noteLoginSuccess(req)
-  sessionCookieHeader(res, createSession())
+  sessionCookieHeader(req, res, createSession())
   res.json({ success: true, data: { next: sanitizeNext((req.body ?? {}).next) ?? '/' } })
 })
 
 app.post('/auth/logout', (req, res) => {
   destroyRequestSession(req)
-  clearSessionCookieHeader(res)
+  clearSessionCookieHeader(req, res)
   res.json({ success: true, data: {} })
 })
 

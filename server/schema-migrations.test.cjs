@@ -230,3 +230,100 @@ test('a database from a newer build refuses to start instead of masquerading as 
   assert.equal(names.some(name => /\.corrupt-|\.pre-restore-/.test(name)), false,
     'a newer database must not be set aside as corrupt')
 })
+
+test('a mid-migration interruption recovers: the stranded legacy table is absorbed', async t => {
+  const root = makeTempRoot()
+  let server
+  t.after(async () => {
+    try { await server?.stop() } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+
+  // The exact on-disk state a pre-transactional build could leave behind when
+  // killed between the face_processed rename and the copy: the renamed legacy
+  // table still holds the verdicts, the base schema has already recreated an
+  // empty face_processed with the engine column, and user_version is still 0.
+  // The old guard saw the engine column and returned, stranding the legacy
+  // table (and every verdict in it) forever.
+  fs.mkdirSync(path.join(root, 'data'), { recursive: true })
+  const damaged = new Database(path.join(root, 'data', 'videovault.db'))
+  damaged.pragma('journal_mode = WAL')
+  damaged.exec(`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL, position INTEGER NOT NULL);
+    CREATE TABLE collection_items (collection_id TEXT NOT NULL, video_id TEXT NOT NULL, position INTEGER NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY (collection_id, video_id));
+    CREATE TABLE face_processed (video_id TEXT NOT NULL, engine TEXT NOT NULL, PRIMARY KEY (video_id, engine));
+    CREATE TABLE face_processed_legacy (video_id TEXT PRIMARY KEY);
+    INSERT INTO settings (key, value) VALUES ('initialized', '1');
+    INSERT INTO face_processed_legacy VALUES ('v_stranded');
+  `)
+  damaged.close()
+
+  server = await startServer(root)
+  const state = server.state
+  assert.equal(scalar(state, 'PRAGMA user_version', 'user_version'), CURRENT_SCHEMA_VERSION)
+  assert.deepEqual(state.select('SELECT video_id, engine FROM face_processed'),
+    [{ video_id: 'v_stranded', engine: 'faceapi' }],
+    'the verdicts from the orphaned legacy table must be absorbed, not lost')
+  assert.deepEqual(state.select("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'face_processed_legacy'"), [],
+    'the legacy table must be gone after the absorb')
+  // The pre-migration insurance copy: taken before the upgrade touched anything.
+  assert.ok(fs.readdirSync(path.join(root, 'data')).some(name => /^videovault\.db\.bak-/.test(name)),
+    'a pre-migration backup must exist for a database that holds data')
+})
+
+test('a failing migration rolls back together with its version bump', async t => {
+  const root = makeTempRoot()
+  let closeRecovered = null
+  // The recovered empty database stays open inside the sandbox: close it
+  // before the root teardown or Windows keeps the directory locked.
+  t.after(() => {
+    try { closeRecovered?.() } catch { /* already closed */ }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+  })
+
+  fs.mkdirSync(path.join(root, 'data'), { recursive: true })
+  const broken = new Database(path.join(root, 'data', 'videovault.db'))
+  broken.pragma('journal_mode = WAL')
+  // collection_items without added_at makes migration 2's INSERT ... SELECT
+  // fail after migration 1 has committed: the perfect probe for whether the
+  // version bump lands with its migration (v1 stays) or floats free (v2).
+  broken.exec(`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL, position INTEGER NOT NULL);
+    CREATE TABLE collection_items (collection_id TEXT NOT NULL, video_id TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY (collection_id, video_id));
+    CREATE TABLE face_processed (video_id TEXT PRIMARY KEY);
+    INSERT INTO settings (key, value) VALUES ('initialized', '1');
+    INSERT INTO face_processed VALUES ('v_legacy');
+  `)
+  broken.close()
+
+  // The failed migration aborts startup; the generic recovery starts from an
+  // empty database and renames the unusable file aside.
+  const { module } = loadSandbox(root)
+  closeRecovered = module.exports.__closeDatabase
+  const dataDir = path.join(root, 'data')
+  const asideName = fs.readdirSync(dataDir).find(name => /^videovault\.db\.corrupt-/.test(name))
+  assert.ok(asideName, 'the unusable database must be set aside, found: ' + fs.readdirSync(dataDir).join(', '))
+
+  // The aside carries the pre-migration WAL content (the committed v1 step);
+  // reconstruct the renamed trio under matching names to read it.
+  const probeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-aside-'))
+  t.after(() => fs.rmSync(probeRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
+  const stamp = asideName.slice('videovault.db.corrupt-'.length)
+  for (const suffix of ['', '-wal', '-shm']) {
+    const source = path.join(dataDir, `videovault.db${suffix}.corrupt-${stamp}`)
+    if (fs.existsSync(source)) fs.copyFileSync(source, path.join(probeRoot, `probe.db${suffix}`))
+  }
+  const aside = new Database(path.join(probeRoot, 'probe.db'))
+  try {
+    assert.equal(aside.pragma('user_version', { simple: true }), CURRENT_SCHEMA_VERSION - 1,
+      'migration 1 (and only migration 1) must have committed with its version bump')
+    assert.deepEqual(aside.prepare('SELECT video_id, engine FROM face_processed').all(),
+      [{ video_id: 'v_legacy', engine: 'faceapi' }],
+      'the committed step keeps its data')
+    assert.deepEqual(aside.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'collection_items_new'").all(),
+      [], 'the failed rebuild must leave no half-created tables behind')
+  } finally {
+    aside.close()
+  }
+})

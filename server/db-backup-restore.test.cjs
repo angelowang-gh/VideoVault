@@ -19,7 +19,7 @@ const { startServer } = (() => {
   const sourcePath = path.join(__dirname, 'index.ts')
   const compiledServer = require('./server-bundle.cjs')
 
-  async function startServer(tempRoot) {
+  async function startServer(tempRoot, { fsOverride } = {}) {
     let capturedApp
     const timers = new Set()
     let requestNumber = 0
@@ -38,6 +38,7 @@ const { startServer } = (() => {
         if (id === 'child_process' || id === 'node:child_process') {
           return { ...projectRequire('child_process'), spawn: () => { throw new Error('no spawn in backup tests') } }
         }
+        if (id === 'fs' && fsOverride) return fsOverride
         return projectRequire(id)
       },
       module,
@@ -109,9 +110,9 @@ const { startServer } = (() => {
   return { startServer }
 })()
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-dbrestore-'))
-  let server = await startServer(root)
+  let server = await startServer(root, options)
   t.after(async () => {
     try { await server?.stop() } finally {
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
@@ -132,10 +133,11 @@ async function fixture(t) {
     root, library, server, api,
     state: server.state,
     DB_FILE: server.state?.DB_FILE,
+    dataDir: path.join(root, 'data'),
     thumbPath: name => path.join(root, 'data', 'thumbnails', name),
     async restart() {
       await server.stop()
-      server = await startServer(root)
+      server = await startServer(root, options)
       f.server = server
     },
   }
@@ -207,4 +209,124 @@ test('a deleted database file restores from the newest backup at boot', async t 
   assert.ok(tags.some(entry => entry.id === tag.id && entry.name === 'survivor'),
     'the boot after a wiped database must restore the newest backup')
   assert.equal((await f.api('GET', '/api/videos')).total, 2, 'library rows must survive the wipe')
+})
+
+test('a same-second second backup disambiguates instead of overwriting', async t => {
+  const f = await fixture(t)
+  const first = f.state.backupDatabaseFile()
+  assert.ok(first, 'the first backup must publish')
+  const firstBytes = fs.readFileSync(first)
+  const second = f.state.backupDatabaseFile()
+  assert.ok(second && path.basename(second) !== path.basename(first),
+    'the same-second backup must publish under a distinct name')
+  assert.match(path.basename(second), /^videovault\.db\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}(-\d{3})?$/)
+  assert.deepEqual(fs.readFileSync(first), firstBytes, 'the first backup must be byte-identical afterwards')
+  assert.equal(f.state.listDbBackups().length, 2, 'both backups stay listed for restore')
+})
+
+test('a failed publish never overwrites the existing backup', async t => {
+  const f = await fixture(t)
+  const first = f.state.backupDatabaseFile()
+  const firstBytes = fs.readFileSync(first)
+  const firstMtime = fs.statSync(first).mtimeMs
+  await f.server.stop()
+
+  // Windows EPERM/EBUSY (antivirus, an open handle) makes renameSync fail even
+  // with a fresh destination name. The old code answered that by copying over
+  // the existing backup — turning a rename hiccup into potential truncation of
+  // the one file known to be good. The publish must abort instead.
+  const realFs = fs
+  const fsOverride = {
+    ...realFs,
+    renameSync(from, to) {
+      if (/\.bak-/.test(String(to))) throw Object.assign(new Error('EPERM: injected rename failure'), { code: 'EPERM' })
+      return realFs.renameSync(from, to)
+    },
+  }
+  const overrideServer = await startServer(f.root, { fsOverride })
+  try {
+    assert.equal(overrideServer.state.backupDatabaseFile(), null, 'the failed publish must abort, not fall back')
+    assert.deepEqual(fs.readdirSync(f.dataDir).filter(name => /\.tmp/.test(name)), [],
+      'the aborted attempt must leave no staging file behind')
+    assert.deepEqual(fs.readFileSync(first), firstBytes, 'the good backup must be byte-identical')
+    assert.equal(fs.statSync(first).mtimeMs, firstMtime, 'the good backup must not even be touched')
+  } finally {
+    await overrideServer.stop()
+  }
+})
+
+test('a staging copy that fails its integrity check is never published', async t => {
+  const f = await fixture(t)
+  const first = f.state.backupDatabaseFile()
+  const firstBytes = fs.readFileSync(first)
+  await f.server.stop()
+
+  const realFs = fs
+  const fsOverride = {
+    ...realFs,
+    copyFileSync(source, dest) {
+      realFs.copyFileSync(source, dest)
+      // Trash the copy's header: the post-copy quick_check probe must refuse
+      // it, so a truncated or corrupt snapshot can never pose as a backup.
+      if (/\.tmp-/.test(String(dest))) {
+        const fd = realFs.openSync(dest, 'r+')
+        try { realFs.writeSync(fd, Buffer.from('NOPE'), 0, 4, 0) } finally { realFs.closeSync(fd) }
+      }
+    },
+  }
+  const overrideServer = await startServer(f.root, { fsOverride })
+  try {
+    assert.equal(overrideServer.state.backupDatabaseFile(), null, 'the corrupt copy must be rejected')
+    assert.deepEqual(fs.readdirSync(f.dataDir).filter(name => /\.tmp/.test(name)), [],
+      'the rejected copy must be cleaned up')
+    assert.deepEqual(fs.readFileSync(first), firstBytes, 'the good backup must be untouched')
+  } finally {
+    await overrideServer.stop()
+  }
+})
+
+test('startup sweeps aged-out backup artifacts but keeps fresh ones and real backups', async t => {
+  const f = await fixture(t)
+  const old = '2020-01-01-00-00-00'
+  const fresh = '2021-06-01-00-00-00'
+  const plant = [
+    `videovault.db.bak-${old}`, // a real backup name: never a sweep target
+    `videovault.db.bak-${old}.tmp`, // legacy fixed staging name
+    `videovault.db.bak-${old}.tmp-4242-abc`, // unique staging name
+    `videovault.db.bak-${old}.staged-restore`,
+    `videovault.db-wal.pre-restore-${old}`,
+    `videovault.db.corrupt-${old}`,
+    `videovault.db.bak-${fresh}.tmp`,
+    `videovault.db.bak-${fresh}.tmp-4242-abc`,
+    `videovault.db.bak-${fresh}.staged-restore`,
+    `videovault.db-wal.pre-restore-${fresh}`,
+    `videovault.db.corrupt-${fresh}`,
+  ]
+  for (const name of plant) fs.writeFileSync(path.join(f.dataDir, name), 'x')
+  // Every sweepable shape planted twice: an old copy (beyond every tier's age
+  // limit) must be swept, a fresh copy must survive its grace period.
+  const stale = new Date(Date.now() - 20 * 24 * 60 * 60 * 1000)
+  const now = new Date()
+  for (const name of plant) {
+    const stamp = name.includes(old) ? stale : now
+    fs.utimesSync(path.join(f.dataDir, name), stamp, stamp)
+  }
+  await f.restart()
+  const names = new Set(fs.readdirSync(f.dataDir))
+  for (const name of plant) {
+    const swept = name.includes(old) && name !== `videovault.db.bak-${old}`
+    assert.equal(names.has(name), !swept, `${name} must ${swept ? 'be swept' : 'stay'}`)
+  }
+})
+
+test('/api/health reports backup freshness timestamps', async t => {
+  const f = await fixture(t)
+  const before = await f.api('GET', '/api/health')
+  assert.equal(before.backups.lastBackupAt, 0, 'no backup has run yet in this process')
+  f.state.backupDatabaseFile()
+  const after = await f.api('GET', '/api/health')
+  assert.ok(after.backups.lastBackupAt > 0, 'the published backup time must surface')
+  assert.ok(after.backups.lastBackupVerifiedAt > 0, 'the verification time must surface')
+  assert.ok(after.backups.lastBackupVerifiedAt >= after.backups.lastBackupAt,
+    'verification happens at publish time, never before it')
 })

@@ -1,11 +1,26 @@
 import express from 'express'
 import compression from 'compression'
-import { isLocalControlRequest } from './core/access'
+import { isLocalControlRequest, hostAllowed } from './core/access'
 import { authGate } from './core/auth'
 import { logInfo } from './core/logger'
+import { TRUST_PROXY } from './core/server-config'
 
 const app = express()
 const PORT = 3001
+
+// Forwarded headers are ignored unless the deployment declared a reverse
+// proxy (VIDEOVAULT_TRUST_PROXY=1) — see server-config for the trust model.
+if (TRUST_PROXY) app.set('trust proxy', true)
+
+// Host gate, ahead of auth: every request must name this machine. The SPA
+// always does (it is served from here; the dev proxy uses localhost), as does
+// any client addressing the server by its LAN IP. A browser tricked into
+// resolving an attacker-chosen domain at this machine's IP does not — DNS
+// rebinding cannot even probe the API surface, let alone a local-only gate.
+app.use((req, res, next) => {
+  if (hostAllowed(req.get('Host'))) { next(); return }
+  res.status(403).json({ success: false, error: 'Request Host is not this server' })
+})
 
 // Request log: one line per API call with status and duration. Registered
 // before the routes (and before auth) so rejected and failed requests are

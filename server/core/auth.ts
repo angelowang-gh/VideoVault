@@ -114,13 +114,19 @@ function destroyAllSessions(): void {
   sessions.clear()
 }
 
-export function sessionCookieHeader(res: express.Response, token: string): void {
+// Secure only when the request actually arrived over TLS — req.secure is true
+// behind a TLS-terminating proxy once VIDEOVAULT_TRUST_PROXY=1 is set, and
+// always false on the default plain HTTP listener (where the flag would make
+// the cookie unsendable and log every device out on every request).
+export function sessionCookieHeader(req: express.Request, res: express.Response, token: string): void {
+  const secure = req.secure ? '; Secure' : ''
   res.setHeader('Set-Cookie',
-    `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`)
+    `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax${secure}; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`)
 }
 
-export function clearSessionCookieHeader(res: express.Response): void {
-  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`)
+export function clearSessionCookieHeader(req: express.Request, res: express.Response): void {
+  const secure = req.secure ? '; Secure' : ''
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax${secure}; Max-Age=0`)
 }
 
 function readSessionToken(req: express.Request): string | null {

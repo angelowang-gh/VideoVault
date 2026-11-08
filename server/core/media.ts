@@ -1,6 +1,6 @@
 import fs from 'fs'
 import os from 'os'
-import { spawn } from 'child_process'
+import { spawn, type ChildProcess } from 'child_process'
 import ffmpegPath from 'ffmpeg-static'
 import type express from 'express'
 import { defaultMeta, persistVideoMeta } from './data'
@@ -88,6 +88,26 @@ const FFMPEG_BACKGROUND_THREADS = (() => {
 function backgroundThreadArgs(background: boolean): string[] {
   return background ? ['-threads', String(FFMPEG_BACKGROUND_THREADS)] : []
 }
+
+// Every ffmpeg child this process owns, so a signal-led shutdown can terminate
+// them all: a killed `-y` writer only ever loses a rebuildable cache artifact,
+// while an orphaned one keeps writing into a directory the next startup wipes
+// as stale. Callers that spawn outside this module (HLS, remux, thumbnails)
+// register through trackFfmpegProcess; live HLS transcodes additionally carry
+// their own killAllHlsTranscodes bookkeeping, and a double kill is harmless.
+const liveFfmpeg = new Set<ChildProcess>()
+
+export function trackFfmpegProcess(proc: ChildProcess): void {
+  liveFfmpeg.add(proc)
+  proc.once('close', () => { liveFfmpeg.delete(proc) })
+}
+
+export function terminateAllFfmpeg(): void {
+  for (const proc of liveFfmpeg) {
+    try { proc.kill() } catch { /* already gone */ }
+  }
+}
+
 // Run a pooled ffmpeg process and collect stderr for parsing (scene
 // detection, probing). The pool bounds concurrency with thumbnail generation.
 function runFfmpegCollect(args: string[], timeoutMs = 60000, priority: FfmpegPriority = 'foreground'): Promise<string> {
@@ -112,6 +132,7 @@ function runFfmpegCollect(args: string[], timeoutMs = 60000, priority: FfmpegPri
       activeFfmpeg++
       let output = ''
       const proc = spawn(ffmpegPath, toExternalArgs(['-hide_banner', '-nostats', '-y', ...backgroundThreadArgs(background), ...args]), { windowsHide: true })
+      trackFfmpegProcess(proc)
       timer = setTimeout(() => {
         proc.kill()
         finish(() => reject(new Error('ffmpeg timed out')))
@@ -155,6 +176,7 @@ function runFfmpeg(args: string[], timeoutMs = 60000, priority: FfmpegPriority =
       if (!ffmpegPath) { resolve(false); return }
       activeFfmpeg++
       const proc = spawn(ffmpegPath, toExternalArgs(['-hide_banner', '-loglevel', 'error', '-y', ...backgroundThreadArgs(background), ...args]), { windowsHide: true })
+      trackFfmpegProcess(proc)
       timer = setTimeout(() => {
         console.error('[ffmpeg] timed out after', timeoutMs, 'ms:', args[args.length - 1])
         proc.kill()
@@ -247,6 +269,7 @@ function probeVideoInfo(videoPath: string, priority: FfmpegPriority = 'foregroun
         resolve(info)
       }
       const proc = spawn(ffmpegPath, toExternalArgs(['-hide_banner', ...backgroundThreadArgs(background), '-i', videoPath]), { windowsHide: true })
+      trackFfmpegProcess(proc)
       let stderr = ''
       proc.stdout?.resume()
       proc.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })

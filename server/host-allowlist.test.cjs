@@ -1,0 +1,257 @@
+'use strict'
+
+// The DNS rebinding gate: every request must name this machine in its Host
+// header. The whitelist is loopback aliases + every local interface address +
+// the hostname, port-blind. A request with an attacker-chosen Host (a domain
+// that resolves at this machine's IP) is refused before auth, and the
+// no-Origin LAN write convenience only applies to whitelisted Hosts too.
+
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const http = require('node:http')
+const { createRequire } = require('node:module')
+const os = require('node:os')
+const path = require('node:path')
+const { test } = require('node:test')
+const vm = require('node:vm')
+
+const projectRoot = path.resolve(__dirname, '..')
+const projectRequire = createRequire(path.join(projectRoot, 'package.json'))
+const express = projectRequire('express')
+const sourcePath = path.join(__dirname, 'index.ts')
+const compiledServer = require('./server-bundle.cjs')
+
+function makeFakeSpawn() {
+  return () => {
+    const child = new (projectRequire('events').EventEmitter)()
+    child.unref = () => {}
+    return child
+  }
+}
+
+function startServer(tempRoot, env = {}) {
+  let capturedApp
+  const remotes = new Map()
+  let requestNumber = 0
+  const wrappedExpress = Object.assign(function (...args) {
+    assert.equal(capturedApp, undefined)
+    capturedApp = express(...args)
+    capturedApp.listen = () => capturedApp
+    return capturedApp
+  }, express)
+  const isolatedProcess = Object.create(process, {
+    cwd: { value: () => tempRoot },
+    env: { value: { ...process.env, VIDEOVAULT_FACE_PIPELINE: '0', ...env } },
+  })
+  const module = { exports: {} }
+  vm.runInNewContext(compiledServer, {
+    require: id => {
+      if (id === 'express') return wrappedExpress
+      if (id === 'child_process' || id === 'node:child_process') {
+        return { ...projectRequire('child_process'), spawn: makeFakeSpawn() }
+      }
+      return projectRequire(id)
+    },
+    module,
+    exports: module.exports,
+    __filename: sourcePath,
+    __dirname,
+    process: isolatedProcess,
+    Buffer,
+    TextDecoder,
+    TextEncoder,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    setImmediate,
+    clearImmediate,
+  }, { filename: sourcePath, timeout: 10000 })
+  assert.equal(typeof capturedApp, 'function')
+  const closeDatabase = typeof module.exports.__closeDatabase === 'function'
+    ? module.exports.__closeDatabase
+    : null
+  // One-shot header lets fixtures spoof req.socket.remoteAddress, mirroring
+  // how a LAN client would reach the endpoints.
+  const server = http.createServer((req, res) => {
+    const remote = remotes.get(req.headers['x-fixture-request'])
+    remotes.delete(req.headers['x-fixture-request'])
+    delete req.headers['x-fixture-request']
+    if (remote) Object.defineProperty(req.socket, 'remoteAddress', { value: remote })
+    capturedApp(req, res)
+  })
+  return new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve({
+      state: module.exports.__test,
+      async stop() {
+        if (typeof closeDatabase === 'function') closeDatabase()
+        if (!server.listening) return
+        await new Promise((resolveClose, rejectClose) => {
+          server.close(error => error ? rejectClose(error) : resolveClose())
+          server.closeAllConnections()
+        })
+      },
+      request(method, route, { body, headers, remoteAddress, host } = {}) {
+        return new Promise((resolveRequest, rejectRequest) => {
+          const payload = body === undefined ? undefined : JSON.stringify(body)
+          const key = String(++requestNumber)
+          if (remoteAddress) remotes.set(key, remoteAddress)
+          const req = http.request({
+            hostname: '127.0.0.1', port: server.address().port, path: route, method, agent: false,
+            headers: {
+              ...(host ? { Host: host } : {}),
+              ...(payload === undefined ? {} : {
+                'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload),
+              }),
+              ...headers,
+              'x-fixture-request': key,
+            },
+          }, res => {
+            const chunks = []
+            res.on('data', chunk => chunks.push(chunk))
+            res.on('error', rejectRequest)
+            res.on('end', () => {
+              const text = Buffer.concat(chunks).toString('utf8')
+              let parsed = null
+              try { parsed = JSON.parse(text) } catch { /* non-JSON error pages resolve as null */ }
+              resolveRequest({ status: res.statusCode, text, headers: res.headers, body: parsed })
+            })
+          })
+          req.on('error', rejectRequest)
+          req.setTimeout(15000, () => req.destroy(new Error(`${method} ${route} timed out`)))
+          req.end(payload)
+        })
+      },
+    }))
+  })
+}
+
+async function fixture(t, env) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-host-'))
+  let server
+  t.after(async () => {
+    try { await server?.stop() } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+  const dirA = path.join(root, 'library-a')
+  fs.mkdirSync(dirA)
+  const videoPath = path.join(dirA, 'clip.mp4')
+  fs.writeFileSync(videoPath, Buffer.alloc(2048, 7))
+  server = await startServer(root, env)
+  const scan = await server.request('POST', '/api/scan-paths', { body: { path: dirA } })
+  assert.equal(scan.status, 200)
+  const warm = await server.request('GET', '/api/videos')
+  assert.equal(warm.status, 200)
+  const video = warm.body.data.videos.find(entry => entry.path === videoPath)
+  assert.ok(video, 'the fixture video must be indexed')
+  return { root, id: video.id, videoPath, server }
+}
+
+const REBINDING_HOST = 'evil.example:3001'
+
+test('a foreign Host is refused before auth, a local one passes, ports are ignored', async t => {
+  const f = await fixture(t)
+  // The rebinding probe: a 403 whose body names the gate, on a read the
+  // password-less deployment otherwise serves to anyone.
+  const refused = await f.server.request('GET', '/api/videos', { host: REBINDING_HOST })
+  assert.equal(refused.status, 403)
+  assert.match(refused.text, /not this server/)
+  // Same for a bare hostname without a port, and for a non-IP name that only
+  // differs by case or by the port attached.
+  assert.equal((await f.server.request('GET', '/api/videos', { host: 'Evil.Example' })).status, 403)
+  // Loopback aliases on any port — the harness itself uses an ephemeral one.
+  assert.equal((await f.server.request('GET', '/api/videos', { host: 'localhost:59999' })).status, 200)
+  assert.equal((await f.server.request('GET', '/api/videos', { host: '127.0.0.1' })).status, 200)
+  assert.equal((await f.server.request('GET', '/api/videos', { host: '[::1]:59999' })).status, 200)
+  // Every current interface address works — that is how LAN devices connect.
+  for (const addresses of Object.values(os.networkInterfaces())) {
+    for (const address of addresses ?? []) {
+      if (!address || address.internal) continue
+      const host = address.address.includes(':') ? `[${address.address}]:59999` : `${address.address}:59999`
+      assert.equal((await f.server.request('GET', '/api/videos', { host })).status, 200,
+        `Host ${host} must be allowed (this machine's own address)`)
+    }
+  }
+  assert.equal((await f.server.request('GET', '/api/videos', { host: `${os.hostname().toLowerCase()}:59999` })).status, 200)
+})
+
+test('the no-Origin LAN write trust never applies to a foreign Host', async t => {
+  const f = await fixture(t)
+  const route = `/api/videos/${f.id}/classification`
+  const body = { body: { tagIds: [], meta: { rating: 4, country: 'Japan' } } }
+  // A LAN client (spoofed remote address) writing without Origin is trusted —
+  // but only when the Host names this machine.
+  const lan = await f.server.request('PUT', route, {
+    ...body, remoteAddress: '192.168.1.50', host: 'localhost:59999',
+  })
+  assert.equal(lan.status, 200)
+  // The identical write against a rebinding Host is refused although the SPA
+  // would have sent no Origin for it: the whitelist is what makes the
+  // no-Origin rule safe, so it applies here too.
+  const rebound = await f.server.request('PUT', route, {
+    ...body, remoteAddress: '192.168.1.50', host: REBINDING_HOST,
+  })
+  assert.equal(rebound.status, 403)
+  // An Origin matching the foreign Host does not help either.
+  const forged = await f.server.request('PUT', route, {
+    ...body, remoteAddress: '192.168.1.50',
+    headers: { Origin: `http://${REBINDING_HOST}` }, host: REBINDING_HOST,
+  })
+  assert.equal(forged.status, 403)
+})
+
+test('X-Forwarded-For stays forgeable-proof unless VIDEOVAULT_TRUST_PROXY=1', async t => {
+  // Default: a header cannot make a LAN client local. The local-only
+  // scan-paths POST answers 403 to the spoofed "proxy chain".
+  const plain = await fixture(t)
+  const refused = await plain.server.request('POST', '/api/scan-paths', {
+    body: { path: plain.root },
+    remoteAddress: '192.168.1.50',
+    headers: { 'X-Forwarded-For': '127.0.0.1', 'X-Forwarded-Proto': 'https' },
+  })
+  assert.equal(refused.status, 403, 'a direct client must not become local via X-Forwarded-For')
+  await plain.server.stop()
+
+  // Opting in: the proxy's forwarded client IP is believed — a proxied
+  // external client is NOT local, while a proxied loopback client is.
+  const trusting = await fixture(t, { VIDEOVAULT_TRUST_PROXY: '1' })
+  const external = await trusting.server.request('POST', '/api/scan-paths', {
+    body: { path: trusting.root },
+    remoteAddress: '192.168.1.50',
+    headers: { 'X-Forwarded-For': '192.0.2.9' },
+  })
+  assert.equal(external.status, 403, 'a proxied external client stays outside the local gate')
+  const proxiedLocal = await trusting.server.request('POST', '/api/scan-paths', {
+    body: { path: trusting.root },
+    remoteAddress: '192.168.1.50',
+    headers: { 'X-Forwarded-For': '127.0.0.1' },
+  })
+  assert.equal(proxiedLocal.status, 200, 'a proxy that vouches for a loopback client passes the local gate')
+})
+
+test('session cookies gain the Secure flag when the request arrived over TLS', async t => {
+  // Password on, trust proxy on, X-Forwarded-Proto: https — the login sets
+  // Secure. The same login without the TLS signal must stay untagged (the
+  // default deployment is plain HTTP; Secure would make the cookie unsendable).
+  const f = await fixture(t, { VIDEOVAULT_TRUST_PROXY: '1', VIDEOVAULT_PASSWORD: 'trust-no-one' })
+  const tlsLogin = await f.server.request('POST', '/auth/login', {
+    body: { password: 'trust-no-one' },
+    remoteAddress: '192.168.1.50',
+    headers: { 'X-Forwarded-Proto': 'https' },
+  })
+  assert.equal(tlsLogin.status, 200)
+  assert.match(String(tlsLogin.headers['set-cookie']), /Secure/,
+    'a TLS-terminated login must tag the session cookie Secure')
+  assert.match(String(tlsLogin.headers['set-cookie']), /HttpOnly/)
+
+  const plainLogin = await f.server.request('POST', '/auth/login', {
+    body: { password: 'trust-no-one' },
+    remoteAddress: '192.168.1.50',
+  })
+  assert.equal(plainLogin.status, 200)
+  assert.doesNotMatch(String(plainLogin.headers['set-cookie']), /Secure/,
+    'a plain-HTTP login must not send an unsendable Secure cookie')
+})

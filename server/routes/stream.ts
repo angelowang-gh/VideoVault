@@ -14,7 +14,7 @@ import {
 import {
   streamFile, parseRangeHeader, THUMB_WIDTH, runFfmpeg, runFfmpegCollect, captureProbeMeta, probeVideoInfoCached,
   isDecodeFailureCached, recordDecodeFailure, clearDecodeFailure,
-  acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch,
+  acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, trackFfmpegProcess,
   type FfmpegPriority,
 } from '../core/media'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
@@ -269,6 +269,7 @@ export function remuxToMp4(videoId: string, videoPath: string, durationSeconds: 
           '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
           '-i', toExternalPath(videoPath), ...streamArgs, '-movflags', '+faststart', '-f', 'mp4', toExternalPath(tmpPath),
         ], { windowsHide: true })
+        trackFfmpegProcess(proc)
         proc.stdout?.on('data', (d: Buffer) => {
           buffer += d.toString()
           const lines = buffer.split('\n')
@@ -682,6 +683,7 @@ function startHlsTranscode(videoId: string, quality: HlsQuality, srcPath: string
       '-start_number', '0',
       toExternalPath(path.join(dir, 'index.m3u8')),
     ], { windowsHide: true })
+    trackFfmpegProcess(proc)
     job.proc = proc
     if (job.idleTimer) clearInterval(job.idleTimer)
     job.idleTimer = setInterval(() => {
@@ -1548,6 +1550,7 @@ export function runTranscode(videoId: string, srcPath: string, outPath: string, 
         '-i', toExternalPath(srcPath), ...encoderArgs, ...audioArgs,
         '-movflags', '+faststart', '-f', 'mp4', toExternalPath(outPath),
       ], { windowsHide: true })
+      trackFfmpegProcess(proc)
       proc.stdout?.on('data', (d: Buffer) => {
         buffer += d.toString()
         const lines = buffer.split('\n')

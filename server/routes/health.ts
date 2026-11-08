@@ -3,7 +3,7 @@ import express from 'express'
 import ffmpegPath from 'ffmpeg-static'
 import { app } from '../app'
 import { DATA_DIR } from '../core/paths'
-import { getDatabaseHealth, getLastDiskFullAt, loadData } from '../core/data'
+import { getDatabaseHealth, getBackupHealth, getLastDiskFullAt, loadData } from '../core/data'
 import { scanPathsHealth } from '../core/scan'
 import { getFacePipelineStatus } from '../core/face-pipeline'
 import { getMetaBackfillStatus } from '../core/meta-backfill'
@@ -27,6 +27,10 @@ app.get('/api/health', (_req, res) => {
     status: database.writable && ffmpegPath ? (offlinePaths.length > 0 ? 'degraded' : 'ok') : 'degraded',
     uptimeSeconds: Math.round(process.uptime()),
     database: { ...database, lastDiskFullAt: getLastDiskFullAt() },
+    // Wall-clock timestamps of the last published backup and its quick_check
+    // verification; 0 until this process has backed up. A monitor watching a
+    // stale value knows the backup pipeline silently stopped.
+    backups: getBackupHealth(),
     disk,
     ffmpeg: { available: !!ffmpegPath },
     faceModels: { ready: hasFaceModels() },

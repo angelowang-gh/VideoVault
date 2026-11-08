@@ -248,9 +248,37 @@ function migrateDatabase(database: Database.Database): void {
     throw new SchemaVersionError(`database schema version ${version} is newer than this build supports (${SCHEMA_VERSION})`)
   }
   database.exec(DB_SCHEMA)
+  if (version < SCHEMA_VERSION) {
+    // A migration rebuilds tables (rename/copy/drop), so a crash mid-flight
+    // has real blast radius even with each step transactional below: keep a
+    // plain file copy taken at the pre-upgrade shape. Only databases that
+    // actually hold data take the cost — a fresh seed has an empty settings
+    // table (DB_SCHEMA above has already created the shape) and skips it.
+    // Failure is logged, never fatal: the transactional migrations are the
+    // safety net, the backup is the second layer.
+    const initialized = database.prepare("SELECT value FROM settings WHERE key = 'initialized'").get()
+    if (initialized) {
+      try {
+        const backup = backupDatabaseHandle(database)
+        if (backup) console.log(`[data] pre-migration backup: ${path.basename(backup)}`)
+      } catch (err) {
+        console.error('[data] pre-migration backup failed:', err instanceof Error ? err.message : err)
+      }
+    }
+  }
   for (let from = version; from < SCHEMA_VERSION; from++) {
-    SCHEMA_MIGRATIONS[from](database)
-    database.pragma(`user_version = ${from + 1}`)
+    // The migration and its version bump commit together. SQLite user_version
+    // lives in the database header and is transactional, so a crash between
+    // the two statements would otherwise replay the migration on a restart
+    // against a half-applied shape — the exact sequence that used to strand a
+    // renamed legacy table beside a freshly schema-built replacement (see
+    // migrateFaceProcessedEngine). A nested database.transaction below
+    // degrades to a savepoint automatically.
+    const step = database.transaction(() => {
+      SCHEMA_MIGRATIONS[from](database)
+      database.pragma(`user_version = ${from + 1}`)
+    })
+    step()
   }
 }
 
@@ -291,13 +319,30 @@ const LEGACY_FACE_ENGINE_ID = 'faceapi'
 
 function migrateFaceProcessedEngine(db: Database.Database): void {
   const columns = db.prepare('PRAGMA table_info(face_processed)').all() as Array<{ name: string }>
-  if (columns.length === 0 || columns.some(column => column.name === 'engine')) return
+  if (columns.length === 0 || columns.some(column => column.name === 'engine')) {
+    absorbFaceProcessedLegacy(db)
+    return
+  }
   db.exec('ALTER TABLE face_processed RENAME TO face_processed_legacy')
   db.exec(`CREATE TABLE face_processed (
     video_id TEXT NOT NULL,
     engine TEXT NOT NULL,
     PRIMARY KEY (video_id, engine)
   )`)
+  db.exec(`INSERT OR IGNORE INTO face_processed (video_id, engine) SELECT video_id, '${LEGACY_FACE_ENGINE_ID}' FROM face_processed_legacy`)
+  db.exec('DROP TABLE face_processed_legacy')
+}
+
+// Recovery for files interrupted by a pre-transactional build mid-rename: the
+// rename had landed, the base schema then recreated an empty face_processed
+// with the engine column, and the guard above saw the new shape and returned —
+// stranding face_processed_legacy forever while loadAllData saw no processed
+// verdicts at all. Absorb whatever the orphan still holds, whatever brought it
+// here; runs inside the caller's migration transaction.
+function absorbFaceProcessedLegacy(db: Database.Database): void {
+  const orphan = db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'face_processed_legacy'").get()
+  if (!orphan) return
   db.exec(`INSERT OR IGNORE INTO face_processed (video_id, engine) SELECT video_id, '${LEGACY_FACE_ENGINE_ID}' FROM face_processed_legacy`)
   db.exec('DROP TABLE face_processed_legacy')
 }
@@ -475,24 +520,62 @@ export function purgeScanSnapshotsExcept(scanPaths: string[]): void {
 // The manifest sits beside the database backup and records what derived-cache
 // directories existed when the backup was taken, so a restored backup can be
 // compared against the surviving caches ("rebuild" covers what went missing).
-function backupDatabaseFile(): string | null {
+// Scope: a backup is the database file plus that census manifest — thumbnails,
+// faces, remuxed media, the HLS cache and the model files live outside it and
+// are treated as rebuildable. A disaster-recovery copy of a whole installation
+// still means mirroring the entire data/ directory externally.
+let lastBackupAt = 0
+let lastBackupVerifiedAt = 0
+
+function backupDatabaseHandle(handle: Database.Database): string | null {
   if (!fs.existsSync(DB_FILE)) return null
   ensureDataDir()
-  db.pragma('wal_checkpoint(TRUNCATE)')
+  handle.pragma('wal_checkpoint(TRUNCATE)')
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
-  const backupPath = `${DB_FILE}.bak-${stamp}`
-  // Copy under a staging name first, then rename into place: a crash mid-copy
-  // must not leave a truncated file posing as a restorable backup. The staging
-  // name never matches DB_BACKUP_NAME_RE, so a leftover from a hard kill is
-  // invisible to the list/restore/prune paths (and reused on the next backup).
-  const stagedPath = `${backupPath}.tmp`
-  fs.copyFileSync(DB_FILE, stagedPath)
+  let backupPath = `${DB_FILE}.bak-${stamp}`
+  // Same-second collision (a forced second backup): disambiguate with a
+  // millisecond suffix instead of overwriting a backup that may itself be the
+  // newest recoverable copy. backupStampMs ignores the suffix.
+  if (fs.existsSync(backupPath)) backupPath += `-${String(Date.now() % 1000).padStart(3, '0')}`
+  // Copy under a unique staging name, fsync it, verify it opens and passes
+  // quick_check, then rename into place. Nothing may overwrite an existing
+  // backup non-atomically: renameSync can fail even with a fresh destination
+  // name (Windows EPERM/EBUSY from antivirus or an open handle), and the
+  // copy-overwrite fallback this used to fall back to could truncate the one
+  // file known to be good. A failed publish abandons this attempt — the next
+  // persist-triggered snapshot retries with a fresh stamp.
+  const stagedPath = `${backupPath}.tmp-${process.pid}-${Date.now().toString(36)}`
   try {
+    fs.copyFileSync(DB_FILE, stagedPath)
+    const fd = fs.openSync(stagedPath, 'r+')
+    try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+    try {
+      // The copy carries no -wal sidecar of its own (the checkpoint above
+      // emptied it), so the read-only probe opens the file exactly as a
+      // future restore would.
+      const probe = new Database(stagedPath, { readonly: true })
+      try {
+        const check = probe.pragma('quick_check', { simple: true })
+        if (check !== 'ok') throw new Error(`backup copy failed its integrity check: ${String(check)}`)
+      } finally {
+        probe.close()
+      }
+    } finally {
+      // The probe leaves empty -wal/-shm sidecars behind: a read-only
+      // connection cannot unlink them at close. A backup must publish as
+      // exactly one self-contained file, on the success and failure paths
+      // alike.
+      try { fs.unlinkSync(`${stagedPath}-wal`) } catch { /* not created */ }
+      try { fs.unlinkSync(`${stagedPath}-shm`) } catch { /* not created */ }
+    }
     fs.renameSync(stagedPath, backupPath)
-  } catch {
-    // Same-second collision (a forced second backup): overwrite is fine.
-    fs.copyFileSync(stagedPath, backupPath)
+    lastBackupAt = Date.now()
+    lastBackupVerifiedAt = lastBackupAt
+  } catch (err) {
+    console.error('[backup] backup aborted, existing backups untouched:',
+      err instanceof Error ? err.message : err)
     try { fs.unlinkSync(stagedPath) } catch { /* best effort */ }
+    return null
   }
   try {
     const manifest = { createdAt: Date.now(), caches: collectCacheStats() }
@@ -503,6 +586,50 @@ function backupDatabaseFile(): string | null {
   }
   pruneDbBackups()
   return backupPath
+}
+
+function backupDatabaseFile(): string | null {
+  return backupDatabaseHandle(db)
+}
+
+// Observability for "is my insurance current": the times are wall-clock
+// timestamps of the last published backup and of its quick_check verification.
+// Both are 0 until the first backup of this process — /api/health surfaces
+// them so an operator can notice a backup pipeline that silently stopped.
+function getBackupHealth(): { lastBackupAt: number; lastBackupVerifiedAt: number } {
+  return { lastBackupAt, lastBackupVerifiedAt }
+}
+
+// Startup sweep for files a hard kill leaves behind. Staging copies and staged
+// restores only matter while their operation is in flight (older than a day,
+// nobody is mid-copy); .pre-restore and .corrupt asides are deliberate salvage
+// evidence and get a longer grace before the space is reclaimed. None of these
+// names match the list/restore/prune filters, so leftovers are otherwise
+// invisible clutter next to the live backups forever.
+const BACKUP_ARTIFACT_SWEEPS: Array<[RegExp, number]> = [
+  [/^videovault\.db\.bak-.*\.tmp/, 24 * 60 * 60 * 1000],
+  [/\.staged-restore$/, 24 * 60 * 60 * 1000],
+  [/^videovault\.db(?:-wal|-shm)?\.pre-restore-\d{4}-/, 7 * 24 * 60 * 60 * 1000],
+  [/^videovault\.db(?:-wal|-shm)?\.corrupt-\d{4}-/, 14 * 24 * 60 * 60 * 1000],
+]
+
+function cleanupStaleBackupArtifacts(): void {
+  let entries: fs.Dirent[] = []
+  try {
+    entries = fs.readdirSync(DATA_DIR, { withFileTypes: true })
+  } catch { /* the data directory is about to be created anyway */ }
+  const now = Date.now()
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    const ageLimit = BACKUP_ARTIFACT_SWEEPS.find(([pattern]) => pattern.test(entry.name))?.[1]
+    if (ageLimit === undefined) continue
+    const fullPath = path.join(DATA_DIR, entry.name)
+    try {
+      if (now - fs.statSync(fullPath).mtimeMs < ageLimit) continue
+      fs.unlinkSync(fullPath)
+      console.log(`[data] removed stale backup artifact ${entry.name}`)
+    } catch { /* best effort — the next startup retries */ }
+  }
 }
 
 function backupStampMs(name: string): number {
@@ -578,6 +705,12 @@ function startWalCheckpointTimer(): void {
   // Housekeeping must never hold the process (or a test run) open.
   const timer = walCheckpointTimer as unknown as { unref?: () => void }
   if (typeof timer.unref === 'function') timer.unref()
+}
+
+// Shutdown: the final TRUNCATE checkpoint happens in closeDatabase; the timer
+// only exists so no tick can fire mid-drain against a closing handle.
+function stopWalCheckpointTimer(): void {
+  if (walCheckpointTimer) { clearInterval(walCheckpointTimer); walCheckpointTimer = null }
 }
 
 // Flush pending WAL content and release the file handle. Exported for the
@@ -1303,8 +1436,10 @@ function persistAllData(next: AppData, supplement?: Partial<SupplementalExport>,
 // --- Legacy JSON migration (one-time, runs only while app-data.json exists) ---
 
 // Backup names carry a dash-separated timestamp because ':' is illegal in
-// Windows filenames; the rotation filter must match exactly that shape.
-const DB_BACKUP_NAME_RE = /^videovault\.db\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/
+// Windows filenames; the rotation filter must match exactly that shape. The
+// optional trailing -<ms> segment disambiguates two backups within one second
+// (backupStampMs ignores it; ordering by name still holds).
+const DB_BACKUP_NAME_RE = /^videovault\.db\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}(-\d{3})?$/
 const LEGACY_BACKUP_NAME_RE = /^app-data\.json\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/
 
 function listDbBackups(): string[] {
@@ -1358,6 +1493,7 @@ let recentlyDeleted: DeletedVideoRecord[] = []
 
 function initializePersistence(): void {
   ensureDataDir()
+  cleanupStaleBackupArtifacts()
   try {
     const seededFresh = openAndLoadDatabase()
     // A freshly seeded database beside existing backups is the signature of
@@ -1922,5 +2058,5 @@ export {
   persistVideoMigration, persistVideoPurge, persistAllData, listLegacyBackups, readLegacyAppData,
   readLegacySnapshot, renameMigratedFile, loadData, stashDeletedVideo, persistDeletedRecord,
   deleteDeletedRow, deleteSnapshotRow, scrubVideoFromBackups, defaultMeta, DB_FILE, DATA_DIR,
-  recordPlayEvent, getPlayStats,
+  recordPlayEvent, getPlayStats, getBackupHealth, stopWalCheckpointTimer,
 }
