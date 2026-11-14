@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { api } from '@/lib/api'
+import { api, isLocalClient } from '@/lib/api'
 import { usePoll } from '@/lib/use-poll'
 import { Loader2, MonitorPlay, RotateCcw, TriangleAlert } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -96,17 +96,19 @@ export function ConvertQueueIndicator() {
                 <p className="truncate text-[11px] font-medium text-foreground" title={entry.name}>{entry.name}</p>
                 <p className="truncate text-[10px] text-muted-foreground" title={entry.reason}>{entry.reason}</p>
               </div>
-              <button
-                onClick={() => void handleRetry(entry.videoId)}
-                disabled={retrying !== null}
-                title="Retry the conversion"
-                className="flex shrink-0 items-center gap-1 rounded-md border border-border px-1.5 py-1 text-[10px] text-muted-foreground transition-smooth hover:border-primary hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                {retrying === entry.videoId
-                  ? <Loader2 className="h-3 w-3 animate-spin" />
-                  : <RotateCcw className="h-3 w-3" />}
-                Retry
-              </button>
+              {isLocalClient && (
+                <button
+                  onClick={() => void handleRetry(entry.videoId)}
+                  disabled={retrying !== null}
+                  title="Retry the conversion"
+                  className="flex shrink-0 items-center gap-1 rounded-md border border-border px-1.5 py-1 text-[10px] text-muted-foreground transition-smooth hover:border-primary hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {retrying === entry.videoId
+                    ? <Loader2 className="h-3 w-3 animate-spin" />
+                    : <RotateCcw className="h-3 w-3" />}
+                  Retry
+                </button>
+              )}
             </div>
           ))}
         </div>

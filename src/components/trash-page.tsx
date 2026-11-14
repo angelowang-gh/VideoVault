@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { useApp } from '@/lib/store'
-import { api } from '@/lib/api'
+import { api, isLocalClient } from '@/lib/api'
 import { formatFileSize } from '@/lib/utils'
 import { Loader2, RotateCcw, Trash2, Video, XCircle } from 'lucide-react'
 import { Button } from './ui/button'
@@ -113,7 +113,7 @@ export function TrashPage() {
           <h2 className="text-sm font-semibold text-foreground">Trash</h2>
           <span className="text-xs text-muted-foreground">{trashItems.length}</span>
         </div>
-        {trashItems.length > 0 && (
+        {isLocalClient && trashItems.length > 0 && (
           <Button variant="outline" size="sm" disabled={restoringAll} onClick={restoreAll}>
             {restoringAll ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5 mr-1" />}
             Restore all
@@ -144,52 +144,58 @@ export function TrashPage() {
                 <Trash2 className="h-4 w-4 shrink-0 text-muted-foreground" />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-medium text-foreground" title={item.name}>{item.name}</p>
-                  <button
-                    type="button"
-                    title={`Open the folder in Explorer: ${item.path}`}
-                    onClick={() => void revealFolder(item.videoId, item.name)}
-                    className="mt-0.5 block max-w-full truncate text-left text-[11px] text-muted-foreground hover:text-primary hover:underline underline-offset-2 transition-smooth cursor-pointer"
-                  >
-                    {item.path}
-                  </button>
+                  {isLocalClient ? (
+                    <button
+                      type="button"
+                      title={`Open the folder in Explorer: ${item.path}`}
+                      onClick={() => void revealFolder(item.videoId, item.name)}
+                      className="mt-0.5 block max-w-full truncate text-left text-[11px] text-muted-foreground hover:text-primary hover:underline underline-offset-2 transition-smooth cursor-pointer"
+                    >
+                      {item.path}
+                    </button>
+                  ) : (
+                    <p className="mt-0.5 block max-w-full truncate text-[11px] text-muted-foreground">{item.path}</p>
+                  )}
                   <p className="mt-0.5 text-[11px] text-muted-foreground">
                     {formatFileSize(item.size)}
                     <span className="mx-1">·</span>
                     Deleted {new Date(item.deletedAt).toLocaleString()}
                   </p>
                 </div>
-                <span className="flex shrink-0 items-center gap-1.5">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={busyId !== null || restoringAll}
-                    onClick={() => restore(item.videoId, item.name)}
-                  >
-                    {busyId === item.videoId ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5 mr-1" />}
-                    Restore
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="text-destructive hover:text-destructive"
-                    disabled={busyId !== null || restoringAll}
-                    title="Permanently delete the file from disk (purges its recycle bin entry; cannot be undone)"
-                    onClick={() => purge(item.videoId)}
-                  >
-                    {busyId === item.videoId ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <XCircle className="h-3.5 w-3.5 mr-1" />}
-                    Delete permanently
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="text-destructive hover:text-destructive"
-                    disabled={busyId !== null || restoringAll}
-                    title="Remove the restore record only; the file stays in the recycle bin"
-                    onClick={() => discard(item.videoId, item.name)}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
-                </span>
+                {isLocalClient && (
+                  <span className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busyId !== null || restoringAll}
+                      onClick={() => restore(item.videoId, item.name)}
+                    >
+                      {busyId === item.videoId ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5 mr-1" />}
+                      Restore
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-destructive hover:text-destructive"
+                      disabled={busyId !== null || restoringAll}
+                      title="Permanently delete the file from disk (purges its recycle bin entry; cannot be undone)"
+                      onClick={() => purge(item.videoId)}
+                    >
+                      {busyId === item.videoId ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <XCircle className="h-3.5 w-3.5 mr-1" />}
+                      Delete permanently
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-destructive hover:text-destructive"
+                      disabled={busyId !== null || restoringAll}
+                      title="Remove the restore record only; the file stays in the recycle bin"
+                      onClick={() => discard(item.videoId, item.name)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </span>
+                )}
                   </div>
                 </div>
               )

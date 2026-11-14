@@ -409,7 +409,9 @@ function DuplicateLinks({ video, className }: VideoCardProps & { className?: str
       setDeleting(false)
     }
   }
-  if (!copies.length) return null
+  // Both actions are host-only on the server (Explorer reveal, recycle-bin
+  // delete); the badges alone would be dead weight on a LAN device.
+  if (!isLocalClient || !copies.length) return null
   return (
     <div className={cn('flex max-h-20 flex-wrap items-center gap-x-2 gap-y-1 overflow-y-auto rounded-md bg-black/80 px-2 py-1 text-[11px] text-amber-200 backdrop-blur-sm scrollbar-thin', className)}>
       <span className="flex items-center gap-1" title="Identical SHA-256 checksums; nothing is deleted or merged automatically">

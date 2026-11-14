@@ -5,8 +5,8 @@ import { spawn } from 'child_process'
 import express from 'express'
 import { app } from '../app'
 import {
-  loadData, stashDeletedVideo, persistSetting, persistVideoMeta, deleteDeletedRow, deleteSnapshotRow, scrubVideoFromBackups,
-  getRecentlyDeleted, setRecentlyDeleted, readLibrarySnapshotRows, saveLibrarySnapshot,
+  loadData, stashDeletedVideo, persistSetting, persistVideoMeta, deleteSnapshotRow, scrubVideoFromBackups,
+  getRecentlyDeleted, readLibrarySnapshotRows, saveLibrarySnapshot,
   persistVideoMigration, defaultMeta, collectCacheStats, persistSettingScalar, withDbTransaction, purgeScanSnapshot,
   reloadData,
 } from '../core/data'
@@ -24,9 +24,9 @@ import { getVideoMetaDeltaSince, getMetaVersion, getFacetVersion, getCollections
 import { getMetaBackfillStatus, setMetaBackfillPaused } from '../core/meta-backfill'
 import { clearJob, journalJob, readJob } from '../core/job-journal'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
-import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
+import { isLocalControlRequest } from '../core/access'
 import { hasPassword } from '../core/auth'
-import { parseSearchQuery, ratingMatches } from '../../src/lib/search-query'
+import { parseSearchQuery } from '../../src/lib/search-query'
 import { parseSeriesInfo } from '../../src/lib/series'
 import { getPinyinKeys, warmPinyin } from '../../src/lib/pinyin'
 import { ensureThumbnail, ensureShots, enforceDerivedCacheLimit } from './stream'
@@ -40,9 +40,12 @@ import { syncDuplicatePaths, isInsideVideoRoot, videoStatKey, scanPathsKey, vali
 // per request.
 void warmPinyin()
 
-app.get('/api/library-version', (_req, res) => {
+app.get('/api/library-version', (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
-  res.json({ success: true, data: getLibraryVersion() })
+  // `local` is the server's own verdict on host-only capability. The client used
+  // to guess it from window.location.hostname, which hid host-only controls from
+  // the host itself whenever it browsed through its LAN address.
+  res.json({ success: true, data: { ...getLibraryVersion(), local: isLocalControlRequest(req) } })
 })
 // Registered before /api/videos/:videoId/* so "meta-delta" cannot be captured
 // as an id parameter.

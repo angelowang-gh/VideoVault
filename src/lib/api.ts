@@ -87,10 +87,16 @@ export const api = {
   // collection / series chain without depending on the loaded window.
   getVideosByIds: (ids: string[]) =>
     request<VideoFile[]>(`/videos/ids?ids=${encodeURIComponent(ids.join(','))}`),
-  getLibraryVersion: (signal?: AbortSignal) => request<{ structureVersion: number; metaVersion: number; collectionsVersion: number }>('/library-version', { signal }),
+  getLibraryVersion: (signal?: AbortSignal) => request<{ structureVersion: number; metaVersion: number; collectionsVersion: number; local: boolean }>('/library-version', { signal }),
   getVideoMetaDelta: (since: number, signal?: AbortSignal) =>
     request<{ reset: boolean; metaVersion: number; videos: Array<{ id: string; meta: VideoMeta; tagIds: string[] }> }>(`/videos/meta-delta?since=${since}`, { signal }),
   getVideoDuplicates: (signal?: AbortSignal) => request<VideoDuplicatesResult>('/video-duplicates', { signal }),
+  // Re-indexes the library and re-validates published groups server-side, then
+  // answers the same snapshot shape. Host-only; a read must not do this work.
+  refreshVideoDuplicates: (signal?: AbortSignal) => request<VideoDuplicatesResult>('/video-duplicates/refresh', {
+    method: 'POST',
+    signal,
+  }),
   checkVideoDuplicates: (input: VideoDuplicatesCheckRequest, signal?: AbortSignal) => request<{ generation: string }>('/video-duplicates/check', {
     method: 'POST',
     body: JSON.stringify(input),
@@ -554,7 +560,26 @@ export function getHlsManifestUrl(videoId: string, quality?: HlsQuality, audio =
 // host, "open in system player" asks the server to launch its default player;
 // on a LAN device that makes no sense — the device's own player is handed the
 // video stream instead.
-export const isLocalClient = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
+//
+// The server decides: a hostname equals 'localhost' only when the browser used
+// that name, so the host reaching its own UI through a LAN address was treated
+// as remote. main.tsx applies the verdict from /api/library-version before the
+// first render; until then nothing host-only is shown.
+export let isLocalClient = false
+export function applyClientContext(local: boolean): void {
+  isLocalClient = local
+}
+
+// Used only when the startup status call fails: same-host browsing through a
+// loopback name is still a safe guess, and rendering without any context would
+// hide every host-only control for the rest of the session.
+export function guessLocalClient(): boolean {
+  try {
+    return ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
+  } catch {
+    return false
+  }
+}
 
 export function getThumbnailUrl(videoId: string, coverVersion?: number): string {
   return `/api/thumbnails/${videoId}${coverVersion ? `?v=${coverVersion}` : ''}`

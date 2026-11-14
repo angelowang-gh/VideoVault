@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useApp } from '@/lib/store'
-import { api } from '@/lib/api'
+import { api, isLocalClient } from '@/lib/api'
 import { CheckSquare, Tag, Star, X, Loader2, FolderInput, Trash2, BookmarkPlus, Sparkles, MonitorPlay } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
@@ -125,7 +125,7 @@ export function BatchActionBar() {
             <Sparkles className="h-3.5 w-3.5 mr-1" />
             Auto-detect
           </Button>
-          {legacySelected.length > 0 && (
+          {isLocalClient && legacySelected.length > 0 && (
             <Button
               variant="outline"
               size="sm"
@@ -161,14 +161,18 @@ export function BatchActionBar() {
           <MetaSelect label="Country" options={countries} disabled={busy || count === 0} onPick={v => applyMeta('country', v, 'country')} />
           <MetaSelect label="Scene" options={scenes} disabled={busy || count === 0} onPick={v => applyMeta('scene', v, 'scene')} />
           <MetaSelect label="Person" options={persons} disabled={busy || count === 0} onPick={v => applyMeta('person', v, 'person')} />
-          <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={() => setShowMoveDialog(true)}>
-            <FolderInput className="h-3.5 w-3.5 mr-1" />
-            Move…
-          </Button>
-          <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={applyDelete} className="text-destructive hover:text-destructive">
-            <Trash2 className="h-3.5 w-3.5 mr-1" />
-            Delete
-          </Button>
+          {isLocalClient && (
+            <>
+              <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={() => setShowMoveDialog(true)}>
+                <FolderInput className="h-3.5 w-3.5 mr-1" />
+                Move…
+              </Button>
+              <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={applyDelete} className="text-destructive hover:text-destructive">
+                <Trash2 className="h-3.5 w-3.5 mr-1" />
+                Delete
+              </Button>
+            </>
+          )}
           {busy && <Loader2 className="h-4 w-4 animate-spin text-primary" />}
           <span className="mx-1 h-5 w-px bg-border" />
           <button onClick={exit} className="flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground">

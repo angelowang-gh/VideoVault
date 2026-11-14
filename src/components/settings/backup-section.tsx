@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import { useApp } from '@/lib/store'
-import { api } from '@/lib/api'
+import { api, isLocalClient } from '@/lib/api'
 import { DatabaseBackup, Download, Upload, Loader2 } from 'lucide-react'
 import { Button } from '../ui/button'
 import { useConfirm } from '../ui/confirm'
@@ -51,25 +51,33 @@ export function BackupSection() {
         Exports a JSON file with all data (tags, ratings, face clusters, watch history, scan paths). Importing replaces the current data with the chosen file; a full database backup is written into data/ first. Daily backups keep the most recent 3 copies plus one weekly (7+ days old) snapshot. Thumbnail, screenshot and face image caches are unaffected.
       </p>
       <div className="flex flex-wrap gap-2">
-        <Button variant="outline" size="sm" disabled={busy !== null} onClick={handleExport}>
-          {busy === 'export' ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Download className="mr-1 h-3.5 w-3.5" />}
-          Export app-data.json
-        </Button>
-        <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => fileInputRef.current?.click()}>
-          {busy === 'import' ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Upload className="mr-1 h-3.5 w-3.5" />}
-          Import backup
-        </Button>
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept=".json,application/json"
-          className="hidden"
-          onChange={e => {
-            const file = e.target.files?.[0]
-            e.target.value = ''
-            if (file) void handleImportFile(file)
-          }}
-        />
+        {isLocalClient ? (
+          <>
+            <Button variant="outline" size="sm" disabled={busy !== null} onClick={handleExport}>
+              {busy === 'export' ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Download className="mr-1 h-3.5 w-3.5" />}
+              Export app-data.json
+            </Button>
+            <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => fileInputRef.current?.click()}>
+              {busy === 'import' ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Upload className="mr-1 h-3.5 w-3.5" />}
+              Import backup
+            </Button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={e => {
+                const file = e.target.files?.[0]
+                e.target.value = ''
+                if (file) void handleImportFile(file)
+              }}
+            />
+          </>
+        ) : (
+          // Both endpoints replace or dump the whole database, so the server
+          // only accepts them from the host; do not offer a button that cannot work.
+          <p className="text-xs text-muted-foreground">Export and import run on the host machine.</p>
+        )}
       </div>
       {dialog}
     </section>

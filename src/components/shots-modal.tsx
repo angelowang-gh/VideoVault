@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { deferWhileHidden } from '@/lib/use-poll'
 import { useModalA11y } from '@/lib/use-modal-a11y'
 import { createPortal } from 'react-dom'
-import { api } from '@/lib/api'
+import { api, isLocalClient } from '@/lib/api'
 import { useApp } from '@/lib/store'
 import { cn, formatDuration } from '@/lib/utils'
 import type { VideoFile, VideoShot, FaceCatalogEntry } from '@/lib/types'
@@ -296,25 +296,29 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
               Name suggestions
               <span className="sr-only"> (text clues only)</span>
             </button>
-            <button
-              onClick={handleRegenerate}
-              disabled={regenerating || savingCoverIndex !== null || (!shots && !error)}
-              className="flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth disabled:pointer-events-none disabled:opacity-50"
-            >
-              <RefreshCw className={cn('h-3.5 w-3.5', regenerating && 'animate-spin')} />
-              Regenerate
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleDelete()}
-              disabled={deleting || regenerating || savingCoverIndex !== null}
-              aria-label="Delete this video file"
-              title="Move this video file to the recycle bin"
-              className="flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium text-red-500 transition-smooth hover:bg-red-500/10 hover:text-red-600 disabled:pointer-events-none disabled:opacity-50"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              {deleting ? 'Deleting…' : 'Delete'}
-            </button>
+            {isLocalClient && (
+              <button
+                onClick={handleRegenerate}
+                disabled={regenerating || savingCoverIndex !== null || (!shots && !error)}
+                className="flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth disabled:pointer-events-none disabled:opacity-50"
+              >
+                <RefreshCw className={cn('h-3.5 w-3.5', regenerating && 'animate-spin')} />
+                Regenerate
+              </button>
+            )}
+            {isLocalClient && (
+              <button
+                type="button"
+                onClick={() => void handleDelete()}
+                disabled={deleting || regenerating || savingCoverIndex !== null}
+                aria-label="Delete this video file"
+                title="Move this video file to the recycle bin"
+                className="flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium text-red-500 transition-smooth hover:bg-red-500/10 hover:text-red-600 disabled:pointer-events-none disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {deleting ? 'Deleting…' : 'Delete'}
+              </button>
+            )}
             <button
               onClick={onClose}
               aria-label="Close shots"
@@ -332,9 +336,11 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
           {error ? (
             <div className="flex flex-col items-center gap-3 py-10">
               <p className="text-sm text-muted-foreground">{error}</p>
-              <button onClick={handleRegenerate} className="text-xs text-primary hover:underline underline-offset-2">
-                Try again
-              </button>
+              {isLocalClient && (
+                <button onClick={handleRegenerate} className="text-xs text-primary hover:underline underline-offset-2">
+                  Try again
+                </button>
+              )}
             </div>
           ) : !shots ? (
             <div className="flex flex-col items-center justify-center gap-3 py-10">
@@ -361,16 +367,18 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
                       {formatDuration(shot.time)}
                     </span>
                   </button>
-                  <button
-                    type="button"
-                    disabled={regenerating || savingCoverIndex !== null || isCover(shot)}
-                    onClick={() => handleSetCover(shot)}
-                    aria-label={isCover(shot) ? `Shot ${index + 1} is the current cover` : `Set shot ${index + 1} as cover`}
-                    className="flex w-full items-center justify-center gap-1 border-t border-border px-2 py-2 text-xs text-primary transition-smooth hover:bg-surface-hover disabled:cursor-default disabled:opacity-60"
-                  >
-                    {isCover(shot) && <Check className="h-3.5 w-3.5" />}
-                    {savingCoverIndex === shot.index ? 'Saving…' : isCover(shot) ? 'Current cover' : 'Set as cover'}
-                  </button>
+                  {isLocalClient && (
+                    <button
+                      type="button"
+                      disabled={regenerating || savingCoverIndex !== null || isCover(shot)}
+                      onClick={() => handleSetCover(shot)}
+                      aria-label={isCover(shot) ? `Shot ${index + 1} is the current cover` : `Set shot ${index + 1} as cover`}
+                      className="flex w-full items-center justify-center gap-1 border-t border-border px-2 py-2 text-xs text-primary transition-smooth hover:bg-surface-hover disabled:cursor-default disabled:opacity-60"
+                    >
+                      {isCover(shot) && <Check className="h-3.5 w-3.5" />}
+                      {savingCoverIndex === shot.index ? 'Saving…' : isCover(shot) ? 'Current cover' : 'Set as cover'}
+                    </button>
+                  )}
                 </div>
               ))}
             </div>
@@ -383,15 +391,17 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
             <p className="text-xs font-medium text-foreground">
               Faces in this video{videoFaces ? ` (${videoFaces.length})` : ''}
             </p>
-            <button
-              type="button"
-              onClick={() => void handleReanalyze()}
-              disabled={reanalyzing}
-              className="flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-primary disabled:pointer-events-none disabled:opacity-50"
-            >
-              <RefreshCw className={cn('h-3 w-3', reanalyzing && 'animate-spin')} />
-              {reanalyzing ? 'Re-analyzing…' : 'Re-analyze faces'}
-            </button>
+            {isLocalClient && (
+              <button
+                type="button"
+                onClick={() => void handleReanalyze()}
+                disabled={reanalyzing}
+                className="flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-primary disabled:pointer-events-none disabled:opacity-50"
+              >
+                <RefreshCw className={cn('h-3 w-3', reanalyzing && 'animate-spin')} />
+                {reanalyzing ? 'Re-analyzing…' : 'Re-analyze faces'}
+              </button>
+            )}
           </div>
           {videoFaces === null ? (
             <p className="flex items-center gap-2 text-xs text-muted-foreground">
