@@ -6,7 +6,21 @@ import { logInfo } from './core/logger'
 import { TRUST_PROXY, TRUST_PROXY_HOPS } from './core/server-config'
 
 const app = express()
-const PORT = 3001
+// The EADDRINUSE message has always told operators to set PORT, but nothing
+// ever read it. A plain integer wins; anything unparsable keeps the default so
+// a stray PORT= from the environment cannot break startup.
+const DEFAULT_PORT = 3001
+function resolvePort(): number {
+  const raw = process.env.PORT
+  if (raw === undefined || raw.trim() === '') return DEFAULT_PORT
+  const parsed = Number(raw)
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+    console.warn(`[startup] ignoring invalid PORT="${raw}" — using ${DEFAULT_PORT}`)
+    return DEFAULT_PORT
+  }
+  return parsed
+}
+const PORT = resolvePort()
 
 // Forwarded headers are ignored unless the deployment declared a reverse
 // proxy (VIDEOVAULT_TRUST_PROXY=1) — see server-config for the trust model.
