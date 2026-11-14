@@ -52,6 +52,9 @@ export interface AppState {
   faceClusters: FaceClusterInfo[]
   faceProcessedIds: string[]
   loading: boolean
+  // Set when the last library fetch failed. Without it a failed request simply
+  // cleared `loading`, which reads as "this library is empty" when offline.
+  loadError: string | null
   filters: Filters
   sortField: SortField
   sortDirection: SortDirection
@@ -112,8 +115,13 @@ export interface AppContextType extends AppState {
   confirmPersonName: (videoId: string, confirmation: PersonNameConfirmation) => Promise<PersonNameConfirmationResult>
   batchUpdateMeta: (updates: Record<string, Partial<VideoMeta>>) => Promise<void>
   batchUpdateTags: (videoIds: string[], mode: 'add' | 'replace', tagIds: string[]) => Promise<void>
-  deleteVideos: (videoIds: string[]) => Promise<string[]>
-  moveVideos: (videoIds: string[], targetPath: string) => Promise<Array<{ oldId: string; newId: string; name: string }>>
+  // `kept` carries the server's per-file reason (locked, missing, cancelled) —
+  // the batch bar used to only count the difference and drop it.
+  deleteVideos: (videoIds: string[]) => Promise<{ deleted: string[]; kept: Array<{ id: string; error: string }> }>
+  moveVideos: (videoIds: string[], targetPath: string) => Promise<{
+    moved: Array<{ oldId: string; newId: string; name: string }>
+    failed: Array<{ id: string; error: string }>
+  }>
   saveProgress: (videoId: string, position: number, duration: number) => Promise<void>
   setVideoWatched: (videoId: string, watched: boolean) => Promise<void>
   clearWatchHistory: () => Promise<number>
@@ -162,6 +170,9 @@ export interface AppContextType extends AppState {
   reshuffle: () => void
   refreshTrash: () => Promise<void>
   restoreFromTrash: (videoId: string) => Promise<void>
+  // Restores a whole trash page and reloads the library once, instead of one
+  // full reload per item.
+  restoreAllFromTrash: (videoIds: string[]) => Promise<{ restored: number; failed: number }>
   discardTrashRecord: (videoId: string) => Promise<void>
   purgeTrashItem: (videoId: string, previewToken: string) => Promise<{ purged: number; backupsScrubbed: number }>
 }

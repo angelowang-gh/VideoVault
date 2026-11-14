@@ -44,6 +44,11 @@ export function ToastContainer() {
         return (
           <div
             key={t.id}
+            // Errors interrupt (role=alert); everything else is announced when
+            // the screen reader is free. Without this a failed save was
+            // completely silent for assistive-tech users.
+            role={t.type === 'error' ? 'alert' : 'status'}
+            aria-live={t.type === 'error' ? 'assertive' : 'polite'}
             className={cn(
               "flex items-center gap-3 rounded-lg border border-border bg-card px-4 py-3 shadow-card-hover animate-slide-in-right",
               t.type === 'success' && "border-l-4 border-l-[hsl(var(--tag-green))]",
@@ -60,6 +65,7 @@ export function ToastContainer() {
             <span className="text-sm text-foreground">{t.message}</span>
             <button
               onClick={() => setToasts(prev => prev.filter(x => x.id !== t.id))}
+              aria-label="Dismiss notification"
               className="ml-2 text-muted-foreground hover:text-foreground transition-smooth"
             >
               <X className="h-3.5 w-3.5" />

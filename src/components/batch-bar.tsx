@@ -40,7 +40,15 @@ export function BatchActionBar() {
   const guard = async (action: () => Promise<void>) => {
     if (busy || count === 0) return
     setBusy(true)
-    try { await action() } finally { setBusy(false) }
+    try {
+      await action()
+    } catch (err) {
+      // The old try/finally stopped the spinner and said nothing, so a rejected
+      // batch write looked exactly like a successful one.
+      toast(err instanceof Error ? err.message : 'Batch action failed', 'error')
+    } finally {
+      setBusy(false)
+    }
   }
 
   const applyMeta = (field: keyof VideoClassification, value: unknown, label: string) => guard(async () => {
@@ -73,12 +81,16 @@ export function BatchActionBar() {
   const applyDelete = () => guard(async () => {
     const ok = await confirm(`Move ${count} video(s) to the recycle bin?\nThe files leave the disk (restorable from the recycle bin); their ratings, tags, watch history and screenshot caches are cleaned up too.\nFace detections on these videos are removed as well — restoring from the recycle bin brings the file back but not its faces.`)
     if (!ok) return
-    const deleted = await deleteVideos(selectedVideoIds)
-    const skipped = count - deleted.length
-    if (skipped > 0) toast(`${skipped} video(s) could not be deleted (locked or cancelled)`, 'error')
-    else toast(`Moved ${deleted.length} video(s) to the recycle bin`, 'success')
-    setSelectedVideoIds([])
-    setSelectionMode(false)
+    const { deleted, kept } = await deleteVideos(selectedVideoIds)
+    if (deleted.length > 0) toast(`Moved ${deleted.length} video(s) to the recycle bin`, 'success')
+    if (kept.length > 0) {
+      const reasons = kept.slice(0, 2).map(entry => entry.error).join('; ')
+      toast(`${kept.length} video(s) could not be deleted: ${reasons}${kept.length > 2 ? ' …' : ''}`, 'error')
+    }
+    // Keep the survivors selected so a second attempt is one click away.
+    const remaining = kept.map(entry => entry.id)
+    setSelectedVideoIds(remaining)
+    if (remaining.length === 0) setSelectionMode(false)
   })
 
   const exit = () => {
@@ -188,19 +200,19 @@ export function BatchActionBar() {
           busy={busy}
           onClose={() => setShowMoveDialog(false)}
           onSubmit={async targetPath => guard(async () => {
-            let moved: Array<{ oldId: string; newId: string; name: string }>
-            try {
-              moved = await moveVideos(selectedVideoIds, targetPath)
-            } catch (err) {
-              toast(err instanceof Error ? err.message : 'Move failed', 'error')
-              return
+            const { moved, failed } = await moveVideos(selectedVideoIds, targetPath)
+            if (moved.length > 0) {
+              toast(`Moved ${moved.length} video(s) to "${targetPath.split(/[/\\]/).filter(Boolean).pop() || targetPath}"`, 'success')
             }
-            const failed = count - moved.length
-            if (failed > 0) toast(`${failed} video(s) could not be moved (already in target or name conflict)`, 'error')
-            toast(`Moved ${moved.length} video(s) to "${targetPath.split(/[/\\]/).filter(Boolean).pop() || targetPath}"`, 'success')
-            setShowMoveDialog(false)
-            setSelectedVideoIds([])
-            setSelectionMode(false)
+            if (failed.length > 0) {
+              const reasons = failed.slice(0, 2).map(entry => entry.error).join('; ')
+              toast(`${failed.length} video(s) could not be moved: ${reasons}${failed.length > 2 ? ' …' : ''}`, 'error')
+            }
+            if (failed.length === 0) setShowMoveDialog(false)
+            // Survivors stay selected so a retry does not need re-selecting.
+            const remaining = failed.map(entry => entry.id)
+            setSelectedVideoIds(remaining)
+            if (remaining.length === 0) setSelectionMode(false)
           })}
         />
       )}

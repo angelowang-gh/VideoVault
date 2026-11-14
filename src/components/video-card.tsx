@@ -376,8 +376,10 @@ function DuplicateLinks({ video, className }: VideoCardProps & { className?: str
     setDeleting(true)
     setError('')
     try {
-      const deleted = await deleteVideos(copies.map(copy => copy.id))
-      if (deleted.length < copies.length) {
+      const { deleted, kept } = await deleteVideos(copies.map(copy => copy.id))
+      if (kept.length > 0) {
+        setError(`${kept.length} copy(ies) could not be deleted: ${kept[0].error}${kept.length > 1 ? ' …' : ''} — try again later`)
+      } else if (deleted.length < copies.length) {
         setError(`${copies.length - deleted.length} copy(ies) could not be deleted (locked or already gone) — try again later`)
       }
     } catch (err) {

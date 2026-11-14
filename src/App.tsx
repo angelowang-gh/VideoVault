@@ -26,7 +26,7 @@ function PageLoading() {
 }
 
 function MainPage() {
-  const { showSettings, setShowSettings, setFilter, lastScanMigrations, trashItems } = useApp()
+  const { showSettings, setShowSettings, setFilter, lastScanMigrations, trashItems, loadError, refreshVideos } = useApp()
   const [tab, setTab] = useState<MainTab>('videos')
   const prevTab = useRef<MainTab>('videos')
 
@@ -64,6 +64,18 @@ function MainPage() {
       <Sidebar nav={nav} />
       <main className="flex flex-1 min-h-0 min-w-0 flex-col">
         <MainTabs tab={tab} onChange={setTab} showSettings={showSettings} onCloseSettings={closeSettings} trashCount={trashItems.length} />
+        {/* A failed load used to only clear the spinner, so an unreachable
+            server looked like an empty library. Say what happened and offer a
+            retry instead of an empty grid. */}
+        {loadError && (
+          <div role="alert" className="flex shrink-0 items-center gap-3 border-b border-destructive/40 bg-destructive/10 px-6 py-2 text-sm text-destructive">
+            <span className="flex-1">Could not load the library: {loadError}</span>
+            <button
+              onClick={() => { void refreshVideos() }}
+              className="rounded border border-destructive/40 px-2 py-0.5 font-medium hover:bg-destructive/10 transition-smooth"
+            >Retry</button>
+          </div>
+        )}
         <Suspense fallback={<PageLoading />}>
           {tab === 'videos' ? (
             <>

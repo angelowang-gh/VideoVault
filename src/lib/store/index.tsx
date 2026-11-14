@@ -5,7 +5,7 @@ import { toast } from '../../components/ui/toast'
 import type { Collection, VideoFile, VideoMeta, VideoClassification, VideoTagChanges, SortField, SortDirection, PersonNameConfirmation, WatchState } from '../types'
 import type { AppContextType, AppState, Filters } from './types'
 import { defaultFilters } from './types'
-import { searchParamsToFilters, hasQueryCriteria, queryCriteriaToParams } from '../filters-query'
+import { searchParamsToFilters, searchParamsToViewState, hasQueryCriteria, queryCriteriaToParams } from '../filters-query'
 
 // Browser-only store seed: test harnesses render the provider inside VM
 // sandboxes without a window/location.
@@ -13,6 +13,15 @@ function initialFiltersFromLocation(): Partial<Filters> {
   try {
     if (typeof window === 'undefined') return {}
     return searchParamsToFilters(new URLSearchParams(window.location.search))
+  } catch {
+    return {}
+  }
+}
+
+function initialViewFromLocation(): ReturnType<typeof searchParamsToViewState> {
+  try {
+    if (typeof window === 'undefined') return {}
+    return searchParamsToViewState(new URLSearchParams(window.location.search))
   } catch {
     return {}
   }
@@ -97,15 +106,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // re-validates ids (e.g. selectedPath) against the loaded folders.
     // Non-browser environments (the VM test harness) have no location.
     filters: { ...defaultFilters, ...initialFiltersFromLocation() },
-    sortField: 'default' as SortField,
-    sortDirection: 'desc' as SortDirection,
-    groupByMonth: true,
-    viewMode: 'grid',
+    sortField: (initialViewFromLocation().sortField ?? 'default') as SortField,
+    sortDirection: (initialViewFromLocation().sortDirection ?? 'desc') as SortDirection,
+    groupByMonth: initialViewFromLocation().groupByMonth ?? true,
+    viewMode: (initialViewFromLocation().viewMode === 'list' ? 'list' : 'grid') as 'grid' | 'list',
     showSettings: false,
     selectionMode: false,
     selectedVideoIds: [],
     lastScanMigrations: [],
-    shuffleSeed: null,
+    shuffleSeed: initialViewFromLocation().shuffleSeed ?? null,
+    loadError: null,
   })
 
   const { filters } = state
@@ -225,6 +235,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setState(s => ({
         ...s,
         videos: result.videos,
+        loadError: null,
         videosFullyLoaded: result.nextCursor == null,
         queryTotal: criteria ? result.total : null,
         libraryCounts: result.counts ?? null,
@@ -242,8 +253,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch (err) {
       console.error('Failed to load videos:', err)
       // The grid keeps showing the previous library; without this the refresh
-      // just silently does nothing from the user's point of view.
-      toast(`Library refresh failed: ${(err as Error).message}`, 'error')
+      // just silently does nothing from the user's point of view. The message is
+      // kept in state as well so an offline first load shows "could not reach
+      // the server" instead of an empty library.
+      const message = (err as Error).message
+      setState(s => ({ ...s, loadError: message }))
+      toast(`Library refresh failed: ${message}`, 'error')
     } finally {
       if (revision === libraryRevision.current) {
         refreshingLibrary.current = false
@@ -429,6 +444,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setState(s => ({ ...s, trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
     // The restored file may carry back its old id; reload the library.
     await refreshVideos()
+  }, [refreshVideos])
+
+  // "Restore all" used to call the single-item restore in a loop, so every item
+  // paid for a full library reload (and a failed one blanked the list without a
+  // word). Restore the batch, reload once, and report what did not come back.
+  const restoreAllFromTrash = useCallback(async (videoIds: string[]) => {
+    const restored: string[] = []
+    let failed = 0
+    for (const videoId of videoIds) {
+      try {
+        await api.restoreFromTrash(videoId)
+        restored.push(videoId)
+      } catch {
+        failed += 1
+      }
+    }
+    if (restored.length > 0) {
+      const done = new Set(restored)
+      setState(s => ({ ...s, trashItems: s.trashItems.filter(item => !done.has(item.videoId)) }))
+      await refreshVideos()
+    }
+    return { restored: restored.length, failed }
   }, [refreshVideos])
 
   const discardTrashRecord = useCallback(async (videoId: string) => {
@@ -712,18 +749,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // The server moves files into the recycle bin; whatever vanished is gone from
   // the library together with its metadata, faces and thumbnail caches.
   const deleteVideos = useCallback(async (videoIds: string[]) => {
-    const { deleted } = await api.deleteVideos(videoIds)
+    // Keep the server's per-file reasons: "3 of 10 could not be deleted" without
+    // saying why is exactly the silent failure the batch bar had.
+    const { deleted, kept } = await api.deleteVideos(videoIds)
     if (deleted.length > 0) {
       const removed = new Set(deleted)
       setState(s => ({ ...s, videos: s.videos.filter(v => !removed.has(v.id)) }))
       await refreshFaces()
       await refreshTrash()
     }
-    return deleted
+    return { deleted, kept: kept ?? [] }
   }, [refreshFaces, refreshTrash])
 
   const moveVideos = useCallback(async (videoIds: string[], targetPath: string) => {
-    const { moved } = await api.moveVideos(videoIds, targetPath)
+    const { moved, failed } = await api.moveVideos(videoIds, targetPath)
     if (moved.length > 0) {
       const byOldId = new Map(moved.map(m => [m.oldId, m]))
       setState(s => ({
@@ -735,7 +774,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }))
       await refreshFaces()
     }
-    return moved
+    return { moved, failed: failed ?? [] }
   }, [refreshFaces])
 
   const setSelectionMode = useCallback((on: boolean) => {
@@ -826,7 +865,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
       seriesGroups: seriesIndex.groups, seriesInfoByVideoId,
       shuffleSeed: state.shuffleSeed, setShuffleSeed, reshuffle,
-      refreshTrash, restoreFromTrash, discardTrashRecord, purgeTrashItem,
+      refreshTrash, restoreFromTrash, restoreAllFromTrash, discardTrashRecord, purgeTrashItem,
     }}>
       {children}
     </AppContext.Provider>

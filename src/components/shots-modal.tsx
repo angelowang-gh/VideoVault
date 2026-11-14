@@ -245,9 +245,11 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     setDeleting(true)
     setDeleteError(null)
     try {
-      const deleted = await deleteVideos([video.id])
+      const { deleted, kept } = await deleteVideos([video.id])
       if (deleted.length === 0) {
-        setDeleteError('The file could not be deleted (locked or already gone) — try again later')
+        setDeleteError(kept[0]?.error
+          ? `The file could not be deleted: ${kept[0].error}`
+          : 'The file could not be deleted (locked or already gone) — try again later')
         setDeleting(false)
         return
       }
