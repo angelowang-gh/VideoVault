@@ -20,10 +20,56 @@
 const CACHE_VERSION = 'v2'
 const SHELL_CACHE = `vv-shell-${CACHE_VERSION}`
 const STATIC_CACHE = `vv-static-${CACHE_VERSION}`
+// Timestamps live in a separate cache: rewriting the response to carry a
+// header would buffer the body (the face model is ~280MB) in the worker.
+const META_CACHE = `vv-meta-${CACHE_VERSION}`
 
 const IMMUTABLE_PREFIXES = ['/assets/']
 const REVALIDATING_PREFIXES = ['/icons/', '/images/', '/models/']
 const NEVER_CACHE_PREFIXES = ['/api/', '/video-stream', '/dlna', '/auth']
+
+// Stale-while-revalidate used to refetch every stable-URL asset on EVERY hit,
+// which re-downloaded the whole /models/ directory each time a face job ran.
+// Within the TTL the cached copy is served with no network traffic at all.
+const STABLE_TTL_MS = 24 * 60 * 60 * 1000
+
+// One refresh per URL at a time: concurrent model workers must not each start
+// a 280MB download.
+const inFlightRefreshes = new Map()
+
+async function cachedAgeMs(request) {
+  try {
+    const meta = await caches.open(META_CACHE)
+    const hit = await meta.match(request)
+    if (!hit) return Infinity
+    const at = Number(await hit.text())
+    return Number.isFinite(at) ? Date.now() - at : Infinity
+  } catch {
+    return Infinity
+  }
+}
+
+// Fetches and stores one copy. Resolves when the cache is updated — the caller
+// waits on this same promise so a burst shares a single download.
+function refreshStableAsset(request) {
+  const key = request.url
+  if (!inFlightRefreshes.has(key)) {
+    inFlightRefreshes.set(key, (async () => {
+      try {
+        const response = await fetch(request)
+        if (!response.ok) return
+        const cache = await caches.open(STATIC_CACHE)
+        await cache.put(request, response.clone())
+        const meta = await caches.open(META_CACHE)
+        await meta.put(new Request(key), new Response(String(Date.now())))
+      } catch { /* offline: keep serving the cached copy */ }
+      finally {
+        inFlightRefreshes.delete(key)
+      }
+    })())
+  }
+  return inFlightRefreshes.get(key)
+}
 
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
@@ -42,7 +88,7 @@ self.addEventListener('install', event => {
 
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
-    const keep = new Set([SHELL_CACHE, STATIC_CACHE])
+    const keep = new Set([SHELL_CACHE, STATIC_CACHE, META_CACHE])
     for (const name of await caches.keys()) {
       if (!keep.has(name)) await caches.delete(name)
     }
@@ -65,7 +111,7 @@ self.addEventListener('fetch', event => {
       const response = await fetch(request)
       if (response.ok) {
         const cache = await caches.open(STATIC_CACHE)
-        cache.put(request, response.clone())
+        await cache.put(request, response.clone())
       }
       return response
     })())
@@ -74,16 +120,23 @@ self.addEventListener('fetch', event => {
 
   if (REVALIDATING_PREFIXES.some(prefix => url.pathname.startsWith(prefix))) {
     // Stable URL, mutable content: serve the cached copy now, refresh it in the
-    // background so the next load sees a deploy's new asset.
-    event.respondWith((async () => {
+    // background only once its TTL expired (or it is missing). waitUntil is
+    // called synchronously during the event — calling it from inside an async
+    // continuation is too late and throws in some browsers.
+    const state = (async () => {
       const cache = await caches.open(STATIC_CACHE)
       const cached = await cache.match(request)
-      const network = fetch(request).then(response => {
-        if (response.ok) cache.put(request, response.clone())
-        return response
-      }).catch(() => null)
+      const fresh = Boolean(cached) && await cachedAgeMs(request) < STABLE_TTL_MS
+      return { cache, cached, fresh }
+    })()
+    const refresh = state.then(({ fresh }) => fresh ? undefined : refreshStableAsset(request))
+    event.waitUntil(refresh)
+    event.respondWith((async () => {
+      const { cache, cached } = await state
       if (cached) return cached
-      return (await network) || new Response('', { status: 504, statusText: 'Gateway Timeout' })
+      await refresh
+      const stored = await cache.match(request)
+      return stored || new Response('', { status: 504, statusText: 'Gateway Timeout' })
     })())
     return
   }
