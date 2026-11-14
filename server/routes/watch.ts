@@ -1,8 +1,7 @@
-import express from 'express'
 import type { WatchState } from '../core/types'
 import { app } from '../app'
 import { loadData, persistWatch, persistWatchProgress, clearWatchRows, clearPlayEvents, getPlayStats, readLibrarySnapshotRows } from '../core/data'
-import { isTrustedWriteRequest } from '../core/access'
+import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 
 // --- Watch state (progress + watched) ---
 
@@ -159,9 +158,11 @@ app.get('/api/watch-history', (req, res) => {
 })
 
 // Clear the entire play history: every position, watched flag and timestamp.
+// Irreversible deletion of every session, so it follows the same host-only rule
+// as the other destructive endpoints (guardDelete), not the write guard.
 app.post('/api/watch-state/clear', (req, res) => {
-  if (!isTrustedWriteRequest(req)) {
-    res.status(403).json({ success: false, error: 'Watch state changes are only available to the host machine or same-origin clients' })
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Watch history changes are only available to local clients' })
     return
   }
   if (!req.is('application/json')) {
@@ -181,8 +182,8 @@ app.post('/api/watch-state/clear', (req, res) => {
 // watched flag stays. Without this the only way to reset stats also wipes the
 // user's progress, which is exactly what Clear history does.
 app.post('/api/watch-events/clear', (req, res) => {
-  if (!isTrustedWriteRequest(req)) {
-    res.status(403).json({ success: false, error: 'Watch log changes are only available to the host machine or same-origin clients' })
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Watch log changes are only available to local clients' })
     return
   }
   if (!req.is('application/json')) {

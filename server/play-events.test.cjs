@@ -95,14 +95,17 @@ async function startServer(tempRoot) {
         server.closeAllConnections()
       })
     },
-    request(method, route, body) {
+    request(method, route, body, extraHeaders) {
       return new Promise((resolve, reject) => {
         const payload = body === undefined ? undefined : JSON.stringify(body)
         const req = http.request({
           hostname: '127.0.0.1', port, path: route, method, agent: false,
-          headers: payload === undefined ? {} : {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(payload),
+          headers: {
+            ...(payload === undefined ? {} : {
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(payload),
+            }),
+            ...extraHeaders,
           },
         }, res => {
           const chunks = []
@@ -228,6 +231,18 @@ test('unwatching one video and clearing history remove the session log too', asy
   const cleared = await f.api('POST', '/api/watch-state/clear', {})
   assert.equal(cleared.cleared, 1)
   assert.deepEqual(f.events(), [], 'clearing history wipes play_events in the same stroke')
+})
+
+test('clearing history or statistics is host-only, not a same-origin write', async t => {
+  const f = await fixture(t)
+  await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 100, duration: 600 })
+  assert.equal(f.events().length, 1)
+  for (const route of ['/api/watch-state/clear', '/api/watch-events/clear']) {
+    const response = await f.server.request('POST', route, {}, { Origin: 'https://attacker.example' })
+    assert.equal(response.status, 403, route)
+    assert.match(response.body.error, /only available to local clients/)
+  }
+  assert.equal(f.events().length, 1, 'a refused clear keeps every session')
 })
 
 test('log-only clear resets statistics but keeps progress and watched flags', async t => {
