@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { deferWhileHidden } from '@/lib/use-poll'
+import { useModalA11y } from '@/lib/use-modal-a11y'
 import { createPortal } from 'react-dom'
 import { api } from '@/lib/api'
 import { useApp } from '@/lib/store'
@@ -264,10 +265,16 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
   // transformed rows, which would otherwise become the containing block for
   // this fixed overlay — shrinking it to the row and trapping it under the
   // card's overflow-hidden clip.
+  const shellRef = useModalA11y<HTMLDivElement>(onClose)
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm p-2 sm:p-4 animate-fade-in" onClick={onClose}>
       <div
-        className="flex max-h-[92dvh] w-full max-w-[1440px] flex-col rounded-xl border border-border bg-card shadow-card-hover animate-scale-in"
+        ref={shellRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Video shots"
+        tabIndex={-1}
+        className="flex max-h-[92dvh] w-full max-w-[1440px] flex-col rounded-xl border border-border bg-card shadow-card-hover animate-scale-in outline-none"
         onClick={e => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">

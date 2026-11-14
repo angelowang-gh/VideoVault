@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
 import { formatFileSize } from '@/lib/utils'
@@ -15,6 +16,16 @@ export function TrashPage() {
   const { confirm, dialog } = useConfirm()
   const [busyId, setBusyId] = useState<string | null>(null)
   const [restoringAll, setRestoringAll] = useState(false)
+  // Trash accumulates every deleted video until it is cleared, so the list is
+  // windowed like the library grid instead of mounting all rows at once.
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const rowVirtualizer = useVirtualizer({
+    count: trashItems.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 76,
+    overscan: 8,
+    getItemKey: index => trashItems[index].videoId,
+  })
 
   const restore = async (videoId: string, name: string) => {
     if (busyId) return
@@ -110,7 +121,7 @@ export function TrashPage() {
         )}
       </div>
 
-      <div className="flex-1 overflow-y-auto scrollbar-thin p-6">
+      <div ref={scrollRef} className="flex-1 overflow-y-auto scrollbar-thin p-6">
         {trashItems.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-muted-foreground">
             <Video className="h-8 w-8" />
@@ -118,9 +129,18 @@ export function TrashPage() {
             <p className="text-xs">Deleted videos first go to the system recycle bin; a restorable record (with tags, rating and watch progress) is kept here</p>
           </div>
         ) : (
-          <div className="space-y-2">
-            {trashItems.map(item => (
-              <div key={item.videoId} className="flex items-center gap-3 rounded-lg border border-border bg-surface p-3 transition-smooth hover:border-primary/40">
+          <div style={{ height: rowVirtualizer.getTotalSize(), position: 'relative' }}>
+            {rowVirtualizer.getVirtualItems().map(virtualRow => {
+              const item = trashItems[virtualRow.index]
+              return (
+                <div
+                  key={item.videoId}
+                  data-index={virtualRow.index}
+                  ref={rowVirtualizer.measureElement}
+                  className="pb-2"
+                  style={{ position: 'absolute', top: 0, left: 0, width: '100%', transform: `translateY(${virtualRow.start}px)` }}
+                >
+                  <div className="flex items-center gap-3 rounded-lg border border-border bg-surface p-3 transition-smooth hover:border-primary/40">
                 <Trash2 className="h-4 w-4 shrink-0 text-muted-foreground" />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-medium text-foreground" title={item.name}>{item.name}</p>
@@ -170,8 +190,10 @@ export function TrashPage() {
                     <Trash2 className="h-3.5 w-3.5" />
                   </Button>
                 </span>
-              </div>
-            ))}
+                  </div>
+                </div>
+              )
+            })}
           </div>
         )}
       </div>

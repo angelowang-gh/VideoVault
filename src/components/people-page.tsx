@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import { useApp } from '@/lib/store'
 import { api, isLocalClient } from '@/lib/api'
 import { usePoll } from '@/lib/use-poll'
@@ -115,6 +116,32 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
   const [managing, setManaging] = useState<FaceClusterInfo | null>(null)
   const { identified, unnamed, unconfirmed } = splitPeople(faceClusters)
 
+  // The unnamed pool is unbounded (one card per unconfirmed face), while the
+  // collapsible sections already page themselves. Window the pool grid the
+  // same way the video grid does, so a large library does not mount thousands
+  // of avatar cards at once.
+  const unnamedList = useMemo(() => [...unnamed].sort(sortPeople), [unnamed])
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const gridRef = useRef<HTMLDivElement>(null)
+  const [gridWidth, setGridWidth] = useState(0)
+  useEffect(() => {
+    const el = gridRef.current
+    if (!el) return
+    setGridWidth(el.clientWidth)
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(entries => setGridWidth(Math.round(entries[0]?.contentRect.width ?? el.clientWidth)))
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+  // Same 132px minimum column as the CSS grid below; the gap is 12px.
+  const gridCols = Math.max(1, Math.floor((gridWidth + 12) / 144))
+  const poolVirtualizer = useVirtualizer({
+    count: Math.ceil(unnamedList.length / gridCols),
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 190,
+    overscan: 4,
+  })
+
   const renderCard = (cluster: FaceClusterInfo) => (
     <PersonCard
       key={cluster.id}
@@ -174,7 +201,7 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto scrollbar-thin p-6">
+      <div ref={scrollRef} className="flex-1 overflow-y-auto scrollbar-thin p-6">
         <div className="mb-3 flex justify-end">
           <Button variant={showMergeHistory ? 'default' : 'outline'} size="sm" aria-expanded={showMergeHistory} aria-controls="face-merge-history" onClick={() => setShowMergeHistory(value => !value)}>
             Merge history
@@ -199,11 +226,26 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
               onToggle={() => setShowIdentified(v => !v)}
               renderCard={renderCard}
             />
-            <div
-              className="grid gap-3"
-              style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(132px, 1fr))' }}
-            >
-              {[...unnamed].sort(sortPeople).map(renderCard)}
+            <div ref={gridRef} style={{ height: poolVirtualizer.getTotalSize(), position: 'relative' }}>
+              {poolVirtualizer.getVirtualItems().map(virtualRow => {
+                const start = virtualRow.index * gridCols
+                const rowClusters = unnamedList.slice(start, start + gridCols)
+                return (
+                  <div
+                    key={virtualRow.key}
+                    data-index={virtualRow.index}
+                    ref={poolVirtualizer.measureElement}
+                    className="grid gap-3 pb-3"
+                    style={{
+                      gridTemplateColumns: 'repeat(auto-fill, minmax(132px, 1fr))',
+                      position: 'absolute', top: 0, left: 0, width: '100%',
+                      transform: `translateY(${virtualRow.start}px)`,
+                    }}
+                  >
+                    {rowClusters.map(renderCard)}
+                  </div>
+                )
+              })}
             </div>
             <PersonSection
               title="Unconfirmed faces"

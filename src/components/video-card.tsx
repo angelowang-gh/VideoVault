@@ -12,7 +12,7 @@ import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
 import { api, getThumbnailUrl, isLocalClient } from '@/lib/api'
 import { useVideoDevice } from '@/lib/device'
-import { usePoll } from '@/lib/use-poll'
+import { subscribeRemuxProgress } from '@/lib/remux-progress'
 import { ShotsModal } from './shots-modal'
 import { AddToCollectionButton } from './add-to-collection'
 
@@ -501,9 +501,11 @@ function LegacyCodecBadge({ video, variant }: { video: VideoFile; variant: 'card
     return () => { stopped = true }
   }, [video.id])
 
-  // Poll while converting; settle on done/error.
-  const pollRemux = () => {
-    api.getRemuxProgress(video.id).then(p => {
+  // Poll while converting; settle on done/error. The subscription shares one
+  // timer/request stream with every other converting card (see lib/remux-progress).
+  useEffect(() => {
+    if (!converting) return
+    return subscribeRemuxProgress(video.id, p => {
       setProgress({ percent: p.percent, speed: p.speed })
       if (!p.running) {
         setConverting(false)
@@ -514,9 +516,8 @@ function LegacyCodecBadge({ video, variant }: { video: VideoFile; variant: 'card
           void refreshVideos()
         }
       }
-    }).catch(() => {})
-  }
-  usePoll(pollRemux, 1000, { enabled: converting })
+    })
+  }, [converting, video.id])
 
   const convert = async (e: ReactMouseEvent) => {
     e.preventDefault()

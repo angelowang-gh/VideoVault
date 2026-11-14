@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
 import { formatFileSize, formatDuration } from '@/lib/utils'
@@ -49,6 +50,17 @@ export function HistoryPage() {
       .sort((a, b) => (b.watch?.lastPlayedAt ?? 0) - (a.watch?.lastPlayedAt ?? 0))
       .map(v => ({ id: v.id, name: v.name, size: v.size, watch: v.watch! }))
   }, [remoteEntries, videos])
+
+  // The history covers the whole library, so it can be thousands of rows:
+  // window the list instead of mounting every row's buttons and thumbnail.
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const rowVirtualizer = useVirtualizer({
+    count: entries.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 76,
+    overscan: 8,
+    getItemKey: index => entries[index].id,
+  })
 
   const handleClear = async () => {
     if (busy || entries.length === 0) return
@@ -128,7 +140,7 @@ export function HistoryPage() {
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto scrollbar-thin p-6">
+      <div ref={scrollRef} className="flex-1 overflow-y-auto scrollbar-thin p-6">
         {entries.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-muted-foreground">
             <History className="h-8 w-8" />
@@ -138,16 +150,26 @@ export function HistoryPage() {
         ) : (
           <div className="mx-auto max-w-3xl space-y-6">
             {stats && <WatchStats stats={stats} videos={videos} history={entries} />}
-            <div className="space-y-2">
-              {entries.map(video => (
-                <HistoryRow
-                  key={video.id}
-                  video={video}
-                  coverVersion={loadedById.get(video.id)?.meta.cover?.version}
-                  busy={busy}
-                  onRemove={() => removeEntry(video)}
-                />
-              ))}
+            <div style={{ height: rowVirtualizer.getTotalSize(), position: 'relative' }}>
+              {rowVirtualizer.getVirtualItems().map(item => {
+                const video = entries[item.index]
+                return (
+                  <div
+                    key={video.id}
+                    data-index={item.index}
+                    ref={rowVirtualizer.measureElement}
+                    className="pb-2"
+                    style={{ position: 'absolute', top: 0, left: 0, width: '100%', transform: `translateY(${item.start}px)` }}
+                  >
+                    <HistoryRow
+                      video={video}
+                      coverVersion={loadedById.get(video.id)?.meta.cover?.version}
+                      busy={busy}
+                      onRemove={() => removeEntry(video)}
+                    />
+                  </div>
+                )
+              })}
             </div>
           </div>
         )}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { ArrowUp, Folder, HardDrive, Loader2 } from 'lucide-react'
 import { api } from '@/lib/api'
+import { useModalA11y } from '@/lib/use-modal-a11y'
 import { Button } from './ui/button'
 import type { FolderListing } from '@/lib/types'
 
@@ -33,13 +34,20 @@ export function FolderPicker({ open, title, onClose, onPick }: {
     if (open) void load()
   }, [open, load])
 
+  const shellRef = useModalA11y<HTMLDivElement>(onClose, open)
+
   if (!open) return null
   const current = listing?.current ?? null
 
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4 animate-fade-in" onClick={onClose}>
       <div
-        className="flex max-h-[80dvh] w-[calc(100%-2rem)] max-w-lg flex-col overflow-hidden rounded-xl border border-border bg-card shadow-card-hover"
+        ref={shellRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        tabIndex={-1}
+        className="flex max-h-[80dvh] w-[calc(100%-2rem)] max-w-lg flex-col overflow-hidden rounded-xl border border-border bg-card shadow-card-hover outline-none"
         onClick={e => e.stopPropagation()}
       >
         <div className="border-b border-border px-4 py-3">

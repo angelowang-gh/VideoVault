@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" class="dark">
+<html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
@@ -7,16 +7,10 @@
     <!-- viewport-fit=cover: required for env(safe-area-inset-*) to be non-zero,
          which the player uses together with black-translucent below. -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <!-- Inter never blocks the first paint: the download runs in parallel and
-         the sheet only applies once it arrives (the system font stack fills in
-         meanwhile), which matters on a LAN where the CDN may be unreachable. -->
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap"
-      media="print" onload="this.media='all'" />
-    <noscript>
-      <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" />
-    </noscript>
+    <!-- No external font request: this is a LAN-first app, and the Google Fonts
+         CDN was an avoidable first-paint dependency on an offline network.
+         'Inter' stays first in the stack for machines that have it installed;
+         everything else falls back to the system UI font. -->
     <title>VideoVault - Local Video Manager</title>
     <meta name="description" content="Manage, preview, and organize your local video files with tags and categories" />
     <link rel="manifest" href="/manifest.webmanifest" />
