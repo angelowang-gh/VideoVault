@@ -35,6 +35,10 @@ export interface DuplicateRun {
   groups: DuplicateFile[][]
   processed: Set<string>
   failed: Set<string>
+  // Files whose hash could not be read right now (file lock, permissions).
+  // They are neither failed nor processed: leaving them untouched means the
+  // next run retries them instead of reporting a false negative forever.
+  deferred: Set<string>
   total: number
   done: boolean
   stream?: fs.ReadStream
@@ -142,7 +146,7 @@ function scanPathsKey(scanPaths: string[]): string {
 }
 
 function cancelDuplicateRun() {
-  duplicateRun?.stream?.destroy(new Error('Duplicate snapshot invalidated'))
+  duplicateRun?.stream?.destroy(new DuplicateRunCancelled())
   duplicateRun?.resume?.()
   duplicateRun = null
 }
@@ -234,8 +238,18 @@ function getDuplicateSnapshot(scanPaths: string[]): Promise<DuplicateSnapshot> {
   return job.promise
 }
 
+// Cancellation is not a read failure: a superseded run must stop quietly. It
+// used to be a plain Error, which made the "was this a transient read failure?"
+// check treat it as permanent and delete a perfectly good cached hash.
+class DuplicateRunCancelled extends Error {
+  constructor() {
+    super('Duplicate snapshot invalidated')
+    this.name = 'DuplicateRunCancelled'
+  }
+}
+
 function requireCurrentDuplicateRun(run: DuplicateRun) {
-  if (duplicateRun !== run) throw new Error('Duplicate snapshot invalidated')
+  if (duplicateRun !== run) throw new DuplicateRunCancelled()
 }
 
 async function waitForDuplicateResume(run: DuplicateRun): Promise<void> {
@@ -351,13 +365,28 @@ async function hashDuplicateFileWithRetry(file: DuplicateFile, run: DuplicateRun
 }
 
 function rejectDuplicateFile(run: DuplicateRun, file: DuplicateFile, keepHash = false) {
+  if (keepHash) {
+    // Transient read failure (scanner lock, SMB hiccup, temporarily denied
+    // access): the file itself is fine. Filing it under "failed" would hide it
+    // from duplicate groups and report a false negative, and deleting the hash
+    // would force a re-read later. Defer it to the next run instead.
+    run.deferred.add(file.path)
+    return
+  }
   run.failed.add(file.path)
   run.processed.add(file.path)
-  if (!keepHash) {
-    duplicateHashes.delete(file.key)
-    hashWriteQueue.set(file.key, null)
-  }
+  duplicateHashes.delete(file.key)
+  hashWriteQueue.set(file.key, null)
   run.groups = run.groups.map(group => group.filter(member => member.id !== file.id)).filter(group => group.length > 1)
+}
+
+// One place that distinguishes the three outcomes of a failed hash: a
+// superseded run stops silently, a transient read failure is deferred, and
+// anything else is a real failure.
+function rejectOnFailure(run: DuplicateRun, file: DuplicateFile, err: unknown): void {
+  if (err instanceof DuplicateRunCancelled) throw err
+  requireCurrentDuplicateRun(run)
+  rejectDuplicateFile(run, file, isTransientReadError(err))
 }
 
 async function detectDuplicates(run: DuplicateRun): Promise<void> {
@@ -380,8 +409,7 @@ async function detectDuplicates(run: DuplicateRun): Promise<void> {
         group.push(file)
         bySample.set(sample, group)
       } catch (err) {
-        requireCurrentDuplicateRun(run)
-        rejectDuplicateFile(run, file, isTransientReadError(err))
+        rejectOnFailure(run, file, err)
       }
     }
     for (const candidates of bySample.values()) {
@@ -409,8 +437,7 @@ async function detectDuplicates(run: DuplicateRun): Promise<void> {
             group.push(file)
             byPrefix.set(digest, group)
           } catch (err) {
-            requireCurrentDuplicateRun(run)
-            rejectDuplicateFile(run, file, isTransientReadError(err))
+            rejectOnFailure(run, file, err)
           }
         }
         for (const group of byPrefix.values()) pool.push(group)
@@ -448,8 +475,7 @@ async function detectDuplicates(run: DuplicateRun): Promise<void> {
               .map(members => members.sort((a, b) => compareStableIds(a.id, b.id)))
               .sort((a, b) => compareStableIds(a[0].id, b[0].id))
           } catch (err) {
-            requireCurrentDuplicateRun(run)
-            rejectDuplicateFile(run, file, isTransientReadError(err))
+            rejectOnFailure(run, file, err)
           }
         }
       }
@@ -468,7 +494,9 @@ function startDuplicateWorker() {
     if (duplicateRun !== run) return
     for (const size of run.scheduledSizes) {
       for (const file of run.bySize.get(size)!) {
-        if (!run.processed.has(file.path)) rejectDuplicateFile(run, file)
+        // Deferred files were already given the benefit of the doubt; the
+        // worker's own fallback must not turn them into failures.
+        if (!run.processed.has(file.path) && !run.deferred.has(file.path)) rejectDuplicateFile(run, file)
       }
     }
     run.pendingSizes.clear()
@@ -521,7 +549,7 @@ function scheduleDuplicateSnapshot(snapshot: DuplicateSnapshot): DuplicateRun {
     }
     duplicateRun = {
       snapshot, generation: uuidv4(), bySize, scheduledSizes: new Set(), pendingSizes: new Set(),
-      confirmed: new Map(), groups: [], processed: new Set(), failed: new Set(), total: 0, done: true,
+      confirmed: new Map(), groups: [], processed: new Set(), failed: new Set(), deferred: new Set(), total: 0, done: true,
     }
     enqueueDuplicateFiles(duplicateRun)
   }
@@ -538,7 +566,7 @@ app.get('/api/video-duplicates', async (_req, res) => {
     const snapshot = await getDuplicateSnapshot(data.scanPaths)
     if (version !== duplicatePathVersion) {
       res.json({ success: true, data: {
-        groups: [], running: false, paused: duplicatePaused, processed: 0, total: 0, failed: 0,
+        groups: [], running: false, paused: duplicatePaused, processed: 0, total: 0, failed: 0, deferred: 0,
         generation: '', scope: duplicateCheckAll ? 'all' : duplicateAllowedIds ? 'filtered' : 'visible', libraryTotal: 0,
         prefixMb: duplicatePrefixMb,
       } })
@@ -554,8 +582,8 @@ app.get('/api/video-duplicates', async (_req, res) => {
         try {
           await validateDuplicateFile(file)
           ids.push(file.id)
-        } catch {
-          if (duplicateRun === run) rejectDuplicateFile(run, file)
+        } catch (err) {
+          if (duplicateRun === run) rejectDuplicateFile(run, file, isTransientReadError(err))
         }
       }
       if (ids.length > 1) groups.push(ids)
@@ -563,7 +591,7 @@ app.get('/api/video-duplicates', async (_req, res) => {
     syncDuplicatePaths(loadData(true).scanPaths)
     if (duplicateRun !== run) {
       res.json({ success: true, data: {
-        groups: [], running: false, paused: duplicatePaused, processed: 0, total: 0, failed: 0,
+        groups: [], running: false, paused: duplicatePaused, processed: 0, total: 0, failed: 0, deferred: 0,
         generation: '', scope: duplicateCheckAll ? 'all' : duplicateAllowedIds ? 'filtered' : 'visible', libraryTotal: 0,
         prefixMb: duplicatePrefixMb,
       } })
@@ -579,6 +607,8 @@ app.get('/api/video-duplicates', async (_req, res) => {
       processed: run.processed.size,
       total: run.total,
       failed: run.failed.size,
+      // Retried next run, not hidden as failures.
+      deferred: run.deferred.size,
       generation: run.generation,
       scope: duplicateCheckAll ? 'all' : duplicateAllowedIds ? 'filtered' : 'visible',
       libraryTotal: snapshot.files.length + snapshot.rejected.length,

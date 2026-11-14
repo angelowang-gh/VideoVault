@@ -230,7 +230,7 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
           if (changedScope) submitted.clear()
           snapshot = {
             ...snapshot, generation: result.generation, scope: 'filtered',
-            ...(changedScope ? { groups: [], processed: 0, total: 0, failed: 0, running: false } : {}),
+            ...(changedScope ? { groups: [], processed: 0, total: 0, failed: 0, deferred: 0, running: false } : {}),
           }
           setDuplicateResult({ paths, data: snapshot, error: null })
         } else if (checkingAll) {
@@ -368,7 +368,7 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
         const generation = result.generation ?? previous.data.generation
         const changedScope = generation !== previous.data.generation
         const data = changedScope
-          ? { ...previous.data, generation, groups: [], processed: 0, total: 0, failed: 0 }
+          ? { ...previous.data, generation, groups: [], processed: 0, total: 0, failed: 0, deferred: 0 }
           : previous.data
         return {
           paths,

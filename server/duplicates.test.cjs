@@ -590,20 +590,24 @@ async function fixture(t, files = {}, options = {}) {
 
 function assertDuplicateShape(data) {
   assert.deepEqual(Object.keys(data).sort(),
-    ['failed', 'generation', 'groups', 'libraryTotal', 'paused', 'prefixMb', 'processed', 'running', 'scope', 'total'])
+    ['deferred', 'failed', 'generation', 'groups', 'libraryTotal', 'paused', 'prefixMb', 'processed', 'running', 'scope', 'total'])
   assert.equal(typeof data.generation, 'string')
   if (data.generation !== '') assert.match(data.generation, uuidPattern)
   assert.ok(['visible', 'filtered', 'all'].includes(data.scope))
   assert.equal(typeof data.running, 'boolean')
   assert.equal(typeof data.paused, 'boolean')
   assert.equal(data.running && data.paused, false, 'paused workers are not reported as running')
-  for (const key of ['processed', 'total', 'failed', 'libraryTotal', 'prefixMb']) {
+  for (const key of ['processed', 'total', 'failed', 'deferred', 'libraryTotal', 'prefixMb']) {
     assert.ok(Number.isInteger(data[key]) && data[key] >= 0, key)
   }
   assert.ok(data.processed <= data.total)
   assert.ok(data.failed <= data.processed)
   if (data.total === 0) assert.equal(data.running, false, 'an empty queue is never running')
-  if (!data.running && !data.paused) assert.equal(data.processed, data.total, 'completed jobs account for every queued file')
+  if (!data.running && !data.paused) {
+    // Deferred files are queued for the next run, so a finished run has
+    // accounted for every file across both buckets.
+    assert.equal(data.processed + data.deferred, data.total, 'completed jobs account for every queued file')
+  }
   assert.ok(Array.isArray(data.groups))
   const seen = new Set()
   for (const group of data.groups) {
@@ -636,13 +640,13 @@ function assertIdleVisible(data, libraryTotal, paused = false) {
   assertDuplicateShape(data)
   assert.match(data.generation, uuidPattern)
   assert.deepEqual(data, { generation: data.generation, scope: 'visible', libraryTotal,
-    groups: [], running: false, paused, prefixMb: 0, processed: 0, total: 0, failed: 0 })
+    groups: [], running: false, paused, prefixMb: 0, processed: 0, total: 0, failed: 0, deferred: 0 })
 }
 function assertIdleFiltered(data, libraryTotal, paused = false) {
   assertDuplicateShape(data)
   assert.match(data.generation, uuidPattern)
   assert.deepEqual(data, { generation: data.generation, scope: 'filtered', libraryTotal,
-    groups: [], running: false, paused, prefixMb: 0, processed: 0, total: 0, failed: 0 })
+    groups: [], running: false, paused, prefixMb: 0, processed: 0, total: 0, failed: 0, deferred: 0 })
 }
 async function assertStaleDuplicateControls(f, generation, id) {
   for (const [route, selection] of [
@@ -1662,7 +1666,7 @@ test('only explicit check all removes a filtered bound, rotates its generation a
     assert.equal(f.io.metadata.some(entry => /^readdir/.test(entry.method)), false)
     const queued = await f.snapshot()
     assert.deepEqual(queued, { generation: all.generation, scope: 'all', libraryTotal: 7,
-      groups: [], running: false, paused: true, prefixMb: 0, processed: 0, total: 7, failed: 0 })
+      groups: [], running: false, paused: true, prefixMb: 0, processed: 0, total: 7, failed: 0, deferred: 0 })
     await assertStaleDuplicateControls(f, scoped.generation, f.ids[names[0]])
     assert.deepEqual(await f.snapshot(), queued)
     assertNoMediaIO(f.io)
@@ -1785,7 +1789,7 @@ test('filtered metadata generations inherit only exact allowed IDs and requested
     const replacement = await f.snapshot()
     assert.notEqual(replacement.generation, scoped.generation)
     assert.deepEqual(replacement, { generation: replacement.generation, scope: 'filtered', libraryTotal: 8,
-      groups: [], running: false, paused: true, prefixMb: 0, processed: 0, total: 2, failed: 0 })
+      groups: [], running: false, paused: true, prefixMb: 0, processed: 0, total: 2, failed: 0, deferred: 0 })
     await assertStaleDuplicateControls(f, scoped.generation, f.ids[selected[0]])
     await f.check(replacement.generation, { videoIds: [f.ids[name]] })
     assert.deepEqual(await f.snapshot(), replacement, 'new same-size files do not enter the old exact range')
@@ -2020,7 +2024,7 @@ test('paused startup and repeated polls read no media; resume completes with rea
   await f.readOnly(async () => {
     const paused = await f.fullSnapshot()
     assert.deepEqual(paused, { generation: paused.generation, scope: 'all', libraryTotal: 3,
-      groups: [], running: false, paused: true, prefixMb: 0, processed: 0, total: 3, failed: 0 })
+      groups: [], running: false, paused: true, prefixMb: 0, processed: 0, total: 3, failed: 0, deferred: 0 })
     const polls = await Promise.all(Array.from({ length: 8 }, () => f.fullSnapshot()))
     for (const poll of polls) assert.deepEqual(poll, paused)
     assert.equal((await f.api('GET', '/api/videos')).total, 3)
@@ -2395,14 +2399,15 @@ test('removed/readded directories preserve history; cold start, prefix siblings 
 })
 
 for (const stage of ['full', 'sample']) {
-  test(`${stage} read failures finish with failed progress and retain only readable copies`, async t => {
+  test(`${stage} read failures are deferred for the next run, never confirmed or reported failed`, async t => {
     const bytes = stage === 'sample' ? Buffer.alloc(1024 * 1024, 0x41) : Buffer.from('identical small fixture')
     const f = await fixture(t, { 'library/a.mp4': bytes, 'library/b.mp4': bytes, 'library/unreadable.mp4': bytes })
     f.io.failReads.add(f.paths['library/unreadable.mp4'])
     await f.readOnly(async () => {
       const result = await f.finishAll()
       assertGroups(f, result, [['library/a.mp4', 'library/b.mp4']])
-      assert.equal(result.failed, 1)
+      assert.equal(result.failed, 0, 'a transient read failure is not a permanent failure')
+      assert.equal(result.deferred, 1, 'the unreadable copy is retried on the next run')
       assert.equal(result.running, false)
     })
   })
@@ -2429,7 +2434,7 @@ for (const stage of ['full', 'sample']) {
     await f.readOnly(async () => {
       const empty = await f.fullSnapshot()
       assert.deepEqual(empty, { generation: empty.generation, scope: 'all', libraryTotal: 0,
-        groups: [], running: false, paused: true, prefixMb: 0, processed: 0, total: 0, failed: 0 })
+        groups: [], running: false, paused: true, prefixMb: 0, processed: 0, total: 0, failed: 0, deferred: 0 })
       await until(() => f.io.openFiles.length === 0 && f.io.activeReads === 0,
         'cancelled paused worker to close without needing resume')
       await assertPausedStable(f, empty)
@@ -2474,7 +2479,7 @@ for (const stage of ['full', 'sample']) {
     await f.readOnly(async () => {
       const replacement = await f.fullSnapshot()
       assert.deepEqual(replacement, { generation: replacement.generation, scope: 'all', libraryTotal: 3,
-        groups: [], running: false, paused: true, prefixMb: 0, processed: 0, total: 3, failed: 0 })
+        groups: [], running: false, paused: true, prefixMb: 0, processed: 0, total: 3, failed: 0, deferred: 0 })
       await until(() => f.io.openFiles.length === 0 && f.io.activeReads === 0,
         'changed snapshot to cancel the paused handle before resume')
       await assertPausedStable(f, replacement)
@@ -2813,8 +2818,9 @@ test('a failed confirmation re-read never degrades to the prefix digest', async 
   }
   await f.api('POST', duplicateStateRoute, { prefixMb: 1 })
   const data = await f.finishAll()
-  assert.equal(data.failed, 1, 'twin-a must be reported failed, never confirmed')
-  assert.equal(data.processed, 2)
+  assert.equal(data.failed, 0, 'a transient re-read failure is not a permanent failure')
+  assert.equal(data.deferred, 1, 'twin-a is deferred, never confirmed from its prefix digest')
+  assert.equal(data.processed, 1, 'only the fully readable twin completed')
   assertGroups(f, data, [])
   // The fixture's teardown asserts the idle state route; drop the override.
   await f.api('POST', duplicateStateRoute, { prefixMb: 0 })

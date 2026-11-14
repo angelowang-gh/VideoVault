@@ -199,7 +199,7 @@ function createApi(videos, clock, holdGets, tags) {
     collections: [],
     snapshot: {
       groups: [], generation: 'g1', scope: 'filtered', libraryTotal: videos.length,
-      running: false, paused: false, processed: 0, total: 0, failed: 0,
+      running: false, paused: false, processed: 0, total: 0, failed: 0, deferred: 0,
     },
   }
   function request(kind, input, signal, plan, defaultResult, accept = () => {}) {
