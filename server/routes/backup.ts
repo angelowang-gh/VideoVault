@@ -96,29 +96,65 @@ function normalizeSupplement(raw: unknown): { supplement?: Partial<SupplementalE
 // persist path binds every field straight into SQLite, so a single malformed
 // face/watch row used to surface as a raw "better-sqlite3: values were not
 // provided" error after the live data had already been cleared. Malformed
-// entries are dropped row by row instead.
+// entries are rejected row by row and reported back to the caller — never
+// coerced to zero/empty without telling anyone.
+
+interface DroppedRow { section: string; key: string; reason: string }
+interface ImportDropReport { total: number; bySection: Record<string, number>; details: DroppedRow[] }
+
+const DROPPED_DETAIL_LIMIT = 100
+
+class DroppedRows {
+  private total = 0
+  private bySection: Record<string, number> = {}
+  private details: DroppedRow[] = []
+
+  add(section: string, key: string, reason: string): void {
+    this.total++
+    this.bySection[section] = (this.bySection[section] ?? 0) + 1
+    // The response is a report, not a dump: keep it bounded for a fully
+    // corrupted file while the counts above stay exact.
+    if (this.details.length < DROPPED_DETAIL_LIMIT) this.details.push({ section, key, reason })
+  }
+
+  report(): ImportDropReport {
+    return { total: this.total, bySection: { ...this.bySection }, details: this.details }
+  }
+}
 
 const isNumberArray = (value: unknown): value is number[] =>
   Array.isArray(value) && value.every(entry => isFiniteNumber(entry))
 
-function normalizeImportedMeta(raw: unknown): AppData['videoMeta'][string] | null {
-  if (!isRecord(raw)) return null
-  const meta = { ...defaultMeta, ...(raw as unknown as AppData['videoMeta'][string]) }
-  // The required columns are what the rest of the server assumes; coerce them
-  // here so an import can never leave undefined in a persisted row.
-  meta.rating = isFiniteNumber(meta.rating) ? meta.rating : 0
-  meta.country = typeof meta.country === 'string' ? meta.country : ''
-  meta.scene = typeof meta.scene === 'string' ? meta.scene : ''
-  meta.person = typeof meta.person === 'string' ? meta.person : ''
-  return meta
+function normalizeImportedMeta(raw: unknown, key: string, dropped: DroppedRows): AppData['videoMeta'][string] | null {
+  if (!isRecord(raw)) {
+    dropped.add('videoMeta', key, 'entry is not an object')
+    return null
+  }
+  // Present values must keep their type; a malformed rating/country is a
+  // rejected row, not a silent 0/'' that looks like a real classification.
+  if (raw.rating !== undefined && !isFiniteNumber(raw.rating)) {
+    dropped.add('videoMeta', key, 'rating is not a finite number')
+    return null
+  }
+  for (const field of ['country', 'scene', 'person', 'studio', 'label', 'series'] as const) {
+    if (raw[field] !== undefined && typeof raw[field] !== 'string') {
+      dropped.add('videoMeta', key, `${field} is not a string`)
+      return null
+    }
+  }
+  // Missing optional fields keep the same defaults an unclassified video has.
+  return { ...defaultMeta, ...(raw as unknown as AppData['videoMeta'][string]) }
 }
 
-function normalizeImportedFaces(raw: Record<string, unknown>): AppData['faces'] {
+function normalizeImportedFaces(raw: Record<string, unknown>, dropped: DroppedRows): AppData['faces'] {
   const faces: AppData['faces'] = {}
-  for (const entry of Object.values(raw)) {
+  for (const [key, entry] of Object.entries(raw)) {
     if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.videoId !== 'string'
       || typeof entry.clusterId !== 'string' || !isNumberArray(entry.descriptor)
-      || !isFiniteNumber(entry.createdAt)) continue
+      || !isFiniteNumber(entry.createdAt)) {
+      dropped.add('faces', key, 'missing id/videoId/clusterId/descriptor/createdAt')
+      continue
+    }
     faces[entry.id] = {
       id: entry.id,
       videoId: entry.videoId,
@@ -131,12 +167,15 @@ function normalizeImportedFaces(raw: Record<string, unknown>): AppData['faces'] 
   return faces
 }
 
-function normalizeImportedClusters(raw: Record<string, unknown>): AppData['faceClusters'] {
+function normalizeImportedClusters(raw: Record<string, unknown>, dropped: DroppedRows): AppData['faceClusters'] {
   const clusters: AppData['faceClusters'] = {}
-  for (const entry of Object.values(raw)) {
+  for (const [key, entry] of Object.entries(raw)) {
     if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.name !== 'string'
       || !isNumberArray(entry.centroid) || !Array.isArray(entry.faceIds)
-      || !entry.faceIds.every(id => typeof id === 'string') || !isFiniteNumber(entry.createdAt)) continue
+      || !entry.faceIds.every(id => typeof id === 'string') || !isFiniteNumber(entry.createdAt)) {
+      dropped.add('faceClusters', key, 'missing id/name/centroid/faceIds/createdAt')
+      continue
+    }
     clusters[entry.id] = {
       id: entry.id,
       name: entry.name,
@@ -150,11 +189,14 @@ function normalizeImportedClusters(raw: Record<string, unknown>): AppData['faceC
   return clusters
 }
 
-function normalizeImportedSuppressed(raw: Record<string, unknown>): AppData['faceSuppressed'] {
+function normalizeImportedSuppressed(raw: Record<string, unknown>, dropped: DroppedRows): AppData['faceSuppressed'] {
   const suppressed: AppData['faceSuppressed'] = {}
-  for (const entry of Object.values(raw)) {
+  for (const [key, entry] of Object.entries(raw)) {
     if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.videoId !== 'string'
-      || !isNumberArray(entry.descriptor) || !isFiniteNumber(entry.createdAt)) continue
+      || !isNumberArray(entry.descriptor) || !isFiniteNumber(entry.createdAt)) {
+      dropped.add('faceSuppressed', key, 'missing id/videoId/descriptor/createdAt')
+      continue
+    }
     suppressed[entry.id] = {
       id: entry.id,
       videoId: entry.videoId,
@@ -166,12 +208,15 @@ function normalizeImportedSuppressed(raw: Record<string, unknown>): AppData['fac
   return suppressed
 }
 
-function normalizeImportedWatchState(raw: Record<string, unknown>): AppData['watchState'] {
+function normalizeImportedWatchState(raw: Record<string, unknown>, dropped: DroppedRows): AppData['watchState'] {
   const watchState: AppData['watchState'] = {}
   for (const [videoId, entry] of Object.entries(raw)) {
     if (!isRecord(entry) || !isFiniteNumber(entry.position) || entry.position < 0
       || !isFiniteNumber(entry.duration) || entry.duration < 0
-      || typeof entry.watched !== 'boolean' || !isFiniteNumber(entry.lastPlayedAt)) continue
+      || typeof entry.watched !== 'boolean' || !isFiniteNumber(entry.lastPlayedAt)) {
+      dropped.add('watchState', videoId, 'position/duration/lastPlayedAt must be non-negative numbers and watched a boolean')
+      continue
+    }
     watchState[videoId] = {
       position: entry.position,
       duration: entry.duration,
@@ -182,7 +227,7 @@ function normalizeImportedWatchState(raw: Record<string, unknown>): AppData['wat
   return watchState
 }
 
-function validateImportedAppData(raw: unknown): { data: AppData; supplement?: Partial<SupplementalExport> } | { error: string } {
+function validateImportedAppData(raw: unknown): { data: AppData; supplement?: Partial<SupplementalExport>; dropped: ImportDropReport } | { error: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { error: 'The import must be a JSON object' }
   }
@@ -196,21 +241,47 @@ function validateImportedAppData(raw: unknown): { data: AppData; supplement?: Pa
   if (!Array.isArray(value.scanPaths) || value.scanPaths.some(p => typeof p !== 'string')) {
     return { error: 'scanPaths must be an array of strings' }
   }
+  const dropped = new DroppedRows()
   const videoTags: AppData['videoTags'] = {}
   for (const [videoId, tagIds] of Object.entries(value.videoTags as Record<string, unknown>)) {
-    if (!Array.isArray(tagIds)) continue
+    if (!Array.isArray(tagIds)) {
+      dropped.add('videoTags', videoId, 'tag list is not an array')
+      continue
+    }
     const cleaned = tagIds.filter(tagId => typeof tagId === 'string')
+    if (cleaned.length !== tagIds.length) {
+      dropped.add('videoTags', videoId, 'non-string tag ids were removed')
+    }
     if (cleaned.length > 0) videoTags[videoId] = cleaned
   }
   const videoMeta: AppData['videoMeta'] = {}
   for (const [videoId, meta] of Object.entries(value.videoMeta as Record<string, unknown>)) {
-    const normalized = normalizeImportedMeta(meta)
+    const normalized = normalizeImportedMeta(meta, videoId, dropped)
     if (normalized) videoMeta[videoId] = normalized
   }
   const faceProcessed: AppData['faceProcessed'] = {}
   if (isRecord(value.faceProcessed)) {
     for (const [videoId, processed] of Object.entries(value.faceProcessed)) {
       if (processed === true) faceProcessed[videoId] = true
+      else if (processed !== false) dropped.add('faceProcessed', videoId, 'value is not a boolean')
+    }
+  }
+  const faces = isRecord(value.faces) ? normalizeImportedFaces(value.faces, dropped) : {}
+  const faceClusters = isRecord(value.faceClusters) ? normalizeImportedClusters(value.faceClusters, dropped) : {}
+  // Cross-references must stay coherent: a face whose cluster vanished would
+  // crash a later merge/recluster, and a cluster id pointing at a dropped face
+  // is the dangling reference the old import left behind.
+  for (const face of Object.values(faces)) {
+    if (!faceClusters[face.clusterId]) {
+      delete faces[face.id]
+      dropped.add('faces', face.id, `unknown clusterId ${face.clusterId}`)
+    }
+  }
+  for (const cluster of Object.values(faceClusters)) {
+    const kept = cluster.faceIds.filter(id => faces[id])
+    if (kept.length !== cluster.faceIds.length) {
+      dropped.add('faceClusters', cluster.id, `${cluster.faceIds.length - kept.length} dangling face references removed`)
+      cluster.faceIds = kept
     }
   }
   const data: AppData = {
@@ -239,24 +310,32 @@ function validateImportedAppData(raw: unknown): { data: AppData; supplement?: Pa
       : DEFAULT_SHOTS_CACHE_LIMIT_BYTES,
     dlnaEnabled: typeof value.dlnaEnabled === 'boolean' ? value.dlnaEnabled : true,
     faceProcessed,
-    faces: isRecord(value.faces) ? normalizeImportedFaces(value.faces) : {},
-    faceClusters: isRecord(value.faceClusters) ? normalizeImportedClusters(value.faceClusters) : {},
+    faces,
+    faceClusters,
     // Suppressed false-positive faces are optional like the rest of the face
     // sections; older backups predate them.
-    faceSuppressed: isRecord(value.faceSuppressed) ? normalizeImportedSuppressed(value.faceSuppressed) : {},
-    watchState: isRecord(value.watchState) ? normalizeImportedWatchState(value.watchState) : {},
+    faceSuppressed: isRecord(value.faceSuppressed) ? normalizeImportedSuppressed(value.faceSuppressed, dropped) : {},
+    watchState: isRecord(value.watchState) ? normalizeImportedWatchState(value.watchState, dropped) : {},
     // Collections are optional on import; malformed entries are dropped, not fatal.
     collections: Array.isArray(value.collections)
-      ? (value.collections as unknown[]).flatMap(entry => {
+      ? (value.collections as unknown[]).flatMap((entry, index) => {
           if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.name !== 'string'
-            || !Array.isArray(entry.items)) return []
+            || !Array.isArray(entry.items)) {
+            dropped.add('collections', `#${index}`, 'missing id/name/items')
+            return []
+          }
           const items: AppData['collections'][number]['items'] = []
           const seen = new Set<string>()
+          let discardedItems = 0
           for (const item of entry.items) {
-            if (!isRecord(item) || typeof item.videoId !== 'string' || seen.has(item.videoId)) continue
+            if (!isRecord(item) || typeof item.videoId !== 'string' || seen.has(item.videoId)) {
+              discardedItems++
+              continue
+            }
             seen.add(item.videoId)
             items.push({ videoId: item.videoId, addedAt: typeof item.addedAt === 'number' ? item.addedAt : Date.now() })
           }
+          if (discardedItems > 0) dropped.add('collections', entry.id, `${discardedItems} malformed items removed`)
           return [{
             id: entry.id,
             name: entry.name,
@@ -268,7 +347,7 @@ function validateImportedAppData(raw: unknown): { data: AppData; supplement?: Pa
   }
   const normalized = normalizeSupplement(value.datasets)
   if ('error' in normalized) return normalized
-  return { data, supplement: normalized.supplement }
+  return { data, supplement: normalized.supplement, dropped: dropped.report() }
 }
 
 app.get('/api/app-data/export', (req, res) => {
@@ -290,6 +369,11 @@ app.get('/api/app-data/export', (req, res) => {
 })
 
 app.post('/api/app-data/import', (req, res) => {
+  // A full replacement of every table; same host-only bar as export/restore.
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Data import is only available to local clients' })
+    return
+  }
   if (!req.is('application/json')) {
     res.status(415).json({ success: false, error: 'A JSON file is required' })
     return
@@ -299,15 +383,34 @@ app.post('/api/app-data/import', (req, res) => {
     res.status(400).json({ success: false, error: result.error })
     return
   }
-  // The pre-import backup means a bad import is always recoverable.
+  // The pre-import backup means a bad import is always recoverable, and its
+  // name is echoed in both success and failure responses.
   const backupPath = backupDatabaseFile()
-  persistAllData(result.data, result.supplement)
-  replaceState(result.data)
+  const backupName = backupPath ? path.basename(backupPath) : null
+  try {
+    persistAllData(result.data, result.supplement)
+    replaceState(result.data)
+  } catch (err) {
+    console.error('[import] failed:', err)
+    res.status(500).json({
+      success: false,
+      error: `Import failed: ${(err as Error).message}. The database before the import is saved as ${backupName ?? 'no backup'}.`,
+      data: { backup: backupName },
+    })
+    return
+  }
   const imported = result.data
   // The import may carry a different folder list: re-sync the watchers here so
   // the read endpoints stay read-shaped (POST /api/library/refresh is the
-  // manual fallback).
-  syncLibraryWatchers(imported.scanPaths ?? [])
+  // manual fallback). The database is already committed at this point: a
+  // watcher failure must not turn a successful restore into a 500.
+  let warning: string | null = null
+  try {
+    syncLibraryWatchers(imported.scanPaths ?? [])
+  } catch (err) {
+    console.error('[import] watcher resync failed:', err)
+    warning = `Data was imported, but folder watching could not be restarted: ${(err as Error).message}`
+  }
   res.json({
     success: true,
     data: {
@@ -320,7 +423,11 @@ app.post('/api/app-data/import', (req, res) => {
       // What the payload actually replaced, so the UI can tell a full
       // disaster-recovery restore from a metadata-only one.
       datasets: result.supplement ? Object.fromEntries(Object.entries(result.supplement).map(([key, rows]) => [key, rows.length])) : null,
-      backup: backupPath ? path.basename(backupPath) : null,
+      backup: backupName,
+      // Entry-level rejections are part of the result: silently dropping rows
+      // from a full replacement is indistinguishable from data loss.
+      dropped: result.dropped,
+      warning,
     },
   })
 })

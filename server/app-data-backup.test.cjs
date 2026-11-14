@@ -350,14 +350,51 @@ test('import drops malformed entry-level rows instead of aborting the restore', 
   const result = await f.api('POST', '/api/app-data/import', payload)
   assert.equal(result.counts.faces, 1, 'only the well-formed face is persisted')
 
+  // Entry loss is reported back, never silent: the caller can tell a partially
+  // corrupt file from a clean restore and reach for the pre-import snapshot.
+  assert.ok(result.dropped, 'the response carries a drop report')
+  assert.ok(result.dropped.total >= 6, `expected several dropped rows, got ${result.dropped.total}`)
+  for (const section of ['videoMeta', 'faces', 'faceClusters', 'faceSuppressed', 'watchState', 'videoTags']) {
+    assert.ok(result.dropped.bySection[section] >= 1, `${section} drops are reported`)
+  }
+  assert.ok(result.dropped.details.some(row => row.section === 'videoMeta'), 'details name the section')
+  assert.match(result.backup, BACKUP_NAME, 'the pre-import snapshot is named in the response')
+  assert.equal(result.warning, null, 'a clean watcher resync has no warning')
+
   const exported = await f.exportData()
   assert.deepEqual(Object.keys(exported.faces), ['face_ok'])
   assert.deepEqual(Object.keys(exported.faceClusters), ['c_ok'])
   assert.deepEqual(Object.keys(exported.faceSuppressed), ['s_ok'])
   assert.deepEqual(exported.watchState[f.id].position, 10)
   assert.equal(exported.watchState.broken, undefined)
-  assert.equal(exported.videoMeta[f.id].rating, 0, 'a malformed rating falls back instead of reaching SQLite')
+  assert.equal(exported.videoMeta[f.id], undefined,
+    'a row with a malformed rating is rejected, never silently coerced to 0')
   assert.deepEqual(exported.videoTags[f.id], ['t1'], 'non-string tag ids are dropped')
+})
+
+test('import removes dangling face references instead of leaving them to crash a merge', async t => {
+  const f = await fixture(t)
+  const payload = minimalPayload({
+    scanPaths: [f.library],
+    faces: {
+      // A face whose cluster was dropped (or never exported) must not survive.
+      orphan: { id: 'face_orphan', videoId: f.id, clusterId: 'c_missing', descriptor: [0.1], createdAt: 1 },
+      kept: { id: 'face_kept', videoId: f.id, clusterId: 'c_keep', descriptor: [0.2], createdAt: 1 },
+    },
+    faceClusters: {
+      // faceIds lists one real and one missing face; the missing one is pruned.
+      keep: { id: 'c_keep', name: 'Bob', centroid: [0.2], faceIds: ['face_kept', 'face_gone'], createdAt: 1 },
+    },
+  })
+
+  const result = await f.api('POST', '/api/app-data/import', payload)
+  assert.ok(result.dropped.bySection.faces >= 1, 'the orphaned face is reported')
+  assert.ok(result.dropped.bySection.faceClusters >= 1, 'the pruned cluster reference is reported')
+
+  const exported = await f.exportData()
+  assert.deepEqual(Object.keys(exported.faces), ['face_kept'])
+  assert.deepEqual(exported.faceClusters.c_keep.faceIds, ['face_kept'],
+    'cluster.faceIds never points at a face that was not imported')
 })
 
 test('import replaces live data, backs up the database, and survives a restart', async t => {
@@ -373,7 +410,7 @@ test('import replaces live data, backs up the database, and survives a restart',
     scanPaths: [f.library],
     faceProcessed: { [f.id]: true },
     faces: { face_1: { id: 'face_1', videoId: f.id, clusterId: 'c1', descriptor: [0.1, 0.2], createdAt: 1 } },
-    faceClusters: { c1: { id: 'c1', name: 'Alice', centroid: [0.1], faceIds: ['face_1'] } },
+    faceClusters: { c1: { id: 'c1', name: 'Alice', centroid: [0.1], faceIds: ['face_1'], createdAt: 1 } },
     watchState: { [f.id]: { position: 10, duration: 600, watched: false, lastPlayedAt: 1 } },
   })
 
