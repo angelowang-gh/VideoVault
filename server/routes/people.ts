@@ -13,7 +13,7 @@ import {
   faceAnchorJoinSimilarity, FACE_THRESHOLD_MIN, FACE_THRESHOLD_MAX, FACE_THREADS_MIN, FACE_THREADS_MAX,
 } from '../core/face-settings'
 import { FACE_ENGINE_ID, FACE_MERGE_SUGGESTION_SIMILARITY, cosineSimilarity, ensureFaceModels, hasFaceModels, isValidFaceDescriptorForEngine } from '../core/face-engine'
-import { FACE_MERGE_EXCLUSIONS_KEY, reclusterFaceClusters } from '../core/face-recluster'
+import { FACE_MERGE_EXCLUSIONS_KEY, isReclusterInFlight, runRecluster } from '../core/face-recluster'
 import { getFaceVersion, noteFacesChanged } from '../core/library-version'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { prepareFaceMerge, listFaceMergeHistory, undoFaceMerge } from '../core/face-merge-history'
@@ -1445,11 +1445,13 @@ app.post('/api/faces/engine/recluster', (req, res) => {
     res.status(400).json({ success: false, error: 'threshold must be a number between 0.3 and 1 when present' })
     return
   }
-  const data = loadData()
-  void reclusterFaceClusters(data, { threshold }).then(result => {
-    if (result.touchedFaceIds.size > 0 || result.touchedClusterIds.size > 0) {
-      persistFaces(result.touchedFaceIds, result.touchedClusterIds, [])
-    }
+  // The periodic pipeline pass and a manual click must never plan against the
+  // same cluster state concurrently; the shared lock joins an active run.
+  if (isReclusterInFlight()) {
+    res.status(409).json({ success: false, error: 'A face re-cluster is already running' })
+    return
+  }
+  void runRecluster(threshold).then(result => {
     console.log(`[face-recluster] merged ${result.mergedCount} clusters`)
   }).catch(err => {
     console.error('[face-recluster] failed:', err)

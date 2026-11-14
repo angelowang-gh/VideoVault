@@ -286,11 +286,32 @@ export async function reclusterFaceClusters(
 // Engine id marker for tests and callers that want to assert scope.
 export const RECLUSTER_ENGINE = FACE_ENGINE_ID
 
+// One whole-library re-cluster at a time. The periodic pipeline pass and the
+// manual settings button used to run independent plans against the same
+// in-memory clusters; each applied merges the other had not seen, and the
+// second persist could resurrect a cluster the first had just dissolved.
+let activeRecluster: Promise<ReclusterResult> | null = null
+
+export function isReclusterInFlight(): boolean { return activeRecluster !== null }
+
+// Shared entry point: a call while a run is active joins it instead of
+// planning a second pass over the same data.
+export function runRecluster(threshold = faceReclusterSimilarity()): Promise<ReclusterResult> {
+  if (activeRecluster) return activeRecluster
+  const work = (async () => {
+    const result = await reclusterFaceClusters(loadData(), { threshold })
+    if (result.touchedFaceIds.size > 0 || result.touchedClusterIds.size > 0) {
+      persistFaces(result.touchedFaceIds, result.touchedClusterIds, [])
+    }
+    return result
+  })().finally(() => {
+    if (activeRecluster === work) activeRecluster = null
+  })
+  activeRecluster = work
+  return work
+}
+
 // Convenience wrapper for the periodic pipeline pass: plan, apply, persist.
-export async function reclusterAndPersist(threshold = faceReclusterSimilarity()): Promise<ReclusterResult> {
-  const result = await reclusterFaceClusters(loadData(), { threshold })
-  if (result.touchedFaceIds.size > 0 || result.touchedClusterIds.size > 0) {
-    persistFaces(result.touchedFaceIds, result.touchedClusterIds, [])
-  }
-  return result
+export function reclusterAndPersist(threshold = faceReclusterSimilarity()): Promise<ReclusterResult> {
+  return runRecluster(threshold)
 }
