@@ -185,7 +185,6 @@ CREATE TABLE IF NOT EXISTS videos (
   extension TEXT NOT NULL,
   PRIMARY KEY (scan_path, video_id)
 );
-CREATE INDEX IF NOT EXISTS videos_cursor_idx ON videos (last_modified DESC, video_id ASC);
 -- One row per scanned path: its existence distinguishes "snapshotted but
 -- empty folder" (serve []) from "never scanned" (fall back to a real walk).
 CREATE TABLE IF NOT EXISTS scan_path_state (
@@ -251,6 +250,10 @@ function migrateDatabase(database: Database.Database): void {
     throw new SchemaVersionError(`database schema version ${version} is newer than this build supports (${SCHEMA_VERSION})`)
   }
   database.exec(DB_SCHEMA)
+  // videos is only ever read whole (WHERE scan_path = ?) and paged in memory, so
+  // the ordering index this schema used to create never served a query and only
+  // added maintenance to every scan write. Older files still carry it.
+  database.exec('DROP INDEX IF EXISTS videos_cursor_idx')
   if (version < SCHEMA_VERSION) {
     // A migration rebuilds tables (rename/copy/drop), so a crash mid-flight
     // has real blast radius even with each step transactional below: keep a
