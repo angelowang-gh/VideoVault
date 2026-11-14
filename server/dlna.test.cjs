@@ -55,6 +55,7 @@ async function startServer(tempRoot) {
     Buffer,
     TextDecoder,
     TextEncoder,
+    URL,
     console,
     setTimeout,
     clearTimeout,
@@ -82,15 +83,18 @@ async function startServer(tempRoot) {
         server.closeAllConnections()
       })
     },
-    request(method, route, { body, raw } = {}) {
+    request(method, route, { body, raw, headers } = {}) {
       return new Promise((resolve, reject) => {
         const payload = raw ?? (body === undefined ? undefined : JSON.stringify(body))
         const req = http.request({
           hostname: '127.0.0.1', port: server.address().port, path: route, method, agent: false,
-          headers: payload === undefined ? {} : {
-            'Content-Type': raw !== undefined ? 'text/xml; charset="utf-8"' : 'application/json',
-            'Content-Length': Buffer.byteLength(payload),
+          headers: {
+            ...(payload === undefined ? {} : {
+              'Content-Type': raw !== undefined ? 'text/xml; charset="utf-8"' : 'application/json',
+              'Content-Length': Buffer.byteLength(payload),
+            }),
             HOST: '127.0.0.1:' + server.address().port,
+            ...headers,
           },
         }, res => {
           const chunks = []
@@ -160,6 +164,21 @@ function soapField(response, name) {
     .replace(/&amp;/g, '&')
 }
 
+// Container ids are stable hashes of the scan path, not positions in the
+// available list, so tests read them from the browse response instead of
+// assuming p0/d0.
+function scanPathId(result) {
+  const match = /<container id="(p[a-z0-9]+)"/.exec(result)
+  assert.ok(match, 'root browse lists a scan path container')
+  return match[1]
+}
+
+function subFolderId(result) {
+  const match = /<container id="(d[a-z0-9]+:[^"]+)"/.exec(result)
+  assert.ok(match, 'the scan path browse lists a subfolder container')
+  return match[1]
+}
+
 test('description documents expose a MediaServer with ContentDirectory', async t => {
   const f = await fixture(t)
   const device = await f.server.request('GET', '/dlna/device.xml')
@@ -185,7 +204,7 @@ test('browsing the root lists curated virtual containers then scan paths', async
   const result = soapField(response.text, 'Result')
   assert.match(result, /<container id="virtual:unwatched" parentID="0" childCount="2"/)
   assert.match(result, /<dc:title>Unwatched<\/dc:title>/)
-  assert.match(result, /<container id="p0" parentID="0" childCount="2"/, 'the scan path holds one video plus one subfolder')
+  assert.match(result, /<container id="p[a-z0-9]+" parentID="0" childCount="2"/, 'the scan path holds one video plus one subfolder')
   assert.match(result, /My Videos/)
 })
 
@@ -252,7 +271,9 @@ test('the dlnaEnabled switch stops the HTTP surface and restarts it', async t =>
 
 test('browsing a scan path lists direct videos and virtual subfolders', async t => {
   const f = await fixture(t)
-  const response = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('p0') })
+  const root = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('0') })
+  const parentId = scanPathId(soapField(root.text, 'Result'))
+  const response = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope(parentId) })
   assert.equal(response.status, 200, response.text)
   const result = soapField(response.text, 'Result')
   // The direct video carries a playable res URL and album art.
@@ -260,12 +281,18 @@ test('browsing a scan path lists direct videos and virtual subfolders', async t 
   assert.match(result, new RegExp(`<upnp:albumArtURI>[^<]*\\/api\\/thumbnails\\/${f.clipId}</upnp:albumArtURI>`))
   assert.match(result, /<dc:title>clip\.mp4<\/dc:title>/)
   // The 2024 subfolder is a container whose id encodes the relative path.
-  assert.match(result, /<container id="d0:2024" parentID="p0" childCount="1"/)
+  const folderId = subFolderId(result)
+  assert.match(folderId, new RegExp(`^d${parentId.slice(1)}:2024$`))
+  assert.match(result, new RegExp(`<container id="${folderId}" parentID="${parentId}" childCount="1"`))
 })
 
 test('nested folders resolve through the encoded relative path', async t => {
   const f = await fixture(t)
-  const response = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('d0:2024') })
+  const root = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('0') })
+  const parentId = scanPathId(soapField(root.text, 'Result'))
+  const listing = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope(parentId) })
+  const folderId = subFolderId(soapField(listing.text, 'Result'))
+  const response = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope(folderId) })
   assert.equal(response.status, 200, response.text)
   const result = soapField(response.text, 'Result')
   assert.match(result, new RegExp(`\\/video-stream\\/${f.nestedId}`))
@@ -274,10 +301,12 @@ test('nested folders resolve through the encoded relative path', async t => {
 
 test('pagination honors StartingIndex and RequestedCount', async t => {
   const f = await fixture(t)
-  const page = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('p0', 'BrowseDirectChildren', 0, 1) })
+  const root = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('0') })
+  const parentId = scanPathId(soapField(root.text, 'Result'))
+  const page = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope(parentId, 'BrowseDirectChildren', 0, 1) })
   assert.equal(soapField(page.text, 'NumberReturned'), '1')
   assert.equal(soapField(page.text, 'TotalMatches'), '2')
-  const second = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('p0', 'BrowseDirectChildren', 1, 1) })
+  const second = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope(parentId, 'BrowseDirectChildren', 1, 1) })
   assert.equal(soapField(second.text, 'NumberReturned'), '1')
   assert.notEqual(soapField(page.text, 'Result'), soapField(second.text, 'Result'))
 })
@@ -292,7 +321,9 @@ test('BrowseMetadata returns exactly the requested item', async t => {
 
 test('unknown ids fault with 710 and traversal never escapes the library', async t => {
   const f = await fixture(t)
-  for (const objectId of ['p9', 'd9:nope', 'd0:..%2F..%2Fsecrets', 'v_nonexistent', 'garbage']) {
+  const root = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('0') })
+  const parentKey = scanPathId(soapField(root.text, 'Result')).slice(1)
+  for (const objectId of ['pzzzzzzzz', 'dzzzzzzzz:nope', `d${parentKey}:..%2F..%2Fsecrets`, 'v_nonexistent', 'garbage']) {
     const response = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope(objectId) })
     assert.equal(response.status, 200, `${objectId}: UPnP faults ride a 200 envelope`)
     assert.match(response.text, /<errorCode>710<\/errorCode>/, `${objectId} must fault as "no such container"`)
@@ -311,6 +342,86 @@ test('the connection manager answers GetProtocolInfo with the served mimes', asy
   const response = await f.server.request('POST', '/dlna/control/connection-manager', { raw: body })
   assert.equal(response.status, 200, response.text)
   assert.match(response.text, /http-get:\*:video\/mp4:\*/)
+})
+
+test('container ids stay stable when another scan path goes offline', async t => {
+  const f = await fixture(t)
+  const extra = path.join(f.root, 'Extra Library')
+  fs.mkdirSync(extra, { recursive: true })
+  fs.writeFileSync(path.join(extra, 'extra.mp4'), Buffer.alloc(1024, 3))
+  const added = await f.server.request('POST', '/api/scan-paths', { body: { path: extra } })
+  assert.equal(added.status, 200, added.text)
+  await f.server.request('GET', '/api/videos')
+
+  const listIds = result => {
+    const ids = new Map()
+    for (const match of result.matchAll(/<container id="(p[a-z0-9]+)"[^>]*>[\s\S]*?<dc:title>([^<]+)<\/dc:title>/g)) {
+      ids.set(match[2], match[1])
+    }
+    return ids
+  }
+  const first = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('0') })
+  const before = listIds(soapField(first.text, 'Result'))
+  const extraId = before.get('Extra Library')
+  const libraryId = before.get('My Videos')
+  assert.ok(extraId && libraryId, 'both scan paths are listed')
+
+  // Unplug the first drive: the second one must keep the id the TV cached.
+  fs.rmSync(f.library, { recursive: true, force: true })
+  const second = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('0') })
+  const after = soapField(second.text, 'Result')
+  assert.match(after, new RegExp(`<container id="${extraId}"`))
+  assert.ok(!after.includes(libraryId), 'the offline path is omitted from the root')
+})
+
+test('SystemUpdateID moves with library changes instead of staying 1', async t => {
+  const f = await fixture(t)
+  const before = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('0') })
+  const beforeId = Number(soapField(before.text, 'UpdateID'))
+  assert.ok(beforeId >= 1)
+
+  await f.server.request('PUT', `/api/videos/${f.clipId}/meta`, { body: { favorite: true } })
+
+  const after = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('0') })
+  const afterId = Number(soapField(after.text, 'UpdateID'))
+  assert.ok(afterId > beforeId, `UpdateID must increase (${beforeId} -> ${afterId})`)
+
+  const direct = await f.server.request('POST', '/dlna/control/content-directory', {
+    raw: [
+      '<?xml version="1.0" encoding="utf-8"?>',
+      '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">',
+      '<s:Body><u:GetSystemUpdateID xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1"></u:GetSystemUpdateID></s:Body>',
+      '</s:Envelope>',
+    ].join('\n'),
+  })
+  assert.equal(Number(soapField(direct.text, 'Id')), afterId)
+})
+
+test('event subscriptions are acknowledged, renewed and removed', async t => {
+  const f = await fixture(t)
+  const callback = '<http://127.0.0.1:1/dlna/notify>'
+  const subscribed = await f.server.request('SUBSCRIBE', '/dlna/events/content-directory', {
+    headers: { CALLBACK: callback, NT: 'upnp:event', TIMEOUT: 'Second-1800' },
+  })
+  assert.equal(subscribed.status, 200)
+  assert.match(subscribed.headers.sid, /^uuid:/)
+  assert.equal(subscribed.headers.timeout, 'Second-1800')
+  const sid = subscribed.headers.sid
+
+  const renewed = await f.server.request('SUBSCRIBE', '/dlna/events/content-directory', {
+    headers: { SID: sid, TIMEOUT: 'Second-600' },
+  })
+  assert.equal(renewed.status, 200)
+  assert.equal(renewed.headers.sid, sid)
+  assert.equal(renewed.headers.timeout, 'Second-600')
+
+  const missingCallback = await f.server.request('SUBSCRIBE', '/dlna/events/content-directory', {
+    headers: { NT: 'upnp:event' },
+  })
+  assert.equal(missingCallback.status, 412)
+
+  const unsubscribed = await f.server.request('UNSUBSCRIBE', '/dlna/events/content-directory', { headers: { SID: sid } })
+  assert.equal(unsubscribed.status, 200)
 })
 
 test('lan-addresses returns IPv4 entries cast senders can target', async t => {

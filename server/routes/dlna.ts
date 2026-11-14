@@ -1,12 +1,12 @@
 import dgram from 'dgram'
-import fs from 'fs'
+import http from 'http'
 import os from 'os'
 import path from 'path'
 import express from 'express'
 import { app, PORT } from '../app'
 import { loadData, readLibrarySnapshotRows } from '../core/data'
 import { hasPassword } from '../core/auth'
-import { lookupVideoRaw } from '../core/scan'
+import { getLibraryVersion, lookupVideoRaw, scanPathsHealthCached } from '../core/scan'
 import { v4 as uuidv4 } from 'uuid'
 
 // --- DLNA/UPnP MediaServer ---
@@ -92,11 +92,39 @@ app.get('/api/lan-addresses', (_req, res) => {
 })
 
 // --- Content tree ---
-// 0 = root; p<index> = one scan path; d<index>:<encoded relative dir> =
-// virtual subfolder (paths are URL-encoded inside the id, so no separator can
-// collide and traversal attempts fail decoding into a guard).
+// 0 = root; p<path-hash> = one scan path; d<path-hash>:<encoded relative dir> =
+// virtual subfolder. Ids hash the scan path instead of its position in the
+// "currently available paths" list: an unplugged drive used to shift every
+// later index, so a TV's cached container silently pointed at a different
+// folder's content. The relative path is still URL-encoded inside the id, so
+// no separator can collide and traversal attempts fail decoding into a guard.
 
-interface ResolvedContainer { index: number; relDir: string }
+// FNV-1a over the absolute path, case-folded on Windows the same way the rest
+// of the library compares paths. The id is only a cache key, so a hash is
+// enough; collisions are broken by the resolver picking the first match.
+function scanPathKey(scanPath: string): string {
+  const canonical = process.platform === 'win32'
+    ? path.resolve(scanPath).toLowerCase()
+    : path.resolve(scanPath)
+  let hash = 0x811c9dc5
+  for (let i = 0; i < canonical.length; i++) {
+    hash ^= canonical.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(36)
+}
+
+// Resolve against the configured list, not the available list: a cached id for
+// a temporarily offline path must map back to that path so the client sees an
+// explicit "no such container" instead of another folder's content.
+function scanPathForKey(key: string): string | null {
+  for (const scanPath of loadData().scanPaths) {
+    if (scanPathKey(scanPath) === key) return scanPath
+  }
+  return null
+}
+
+interface ResolvedContainer { scanPath: string; relDir: string }
 type VirtualKey = 'unwatched' | 'favorites' | 'collections'
 type Browsable =
   | { kind: 'root' }
@@ -109,14 +137,19 @@ function resolveBrowsable(rawId: string): Browsable | null {
   const id = rawId === '0' ? '0' : decodeURIComponent(rawId)
   if (id === '0') return { kind: 'root' }
   if (/^v_[a-z0-9]{1,16}$/.test(id)) return { kind: 'item', videoId: id }
-  const folder = /^p(\d+)$/.exec(id)
-  if (folder) return { kind: 'container', index: Number(folder[1]), relDir: '' }
-  const dir = /^d(\d+):(.+)$/.exec(id)
+  const folder = /^p([a-z0-9]+)$/.exec(id)
+  if (folder) {
+    const scanPath = scanPathForKey(folder[1])
+    return scanPath ? { kind: 'container', scanPath, relDir: '' } : null
+  }
+  const dir = /^d([a-z0-9]+):(.+)$/.exec(id)
   if (dir) {
+    const scanPath = scanPathForKey(dir[1])
+    if (!scanPath) return null
     const relDir = dir[2]
     const segments = relDir.split('/')
     if (segments.some(seg => seg === '' || seg === '.' || seg === '..')) return null
-    return { kind: 'container', index: Number(dir[1]), relDir }
+    return { kind: 'container', scanPath, relDir }
   }
   const virtual = /^virtual:(unwatched|favorites|collections)$/.exec(id)
   if (virtual) return { kind: 'virtual', key: virtual[1] as VirtualKey }
@@ -125,12 +158,14 @@ function resolveBrowsable(rawId: string): Browsable | null {
   return null
 }
 
-// The in-memory scan-path list is authoritative (the settings routes keep it
-// current); forcing a database reload per browse would be wasteful.
-function existingScanPaths(): string[] {
-  return loadData().scanPaths.filter(p => {
-    try { return fs.statSync(p).isDirectory() } catch { return false }
-  })
+// Availability comes from the shared, briefly cached scan health. The root
+// browse used to statSync every path again for every child container (N²
+// synchronous stats on a network drive); one health snapshot per Browse keeps
+// the answer consistent and off the request's hot path.
+function availableScanPaths(scanPaths: string[]): Set<string> {
+  return new Set(scanPathsHealthCached(scanPaths)
+    .filter(entry => entry.status === 'online')
+    .map(entry => entry.path))
 }
 
 interface TreeEntry { videoId: string; name: string; size: number; segments: string[] }
@@ -166,8 +201,9 @@ function browseContainerChildren(scanPath: string, relDir: string, snapshotRows:
   return { subFolders: [...subFolders].sort((a, b) => a.localeCompare(b)), videos }
 }
 
-function containerId(index: number, relDir: string): string {
-  return relDir ? `d${index}:${encodeURIComponent(relDir)}` : `p${index}`
+function containerId(scanPath: string, relDir: string): string {
+  const key = scanPathKey(scanPath)
+  return relDir ? `d${key}:${encodeURIComponent(relDir)}` : `p${key}`
 }
 
 function containerXml(id: string, parentId: string, title: string, childCount: number): string {
@@ -226,9 +262,7 @@ function virtualVideoIds(key: Exclude<VirtualKey, 'collections'>, snapshotRows: 
   return ids.sort((a, b) => rows[a].name.localeCompare(rows[b].name))
 }
 
-function containerChildrenCount(index: number, relDir: string, snapshotRows: SnapshotRows): number {
-  const scanPath = existingScanPaths()[index]
-  if (!scanPath) return 0
+function containerChildrenCount(scanPath: string, relDir: string, snapshotRows: SnapshotRows): number {
   const { subFolders, videos } = browseContainerChildren(scanPath, relDir, snapshotRows)
   return subFolders.length + videos.length
 }
@@ -236,9 +270,13 @@ function containerChildrenCount(index: number, relDir: string, snapshotRows: Sna
 function browse(rawId: string, flag: string, startIndex: number, requestedCount: number, base: string): { result: string; returned: number; total: number } {
   const target = resolveBrowsable(rawId)
   if (!target) throw new DlnaBrowseError(710, 'No such container')
-  // Exactly one snapshot read per Browse — every branch below used to re-read
-  // the whole table per entry or per child container (see SnapshotRows above).
+  // Exactly one snapshot read and one health snapshot per Browse — every branch
+  // below used to re-read the whole table per entry or per child container, and
+  // the root re-statted every scan path for every child (see SnapshotRows and
+  // availableScanPaths above).
   const snapshotRows = readLibrarySnapshotRows()
+  const scanPaths = loadData().scanPaths
+  const available = availableScanPaths(scanPaths)
   const children: string[] = []
   if (target.kind === 'root') {
     // Curated views first — TVs bury deep folder trees, so the filters a
@@ -255,9 +293,10 @@ function browse(rawId: string, flag: string, startIndex: number, requestedCount:
     if (collections.length > 0) {
       children.push(containerXml('virtual:collections', '0', 'Collections', collections.length))
     }
-    existingScanPaths().forEach((scanPath, index) => {
-      children.push(containerXml(containerId(index, ''), '0', path.basename(scanPath), containerChildrenCount(index, '', snapshotRows)))
-    })
+    for (const scanPath of scanPaths) {
+      if (!available.has(scanPath)) continue
+      children.push(containerXml(containerId(scanPath, ''), '0', path.basename(scanPath), containerChildrenCount(scanPath, '', snapshotRows)))
+    }
   } else if (target.kind === 'virtual') {
     if (target.key === 'collections') {
       for (const collection of loadData().collections) {
@@ -277,13 +316,13 @@ function browse(rawId: string, flag: string, startIndex: number, requestedCount:
       if (entry) children.push(itemXml(item.videoId, entry.name, entry.size, entry.extension, `collection:${collection.id}`, base))
     }
   } else if (target.kind === 'container') {
-    const scanPath = existingScanPaths()[target.index]
-    if (!scanPath) throw new DlnaBrowseError(710, 'No such container')
-    const id = containerId(target.index, target.relDir)
+    if (!available.has(target.scanPath)) throw new DlnaBrowseError(710, 'No such container')
+    const scanPath = target.scanPath
+    const id = containerId(scanPath, target.relDir)
     const { subFolders, videos } = browseContainerChildren(scanPath, target.relDir, snapshotRows)
     for (const folder of subFolders) {
       const folderRel = target.relDir ? `${target.relDir}/${folder}` : folder
-      children.push(containerXml(containerId(target.index, folderRel), id, folder, containerChildrenCount(target.index, folderRel, snapshotRows)))
+      children.push(containerXml(containerId(scanPath, folderRel), id, folder, containerChildrenCount(scanPath, folderRel, snapshotRows)))
     }
     for (const video of videos) {
       children.push(itemXml(video.videoId, video.name, video.size, path.extname(video.name).slice(1), id, base))
@@ -401,15 +440,145 @@ const CONNECTION_MANAGER_SCPD = `<?xml version="1.0" encoding="utf-8"?>
 
 app.get('/dlna/connection-manager.xml', (_req, res) => res.type('xml').send(CONNECTION_MANAGER_SCPD))
 
-// Renderers may subscribe; acknowledging with a SID is enough — nothing ever
-// changes server-side that a TV would need evented refreshes for.
+// --- SystemUpdateID + eventing ---
+// A constant UpdateID told every renderer its cached tree was current forever;
+// library changes never reached it. The id now follows the library versions
+// (structure, meta and collections all only ever increase) and subscribers get
+// the standard UPnP property-change NOTIFY when it moves.
+// A plain sum of the three counters collides (0+1+0 == 1+0+0), which would
+// swallow the very first meta-only change, so the id is a monotonic counter
+// advanced whenever the observed version tuple differs.
+let dlnaSystemUpdateId = 1
+let seenLibraryVersion = { structureVersion: 0, metaVersion: 0, collectionsVersion: 0 }
+
+function systemUpdateId(): number {
+  const version = getLibraryVersion()
+  if (version.structureVersion !== seenLibraryVersion.structureVersion
+    || version.metaVersion !== seenLibraryVersion.metaVersion
+    || version.collectionsVersion !== seenLibraryVersion.collectionsVersion) {
+    seenLibraryVersion = version
+    dlnaSystemUpdateId++
+  }
+  return dlnaSystemUpdateId
+}
+
+interface DlnaSubscription {
+  sid: string
+  service: string
+  callback: string
+  expiresAt: number
+  seq: number
+}
+
+const dlnaSubscriptions = new Map<string, DlnaSubscription>()
+const DLNA_NOTIFY_INTERVAL_MS = 5000
+
+function headerValue(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value
+}
+
+function parseSubscriptionTimeout(value: string | string[] | undefined): number {
+  const match = /Second-(\d+)/i.exec(headerValue(value) ?? '')
+  const seconds = match ? Number(match[1]) : DLNA_MAX_AGE_S
+  return Math.min(Math.max(seconds, 60), 86400)
+}
+
+function parseSubscriptionCallback(value: string | string[] | undefined): string | null {
+  const match = /<([^>]+)>/.exec(headerValue(value) ?? '')
+  if (!match) return null
+  try {
+    const target = new URL(match[1])
+    return target.protocol === 'http:' ? target.toString() : null
+  } catch {
+    return null
+  }
+}
+
+function sendDlnaNotify(subscription: DlnaSubscription, updateId: number): void {
+  let target: URL
+  try {
+    target = new URL(subscription.callback)
+  } catch {
+    dlnaSubscriptions.delete(subscription.sid)
+    return
+  }
+  if (target.protocol !== 'http:') {
+    dlnaSubscriptions.delete(subscription.sid)
+    return
+  }
+  const body = `<?xml version="1.0" encoding="utf-8"?>\r\n`
+    + '<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0">'
+    + `<e:property><SystemUpdateID>${updateId}</SystemUpdateID></e:property>`
+    + '</e:propertyset>'
+  subscription.seq++
+  const request = http.request({
+    hostname: target.hostname,
+    port: target.port || 80,
+    path: `${target.pathname}${target.search}`,
+    method: 'NOTIFY',
+    headers: {
+      'CONTENT-TYPE': 'text/xml; charset="utf-8"',
+      NT: 'upnp:event',
+      NTS: 'upnp:propchange',
+      SID: subscription.sid,
+      SEQ: String(subscription.seq),
+      'CONTENT-LENGTH': Buffer.byteLength(body),
+    },
+  }, response => response.resume())
+  request.setTimeout(5000, () => request.destroy())
+  request.once('error', () => { /* renderers come and go; the next change retries */ })
+  request.end(body)
+}
+
+let lastDlnaUpdateId = 0
+let dlnaUpdateTimer: NodeJS.Timeout | null = null
+
+function publishDlnaUpdate(): void {
+  const current = systemUpdateId()
+  if (current === lastDlnaUpdateId) return
+  lastDlnaUpdateId = current
+  const now = Date.now()
+  for (const subscription of [...dlnaSubscriptions.values()]) {
+    if (subscription.expiresAt <= now) {
+      dlnaSubscriptions.delete(subscription.sid)
+      continue
+    }
+    if (subscription.service === 'content-directory') sendDlnaNotify(subscription, current)
+  }
+}
+
 app.all('/dlna/events/:service', (req, res) => {
-  if (req.method === 'SUBSCRIBE') {
-    res.setHeader('SID', `uuid:${uuidv4()}`)
-    res.setHeader('TIMEOUT', `Second-${DLNA_MAX_AGE_S}`)
+  const service = req.params.service
+  const sidHeader = headerValue(req.headers.sid)
+  if (req.method === 'UNSUBSCRIBE') {
+    if (sidHeader) dlnaSubscriptions.delete(sidHeader)
     res.status(200).end()
     return
   }
+  if (req.method !== 'SUBSCRIBE') {
+    res.status(200).end()
+    return
+  }
+  const timeout = parseSubscriptionTimeout(req.headers.timeout)
+  // Renewal: a known SID keeps its callback and sequence.
+  if (sidHeader && dlnaSubscriptions.has(sidHeader)) {
+    const existing = dlnaSubscriptions.get(sidHeader)!
+    existing.expiresAt = Date.now() + timeout * 1000
+    res.setHeader('SID', existing.sid)
+    res.setHeader('TIMEOUT', `Second-${timeout}`)
+    res.status(200).end()
+    return
+  }
+  const callback = parseSubscriptionCallback(req.headers.callback)
+  if (!callback) {
+    // UPnP answers a bad subscription request with 412 Precondition Failed.
+    res.status(412).end()
+    return
+  }
+  const sid = `uuid:${uuidv4()}`
+  dlnaSubscriptions.set(sid, { sid, service, callback, expiresAt: Date.now() + timeout * 1000, seq: 0 })
+  res.setHeader('SID', sid)
+  res.setHeader('TIMEOUT', `Second-${timeout}`)
   res.status(200).end()
 })
 
@@ -454,13 +623,13 @@ app.post('/dlna/control/content-directory', express.text({ type: '*/*', limit: '
         base,
       )
       res.type('xml').send(soapEnvelope('Browse', CONTENT_DIRECTORY_TYPE,
-        soapField('Result', result) + soapField('NumberReturned', returned) + soapField('TotalMatches', total) + soapField('UpdateID', 1)))
+        soapField('Result', result) + soapField('NumberReturned', returned) + soapField('TotalMatches', total) + soapField('UpdateID', systemUpdateId())))
     } else if (action === 'GetSortCapabilities') {
       res.type('xml').send(soapEnvelope('GetSortCapabilities', CONTENT_DIRECTORY_TYPE, soapField('SortCaps', 'dc:title')))
     } else if (action === 'GetSearchCapabilities') {
       res.type('xml').send(soapEnvelope('GetSearchCapabilities', CONTENT_DIRECTORY_TYPE, soapField('SearchCaps', '')))
     } else if (action === 'GetSystemUpdateID') {
-      res.type('xml').send(soapEnvelope('GetSystemUpdateID', CONTENT_DIRECTORY_TYPE, soapField('Id', 1)))
+      res.type('xml').send(soapEnvelope('GetSystemUpdateID', CONTENT_DIRECTORY_TYPE, soapField('Id', systemUpdateId())))
     } else {
       res.type('xml').status(401).send(soapFault(401, `Unsupported action ${action || '(none)'}`))
     }
@@ -563,6 +732,12 @@ export function startDlna(): void {
   }
   dlnaRunning = true
   dlnaUuid = uuidv4()
+  // Renderers only learn about library changes through the event channel;
+  // without this poll a TV keeps its cached tree until it is power-cycled.
+  lastDlnaUpdateId = systemUpdateId()
+  const updateTimer = setInterval(publishDlnaUpdate, DLNA_NOTIFY_INTERVAL_MS)
+  updateTimer.unref()
+  dlnaUpdateTimer = updateTimer
   const addresses = lanAddresses()
   if (addresses.length === 0) {
     console.log('[dlna] no LAN interface found — discovery disabled (renderers can still use http://<host>:3001/dlna/device.xml)')
@@ -614,5 +789,7 @@ export function stopDlna(): void {
     try { entry.socket.close() } catch { /* already closed */ }
   }
   dlnaSockets.length = 0
+  if (dlnaUpdateTimer) { clearInterval(dlnaUpdateTimer); dlnaUpdateTimer = null }
+  dlnaSubscriptions.clear()
   dlnaRunning = false
 }
