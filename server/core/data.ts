@@ -613,6 +613,83 @@ const BACKUP_ARTIFACT_SWEEPS: Array<[RegExp, number]> = [
   [/^videovault\.db(?:-wal|-shm)?\.corrupt-\d{4}-/, 14 * 24 * 60 * 60 * 1000],
 ]
 
+// A restore renames the live database aside, copies the staged bytes into
+// place and only then reopens. A hard kill (taskkill /F, power loss) between
+// those steps leaves DB_FILE absent while the real data sits in the
+// `.pre-restore-*` asides — and the normal startup path would seed an empty
+// database, looking exactly like total data loss. This runs BEFORE the artifact
+// sweep so a fresh aside is never mistaken for old clutter.
+function recoverInterruptedDatabaseRestore(): string | null {
+  if (fs.existsSync(DB_FILE)) return null
+  let entries: fs.Dirent[] = []
+  try {
+    entries = fs.readdirSync(DATA_DIR, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  const base = path.basename(DB_FILE)
+  const STAMP = /^\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/
+
+  // Groups of <db>.pre-restore-<stamp> plus its -wal/-shm siblings.
+  const groups = new Map<string, Array<{ suffix: '' | '-wal' | '-shm'; name: string }>>()
+  let newestStaged: { name: string; mtimeMs: number } | null = null
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    if (entry.name.startsWith(`${base}.bak-`) && entry.name.endsWith('.staged-restore')) {
+      try {
+        const mtimeMs = fs.statSync(path.join(DATA_DIR, entry.name)).mtimeMs
+        if (!newestStaged || mtimeMs > newestStaged.mtimeMs) newestStaged = { name: entry.name, mtimeMs }
+      } catch { /* vanished */ }
+      continue
+    }
+    for (const suffix of ['', '-wal', '-shm'] as const) {
+      const prefix = `${base}${suffix}.pre-restore-`
+      if (!entry.name.startsWith(prefix)) continue
+      const stamp = entry.name.slice(prefix.length)
+      if (!STAMP.test(stamp)) continue
+      const files = groups.get(stamp) ?? []
+      files.push({ suffix, name: entry.name })
+      groups.set(stamp, files)
+      break
+    }
+  }
+
+  // The newest aside group is the interrupted restore's previous state.
+  const newestGroup = [...groups.entries()]
+    .filter(([, files]) => files.some(file => file.suffix === ''))
+    .sort((a, b) => (a[0] < b[0] ? 1 : a[0] > b[0] ? -1 : 0))[0]
+  if (newestGroup) {
+    const [stamp, files] = newestGroup
+    for (const file of files) {
+      try {
+        fs.renameSync(path.join(DATA_DIR, file.name), DB_FILE + file.suffix)
+      } catch (err) {
+        console.error(`[data] could not recover ${file.name}:`, err instanceof Error ? err.message : err)
+      }
+    }
+    if (fs.existsSync(DB_FILE)) {
+      console.error(`[data] a database restore was interrupted — put the previous database back (${stamp})`)
+      return stamp
+    }
+  }
+
+  // No aside: the restore died after removing the live files but before (or
+  // while) copying the staged bytes. The staged copy is the same bytes the
+  // restore was about to install.
+  if (newestStaged) {
+    try {
+      fs.copyFileSync(path.join(DATA_DIR, newestStaged.name), DB_FILE)
+      fs.rmSync(path.join(DATA_DIR, newestStaged.name), { force: true })
+      console.error(`[data] a database restore was interrupted — completed it from ${newestStaged.name}`)
+      return newestStaged.name
+    } catch (err) {
+      console.error('[data] could not finish an interrupted restore from the staged copy:',
+        err instanceof Error ? err.message : err)
+    }
+  }
+  return null
+}
+
 function cleanupStaleBackupArtifacts(): void {
   let entries: fs.Dirent[] = []
   try {
@@ -1527,6 +1604,8 @@ let recentlyDeleted: DeletedVideoRecord[] = []
 
 function initializePersistence(): void {
   ensureDataDir()
+  // Before the sweep and before opening: finish what a killed restore left.
+  recoverInterruptedDatabaseRestore()
   cleanupStaleBackupArtifacts()
   try {
     const seededFresh = openAndLoadDatabase()
