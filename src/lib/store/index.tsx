@@ -455,18 +455,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // "Restore all" used to call the single-item restore in a loop, so every item
   // paid for a full library reload (and a failed one blanked the list without a
-  // word). Restore the batch, reload once, and report what did not come back.
+  // word), and each restore waited for the previous one. Restore the batch
+  // concurrently, reload once, and report what did not come back.
   const restoreAllFromTrash = useCallback(async (videoIds: string[]) => {
+    // A wide library would otherwise open one recycle-bin operation per file at
+    // once; four at a time keeps Windows shell calls in check without serialising.
+    const queue = [...videoIds]
     const restored: string[] = []
     let failed = 0
-    for (const videoId of videoIds) {
-      try {
-        await api.restoreFromTrash(videoId)
-        restored.push(videoId)
-      } catch {
-        failed += 1
+    const worker = async () => {
+      for (let videoId = queue.shift(); videoId !== undefined; videoId = queue.shift()) {
+        try {
+          await api.restoreFromTrash(videoId)
+          restored.push(videoId)
+        } catch {
+          failed += 1
+        }
       }
     }
+    await Promise.all(Array.from({ length: Math.min(4, videoIds.length) }, worker))
     if (restored.length > 0) {
       const done = new Set(restored)
       setState(s => ({ ...s, trashItems: s.trashItems.filter(item => !done.has(item.videoId)) }))
