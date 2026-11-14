@@ -19,6 +19,10 @@ export interface RateLimiter {
 }
 
 const BUCKET_IDLE_MS = 10 * 60 * 1000
+// Hard ceiling on tracked clients. Values are validated IP literals, but a
+// long-lived deployment on a busy/misconfigured network must still not let the
+// table grow without bound.
+const MAX_BUCKETS = 4096
 
 export function createRateLimiter(options: RateLimitOptions): RateLimiter {
   const { capacity, refillPerSecond } = options
@@ -34,6 +38,21 @@ export function createRateLimiter(options: RateLimitOptions): RateLimiter {
     const now = Date.now()
     let bucket = buckets.get(key)
     if (!bucket) {
+      // Make room before inserting. Expired clients go first; if the table is
+      // still full, the oldest-inserted entries are dropped. Rate limits are
+      // best-effort state, so losing an old bucket is preferable to unbounded
+      // memory.
+      if (buckets.size >= MAX_BUCKETS) {
+        sweep(now)
+        if (buckets.size >= MAX_BUCKETS) {
+          const excess = buckets.size - MAX_BUCKETS + 1
+          let removed = 0
+          for (const existing of buckets.keys()) {
+            buckets.delete(existing)
+            if (++removed >= excess) break
+          }
+        }
+      }
       bucket = { tokens: capacity, updatedAt: now }
       buckets.set(key, bucket)
       // Only pay for the sweep when the table has actually grown; a handful of

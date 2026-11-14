@@ -1,4 +1,5 @@
 import express from 'express'
+import net from 'net'
 import os from 'os'
 // Imported rather than global: the VM test sandbox does not provide URL.
 import { URL } from 'url'
@@ -161,27 +162,30 @@ function isTrustedWriteRequest(req: express.Request): boolean {
   }
 }
 
-// Key for the per-client rate limiters. It differs from the access gate on
-// purpose: behind a reverse proxy that was never opted in via
-// VIDEOVAULT_TRUST_PROXY, every household device arrives from the proxy's
-// loopback address, so keying on req.ip alone puts the whole family in one
-// bucket — one person browsing the library throttles everyone else. When the
-// peer is loopback, the last X-Forwarded-For entry gives each proxied client
-// its own bucket. The header is used for bucketing only (never for access
-// control), so forging it merely buys a fresh bucket — something a script
-// hitting the API directly could already do — while the SPA itself cannot set
-// it at all.
+// Key for the per-client rate limiters. Behind a proxy that was explicitly
+// declared via VIDEOVAULT_TRUST_PROXY, the last X-Forwarded-For entry is the
+// address that our own hop appended — the part a client cannot choose — so it
+// keeps each household device in its own bucket (a docker-network proxy would
+// otherwise merge them all into one). Only a literal IP is accepted: a forged
+// header value must not be able to mint an unbounded number of buckets.
+//
+// Without that opt-in the socket address is the only trustworthy peer, and a
+// direct loopback script cannot escape its bucket by sending a header — which
+// is exactly the bypass the old unconditional XFF read allowed. The header is
+// never used for access decisions, only for bucketing.
 export function clientKey(req: express.Request): string {
-  if (TRUST_PROXY) return req.ip || 'local'
-  const socket = req.socket.remoteAddress || ''
-  if (/^(?:::ffff:)?127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(socket) || socket === '::1') {
+  if (TRUST_PROXY) {
     const forwarded = req.get('X-Forwarded-For')
     if (forwarded) {
       const last = forwarded.split(',').map(part => part.trim()).filter(Boolean).pop()
-      if (last) return last
+      // Express may present IPv4 peers as ::ffff:a.b.c.d; both forms are valid.
+      if (last && net.isIP(last) !== 0) return last
     }
+    const ip = req.ip || ''
+    if (ip && net.isIP(ip.replace(/^::ffff:/, '')) !== 0) return ip
+    return req.socket.remoteAddress || 'local'
   }
-  return socket || 'local'
+  return req.socket.remoteAddress || 'local'
 }
 
 export { isLocalControlRequest, isTrustedWriteRequest, hostAllowed, allowedHostsSummary, linkableAllowedHosts }
