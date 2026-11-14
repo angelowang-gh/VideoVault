@@ -99,6 +99,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     filters: { ...defaultFilters, ...initialFiltersFromLocation() },
     sortField: 'default' as SortField,
     sortDirection: 'desc' as SortDirection,
+    groupByMonth: true,
     viewMode: 'grid',
     showSettings: false,
     selectionMode: false,
@@ -146,16 +147,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Query mode: any filter or non-default sort is evaluated server-side, and
   // the grid holds only the matching window instead of the whole library.
+  // The random shuffle joins them: the server orders the whole filtered scope
+  // by a hash of the seed, which the client cannot reproduce over a window.
   // The criteria travel through a ref so the paging callbacks keep stable
   // identities while always sending the current query.
-  const { filters: stateFilters, sortField, sortDirection } = state
+  const { filters: stateFilters, sortField, sortDirection, shuffleSeed } = state
   const queryActive = useMemo(
-    () => hasQueryCriteria(stateFilters, sortField),
-    [stateFilters, sortField],
+    () => hasQueryCriteria(stateFilters, sortField, shuffleSeed),
+    [stateFilters, sortField, shuffleSeed],
   )
   const queryCriteria = useMemo(
-    () => (queryActive ? queryCriteriaToParams(stateFilters, sortField, sortDirection) : null),
-    [queryActive, stateFilters, sortField, sortDirection],
+    () => (queryActive ? queryCriteriaToParams(stateFilters, sortField, sortDirection, shuffleSeed) : null),
+    [queryActive, stateFilters, sortField, sortDirection, shuffleSeed],
   )
   const queryCriteriaRef = useRef<Record<string, string> | null>(queryCriteria)
   useEffect(() => { queryCriteriaRef.current = queryCriteria }, [queryCriteria])
@@ -637,6 +640,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const setViewMode = useCallback((mode: 'grid' | 'list') => { setState(s => ({ ...s, viewMode: mode })) }, [])
   const setSortField = useCallback((field: SortField) => { setState(s => ({ ...s, sortField: field })) }, [])
   const setSortDirection = useCallback((dir: SortDirection) => { setState(s => ({ ...s, sortDirection: dir })) }, [])
+  const setGroupByMonth = useCallback((on: boolean) => { setState(s => ({ ...s, groupByMonth: on })) }, [])
   const setShowSettings = useCallback((show: boolean) => { setState(s => ({ ...s, showSettings: show })) }, [])
 
   const addTag = useCallback(async (name: string, color: string) => {
@@ -810,7 +814,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setDuplicatePrefixMb,
       duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
       registerVisibleDuplicateVideo, checkAllDuplicates, ...view,
-      setFilter, applyFilters, clearFilters, setViewMode, setSortField, setSortDirection, setShowSettings,
+      setFilter, applyFilters, clearFilters, setViewMode, setSortField, setSortDirection, setGroupByMonth, setShowSettings,
       refreshVideos, loadMoreVideos, refreshTags, addTag, updateTag, deleteTag,
       refreshCollections, createCollection, renameCollection, deleteCollection,
       addToCollection, removeFromCollection, setCollectionOrder,

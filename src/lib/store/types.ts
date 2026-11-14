@@ -55,6 +55,10 @@ export interface AppState {
   filters: Filters
   sortField: SortField
   sortDirection: SortDirection
+  // Month grouping preference. Grouping is only applied when it cannot
+  // contradict the active order: a size/rating/duration sort or the random
+  // shuffle turn it off automatically (see VideoGrid).
+  groupByMonth: boolean
   viewMode: 'grid' | 'list'
   showSettings: boolean
   selectionMode: boolean
@@ -84,6 +88,7 @@ export interface AppContextType extends AppState {
   setViewMode: (mode: 'grid' | 'list') => void
   setSortField: (field: SortField) => void
   setSortDirection: (dir: SortDirection) => void
+  setGroupByMonth: (on: boolean) => void
   setShowSettings: (show: boolean) => void
   refreshVideos: () => Promise<void>
   // Cursor-paged library loading: the next page (in default browsing or the

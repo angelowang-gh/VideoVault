@@ -42,7 +42,7 @@ export function VideoPlayerPage() {
 
   // The context list overrides the main grid order, so playback chains within
   // the collection's stored order or the series' episode order.
-  const contextList = useMemo<VideoFile[] | null>(() => {
+  const localContextList = useMemo<VideoFile[] | null>(() => {
     if (collectionId) {
       const collection = collections.find(c => c.id === collectionId)
       if (collection) {
@@ -57,6 +57,55 @@ export function VideoPlayerPage() {
     }
     return null
   }, [collectionId, seriesKey, collections, seriesGroups, videos])
+
+  // The store only holds the first paginated window of the library, so a
+  // collection or a series chain can run far past its end — the local list
+  // above stops at the window and "play all" dies halfway. The server knows
+  // the whole order, so the player asks for the window around the current
+  // video instead of rebuilding the chain from what happens to be loaded.
+  const [serverContext, setServerContext] = useState<VideoFile[] | null>(null)
+  useEffect(() => { setServerContext(null) }, [collectionId, seriesKey])
+  useEffect(() => {
+    let cancelled = false
+    const BEFORE = 3
+    const AFTER = 7
+    const load = async () => {
+      try {
+        if (collectionId) {
+          const collection = collections.find(c => c.id === collectionId)
+          const ids = (collection?.items ?? []).map(item => item.videoId)
+          const index = ids.indexOf(id ?? '')
+          if (index < 0) return
+          const records = await api.getVideosByIds(ids.slice(Math.max(0, index - BEFORE), index + AFTER))
+          if (!cancelled) setServerContext(records)
+          return
+        }
+        if (seriesKey) {
+          // The server orders a series by season/episode; read its pages until
+          // the current video shows up, then keep the window around it.
+          const records: VideoFile[] = []
+          let cursor: string | undefined
+          let index = -1
+          for (let page = 0; page < 10 && index < 0; page++) {
+            const result = await api.getVideos({ cursor, limit: 200, query: { seriesKey } })
+            records.push(...result.videos)
+            index = records.findIndex(v => v.id === id)
+            cursor = result.nextCursor ?? undefined
+            if (!cursor) break
+          }
+          if (cancelled || index < 0) return
+          setServerContext(records.slice(Math.max(0, index - BEFORE), index + AFTER))
+        }
+      } catch {
+        // The locally derived chain stays in place as the fallback.
+        if (!cancelled) setServerContext(null)
+      }
+    }
+    void load()
+    return () => { cancelled = true }
+  }, [collectionId, seriesKey, id, collections])
+
+  const contextList = serverContext ?? localContextList
   const contextName = collectionId
     ? collections.find(c => c.id === collectionId)?.name
     : seriesKey

@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
 import type { RefObject } from 'react'
+import { resolvePlayerShortcut } from './shortcut-policy'
 
 interface ShortcutDeps {
   videoRef: RefObject<HTMLVideoElement | null>
@@ -18,6 +19,10 @@ interface ShortcutDeps {
 // overlay, resume prompt and recommendation screen own the surface while
 // visible — only fullscreen/mute stay reachable there, Escape/Enter drive the
 // up-next countdown.
+//
+// Which key wins — and whose key it is — lives in shortcut-policy.ts, which
+// is a pure function and therefore testable without a browser. In short: a
+// focused control keeps Space and Enter, text entry swallows everything.
 export function usePlaybackShortcuts({
   videoRef, resumePendingRef, showRecommendRef, upNextRef,
   cancelUpNextRef, playUpNextNowRef, jumpChapterRef, togglePlayback, toggleFullscreen,
@@ -26,48 +31,56 @@ export function usePlaybackShortcuts({
     const handleKeyDown = (e: KeyboardEvent) => {
       const el = videoRef.current
       if (!el) return
-      const target = e.target as HTMLElement
-      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable) return
-      if (upNextRef.current) {
-        if (e.key === 'Escape') { e.preventDefault(); cancelUpNextRef.current?.(); return }
-        if (e.key === 'Enter') { e.preventDefault(); playUpNextNowRef.current?.(); return }
-        if (e.key !== 'f' && e.key !== 'F' && e.key !== 'm' && e.key !== 'M') return
-      }
-      if ((resumePendingRef.current || showRecommendRef.current) && e.key !== 'f' && e.key !== 'F' && e.key !== 'm' && e.key !== 'M') return
-      if (e.key === ' ') {
-        e.preventDefault()
-        togglePlayback()
-      } else if (e.key === 'f' || e.key === 'F') {
-        e.preventDefault()
-        toggleFullscreen()
-      } else if (e.key === 'm' || e.key === 'M') {
-        e.preventDefault()
-        el.muted = !el.muted
-      } else if (/^[0-9]$/.test(e.key)) {
-        e.preventDefault()
-        if (el.duration && !Number.isNaN(el.duration)) {
-          el.currentTime = el.duration * (Number(e.key) / 10)
-        }
-      } else if (e.shiftKey && e.key === 'ArrowLeft') {
-        e.preventDefault()
-        jumpChapterRef.current?.(-1)
-      } else if (e.shiftKey && e.key === 'ArrowRight') {
-        e.preventDefault()
-        jumpChapterRef.current?.(1)
-      } else if (e.key === 'ArrowLeft') {
-        e.preventDefault()
-        el.currentTime = Math.max(0, el.currentTime - 5)
-      } else if (e.key === 'ArrowRight') {
-        e.preventDefault()
-        el.currentTime = Math.min(el.duration || 0, el.currentTime + 5)
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault()
-        el.muted = false
-        el.volume = Math.min(1, Math.round((el.volume + 0.05) * 100) / 100)
-      } else if (e.key === 'ArrowDown') {
-        e.preventDefault()
-        el.muted = false
-        el.volume = Math.max(0, Math.round((el.volume - 0.05) * 100) / 100)
+      const decision = resolvePlayerShortcut({
+        key: e.key,
+        shiftKey: e.shiftKey,
+        target: e.target,
+        upNextVisible: !!upNextRef.current,
+        overlayBlocksKeys: !!(resumePendingRef.current || showRecommendRef.current),
+      })
+      if (!decision.action) return
+      if (decision.preventDefault) e.preventDefault()
+      switch (decision.action) {
+        case 'cancel-up-next':
+          cancelUpNextRef.current?.()
+          return
+        case 'play-up-next':
+          playUpNextNowRef.current?.()
+          return
+        case 'toggle-playback':
+          togglePlayback()
+          return
+        case 'toggle-fullscreen':
+          toggleFullscreen()
+          return
+        case 'toggle-mute':
+          el.muted = !el.muted
+          return
+        case 'timeline':
+          if (el.duration && !Number.isNaN(el.duration)) {
+            el.currentTime = el.duration * (Number(e.key) / 10)
+          }
+          return
+        case 'chapter-back':
+          jumpChapterRef.current?.(-1)
+          return
+        case 'chapter-forward':
+          jumpChapterRef.current?.(1)
+          return
+        case 'seek-back':
+          el.currentTime = Math.max(0, el.currentTime - 5)
+          return
+        case 'seek-forward':
+          el.currentTime = Math.min(el.duration || 0, el.currentTime + 5)
+          return
+        case 'volume-up':
+          el.muted = false
+          el.volume = Math.min(1, Math.round((el.volume + 0.05) * 100) / 100)
+          return
+        case 'volume-down':
+          el.muted = false
+          el.volume = Math.max(0, Math.round((el.volume - 0.05) * 100) / 100)
+          return
       }
     }
     window.addEventListener('keydown', handleKeyDown)

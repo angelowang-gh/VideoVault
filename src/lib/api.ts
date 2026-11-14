@@ -71,6 +71,10 @@ export const api = {
     return request<ScanResult>(`/videos${query ? `?${query}` : ''}`)
   },
   getVideo: (videoId: string) => request<VideoFile>(`/videos/${videoId}`),
+  // Exact ids, in the requested order. The player uses it to rebuild the
+  // collection / series chain without depending on the loaded window.
+  getVideosByIds: (ids: string[]) =>
+    request<VideoFile[]>(`/videos/ids?ids=${encodeURIComponent(ids.join(','))}`),
   getLibraryVersion: (signal?: AbortSignal) => request<{ structureVersion: number; metaVersion: number; collectionsVersion: number }>('/library-version', { signal }),
   getVideoMetaDelta: (since: number, signal?: AbortSignal) =>
     request<{ reset: boolean; metaVersion: number; videos: Array<{ id: string; meta: VideoMeta; tagIds: string[] }> }>(`/videos/meta-delta?since=${since}`, { signal }),

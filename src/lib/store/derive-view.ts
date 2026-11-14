@@ -1,5 +1,5 @@
 import type { Filters, AppState } from './types'
-import { seededShuffle, yearOf, isInProgress } from './utils'
+import { yearOf, isInProgress } from './utils'
 import { getPinyinKeys } from '../pinyin'
 import { parseSearchQuery, ratingMatches } from '../search-query'
 import type { VideoFile } from '../types'
@@ -131,7 +131,15 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
     .filter(video => filters.watchFilter === 'continue' ? isInProgress(video) : !!video.watch)
     .sort((a, b) => (b.watch?.lastPlayedAt ?? 0) - (a.watch?.lastPlayedAt ?? 0))
   const { sortField, sortDirection } = state
-  let ordered = filters.watchFilter !== null ? displayed : sortField === 'default' ? displayed : [...displayed].sort((a, b) => {
+  // The random order is produced by the server over the WHOLE filtered scope
+  // (a hash of the seed against every matching id). The window the client
+  // holds is already in that order, so it must not be re-sorted or shuffled
+  // again — doing so would only reshuffle the loaded page, which is exactly
+  // the bug the server-side shuffle replaces.
+  const shuffleActive = state.shuffleSeed !== null
+  let ordered = filters.watchFilter !== null || shuffleActive
+    ? displayed
+    : sortField === 'default' ? displayed : [...displayed].sort((a, b) => {
     let cmp = 0
     switch (sortField) {
       case 'duration': cmp = (a.meta.duration || 0) - (b.meta.duration || 0); break
@@ -145,7 +153,7 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
   // the user picks an explicit sort field. In query mode the server has
   // already applied that order to the window — re-sorting here is a no-op at
   // best and wrong at the window's edges.
-  if (!queryActive && filters.watchFilter === null && sortField === 'default') {
+  if (!queryActive && !shuffleActive && filters.watchFilter === null && sortField === 'default') {
     if (filters.collectionId) {
       const order = collectionIndexes.get(filters.collectionId)
       if (order) {
@@ -162,7 +170,9 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
       })
     }
   }
-  const filteredVideos = state.shuffleSeed === null ? ordered : seededShuffle(ordered, state.shuffleSeed)
+  // The shuffle order arrives from the server, so the window is already in
+  // its final order — no local reordering happens in any mode.
+  const filteredVideos = ordered
 
   const resolutionCounts: Record<string, number> = {}
   const orientationCounts: Record<string, number> = {}

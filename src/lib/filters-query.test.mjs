@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { filtersToSearchParams, searchParamsToFilters } from './filters-query.ts'
+import { filtersToSearchParams, searchParamsToFilters, hasQueryCriteria, queryCriteriaToParams } from './filters-query.ts'
 
 // A full, explicit Filters object: every field present so round-trips prove
 // the mapping covers the whole surface.
@@ -113,4 +113,29 @@ test('the canonical write of a parsed link is stable (sync converges)', () => {
   const shared = new URLSearchParams('searchQuery=abc&tagMatch=all&selectedTagIds=t_a,t_b&rating=3')
   const reparsed = filtersToSearchParams(searchParamsToFilters(shared))
   assert.equal(reparsed.toString(), 'searchQuery=abc&selectedTagIds=t_a%2Ct_b&tagMatch=all&rating=3')
+})
+
+test('the shuffle seed is a query criterion of its own', () => {
+  assert.equal(hasQueryCriteria(emptyFilters(), 'default'), false)
+  // A seed makes the view a server query: the random order covers the whole
+  // scope, which the client cannot reproduce over a loaded window.
+  assert.equal(hasQueryCriteria(emptyFilters(), 'default', 1234), true)
+  assert.equal(hasQueryCriteria(emptyFilters(), 'default', 0), true, 'seed 0 is a seed, not "no seed"')
+})
+
+test('the shuffle replaces the sort: the seed is sent, the sort fields are not', () => {
+  const params = queryCriteriaToParams(emptyFilters(), 'size', 'desc', 1234)
+  assert.equal(params.shuffle, '1234')
+  assert.equal(Object.hasOwn(params, 'sort'), false, 'the random order IS the order')
+  assert.equal(Object.hasOwn(params, 'dir'), false)
+  // Filters still travel with the shuffle — the scope is still the scope.
+  const filtered = queryCriteriaToParams({ ...emptyFilters(), year: '2024' }, 'default', 'desc', 7)
+  assert.equal(filtered.year, '2024')
+  assert.equal(filtered.shuffle, '7')
+})
+
+test('a seed outside the 32-bit range is normalized instead of rejected', () => {
+  const seed = Date.now()
+  assert.equal(queryCriteriaToParams(emptyFilters(), 'default', 'desc', seed).shuffle, String(seed >>> 0))
+  assert.equal(Number(queryCriteriaToParams(emptyFilters(), 'default', 'desc', seed).shuffle) >= 0, true)
 })

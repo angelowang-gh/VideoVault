@@ -79,8 +79,11 @@ export function searchParamsToFilters(params: URLSearchParams): Partial<Filters>
 
 // True when the current state needs the server's query mode: any filter
 // (except duplicateYear — it is a result-level client-side sub-filter that
-// must never shrink the scan scope) or a non-default sort field.
-export function hasQueryCriteria(filters: Filters, sortField: SortField): boolean {
+// must never shrink the scan scope), a non-default sort field, or the random
+// shuffle (the server orders the whole filtered scope by a hash of the seed,
+// so the client must not reorder the window it received).
+export function hasQueryCriteria(filters: Filters, sortField: SortField, shuffleSeed: number | null = null): boolean {
+  if (shuffleSeed !== null) return true
   if (sortField !== 'default') return true
   return filters.searchQuery.trim() !== ''
     || filters.selectedTagIds.length > 0
@@ -104,7 +107,12 @@ export function hasQueryCriteria(filters: Filters, sortField: SortField): boolea
 // The /api/videos query-mode parameters for the current state. Names mirror
 // filtersToSearchParams so the mapping to the server's parseVideoQuery stays
 // mechanical; values the server treats as absent are omitted.
-export function queryCriteriaToParams(filters: Filters, sortField: SortField, sortDirection: 'asc' | 'desc'): Record<string, string> {
+export function queryCriteriaToParams(
+  filters: Filters,
+  sortField: SortField,
+  sortDirection: 'asc' | 'desc',
+  shuffleSeed: number | null = null,
+): Record<string, string> {
   const params: Record<string, string> = {}
   if (filters.searchQuery.trim() !== '') params.searchQuery = filters.searchQuery.trim()
   if (filters.selectedTagIds.length > 0) {
@@ -126,6 +134,13 @@ export function queryCriteriaToParams(filters: Filters, sortField: SortField, so
   if (filters.seriesKey !== null) params.seriesKey = filters.seriesKey
   if (filters.codec !== null) params.codec = filters.codec
   if (filters.favorite !== null) params.favorite = filters.favorite ? '1' : '0'
+  if (shuffleSeed !== null) {
+    // The shuffle IS the order: the server hashes the seed against every
+    // matching id and pages through that order, so the sort fields are not
+    // sent (they would only reshuffle the first page).
+    params.shuffle = String(shuffleSeed >>> 0)
+    return params
+  }
   if (sortField !== 'default') {
     params.sort = sortField
     params.dir = sortDirection

@@ -1480,3 +1480,23 @@ test('reviewed face merge forwards its token without resetting loaded video page
   await f.flush()
   assert.equal(f.app.videos.length, 1200)
 })
+
+test('shuffle: the seed travels to the server and the client keeps the server order', async t => {
+  const ids = Array.from({ length: 20 }, (_, index) => `v${String(index).padStart(2, '0')}`)
+  const f = await fixture(t, { videos: ids.map(id => video(id)) })
+  const before = f.backend.calls.filter(call => call.kind === 'getVideos').length
+
+  f.app.reshuffle()
+  await f.advance(200)
+  await f.flush()
+
+  const calls = f.backend.calls.filter(call => call.kind === 'getVideos').slice(before)
+  assert.equal(calls.length, 1, 'one debounced query request after the seed changes')
+  assert.equal(calls[0].input.query.shuffle, String(f.app.shuffleSeed >>> 0), 'the seed must reach the server')
+  assert.equal(Object.hasOwn(calls[0].input.query, 'sort'), false, 'the random order replaces the sort')
+  assert.ok(calls[0].input.query.shuffle !== undefined, 'the shuffle is a query criterion of its own')
+  // The client must not reshuffle the window it received: the random order is
+  // the server's, and it covers the whole scope rather than the loaded page.
+  assert.deepEqual(clone(f.app.filteredVideos.map(v => v.id)), clone(f.app.videos.map(v => v.id)),
+    'the loaded window keeps the order the server sent')
+})

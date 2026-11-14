@@ -66,7 +66,7 @@ function monthKeyOf(timestamp: number): string | null {
 
 // Group videos by month of lastModified; newest month first, unknown dates last.
 // Videos within a group keep their input order (i.e. the active sort).
-function groupByMonth(videos: VideoFile[]): MonthGroup[] {
+function groupVideosByMonth(videos: VideoFile[]): MonthGroup[] {
   const map = new Map<string, VideoFile[]>()
   for (const video of videos) {
     const key = monthKeyOf(video.lastModified) ?? UNKNOWN_MONTH_KEY
@@ -116,6 +116,7 @@ export function VideoGrid() {
   const {
     filteredVideos, viewMode, loading, filters, tags, setShowSettings, scanPaths,
     sortField, sortDirection, setSortField, setSortDirection,
+    groupByMonth, setGroupByMonth, shuffleSeed,
     selectionMode, selectedVideoIds, setSelectedVideoIds,
     addScanPath, videosFullyLoaded, loadMoreVideos, monthCounts,
   } = useApp()
@@ -173,19 +174,36 @@ export function VideoGrid() {
     if (el) saveLibraryScroll(el.scrollTop)
   }, [])
 
-  // Display order: month groups newest-first; within a month the active sort applies.
-  const fullGroups = useMemo(() => groupByMonth(filteredVideos), [filteredVideos])
+  // Display order: month groups newest-first; within a month the active sort
+  // applies. Grouping is only applied when it cannot contradict the order the
+  // user asked for: a size/rating/duration sort or the random shuffle are
+  // global orders, and bucketing the result by month would silently undo
+  // them (the sort would only ever reorder inside a month). Those two modes
+  // therefore fall back to one flat list, and the toggle says why.
+  const shuffleActive = shuffleSeed !== null
+  const sortKeepsGroups = sortField === 'default' || sortField === 'date'
+  const groupingActive = groupByMonth && sortKeepsGroups && !shuffleActive
+  const groupingBlockedReason = shuffleActive
+    ? 'Month grouping is off while Surprise me is on'
+    : sortKeepsGroups ? '' : `Month grouping is off while sorting by ${SORT_OPTIONS.find(o => o.value === sortField)?.label ?? sortField}`
+  const displayGroups = useMemo<MonthGroup[]>(
+    () => (groupingActive
+      ? groupVideosByMonth(filteredVideos)
+      // One flat group without a header: same rows, no month buckets.
+      : [{ key: 'flat', label: '', videos: filteredVideos }]),
+    [groupingActive, filteredVideos],
+  )
   // Filters and any explicit sort need the full library to be correct; don't
   // wait for scroll boundaries in that case, pull every page up front.
-  const activeFilters = useMemo(() => hasQueryCriteria(filters, sortField), [filters, sortField])
+  const activeFilters = useMemo(() => hasQueryCriteria(filters, sortField, shuffleSeed), [filters, sortField, shuffleSeed])
   // Header totals describe the whole month, not the rows that happen to be
   // loaded: the first page is 500 rows, so an unfiltered October would read
   // "21 videos" while 400 more wait on the server. With a filter active the
   // grid pulls every page anyway, so the local count is the right one there.
   const groupTotal = useCallback((key: string, loaded: number) =>
     activeFilters ? loaded : (monthCounts[key] ?? loaded), [activeFilters, monthCounts])
-  const fullCountMap = useMemo(() => new Map(fullGroups.map(g => [g.key, g.videos.length])), [fullGroups])
-  const displayVideos = useMemo(() => fullGroups.flatMap(g => g.videos), [fullGroups])
+  const fullCountMap = useMemo(() => new Map(displayGroups.map(g => [g.key, g.videos.length])), [displayGroups])
+  const displayVideos = useMemo(() => displayGroups.flatMap(g => g.videos), [displayGroups])
 
   // "Select all" covers the whole current scope, not just the pages the scroll
   // has pulled so far: with pages still on the server, finish loading first
@@ -219,17 +237,19 @@ export function VideoGrid() {
 
   const rows = useMemo<GridRow[]>(() => {
     const out: GridRow[] = [{ kind: 'sortbar', key: 'sortbar' }]
-    for (const group of fullGroups) {
-      const collapsed = collapsedMonths.has(group.key)
-      out.push({
-        kind: 'header',
-        key: `h:${group.key}`,
-        groupKey: group.key,
-        label: group.label,
-        collapsed,
-        total: groupTotal(group.key, fullCountMap.get(group.key) ?? group.videos.length),
-      })
-      if (collapsed) continue
+    for (const group of displayGroups) {
+      if (groupingActive) {
+        const collapsed = collapsedMonths.has(group.key)
+        out.push({
+          kind: 'header',
+          key: `h:${group.key}`,
+          groupKey: group.key,
+          label: group.label,
+          collapsed,
+          total: groupTotal(group.key, fullCountMap.get(group.key) ?? group.videos.length),
+        })
+        if (collapsed) continue
+      }
       if (viewMode === 'list') {
         for (const video of group.videos) {
           out.push({ kind: 'item', key: `i:${video.id}`, label: group.label, video })
@@ -241,7 +261,7 @@ export function VideoGrid() {
       }
     }
     return out
-  }, [fullGroups, fullCountMap, groupTotal, collapsedMonths, viewMode, cols])
+  }, [displayGroups, groupingActive, fullCountMap, groupTotal, collapsedMonths, viewMode, cols])
 
   // Measure the windowed content area (width drives the card column count).
   const attachList = useCallback((el: HTMLDivElement | null) => {
@@ -490,6 +510,22 @@ export function VideoGrid() {
           </button>
         ))}
       </div>
+      {/* Month grouping is a presentation choice that can contradict a global
+          order, so the toggle explains itself when it is temporarily off. */}
+      <button
+        onClick={() => setGroupByMonth(!groupByMonth)}
+        disabled={!sortKeepsGroups || shuffleActive}
+        aria-pressed={groupingActive}
+        title={groupingBlockedReason || (groupingActive ? 'Turn month grouping off' : 'Group videos by month')}
+        className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] transition-smooth ${
+          groupingActive
+            ? 'bg-primary/15 text-primary font-medium'
+            : 'text-muted-foreground hover:bg-surface-hover hover:text-foreground'
+        } disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent`}
+      >
+        <Calendar className="h-3 w-3" />
+        Group by month
+      </button>
     </div>
   )
 
