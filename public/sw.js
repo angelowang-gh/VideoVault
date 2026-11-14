@@ -5,9 +5,11 @@
 //   - '/' (the SPA shell) network-first, so new deploys always win; the cached
 //     shell only answers when the server is briefly unreachable.
 //   - /assets/** (content-hashed, immutable) cache-first — instant repeat loads.
-//   - /icons, /images, /models — static content that does not change, same
-//     treatment so offline starts and repeat loads do not re-fetch the ~10MB
-//     face models.
+//   - /icons, /images, /models — these URLs are NOT content-hashed, so a new
+//     deploy reuses them. They are stale-while-revalidate: the cached copy
+//     answers immediately and the fresh copy replaces it for the next load.
+//     Cache-first here meant an updated icon or face model never reached a
+//     client until its cache was manually cleared.
 //
 // What is never touched (the handler returns without respondWith):
 //   /api (data must be fresh; thumbnails would blow the storage quota),
@@ -15,10 +17,12 @@
 //   /dlna (renderers are not SW clients), /auth (must always hit the server),
 //   cross-origin requests, and every non-GET method.
 
-const SHELL_CACHE = 'vv-shell-v1'
-const STATIC_CACHE = 'vv-static-v1'
+const CACHE_VERSION = 'v2'
+const SHELL_CACHE = `vv-shell-${CACHE_VERSION}`
+const STATIC_CACHE = `vv-static-${CACHE_VERSION}`
 
-const STATIC_PREFIXES = ['/assets/', '/icons/', '/images/', '/models/']
+const IMMUTABLE_PREFIXES = ['/assets/']
+const REVALIDATING_PREFIXES = ['/icons/', '/images/', '/models/']
 const NEVER_CACHE_PREFIXES = ['/api/', '/video-stream', '/dlna', '/auth']
 
 self.addEventListener('install', event => {
@@ -53,8 +57,8 @@ self.addEventListener('fetch', event => {
   if (url.origin !== self.location.origin) return
   if (NEVER_CACHE_PREFIXES.some(prefix => url.pathname.startsWith(prefix))) return
 
-  if (STATIC_PREFIXES.some(prefix => url.pathname.startsWith(prefix))) {
-    // Immutable content: cache-first, fall back to network on a miss.
+  if (IMMUTABLE_PREFIXES.some(prefix => url.pathname.startsWith(prefix))) {
+    // Content-hashed: cache-first, fall back to network on a miss.
     event.respondWith((async () => {
       const cached = await caches.match(request)
       if (cached) return cached
@@ -64,6 +68,22 @@ self.addEventListener('fetch', event => {
         cache.put(request, response.clone())
       }
       return response
+    })())
+    return
+  }
+
+  if (REVALIDATING_PREFIXES.some(prefix => url.pathname.startsWith(prefix))) {
+    // Stable URL, mutable content: serve the cached copy now, refresh it in the
+    // background so the next load sees a deploy's new asset.
+    event.respondWith((async () => {
+      const cache = await caches.open(STATIC_CACHE)
+      const cached = await cache.match(request)
+      const network = fetch(request).then(response => {
+        if (response.ok) cache.put(request, response.clone())
+        return response
+      }).catch(() => null)
+      if (cached) return cached
+      return (await network) || new Response('', { status: 504, statusText: 'Gateway Timeout' })
     })())
     return
   }
