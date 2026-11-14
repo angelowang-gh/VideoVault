@@ -109,18 +109,20 @@ export function usePoll(
  */
 export function deferWhileHidden(delayMs: number): Promise<void> {
   return new Promise(resolve => {
-    const start = Date.now()
-    // Poll visibility with a plain timer instead of a listener: the caller may
-    // unmount while hidden (the bounded loop checks its own cancel flag), and
-    // a listener left attached would outlive it. No requests happen here.
+    // Only visible time counts against the delay. The loop polls visibility with
+    // a plain timer instead of a listener: the caller may unmount while hidden
+    // (the bounded loop checks its own cancel flag), and a listener left
+    // attached would outlive it. No requests happen here — and, unlike the old
+    // wall-clock cap, a hidden tab holds the pause for as long as it stays
+    // hidden instead of releasing one request every ten minutes.
+    let visibleElapsed = 0
+    let last = Date.now()
     const check = () => {
-      const waited = Date.now() - start
-      if (isHidden() && waited < 10 * 60_000) {
-        setTimeout(check, 1000)
-        return
-      }
-      // Come back to the foreground: wait out the remainder of the interval.
-      setTimeout(resolve, Math.max(0, Math.min(delayMs, delayMs - waited)))
+      const now = Date.now()
+      if (!isHidden()) visibleElapsed += now - last
+      last = now
+      if (visibleElapsed >= delayMs) { resolve(); return }
+      setTimeout(check, Math.min(1000, Math.max(50, delayMs - visibleElapsed)))
     }
     check()
   })

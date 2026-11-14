@@ -42,6 +42,11 @@ const AppContext = createContext<AppContextType | null>(null)
 // probe write-backs never land here: they merge in place through
 // /api/videos/meta-delta without touching pagination.
 const STRUCTURE_REFRESH_MIN_INTERVAL_MS = 5000
+// Query-mode window re-reads are expensive (one request per loaded page). Probe
+// write-backs can keep metaVersion moving for tens of seconds, so a pure
+// trailing debounce could re-read the window again and again; this cooldown
+// caps how often the convergence actually runs.
+const QUERY_WINDOW_REFETCH_MIN_INTERVAL_MS = 15_000
 const LIBRARY_POLL_INTERVAL_MS = 5000
 
 // Single-value metadata fields. Tags, watch progress and collections merge
@@ -598,6 +603,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     let metaBaseline: number | null = null
     let collectionsBaseline: number | null = null
     let lastStructureRefreshAt = 0
+    let lastWindowRefetchAt = 0
     const tick = async () => {
       // A hidden tab must not spend a request on this: the baselines are
       // frozen below anyway, so skipping here costs nothing and the next
@@ -637,10 +643,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             if (disposed) return
             // In query mode the patch alone is not convergence: rows can have
             // drifted across the filter boundary, so the loaded window is
-            // re-read (debounced — probe write-backs arrive in bursts).
+            // re-read (debounced, and rate-limited — see the constant).
             if (queryActiveRef.current) {
               if (windowRefetchTimer) clearTimeout(windowRefetchTimer)
-              windowRefetchTimer = setTimeout(() => { void refetchQueryWindow() }, 1500)
+              const wait = Math.max(
+                1500,
+                lastWindowRefetchAt + QUERY_WINDOW_REFETCH_MIN_INTERVAL_MS - Date.now(),
+              )
+              windowRefetchTimer = setTimeout(() => {
+                lastWindowRefetchAt = Date.now()
+                void refetchQueryWindow()
+              }, wait)
             }
           }
           // Collection edits (add/remove/rename) live outside the meta ring.
