@@ -383,6 +383,15 @@ export interface VideoMigration {
   name: string
 }
 
+// A matching same-size file whose automatic pairing was refused because it
+// appeared in a folder the library already knew (indistinguishable from a NAS
+// two-end sync). Its previous identity's metadata is still stored server-side.
+export interface MigrationRejection {
+  path: string
+  name: string
+  oldPath: string
+}
+
 // Library-wide aggregates returned with the first page of /api/videos. The
 // grid only holds one cursor window, so every counter the sidebar shows has
 // to come from the server instead of from the rows currently in memory.
@@ -449,6 +458,8 @@ export interface ScanResult {
   nextCursor?: string | null
   counts?: LibraryCounts
   migrations?: VideoMigration[]
+  // Pairing refusals from this refresh; the old path keeps the metadata.
+  migrationRejections?: MigrationRejection[]
 }
 
 export interface FaceClusterInfo {

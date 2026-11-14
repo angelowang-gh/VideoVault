@@ -26,7 +26,7 @@ function PageLoading() {
 }
 
 function MainPage() {
-  const { showSettings, setShowSettings, setFilter, lastScanMigrations, trashItems, loadError, refreshVideos } = useApp()
+  const { showSettings, setShowSettings, setFilter, lastScanMigrations, lastScanMigrationRejections, trashItems, loadError, refreshVideos } = useApp()
   const [tab, setTab] = useState<MainTab>('videos')
   const prevTab = useRef<MainTab>('videos')
 
@@ -36,6 +36,19 @@ function MainPage() {
       toast(`${lastScanMigrations.length} file(s) were moved or renamed; their tags, ratings and watch progress were migrated`, 'success')
     }
   }, [lastScanMigrations])
+
+  // Same-size files that appeared in an already-known folder are never paired
+  // automatically (a NAS two-end sync looks identical to a move). The metadata
+  // is still stored on the old path, so say so instead of losing it silently.
+  useEffect(() => {
+    if (lastScanMigrationRejections.length === 0) return
+    const first = lastScanMigrationRejections[0]
+    toast(
+      `${lastScanMigrationRejections.length} file(s) were not matched because their folder already existed (${first.name || first.path}). `
+      + 'Their previous tags, ratings and watch progress are kept — restore them manually.',
+      'info',
+    )
+  }, [lastScanMigrationRejections])
 
   // The trash tab only exists while records do; leaving it automatically when
   // the list empties keeps the tab bar and the content in sync.

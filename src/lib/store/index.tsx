@@ -119,6 +119,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     selectionMode: false,
     selectedVideoIds: [],
     lastScanMigrations: [],
+    lastScanMigrationRejections: [],
     shuffleSeed: initialViewFromLocation().shuffleSeed ?? null,
     loadError: null,
   })
@@ -249,6 +250,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         faceProcessedIds: faces.processedVideoIds,
         // Exposed so the UI can notify about moved/renamed files; set on every scan.
         lastScanMigrations: result.migrations ?? [],
+        lastScanMigrationRejections: result.migrationRejections ?? [],
         filters: {
           ...s.filters,
           selectedPath: scanPaths.includes(s.filters.selectedPath ?? '') ? s.filters.selectedPath : null,

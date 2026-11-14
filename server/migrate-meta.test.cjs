@@ -235,6 +235,11 @@ test('a same-size file in an existing folder never inherits a vanished file\'s d
 
   const catalog = await f.api('GET', '/api/videos')
   assert.deepEqual(catalog.migrations, [], 'the destination folder existed, so cross-folder pairing is refused')
+  assert.deepEqual(
+    catalog.migrationRejections,
+    [{ path: target, name: 'clip01.mp4', oldPath: path.join(f.library, 'movies', 'clip01.mp4') }],
+    'the refusal is reported so the user knows to recover by hand',
+  )
   const created = catalog.videos.find(v => v.id === newId)
   assert.deepEqual(created.tagIds, [])
   assert.equal(created.meta.rating, 0)

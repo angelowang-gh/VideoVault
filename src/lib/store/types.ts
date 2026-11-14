@@ -2,7 +2,7 @@ import type {
   VideoFile, Tag, Collection, TrashItem, SeriesGroup, SeriesInfo, VideoMeta,
   VideoClassification, Resolution, Orientation, Rating, DurationCategory,
   VideoTagChanges, SortField, SortDirection, FaceClusterInfo, PersonNameConfirmation,
-  PersonNameConfirmationResult, VideoDuplicatesResult, VideoMigration,
+  PersonNameConfirmationResult, VideoDuplicatesResult, VideoMigration, MigrationRejection,
   LibraryCounts,
 } from '../types'
 
@@ -67,6 +67,7 @@ export interface AppState {
   selectionMode: boolean
   selectedVideoIds: string[]
   lastScanMigrations: VideoMigration[]
+  lastScanMigrationRejections: MigrationRejection[]
   shuffleSeed: number | null
 }
 

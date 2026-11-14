@@ -277,12 +277,20 @@ function buildLibraryCounts(rows: RawVideoEntry[], data: AppData, scanPaths: str
   }
 }
 
+interface VideoMigrationReport { videoId: string; oldId: string; name: string }
+// A pairing that was deliberately refused: the same-size file appeared in a
+// folder the snapshot already knew, which is indistinguishable from the NAS
+// two-end sync trap. The labels stay on the vanished identity, so the report
+// must say so — otherwise the data looks silently lost.
+interface MigrationRejectionReport { path: string; name: string; oldPath: string }
+
 // Only raw rows are cached; mutable metadata and whole-library counts stay live.
 interface LibraryRowsMemo {
   key: string
   sourceData: AppData
   rows: RawVideoEntry[]
-  migrations: Array<{ videoId: string; oldId: string; name: string }>
+  migrations: VideoMigrationReport[]
+  migrationRejections: MigrationRejectionReport[]
 }
 let libraryRowsMemo: LibraryRowsMemo | null = null
 
@@ -408,13 +416,13 @@ function buildLibraryRowsMemo(data: AppData, health: ScanPathHealth[], scanCompl
   const offlinePaths = scanComplete
     ? undefined
     : health.filter(entry => entry.status !== 'online').map(entry => path.resolve(entry.path))
-  const migrations = reconcileLibrary(data, rows, offlinePaths)
+  const { migrations, rejections } = reconcileLibrary(data, rows, offlinePaths)
 
   // The id tiebreak keeps the order total, so a cursor can never straddle a
   // lastModified tie differently between two requests.
   rows.sort((a, b) => b.lastModified - a.lastModified
     || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-  return { key: '', sourceData: data, rows, migrations }
+  return { key: '', sourceData: data, rows, migrations, migrationRejections: rejections }
 }
 
 // --- Query mode: filters, search and sort evaluated server-side ---
@@ -753,7 +761,7 @@ function orderRowsForQuery(filtered: RawVideoEntry[], data: AppData, query: Vide
   return { ordered: filtered, cursorKeyOf: entry => entry.lastModified, cursorDir: 'desc' }
 }
 
-function serveVideoQuery(res: express.Response, rows: RawVideoEntry[], data: AppData, query: VideoQuery, cursorParam: unknown, limit: number, migrations: LibraryRowsMemo['migrations'], rowsKey: string) {
+function serveVideoQuery(res: express.Response, rows: RawVideoEntry[], data: AppData, query: VideoQuery, cursorParam: unknown, limit: number, migrations: LibraryRowsMemo['migrations'], rejections: LibraryRowsMemo['migrationRejections'], rowsKey: string) {
   const { ordered, cursorKeyOf, cursorDir } = getQueryOrder(rows, data, query, rowsKey)
 
   let startIndex = 0
@@ -783,7 +791,7 @@ function serveVideoQuery(res: express.Response, rows: RawVideoEntry[], data: App
     ? `${cursorKeyOf(last)}:${last.id}` : null
   const page = pageRows.map(entry => projectRawVideo(entry, data))
   stampDecodeFailuresForPage(page)
-  res.json({ success: true, data: { videos: page, nextCursor, total: ordered.length, counts: buildLibraryCountsCached(rows, data, rowsKey), migrations } })
+  res.json({ success: true, data: { videos: page, nextCursor, total: ordered.length, counts: buildLibraryCountsCached(rows, data, rowsKey), migrations, migrationRejections: rejections } })
 }
 
 // The undecodable mark is derived from the in-memory decode-failure cache,
@@ -826,6 +834,8 @@ app.get('/api/videos', (req, res) => {
   // Consume migration notifications once, even when later pages reuse the rows.
   const migrations = memo.migrations
   memo.migrations = []
+  const migrationRejections = memo.migrationRejections
+  memo.migrationRejections = []
   // Memo hits must still revalidate paths beyond the watcher's reach.
   if (isProductionListening()) {
     for (const entry of health) {
@@ -856,7 +866,7 @@ app.get('/api/videos', (req, res) => {
   try {
     const query = parseVideoQuery(req.query as Record<string, unknown>)
     if (query) {
-      serveVideoQuery(res, rows, data, query, cursorParam, limit, migrations, memo.key)
+      serveVideoQuery(res, rows, data, query, cursorParam, limit, migrations, migrationRejections, memo.key)
       return
     }
   } catch (err) {
@@ -877,7 +887,7 @@ app.get('/api/videos', (req, res) => {
     }
     const videos = rows.map(entry => projectRawVideo(entry, data))
     stampDecodeFailuresForPage(videos)
-    res.json({ success: true, data: { videos, total: rows.length, counts: buildLibraryCountsCached(rows, data, memo.key), migrations } })
+    res.json({ success: true, data: { videos, total: rows.length, counts: buildLibraryCountsCached(rows, data, memo.key), migrations, migrationRejections } })
     return
   }
 
@@ -905,7 +915,7 @@ app.get('/api/videos', (req, res) => {
     ? `${last.lastModified}:${last.id}` : null
   const page = pageRows.map(entry => projectRawVideo(entry, data))
   stampDecodeFailuresForPage(page)
-  res.json({ success: true, data: { videos: page, nextCursor, total: rows.length, counts: buildLibraryCountsCached(rows, data, memo.key), migrations } })
+  res.json({ success: true, data: { videos: page, nextCursor, total: rows.length, counts: buildLibraryCountsCached(rows, data, memo.key), migrations, migrationRejections } })
 })
 
 // Batch lookup by id. The player's navigation chain — a collection's stored
@@ -1830,12 +1840,16 @@ function migrateVideoData(data: AppData, oldId: string, newId: string) {
 // would pose as "disappeared" and a same-size newcomer could steal its
 // identity — and snapshot entries under those paths are carried forward so
 // detection still works once the folder returns.
-function reconcileLibrary(data: AppData, current: RawVideoEntry[], offlinePaths?: string[]): Array<{ videoId: string; oldId: string; name: string }> {
+function reconcileLibrary(data: AppData, current: RawVideoEntry[], offlinePaths?: string[]): { migrations: VideoMigrationReport[]; rejections: MigrationRejectionReport[] } {
   const snapshot = loadLibrarySnapshot()
   const currentIds = new Set(current.map(v => v.id))
   const disappeared = Object.keys(snapshot).filter(id => !currentIds.has(id))
   const added = current.filter(v => !snapshot[v.id])
-  const migrations: Array<{ videoId: string; oldId: string; name: string }> = []
+  const migrations: VideoMigrationReport[] = []
+  // Refusals are capped: a mirror-shaped library can contain thousands of
+  // same-size pairs, and this array travels in every refresh response.
+  const REJECTION_REPORT_MAX = 100
+  const rejections: MigrationRejectionReport[] = []
 
   if (!offlinePaths?.length && disappeared.length && added.length) {
     const norm = (s: string) => s.trim().toLowerCase()
@@ -1851,7 +1865,10 @@ function reconcileLibrary(data: AppData, current: RawVideoEntry[], offlinePaths?
     // would silently land on an unrelated same-size file in another library
     // folder. The id-based move detection still covers explicit moves.
     const snapshotDirs = new Set(Object.values(snapshot).map(entry => directoryOf(entry.path)))
-    const candidates = new Map<string, Array<{ oldId: string; score: number; sameName: boolean }>>()
+    const candidates = new Map<string, Array<{ oldId: string; score: number; sameName: boolean; sameFolder: boolean }>>()
+    // Added video id → best refused cross-folder candidate. Reported after
+    // matching so only files that ended up without any pairing are listed.
+    const refusedCrossFolder = new Map<string, { oldPath: string }>()
     // Equal size is a hard requirement, so bucket both sides by size first:
     // pairing only runs inside buckets, which turns a 10k-file refresh from
     // an added × disappeared full cross product into O(n) map inserts plus
@@ -1874,7 +1891,16 @@ function reconcileLibrary(data: AppData, current: RawVideoEntry[], offlinePaths?
         const crossFolderAllowed = !snapshotDirs.has(addedDir)
         for (const oldId of goneBucket) {
           const entry = snapshot[oldId]
-          if (directoryOf(entry.path) !== addedDir && !crossFolderAllowed) continue
+          const sameFolder = directoryOf(entry.path) === addedDir
+          if (!sameFolder && !crossFolderAllowed) {
+            // Same-size file in a folder that already existed: refuse, but keep
+            // it for the refresh report so the user can recover by hand.
+            const previous = refusedCrossFolder.get(addedVideo.id)
+            if (!previous || norm(entry.name) === norm(addedVideo.name)) {
+              refusedCrossFolder.set(addedVideo.id, { oldPath: entry.path })
+            }
+            continue
+          }
           const nameA = norm(entry.name)
           const nameB = norm(addedVideo.name)
           const sameName = nameA === nameB
@@ -1887,7 +1913,7 @@ function reconcileLibrary(data: AppData, current: RawVideoEntry[], offlinePaths?
           const newDuration = data.videoMeta[addedVideo.id]?.duration
           if (oldDuration && newDuration && Math.abs(oldDuration - newDuration) < 2) score += 1
           const list = candidates.get(addedVideo.id) ?? []
-          list.push({ oldId, score, sameName })
+          list.push({ oldId, score, sameName, sameFolder })
           candidates.set(addedVideo.id, list)
         }
       }
@@ -1917,18 +1943,30 @@ function reconcileLibrary(data: AppData, current: RawVideoEntry[], offlinePaths?
     for (const [key, group] of addedGroups) {
       const oldIds = vanishedGroups.get(key)
       if (group.length !== 1 || oldIds?.length !== 1) continue
-      candidates.set(group[0].id, [{ oldId: oldIds[0], score: 0.9, sameName: false }])
+      candidates.set(group[0].id, [{ oldId: oldIds[0], score: 0.9, sameName: false, sameFolder: true }])
     }
     const claimed = new Set<string>()
+    const migratedNewIds = new Set<string>()
     for (const [newId, list] of candidates) {
-      list.sort((a, b) => b.score - a.score)
+      // Same-folder matches win outright: an identical name in the same folder
+      // is a rename, while a cross-folder match can only ever be a guess.
+      list.sort((a, b) => (Number(b.sameFolder) - Number(a.sameFolder)) || b.score - a.score)
       const best = list[0]
       // A tie means two vanished files could equally be this one; stay hands-off.
-      if (list.length > 1 && list[1].score === best.score) continue
+      if (list.length > 1 && list[1].sameFolder === best.sameFolder && list[1].score === best.score) continue
       if (claimed.has(best.oldId)) continue
       claimed.add(best.oldId)
       migrateVideoData(data, best.oldId, newId)
+      migratedNewIds.add(newId)
       migrations.push({ videoId: newId, oldId: best.oldId, name: current.find(v => v.id === newId)?.name ?? '' })
+    }
+    // Files that gained no identity at all, but had a refused cross-folder
+    // candidate: surface them so the refresh report can say "data kept on the
+    // old path; recover manually".
+    for (const [newId, refused] of refusedCrossFolder) {
+      if (migratedNewIds.has(newId) || rejections.length >= REJECTION_REPORT_MAX) continue
+      const row = current.find(v => v.id === newId)
+      rejections.push({ path: row?.path ?? '', name: row?.name ?? '', oldPath: refused.oldPath })
     }
   }
 
@@ -1948,7 +1986,7 @@ function reconcileLibrary(data: AppData, current: RawVideoEntry[], offlinePaths?
   if (JSON.stringify(nextSnapshot) !== JSON.stringify(snapshot)) {
     saveLibrarySnapshot(nextSnapshot)
   }
-  return migrations
+  return { migrations, rejections }
 }
 
 function pruneLibrarySnapshot(scanPath: string) {
