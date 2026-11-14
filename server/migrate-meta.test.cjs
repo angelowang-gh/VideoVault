@@ -222,6 +222,28 @@ test('a moved and renamed file keeps tags, rating, watch progress and caches', a
 
 })
 
+test('a same-size file in an existing folder never inherits a vanished file\'s data', async t => {
+  const f = await fixture(t, { a: 'movies/clip01.mp4', b: 'backup/keep.mp4' })
+  const redTagId = await seedUserData(f, f.ids.a)
+
+  // The NAS two-end shape: one end loses a file, the other already had a
+  // same-size folder. Pairing across those folders is not evidence of a move.
+  fs.rmSync(path.join(f.library, 'movies'), { recursive: true })
+  const target = path.join(f.library, 'backup', 'clip01.mp4')
+  fs.copyFileSync(path.join(f.library, 'backup', 'keep.mp4'), target)
+  const newId = generateVideoId(target)
+
+  const catalog = await f.api('GET', '/api/videos')
+  assert.deepEqual(catalog.migrations, [], 'the destination folder existed, so cross-folder pairing is refused')
+  const created = catalog.videos.find(v => v.id === newId)
+  assert.deepEqual(created.tagIds, [])
+  assert.equal(created.meta.rating, 0)
+  assert.ok(!created.watch, 'no resume position was carried over')
+  // The vanished identity keeps its records for manual recovery.
+  const data = f.readData()
+  assert.deepEqual(data.videoTags[f.ids.a], [redTagId])
+})
+
 test('two vanished files with the same name and size never auto-pick a winner', async t => {
   const f = await fixture(t, { x: 'x/dup.mp4', y: 'y/dup.mp4' })
   const tagX = await f.api('POST', '/api/tags', { name: 'TagX', color: 'red' })

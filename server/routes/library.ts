@@ -1839,6 +1839,18 @@ function reconcileLibrary(data: AppData, current: RawVideoEntry[], offlinePaths?
 
   if (!offlinePaths?.length && disappeared.length && added.length) {
     const norm = (s: string) => s.trim().toLowerCase()
+    const directoryOf = (filePath: string) => {
+      const dir = path.dirname(filePath)
+      return process.platform === 'win32' ? dir.toLowerCase() : dir
+    }
+    // Folders the snapshot already knew about. Same-folder renames always pair;
+    // a cross-folder pair is only considered when its destination folder is new
+    // (a move that created/renamed a folder), never when the file merely appeared
+    // in a folder that already existed. That second case is exactly the NAS
+    // two-end sync trap: a vanished file's labels, rating and resume position
+    // would silently land on an unrelated same-size file in another library
+    // folder. The id-based move detection still covers explicit moves.
+    const snapshotDirs = new Set(Object.values(snapshot).map(entry => directoryOf(entry.path)))
     const candidates = new Map<string, Array<{ oldId: string; score: number; sameName: boolean }>>()
     // Equal size is a hard requirement, so bucket both sides by size first:
     // pairing only runs inside buckets, which turns a 10k-file refresh from
@@ -1858,8 +1870,11 @@ function reconcileLibrary(data: AppData, current: RawVideoEntry[], offlinePaths?
     }
     for (const { added: addedBucket, gone: goneBucket } of bySize.values()) {
       for (const addedVideo of addedBucket) {
+        const addedDir = directoryOf(addedVideo.path)
+        const crossFolderAllowed = !snapshotDirs.has(addedDir)
         for (const oldId of goneBucket) {
           const entry = snapshot[oldId]
+          if (directoryOf(entry.path) !== addedDir && !crossFolderAllowed) continue
           const nameA = norm(entry.name)
           const nameB = norm(addedVideo.name)
           const sameName = nameA === nameB
