@@ -321,7 +321,10 @@ const SCAN_REVALIDATE_MIN_INTERVAL_MS = 2000
 
 function scheduleScanRevalidate(dirPath: string): void {
   const cached = scanCache.get(dirPath)
-  if (!cached || scanRevalidateInFlight.has(dirPath)) return
+  // A cold path has no cache entry yet; it still needs the walk below. The
+  // previous early return meant a watcher event on an uncached path (e.g. right
+  // after removing and re-adding a scan root) never refreshed anything.
+  if (scanRevalidateInFlight.has(dirPath)) return
   const now = Date.now()
   if (now - (scanRevalidateStartedAt.get(dirPath) ?? 0) < SCAN_REVALIDATE_MIN_INTERVAL_MS) return
   scanRevalidateStartedAt.set(dirPath, now)
@@ -333,7 +336,7 @@ function scheduleScanRevalidate(dirPath: string): void {
       structureVersion++
       return
     }
-    if (cached.rootSignature === signature) return
+    if (cached && cached.rootSignature === signature) return
     const entries = await scanDirectoryRawAsync(dirPath)
     const afterSignature = await computeRootSignatureAsync(dirPath)
     // Never overwrite a newer scan or accept a tree that changed mid-walk.
@@ -476,15 +479,36 @@ const pendingScanRefreshes = new Set<string>()
 let pendingGlobalRefresh = false
 
 // Longest matching root wins, so nested scan paths stay independent.
+// Both sides are resolved and case-folded first: the watcher reports paths in
+// whatever casing the filesystem event carried, while the configured root may
+// be a differently-cased/relative string. On a NAS that mismatch fell back to
+// a global cold scan; the prefix table also keeps this off the hot path.
+function normaliseScanPath(value: string): string {
+  const resolved = path.resolve(value)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+let scanPathPrefixMemo: { key: string; prefixes: Array<{ root: string; scanPath: string }> } | null = null
+function scanPathPrefixes(): Array<{ root: string; scanPath: string }> {
+  const scanPaths = loadData().scanPaths
+  const key = JSON.stringify(scanPaths)
+  if (scanPathPrefixMemo?.key === key) return scanPathPrefixMemo.prefixes
+  const prefixes = scanPaths.map(scanPath => {
+    const root = normaliseScanPath(scanPath)
+    return { root: root.endsWith(path.sep) ? root : root + path.sep, scanPath }
+  })
+  scanPathPrefixMemo = { key, prefixes }
+  return prefixes
+}
+
 function scanPathForChange(changedPath: string): string | null {
-  const resolved = path.resolve(changedPath)
-  let match: string | null = null
-  for (const scanPath of loadData().scanPaths) {
-    const rel = path.relative(scanPath, resolved)
-    if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue
-    if (!match || scanPath.length > match.length) match = scanPath
+  const target = normaliseScanPath(changedPath)
+  let match: { root: string; scanPath: string } | null = null
+  for (const entry of scanPathPrefixes()) {
+    if (target !== entry.root.slice(0, -path.sep.length) && !target.startsWith(entry.root)) continue
+    if (!match || entry.root.length > match.root.length) match = entry
   }
-  return match
+  return match?.scanPath ?? null
 }
 
 // Keep the current entries (requests stay non-blocking) and let the background
@@ -513,12 +537,15 @@ function noteLibraryStructureChanged(changedPath?: string): void {
     pendingScanRefreshes.clear()
     if (global) {
       invalidateScanCache()
+      // The cache is gone, so the next request rescans synchronously; bumping
+      // here is the only notification needed.
+      structureVersion++
     } else {
+      // Targeted refresh: the bump must wait until the background walk has
+      // actually replaced the cached entries. Bumping here made clients fetch
+      // the pre-change list, then reload again seconds later.
       for (const dirPath of paths) refreshScanPathInBackground(dirPath)
-      scanCacheGeneration++
-      videoRawIndex = null
     }
-    structureVersion++
   }, 800)
   // The bump must never delay shutdown or test exit by itself.
   timer.unref?.()
