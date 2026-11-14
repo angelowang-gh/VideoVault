@@ -489,7 +489,11 @@ test('backup rotation keeps the newest three dailies plus one weekly snapshot', 
   const f = await fixture(t)
   const hours = n => n * 3600_000
   const days = n => n * 24 * 3600_000
-  const stampName = ageMs => `videovault.db.bak-${new Date(Date.now() - ageMs).toISOString().slice(0, 19).replace(/[:T]/g, '-')}`
+  // Freeze the clock: the fixture writes and the assertions below run in
+  // separate event-loop turns, and a second boundary between them used to
+  // rename the planted files after the fact.
+  const now = Date.now()
+  const stampName = ageMs => `videovault.db.bak-${new Date(now - ageMs).toISOString().slice(0, 19).replace(/[:T]/g, '-')}`
   // Three recent dailies, then three weekly-tier candidates (≥7 days old).
   for (const age of [hours(2), hours(26), hours(50), days(8), days(9), days(10)]) {
     fs.writeFileSync(path.join(f.dataDir, stampName(age)), 'planted')
