@@ -110,8 +110,22 @@ const INSTANCE_LOCK_BEAT_MS = 60 * 1000
 // process with the same (recycled) pid left behind.
 const PROCESS_STARTED_AT = Date.now() - process.uptime() * 1000
 let instanceLockHeartbeat: NodeJS.Timeout | null = null
+// The descriptor of the lock file this process created with the atomic 'wx'
+// open. Holding it proves ownership beyond the pid field, and closing it in
+// release keeps Windows from refusing the delete.
+let instanceLockFd: number | null = null
 
 interface InstanceLockRecord { pid: number; startedAt: number | null }
+
+// Thrown by the availability check and by the atomic acquire. The entry point
+// decides what to do (exit with a message); a tool that merely imports this
+// module is no longer killed by the load-time check.
+class InstanceLockError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'InstanceLockError'
+  }
+}
 
 function readInstanceLock(): InstanceLockRecord | null {
   try {
@@ -164,35 +178,96 @@ function findOtherInstance(): InstanceLockRecord | null {
 }
 
 // Read-only: never writes, so the VM test harness still loads the server
-// without creating a lock file.
+// without creating a lock file. Throws instead of exiting — the caller owns
+// the decision, and importers are not killed by a lock they do not manage.
 function assertInstanceAvailable(): void {
   const other = findOtherInstance()
-  if (!other) return
-  console.error(`[startup] VideoVault is already running (pid ${other.pid}) — refusing to start a second instance on the same data directory.`)
-  process.exit(1)
+  if (other) throw new InstanceLockError(`VideoVault is already running (pid ${other.pid})`)
 }
 
-assertInstanceAvailable()
+// The load-time check exists so a duplicate start never runs the stale-cache
+// sweep below against the live instance's directories. It runs only when this
+// file is the entry point: an imported module (tooling, tests) must load
+// cleanly while a server holds the data directory.
+const isEntryPoint = typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module
+if (isEntryPoint) {
+  try {
+    assertInstanceAvailable()
+  } catch (err) {
+    if (!(err instanceof InstanceLockError)) throw err
+    console.error(`[startup] ${err.message} — refusing to start a second instance on the same data directory.`)
+    process.exit(1)
+  }
+}
+
+function writeInstanceLock(): void {
+  const fd = fs.openSync(INSTANCE_LOCK_FILE, 'wx')
+  try {
+    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, startedAt: PROCESS_STARTED_AT }))
+  } catch (err) {
+    // Do not leave an empty lock behind that a later start would have to
+    // reason about.
+    try { fs.closeSync(fd) } catch { /* already closed */ }
+    try { fs.rmSync(INSTANCE_LOCK_FILE, { force: true }) } catch { /* raced away */ }
+    throw err
+  }
+  instanceLockFd = fd
+}
 
 function acquireInstanceLock(): void {
   // Re-check after the port is ours: another start may have claimed the data
   // directory between module load and listening.
   const other = findOtherInstance()
-  if (other) {
-    console.error(`[startup] VideoVault is already running (pid ${other.pid}) — refusing to start a second instance on the same data directory.`)
-    process.exit(1)
-    return
-  }
+  if (other) throw new InstanceLockError(`VideoVault is already running (pid ${other.pid})`)
   try {
-    fs.writeFileSync(INSTANCE_LOCK_FILE, JSON.stringify({ pid: process.pid, startedAt: PROCESS_STARTED_AT }))
+    // 'wx' is the atomic check-and-create: two concurrent starts cannot both
+    // pass the check above and then both write a lock.
+    writeInstanceLock()
   } catch (err) {
-    // A read-only data directory already fails loudly elsewhere; never let the
-    // lock itself prevent serving.
-    console.error('[startup] could not write the instance lock file:', err)
-    return
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+      // A read-only data directory already fails loudly elsewhere; never let
+      // the lock itself prevent serving.
+      console.error('[startup] could not write the instance lock file:', err)
+      return
+    }
+    // The file appeared between our check and the open. It is either a live
+    // owner or stale leftover; only a stale one may be replaced.
+    const record = readInstanceLock()
+    if (record && lockHeldByLiveOwner(record)) {
+      throw new InstanceLockError(`VideoVault is already running (pid ${record.pid})`)
+    }
+    let freshEmpty = false
+    try {
+      // A just-created lock can be momentarily empty while its owner writes
+      // the record; treat a young empty file as a conflict, not as garbage.
+      freshEmpty = !record && Date.now() - fs.statSync(INSTANCE_LOCK_FILE).mtimeMs < 10000
+    } catch { /* vanished — retry below */ }
+    if (freshEmpty) {
+      throw new InstanceLockError('Another VideoVault instance is starting on this data directory')
+    }
+    try { fs.rmSync(INSTANCE_LOCK_FILE, { force: true }) } catch { /* raced away */ }
+    try {
+      writeInstanceLock()
+    } catch (retryErr) {
+      if ((retryErr as NodeJS.ErrnoException).code === 'EEXIST') {
+        throw new InstanceLockError('Another VideoVault instance is starting on this data directory')
+      }
+      console.error('[startup] could not write the instance lock file:', retryErr)
+      return
+    }
   }
   if (!instanceLockHeartbeat) {
     instanceLockHeartbeat = setInterval(() => {
+      // Never refresh a file that no longer carries our record: a leftover
+      // lock from another start must not be kept alive by our heartbeat.
+      const record = readInstanceLock()
+      if (!record || record.pid !== process.pid || record.startedAt !== PROCESS_STARTED_AT) {
+        if (instanceLockHeartbeat) {
+          clearInterval(instanceLockHeartbeat)
+          instanceLockHeartbeat = null
+        }
+        return
+      }
       try {
         const now = new Date()
         fs.utimesSync(INSTANCE_LOCK_FILE, now, now)
@@ -206,6 +281,11 @@ function releaseInstanceLock(): void {
   if (instanceLockHeartbeat) {
     clearInterval(instanceLockHeartbeat)
     instanceLockHeartbeat = null
+  }
+  const ownedFd = instanceLockFd
+  instanceLockFd = null
+  if (ownedFd !== null) {
+    try { fs.closeSync(ownedFd) } catch { /* already closed */ }
   }
   // Only the owner may remove the file: a refused duplicate start (or a crash
   // between the check and the write) must never delete the running instance's
@@ -359,7 +439,16 @@ const onListening = () => {
   // The conflict check already ran at module load; the file is written here so
   // the test harness — which stubs app.listen and asserts that loading the
   // server writes nothing but the database — never creates it.
-  acquireInstanceLock()
+  try {
+    acquireInstanceLock()
+  } catch (err) {
+    if (!(err instanceof InstanceLockError)) throw err
+    // Another instance won the race between module load and listen. Stop
+    // serving rather than run two processes against one database.
+    console.error(`[startup] ${err.message} — refusing to start a second instance on the same data directory.`)
+    httpServer.close()
+    process.exit(1)
+  }
   markProductionListening()
   // A force-killed run leaves its queues in an in-memory void. Three
   // subsystems keep a small journal for exactly this moment; the rest
