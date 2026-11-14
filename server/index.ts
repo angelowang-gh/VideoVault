@@ -11,11 +11,11 @@ import {
 } from './core/data'
 import { syncLibraryWatchers, closeLibraryWatchers, markProductionListening, verifyCopiedFile } from './core/scan'
 import { HLS_DIR } from './core/paths'
-import { cleanupStaleHlsDirs, killAllHlsTranscodes, markShutdown, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, enforceDerivedCacheLimit, restoreConvertQueue, remuxToMp4, runTranscode } from './routes/stream'
+import { cleanupStaleHlsDirs, killAllHlsTranscodes, markShutdown, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, waitMediaJobsIdle, enforceDerivedCacheLimit, restoreConvertQueue, remuxToMp4, runTranscode } from './routes/stream'
 import { startDlna, stopDlna } from './routes/dlna'
 import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode } from './routes/stream'
-import { seedEncoderProbeForTests, resetEncoderProbeForTests, probeEncoders, cachedEncoders, hasSettledEncoderProbe, probeFilterSupport } from './core/transcode-plan'
+import { seedEncoderProbeForTests, resetEncoderProbeForTests, probeEncoders, cachedEncoders, hasSettledEncoderProbe, probeFilterSupport, setFilterProbeRetryTtlForTests } from './core/transcode-plan'
 import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, terminateAllFfmpeg, suspendFfmpegLaunch, drainFfmpeg, activeFfmpegCount, recordDecodeFailure, isDecodeFailureCached, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT } from './core/media'
 import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
 import { BIND_LOOPBACK } from './core/server-config'
@@ -133,7 +133,18 @@ process.on('exit', () => {
 // force-exits, and the drain deadline bounds a wedged step. A force kill
 // (taskkill /F) cannot run any handler at all — the orphan sweep in the listen
 // callback reaps what that leaves behind.
-const SHUTDOWN_DRAIN_MS = 5000
+// The whole sequence must fit the platform's stop grace — Windows services and
+// `docker stop` default to ~10s, and a force-kill past it loses exactly the
+// database close this drain exists for. The budget therefore stays under 8s:
+// HTTP drain (3.5s) + queue drains (2.5s, face and meta in parallel) + the
+// ffmpeg drain (1.5s). VIDEOVAULT_SHUTDOWN_DRAIN_MS overrides the HTTP window
+// for deployments that need longer for in-flight requests (streams, exports).
+const SHUTDOWN_DRAIN_MS = (() => {
+  const override = Number(process.env.VIDEOVAULT_SHUTDOWN_DRAIN_MS)
+  return Number.isInteger(override) && override >= 0 ? override : 3500
+})()
+const QUEUE_DRAIN_MS = 2500
+const FFMPEG_DRAIN_MS = 1500
 let signalShutdownStarted = false
 
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) {
@@ -160,22 +171,28 @@ async function shutdown(): Promise<void> {
   // 2. Stop the tickers and background queues FIRST, then let whatever is in
   //    flight settle while the database is still open: an in-flight face
   //    analysis or probe writes its verdict and meta through real handles
-  //    instead of feeding the job journal. The deadlines bound a long pass;
-  //    whatever is unfinished is replayed by the startup resume paths.
+  //    instead of feeding the job journal. The two queues are independent
+  //    subsystems, so they settle in parallel — serially they used to push
+  //    the whole sequence past the platform's stop grace. The deadlines bound
+  //    a long pass; whatever is unfinished is replayed by the startup resume
+  //    paths (launches attempted after the suspension resolve as cancelled,
+  //    which persists nothing).
   markShutdown()
   suspendFfmpegLaunch()
   stopFacePipeline()
   stopMetaBackfill()
   stopWalCheckpointTimer()
-  await drainFacePipeline(2500)
-  await drainMetaBackfill(2500)
+  await Promise.all([
+    drainFacePipeline(QUEUE_DRAIN_MS),
+    drainMetaBackfill(QUEUE_DRAIN_MS),
+  ])
   // 3. Now kill the remaining ffmpeg children (live HLS transcode first —
   //    its job is marked abandoned so the close handler cannot relaunch —
   //    then every other ffmpeg job) and wait (bounded) for their close
   //    callbacks to release the pool and settle.
   killAllHlsTranscodes()
   terminateAllFfmpeg()
-  await drainFfmpeg(1500)
+  await drainFfmpeg(FFMPEG_DRAIN_MS)
   // 4. Flush and discovery.
   flushHashWrites()
   closeLibraryWatchers()
@@ -317,6 +334,7 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
       settled: hasSettledEncoderProbe,
       seed: seedEncoderProbeForTests,
       probeFilters: probeFilterSupport,
+      setFilterProbeRetryTtl: setFilterProbeRetryTtlForTests,
     },
     // Backup list + user-facing restore with the manifest cache diff; the
     // restore closes and reopens the module-level handle, so tests must call
@@ -331,6 +349,10 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     // while an ffmpeg child is alive).
     hlsStopAll: stopAllHlsJobs,
     hlsWaitIdle: waitHlsIdle,
+    // Full media drain for fixture teardown: transcodes, shots, thumbnails
+    // and the shared probe jobs, so closeDatabase and the directory removal
+    // never race an in-flight verdict.
+    mediaWaitIdle: waitMediaJobsIdle,
     // The startup recovery hooks normally run inside the listen callback, which
     // the test harness never invokes. Tests drive them explicitly against a
     // planted journal.

@@ -19,7 +19,7 @@ import { loadData, getSettingValue, persistFaces, persistSettingScalar } from '.
 import { findVideo, getActiveVideoIds, isProductionListening } from './scan'
 import {
   runFfmpeg, runFfmpegCollect, probeVideoInfoCached,
-  isDecodeFailureCached, recordDecodeFailure,
+  isDecodeFailureCached, recordDecodeFailure, isFfmpegCancelled,
 } from './media'
 
 // --- Server-side face pipeline ---
@@ -291,7 +291,13 @@ async function detectFaceSceneCuts(videoPath: string): Promise<number[] | null> 
       if (!collapsed.length || time - collapsed[collapsed.length - 1] > 0.5) collapsed.push(time)
     }
     return collapsed.length >= FACE_SCENE_MIN_CUTS ? collapsed : null
-  }, () => null)
+  }, err => {
+    // Cancellation propagates so extractFaceFrames aborts without flagging
+    // the source or keeping a half-extracted frame set; a real failure
+    // parses as "no cuts".
+    if (isFfmpegCancelled(err)) throw err
+    return null
+  })
 }
 
 async function captureFaceFrame(videoPath: string, seekPos: number, outPath: string): Promise<boolean> {
@@ -311,39 +317,47 @@ async function captureFaceFrame(videoPath: string, seekPos: number, outPath: str
 // Extract the analysis frames; null means the source is unreadable (already
 // recorded in the decode-failure cache) and must not be retried in a loop.
 async function extractFaceFrames(video: VideoInfo): Promise<string[] | null> {
-  let duration = video.meta.duration
-  if (!duration || !Number.isFinite(duration) || duration <= 0) {
-    duration = (await probeVideoInfoCached(video.id, video.path, 'background')).duration
-  }
-  if (!duration || !Number.isFinite(duration) || duration <= 0) {
-    recordDecodeFailure(video.id)
-    return null
-  }
-  const dir = getFaceFramesDir(video.id)
-  fs.rmSync(dir, { recursive: true, force: true })
-  fs.mkdirSync(dir, { recursive: true })
-  const cuts = await detectFaceSceneCuts(video.path)
-  const times = capFaceTimes(cuts ?? uniformFaceTimes(duration))
-  const framePath = (i: number) => path.join(dir, `${i + 1}.jpg`)
-  const probeIndexes = [0, Math.floor((times.length - 1) / 2), times.length - 1]
-  const probeOk = await Promise.all(probeIndexes.map(i => captureFaceFrame(video.path, times[i], framePath(i))))
-  if (probeOk.every(ok => !ok)) {
+  try {
+    let duration = video.meta.duration
+    if (!duration || !Number.isFinite(duration) || duration <= 0) {
+      duration = (await probeVideoInfoCached(video.id, video.path, 'background')).duration
+    }
+    if (!duration || !Number.isFinite(duration) || duration <= 0) {
+      recordDecodeFailure(video.id)
+      return null
+    }
+    const dir = getFaceFramesDir(video.id)
     fs.rmSync(dir, { recursive: true, force: true })
-    recordDecodeFailure(video.id)
-    return null
+    fs.mkdirSync(dir, { recursive: true })
+    const cuts = await detectFaceSceneCuts(video.path)
+    const times = capFaceTimes(cuts ?? uniformFaceTimes(duration))
+    const framePath = (i: number) => path.join(dir, `${i + 1}.jpg`)
+    const probeIndexes = [0, Math.floor((times.length - 1) / 2), times.length - 1]
+    const probeOk = await Promise.all(probeIndexes.map(i => captureFaceFrame(video.path, times[i], framePath(i))))
+    if (probeOk.every(ok => !ok)) {
+      fs.rmSync(dir, { recursive: true, force: true })
+      recordDecodeFailure(video.id)
+      return null
+    }
+    await Promise.all(times.map((t, i) => (
+      probeIndexes.includes(i) || fs.existsSync(framePath(i)) ? null : captureFaceFrame(video.path, t, framePath(i))
+    )))
+    const frames = times
+      .map((_, i) => framePath(i))
+      .filter(filePath => fs.existsSync(filePath))
+    if (frames.length === 0) {
+      fs.rmSync(dir, { recursive: true, force: true })
+      recordDecodeFailure(video.id)
+      return null
+    }
+    return frames
+  } catch (err) {
+    // Shutdown cancelled the launches mid-extraction: neither the CORRUPT
+    // mark nor a partial frame set may outlive the process — the job journal
+    // replays the whole extraction on the next boot.
+    if (isFfmpegCancelled(err)) return null
+    throw err
   }
-  await Promise.all(times.map((t, i) => (
-    probeIndexes.includes(i) || fs.existsSync(framePath(i)) ? null : captureFaceFrame(video.path, t, framePath(i))
-  )))
-  const frames = times
-    .map((_, i) => framePath(i))
-    .filter(filePath => fs.existsSync(filePath))
-  if (frames.length === 0) {
-    fs.rmSync(dir, { recursive: true, force: true })
-    recordDecodeFailure(video.id)
-    return null
-  }
-  return frames
 }
 
 // --- Queue ---

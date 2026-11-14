@@ -14,6 +14,7 @@ const { createRequire } = require('node:module')
 const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
+const { makeIsolatedProcess } = require('./test-process.cjs')
 const vm = require('node:vm')
 
 // The auth module adopts this variable at boot; tests manage passwords via
@@ -55,7 +56,7 @@ async function startServer(tempRoot) {
     capturedApp.listen = () => capturedApp
     return capturedApp
   }, express)
-  const isolatedProcess = Object.create(process, { cwd: { value: () => tempRoot } })
+  const isolatedProcess = makeIsolatedProcess( { cwd: { value: () => tempRoot } })
   const module = { exports: {} }
   vm.runInNewContext(compiledServer, {
     require: id => {
@@ -178,13 +179,15 @@ const ROUTE = id => `/api/videos/${id}/classification`
 
 test('without a password the server stays an open trusted-LAN setup', async t => {
   const f = await fixture(t)
-  const browse = await f.server.request('GET', '/api/videos', { remoteAddress: LAN_CLIENT })
+  // The SPA pages with limit=500; the unpaginated legacy download is
+  // host-only now, so LAN browse fixtures paginate like the real client.
+  const browse = await f.server.request('GET', '/api/videos?limit=500', { remoteAddress: LAN_CLIENT })
   assert.equal(browse.status, 200, 'no password means LAN clients browse as before')
 })
 
 test('removing cors() means cross-origin readers get no ACAO header', async t => {
   const f = await fixture(t)
-  const response = await f.server.request('GET', '/api/videos', {
+  const response = await f.server.request('GET', '/api/videos?limit=500', {
     headers: { Origin: 'http://evil.example' },
   })
   assert.equal(response.status, 200)
@@ -258,7 +261,7 @@ test('signing in with the right password grants a working session cookie', async
   assert.match(ok.response.headers['set-cookie'][0], /HttpOnly/i)
   assert.match(ok.response.headers['set-cookie'][0], /SameSite=Lax/)
 
-  const browse = await f.server.request('GET', '/api/videos', {
+  const browse = await f.server.request('GET', '/api/videos?limit=500', {
     remoteAddress: LAN_CLIENT,
     headers: { Cookie: ok.cookie },
   })
@@ -323,7 +326,7 @@ test('password changes and removal behave like the settings panel expects', asyn
   assert.equal(remove.status, 200)
   assert.equal(remove.body.data.enabled, false)
 
-  const open = await f.server.request('GET', '/api/videos', { remoteAddress: LAN_CLIENT })
+  const open = await f.server.request('GET', '/api/videos?limit=500', { remoteAddress: LAN_CLIENT })
   assert.equal(open.status, 200, 'removing the password restores open-LAN mode')
 
   const status = await f.server.request('GET', '/auth/status', { remoteAddress: LAN_CLIENT })

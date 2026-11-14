@@ -152,36 +152,57 @@ export function resolveConvertEncoder(encoder: string, available: string[]): str
   return available.includes(encoder) ? encoder : 'libx264'
 }
 
-// Filter availability is probed once: the HDR tone-mapping chain needs
-// zscale + tonemap, which not every ffmpeg build ships.
-let filterProbe: { zscale: boolean; tonemap: boolean } | null = null
+// Filter availability is probed: the HDR tone-mapping chain needs zscale +
+// tonemap, which not every ffmpeg build ships. Only an answer from a clean
+// child exit (the complete -filters listing) is cached for the life of the
+// process — a timeout answer is a TRUNCATED listing, and caching it permanently
+// let one cold-start stall (slow disk, wedged child) disable HDR→SDR tone
+// mapping for the whole session. Timeout and spawn-error answers are therefore
+// remembered only briefly: the current play still uses whatever was parsed,
+// but the next probe after the TTL retries for real.
+let filterProbe: { value: { zscale: boolean; tonemap: boolean }; expiresAt: number } | null = null
+let FILTER_PROBE_RETRY_TTL_MS = 30_000
+
+// Lets a test shrink the retry window of an incomplete answer without waiting
+// out the real 30s.
+export function setFilterProbeRetryTtlForTests(ms: number): void {
+  FILTER_PROBE_RETRY_TTL_MS = ms
+}
+
 export function probeFilterSupport(timeoutMs = 15_000): Promise<{ zscale: boolean; tonemap: boolean }> {
-  if (filterProbe) return Promise.resolve(filterProbe)
+  if (filterProbe && Date.now() < filterProbe.expiresAt) return Promise.resolve(filterProbe.value)
   const ff = ffmpegPath
   if (!ff) return Promise.resolve({ zscale: false, tonemap: false })
   return new Promise(resolve => {
     let settled = false
-    const settle = (result: { zscale: boolean; tonemap: boolean }) => {
+    const settle = (result: { zscale: boolean; tonemap: boolean }, complete: boolean) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      filterProbe = result
+      filterProbe = {
+        value: result,
+        expiresAt: complete ? Number.POSITIVE_INFINITY : Date.now() + FILTER_PROBE_RETRY_TTL_MS,
+      }
       resolve(result)
     }
+    const parse = () => ({ zscale: /zscale/.test(out), tonemap: /tonemap/.test(out) })
     const child = spawn(ff, ['-hide_banner', '-filters'], { windowsHide: true })
     let out = ''
     child.stdout?.on('data', (d: Buffer) => { out += d.toString() })
     // The timeout must RESOLVE, not just kill: a child that ignores SIGTERM
     // used to leave this promise pending forever, wedging the HLS job (and
     // its concurrency slot) until eviction. Whatever output arrived before
-    // the deadline is parsed — the retry-on-next-launch contract stays
-    // intact because filterProbe keeps the answer.
+    // the deadline is parsed, but as an incomplete listing it only gets the
+    // short TTL — the next probe after it expires starts over.
     const timer = setTimeout(() => {
       try { child.kill() } catch { /* already gone */ }
-      settle({ zscale: /zscale/.test(out), tonemap: /tonemap/.test(out) })
+      settle(parse(), false)
     }, timeoutMs)
-    child.on('close', () => settle({ zscale: /zscale/.test(out), tonemap: /tonemap/.test(out) }))
-    child.on('error', () => settle({ zscale: false, tonemap: false }))
+    // A zero exit means the full listing was seen: cache permanently. The
+    // settled guard keeps a late close (timeout fired first, or the error+
+    // close double event of a failed spawn) from overriding the first answer.
+    child.on('close', code => settle(parse(), code === 0))
+    child.on('error', () => settle({ zscale: false, tonemap: false }, false))
   })
 }
 

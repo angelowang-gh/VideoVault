@@ -7,6 +7,7 @@ import { loadData, persistAllData, replaceState, backupDatabaseFile, getState, D
 import type { SupplementalExport, DeletedVideoRecord } from '../core/data'
 import { DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS } from '../core/paths'
 import { isLocalControlRequest } from '../core/access'
+import { syncLibraryWatchers } from '../core/scan'
 
 // --- App data export / import (manual backup for disaster recovery) ---
 
@@ -194,6 +195,10 @@ app.post('/api/app-data/import', (req, res) => {
   persistAllData(result.data, result.supplement)
   replaceState(result.data)
   const imported = result.data
+  // The import may carry a different folder list: re-sync the watchers here so
+  // the read endpoints stay read-shaped (POST /api/library/refresh is the
+  // manual fallback).
+  syncLibraryWatchers(imported.scanPaths ?? [])
   res.json({
     success: true,
     data: {
@@ -240,6 +245,9 @@ app.post('/api/library/db-backups/restore', (req, res) => {
   }
   try {
     const result = restoreDatabaseBackup(body.name)
+    // The restored database may carry a different folder list: re-sync the
+    // watchers against what is now loaded.
+    syncLibraryWatchers(loadData().scanPaths)
     res.json({ success: true, data: result })
   } catch (err) {
     const message = (err as Error).message

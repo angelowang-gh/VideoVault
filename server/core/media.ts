@@ -108,6 +108,26 @@ export function terminateAllFfmpeg(): void {
   }
 }
 
+// --- Shutdown cancellation ---
+// A launch attempted after suspendFfmpegLaunch() must not settle with a
+// failure-shaped value ('' / false / an empty probe): those leak into
+// persistence. A probe resolved as "unreadable" used to be recorded as a
+// 5-minute CORRUPT badge on a perfectly healthy file, and scene/shot passes
+// wrote empty results — a normal shutdown marked healthy files as broken.
+// Launches cancelled by shutdown therefore reject with this sentinel, and
+// every downstream catch site recognizes it to skip the decode-failure cache
+// and any persistence (the next boot retries everything for real).
+export class FfmpegCancelledError extends Error {
+  constructor() {
+    super('ffmpeg launch cancelled: the server is shutting down')
+    this.name = 'FfmpegCancelledError'
+  }
+}
+
+export function isFfmpegCancelled(err: unknown): boolean {
+  return err instanceof FfmpegCancelledError
+}
+
 // Run a pooled ffmpeg process and collect stderr for parsing (scene
 // detection, probing). The pool bounds concurrency with thumbnail generation.
 function runFfmpegCollect(args: string[], timeoutMs = 60000, priority: FfmpegPriority = 'foreground'): Promise<string> {
@@ -124,9 +144,9 @@ function runFfmpegCollect(args: string[], timeoutMs = 60000, priority: FfmpegPri
     }
     let timer: NodeJS.Timeout | undefined
     const launch = () => {
-      // Shutdown: resolve without spawning (and without touching the counter —
-      // no slot was ever taken).
-      if (launchSuspended) { resolve(''); return }
+      // Shutdown: reject with the cancellation sentinel (no slot was ever
+      // taken) — resolving '' would make callers persist empty parses.
+      if (launchSuspended) { reject(new FfmpegCancelledError()); return }
       if (!canHoldSlot(background)) {
         ffmpegWaiters.push({ run: launch, background })
         return
@@ -156,7 +176,7 @@ function runFfmpegCollect(args: string[], timeoutMs = 60000, priority: FfmpegPri
 // transcodes all stop together.
 function runFfmpeg(args: string[], timeoutMs = 60000, priority: FfmpegPriority = 'foreground'): Promise<boolean> {
   const background = priority === 'background'
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
     let settled = false
     let timer: NodeJS.Timeout | undefined
     const finish = (ok: boolean) => {
@@ -172,8 +192,9 @@ function runFfmpeg(args: string[], timeoutMs = 60000, priority: FfmpegPriority =
       resolve(ok)
     }
     const launch = () => {
-      // Shutdown: resolve without spawning (no slot was ever taken).
-      if (launchSuspended) { resolve(false); return }
+      // Shutdown: reject with the cancellation sentinel (no slot was ever
+      // taken) — resolving false would read as a decode failure downstream.
+      if (launchSuspended) { reject(new FfmpegCancelledError()); return }
       if (!canHoldSlot(background)) {
         ffmpegWaiters.push({ run: launch, background })
         return
@@ -261,12 +282,13 @@ const PROBE_TIMEOUT_INFO: ProbeInfo = {}
 
 function probeVideoInfo(videoPath: string, priority: FfmpegPriority = 'foreground'): Promise<ProbeInfo> {
   const background = priority === 'background'
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
     let settled = false
     const launch = () => {
-      // Shutdown: resolve with the timeout sentinel (short cache TTL) without
-      // spawning; the next boot probes for real.
-      if (launchSuspended) { resolve(PROBE_TIMEOUT_INFO); return }
+      // Shutdown: reject with the cancellation sentinel — resolving the
+      // timeout sentinel would record a 5-minute CORRUPT badge on a healthy
+      // file; the next boot probes for real.
+      if (launchSuspended) { reject(new FfmpegCancelledError()); return }
       if (!canHoldSlot(background)) {
         ffmpegWaiters.push({ run: launch, background })
         return
@@ -330,6 +352,20 @@ function clearDecodeFailure(videoId: string): void {
   if (decodeFailures.delete(videoId)) noteVideoMetaChanged(videoId)
 }
 
+// Test-fixture drain: resolves once no probe job is in flight (one more pass
+// catches jobs enqueued while the current batch settled). A fixture closing
+// the database under a live probe would otherwise have the verdict's meta
+// persist land on a closed handle.
+export function waitProbeJobsIdle(): Promise<void> {
+  return new Promise(resolve => {
+    const poll = (): void => {
+      if (probeJobs.size === 0) { resolve(); return }
+      Promise.allSettled([...probeJobs.values()]).then(poll)
+    }
+    poll()
+  })
+}
+
 function probeVideoInfoCached(videoId: string, videoPath: string, priority: FfmpegPriority = 'foreground'): Promise<ProbeInfo> {
   // A remembered failure answers instantly instead of respawning the probe;
   // regeneration clears the mark before retrying for real.
@@ -338,14 +374,22 @@ function probeVideoInfoCached(videoId: string, videoPath: string, priority: Ffmp
   if (pending) return pending
   const job = probeVideoInfo(videoPath, priority)
   probeJobs.set(videoId, job)
-  job.finally(() => probeJobs.delete(videoId))
+  // .finally() clones the job's fate: a shutdown-cancelled probe rejects the
+  // derived promise, and nobody else holds that one — without a catch it is an
+  // unhandled rejection (node:test fails the whole run on it). Bookkeeping
+  // only; verdict handling lives on the job.then below.
+  void job.finally(() => probeJobs.delete(videoId)).catch(() => {})
   // A probe that found nothing means ffmpeg could not read the source: cache
   // that so the next thumbnail/probe request costs nothing. A real reading
   // clears any stale mark.
   void job.then(info => {
     if (info.codec || info.width || info.duration) clearDecodeFailure(videoId)
     else recordDecodeFailure(videoId, info === PROBE_TIMEOUT_INFO ? PROBE_TIMEOUT_TTL_MS : DECODE_FAILURE_TTL_MS)
-  }, () => recordDecodeFailure(videoId))
+  }, err => {
+    // A shutdown-cancelled probe is neither a verdict nor a failure: nothing
+    // recorded, nothing persisted — the next boot probes for real.
+    if (!isFfmpegCancelled(err)) recordDecodeFailure(videoId)
+  })
   return job
 }
 

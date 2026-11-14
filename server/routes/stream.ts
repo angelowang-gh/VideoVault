@@ -13,7 +13,7 @@ import {
 } from '../core/scan'
 import {
   streamFile, parseRangeHeader, THUMB_WIDTH, runFfmpeg, runFfmpegCollect, captureProbeMeta, probeVideoInfoCached,
-  isDecodeFailureCached, recordDecodeFailure, clearDecodeFailure,
+  isDecodeFailureCached, recordDecodeFailure, clearDecodeFailure, isFfmpegCancelled, waitProbeJobsIdle,
   acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, trackFfmpegProcess,
   type FfmpegPriority,
 } from '../core/media'
@@ -332,7 +332,9 @@ export function remuxToMp4(videoId: string, videoPath: string, durationSeconds: 
     return false
   })()
   remuxJobs.set(videoId, job)
-  job.finally(() => remuxJobs.delete(videoId))
+  // The cleanup clone must not outlive the callers' handling: a rejection
+  // here (renameSync, shutdown cancel) would otherwise be unhandled.
+  void job.finally(() => remuxJobs.delete(videoId)).catch(() => {})
   return job
 }
 // --- Derived-cache access tracking + capacity eviction ---
@@ -632,7 +634,19 @@ function startHlsTranscode(videoId: string, quality: HlsQuality, srcPath: string
         }
         plan = planLiveTranscode(planInput)
         launch()
-      })()
+      })().catch(err => {
+        // Whatever the planning stage dies of, the job never spawns — settle
+        // it here instead of leaving a phantom "running" entry that pins the
+        // key: every later play would 503 until the directory is cleaned by
+        // hand. A shutdown cancel just abandons; a genuine crash also lands
+        // in the failure cooldown so retry storms cannot re-plan forever.
+        if (isFfmpegCancelled(err)) {
+          abandonHlsJob(job, 'Server is shutting down')
+          return
+        }
+        console.error('[hls] transcode plan failed:', err)
+        settleHlsJob(job, false, err instanceof Error ? err.message : String(err))
+      })
       return
     }
     launchWithPlan(plan)
@@ -887,31 +901,40 @@ export function ensureThumbnail(video: VideoInfo, priority: FfmpegPriority = 'fo
   if (pending) return pending
 
   const job = (async () => {
-    const duration = video.meta.duration
-    const candidates: Array<number | null> = duration && duration > 4
-      ? [Math.min(duration * 0.25, duration - 2)]
-      : duration
-        ? [1]
-        : [30, null]
-    for (const pos of candidates) {
-      // Keep a .jpg extension: ffmpeg infers the output format from it
-      const tmpPath = `${thumbPath.slice(0, -4)}.tmp.jpg`
-      try {
-        if (await writeThumbnailFrame(video.path, pos, tmpPath, THUMB_WIDTH, priority)) {
-          fs.renameSync(tmpPath, thumbPath)
-          clearDecodeFailure(video.id)
-          return true
+    try {
+      const duration = video.meta.duration
+      const candidates: Array<number | null> = duration && duration > 4
+        ? [Math.min(duration * 0.25, duration - 2)]
+        : duration
+          ? [1]
+          : [30, null]
+      for (const pos of candidates) {
+        // Keep a .jpg extension: ffmpeg infers the output format from it
+        const tmpPath = `${thumbPath.slice(0, -4)}.tmp.jpg`
+        try {
+          if (await writeThumbnailFrame(video.path, pos, tmpPath, THUMB_WIDTH, priority)) {
+            fs.renameSync(tmpPath, thumbPath)
+            clearDecodeFailure(video.id)
+            return true
+          }
+        } finally {
+          fs.rmSync(tmpPath, { force: true })
         }
-      } finally {
-        fs.rmSync(tmpPath, { force: true })
       }
+      recordDecodeFailure(video.id)
+      return false
+    } catch (err) {
+      // Shutdown cancelled the launch: not a decode failure — the thumbnail
+      // is simply not generated yet, and the next boot retries for real.
+      if (isFfmpegCancelled(err)) return false
+      throw err
     }
-    recordDecodeFailure(video.id)
-    return false
   })()
 
   thumbJobs.set(video.id, job)
-  job.finally(() => thumbJobs.delete(video.id))
+  // Non-cancel throws are rethrown by the job for its callers; the cleanup
+  // clone needs its own catch or every such error is also an unhandled one.
+  void job.finally(() => thumbJobs.delete(video.id)).catch(() => {})
   return job
 }
 // --- Random preview screenshots ---
@@ -976,49 +999,62 @@ async function detectSceneCutTimes(videoPath: string, priority: FfmpegPriority =
   return runFfmpegCollect(args, 120000, priority).then(output => {
     const cuts = parseCuts(output)
     return cuts.length >= SCENE_MIN_CUTS ? cuts : null
-  }, () => null)
+  }, err => {
+    // Cancellation propagates so generateShots aborts without flagging the
+    // source or writing a partial cache; a real failure parses as "no cuts".
+    if (isFfmpegCancelled(err)) throw err
+    return null
+  })
 }
 
 async function generateShots(video: VideoInfo, options: { scene: boolean }, priority: FfmpegPriority = 'foreground'): Promise<ShotGeneration> {
-  let duration = video.meta.duration
-  if (!duration || !isFinite(duration) || duration <= 0) {
-    const info = await probeVideoInfoCached(video.id, video.path, priority)
-    duration = info.duration
-  }
-  if (!duration || !isFinite(duration) || duration <= 0) {
-    recordDecodeFailure(video.id)
-    return null
-  }
+  try {
+    let duration = video.meta.duration
+    if (!duration || !isFinite(duration) || duration <= 0) {
+      const info = await probeVideoInfoCached(video.id, video.path, priority)
+      duration = info.duration
+    }
+    if (!duration || !isFinite(duration) || duration <= 0) {
+      recordDecodeFailure(video.id)
+      return null
+    }
 
-  const dir = getShotsDir(video.id)
-  fs.rmSync(dir, { recursive: true, force: true })
-  fs.mkdirSync(dir, { recursive: true })
-  // Scene detection decodes the file; it only runs when explicitly requested
-  // or from the serialized background upgrader — never on the browse path.
-  const detected = options.scene ? await detectSceneCutTimes(video.path, priority) : null
-  const scene = !!detected
-  const times = scene ? capShotTimes(detected!) : randomShotTimes(duration)
-  // Fail fast on sources ffmpeg cannot decode: probe a few spread positions
-  // first — if every probe capture comes back empty, the remaining ~33 would
-  // too, and each is a pooled ffmpeg process.
-  const shotPath = (i: number) => path.join(dir, `${i + 1}.jpg`)
-  const probeIndexes = [0, Math.floor((times.length - 1) / 2), times.length - 1]
-  const probeOk = await Promise.all(probeIndexes.map(i => captureShot(video.path, times[i], shotPath(i), priority)))
-  if (probeOk.every(ok => !ok)) {
+    const dir = getShotsDir(video.id)
     fs.rmSync(dir, { recursive: true, force: true })
-    recordDecodeFailure(video.id)
-    return null
+    fs.mkdirSync(dir, { recursive: true })
+    // Scene detection decodes the file; it only runs when explicitly requested
+    // or from the serialized background upgrader — never on the browse path.
+    const detected = options.scene ? await detectSceneCutTimes(video.path, priority) : null
+    const scene = !!detected
+    const times = scene ? capShotTimes(detected!) : randomShotTimes(duration)
+    // Fail fast on sources ffmpeg cannot decode: probe a few spread positions
+    // first — if every probe capture comes back empty, the remaining ~33 would
+    // too, and each is a pooled ffmpeg process.
+    const shotPath = (i: number) => path.join(dir, `${i + 1}.jpg`)
+    const probeIndexes = [0, Math.floor((times.length - 1) / 2), times.length - 1]
+    const probeOk = await Promise.all(probeIndexes.map(i => captureShot(video.path, times[i], shotPath(i), priority)))
+    if (probeOk.every(ok => !ok)) {
+      fs.rmSync(dir, { recursive: true, force: true })
+      recordDecodeFailure(video.id)
+      return null
+    }
+    await Promise.all(times.map((t, i) => (
+      probeIndexes.includes(i) || fs.existsSync(shotPath(i)) ? null : captureShot(video.path, t, shotPath(i), priority)
+    )))
+    if (!times.some((_, i) => fs.existsSync(path.join(dir, `${i + 1}.jpg`)))) {
+      recordDecodeFailure(video.id)
+      return null
+    }
+    fs.writeFileSync(getShotMetaPath(video.id), JSON.stringify({ times, width: SHOT_WIDTH, mode: scene ? 'scene' : 'random', generatedAt: Date.now() }))
+    clearDecodeFailure(video.id)
+    return { times, mode: scene ? 'scene' : 'random' }
+  } catch (err) {
+    // Shutdown cancelled the launches mid-generation: bail out without the
+    // CORRUPT mark and without a meta.json for a half-written set — the next
+    // boot regenerates the whole cache.
+    if (isFfmpegCancelled(err)) return null
+    throw err
   }
-  await Promise.all(times.map((t, i) => (
-    probeIndexes.includes(i) || fs.existsSync(shotPath(i)) ? null : captureShot(video.path, t, shotPath(i), priority)
-  )))
-  if (!times.some((_, i) => fs.existsSync(path.join(dir, `${i + 1}.jpg`)))) {
-    recordDecodeFailure(video.id)
-    return null
-  }
-  fs.writeFileSync(getShotMetaPath(video.id), JSON.stringify({ times, width: SHOT_WIDTH, mode: scene ? 'scene' : 'random', generatedAt: Date.now() }))
-  clearDecodeFailure(video.id)
-  return { times, mode: scene ? 'scene' : 'random' }
 }
 
 // More cuts than shot slots: keep an evenly spaced subset so chapters span
@@ -1073,7 +1109,7 @@ export function ensureShots(video: VideoInfo, priority: FfmpegPriority = 'foregr
   // the background upgrader replace it with scene chapters later.
   const job = generateShots(video, { scene: false }, priority)
   shotJobs.set(video.id, job)
-  job.finally(() => shotJobs.delete(video.id))
+  void job.finally(() => shotJobs.delete(video.id)).catch(() => {})
   enqueueSceneUpgrade(video.id)
   return job
 }
@@ -1086,7 +1122,7 @@ async function regenerateShots(video: VideoInfo): Promise<ShotGeneration> {
   clearDecodeFailure(video.id)
   const job = generateShots(video, { scene: true })
   shotJobs.set(video.id, job)
-  job.finally(() => shotJobs.delete(video.id))
+  void job.finally(() => shotJobs.delete(video.id)).catch(() => {})
   return job
 }
 // --- Background scene upgrade ---
@@ -1422,6 +1458,14 @@ function pumpConvertQueue(): void {
         else convertFailures.push({ videoId: item.videoId, name: item.name, reason, at: Date.now() })
       }
     } catch (err) {
+      if (isFfmpegCancelled(err)) {
+        // Shutdown cancelled the launch: put the item back at the head of the
+        // queue so the persistConvertQueue in the finally re-journals it and
+        // the next boot resumes it — recording it as a failure would poison
+        // the queue panel, and dropping it from the journal would lose it.
+        convertPending.unshift(item)
+        return
+      }
       // An unexpected throw (unreadable source, a full disk, a rename race) must
       // still be recorded and, above all, must not escape the finally below.
       const reason = (err as Error).message
@@ -1871,4 +1915,24 @@ export function stopAllHlsJobs(): void {
 }
 export async function waitHlsIdle(): Promise<void> {
   while (hlsJobs.size > 0) await new Promise(resolve => setTimeout(resolve, 100))
+}
+
+// Test-fixture drain: waits out every ffmpeg-backed job this module can have
+// in flight — live transcodes, shot generation, thumbnails — plus the shared
+// probe jobs in core/media. Fixtures await this before closing the database,
+// so a verdict that lands late never writes against a closed handle (or a
+// half-renamed file on Windows, which locks the fixture directory while any
+// writer is alive).
+export async function waitMediaJobsIdle(): Promise<void> {
+  stopAllHlsJobs()
+  await waitHlsIdle()
+  const settleJobs = (jobs: Map<string, Promise<unknown>>): Promise<void> =>
+    Promise.allSettled([...jobs.values()]).then(() => {})
+  await settleJobs(thumbJobs)
+  await settleJobs(shotJobs)
+  await waitProbeJobsIdle()
+  // The settles above can themselves have queued follow-up work (a thumbnail
+  // regenerating after its probe answered); one more pass catches it.
+  await settleJobs(thumbJobs)
+  await settleJobs(shotJobs)
 }

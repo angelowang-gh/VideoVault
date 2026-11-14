@@ -1,6 +1,6 @@
 import express from 'express'
 import compression from 'compression'
-import { isLocalControlRequest, hostAllowed, allowedHostsSummary } from './core/access'
+import { isLocalControlRequest, hostAllowed, allowedHostsSummary, linkableAllowedHosts } from './core/access'
 import { authGate } from './core/auth'
 import { logInfo } from './core/logger'
 import { TRUST_PROXY } from './core/server-config'
@@ -26,7 +26,18 @@ if (TRUST_PROXY) app.set('trust proxy', true)
 const escapeHtml = (value: string) => value
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 
-function hostBlockedPage(requested: string, allowed: string[]): string {
+// The port suffix of a Host header, if it carries one — the port the browser
+// actually reached us on is the port a working suggestion needs. One colon
+// separates name and port; several mean a bare (bracketed) IPv6 address.
+function portSuffixOf(hostHeader: string): string {
+  const colon = hostHeader.lastIndexOf(':')
+  if (colon === -1) return ''
+  const afterAddress = hostHeader.startsWith('[') ? colon > hostHeader.indexOf(']') : hostHeader.indexOf(':') === colon
+  const rawPort = afterAddress ? hostHeader.slice(colon + 1) : ''
+  return /^\d+$/.test(rawPort) ? `:${rawPort}` : ''
+}
+
+function hostBlockedPage(requested: string, suggestedUrls: string[]): string {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>VideoVault — wrong address</title></head>
 <body style="font-family: system-ui, sans-serif; background: #101418; color: #e6e6e6; max-width: 640px; margin: 10vh auto; padding: 0 24px;">
@@ -34,7 +45,12 @@ function hostBlockedPage(requested: string, allowed: string[]): string {
 <p style="line-height: 1.6;">The browser asked for <code style="color:#f87171">${escapeHtml(requested ?? '(no Host header)')}</code>,
 which is not a name of the machine running this server. That pattern is usually
 DNS rebinding, or a network change the server has not seen — try one of these instead:</p>
-<ul style="line-height: 1.8;">${allowed.map(host => `<li><a style="color:#7dd3fc" href="http://${escapeHtml(host)}:${PORT}">http://${escapeHtml(host)}:${PORT}</a></li>`).join('')}</ul>
+<ul style="line-height: 1.8;">${suggestedUrls.map(url =>
+    // `url` is built from this machine's own identity (interfaces, hostname,
+    // operator config), never from the request, so raw interpolation is safe;
+    // IPv6 entries keep their brackets.
+    `<li><a style="color:#7dd3fc" href="${escapeHtml(url)}">${escapeHtml(url)}</a></li>`,
+  ).join('')}</ul>
 <p style="color:#9ca3af; font-size: 13px;">A different domain can be allowed permanently by starting the server with
 VIDEOVAULT_ALLOWED_HOSTS (comma-separated, <code>*.suffix</code> covers subdomains).</p>
 </body></html>`
@@ -46,7 +62,13 @@ app.use((req, res, next) => {
   const wantsHtml = req.method === 'GET' && String(req.headers.accept ?? '').includes('text/html')
     && !req.path.startsWith('/api') && !req.path.startsWith('/video-stream')
   if (wantsHtml) {
-    res.status(403).type('html').send(hostBlockedPage(host ?? '', allowedHostsSummary()))
+    // Only concrete hostnames link anywhere — a `*.suffix` policy entry is not
+    // a URL. Scheme and port mirror the blocked request: behind a TLS reverse
+    // proxy (VIDEOVAULT_TRUST_PROXY=1) req.protocol resolves the forwarded
+    // https, and the port is the one this browser just used.
+    const portSuffix = portSuffixOf(host ?? '')
+    const suggestedUrls = linkableAllowedHosts().map(name => `${req.protocol}://${name}${portSuffix}`)
+    res.status(403).type('html').send(hostBlockedPage(host ?? '', suggestedUrls))
     return
   }
   res.status(403).json({ success: false, error: 'Request Host is not this server' })

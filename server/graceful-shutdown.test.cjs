@@ -106,11 +106,45 @@ async function fixture(t) {
   // load) by touching its state; the -wal sidecar must exist while connected.
   assert.ok(fs.existsSync(path.join(root, 'data', 'videovault.db-wal')),
     'a live WAL connection keeps its -wal sidecar')
+  // A minimal HTTP surface so tests can drive routes (scan path registration)
+  // against the captured app.
+  const server = http.createServer((req, res) => capturedApp(req, res))
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
   t.after(async () => {
     try { module.exports.__closeDatabase?.() } catch { /* shutdown already closed it */ }
+    if (server.listening) {
+      await new Promise(resolve => {
+        server.close(() => resolve())
+        server.closeAllConnections()
+      })
+    }
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
   })
-  return { root, state, signalHandlers, exitCalls }
+  const request = (method, route, body) => new Promise((resolve, reject) => {
+    const payload = body === undefined ? undefined : JSON.stringify(body)
+    const req = http.request({
+      hostname: '127.0.0.1', port: server.address().port, path: route, method, agent: false,
+      headers: payload === undefined ? {} : {
+        'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload),
+      },
+    }, res => {
+      const chunks = []
+      res.on('data', chunk => chunks.push(chunk))
+      res.on('error', reject)
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+        let parsed = null
+        try { parsed = JSON.parse(text) } catch { /* non-JSON pages resolve as null */ }
+        resolve({ status: res.statusCode, text, body: parsed })
+      })
+    })
+    req.on('error', reject)
+    req.end(payload)
+  })
+  return { root, library, state, signalHandlers, exitCalls, request }
 }
 
 async function until(check, message, timeout = 5000) {
@@ -158,5 +192,37 @@ test('SIGTERM with an in-flight ffmpeg job drains before closing the database', 
   assert.deepEqual(f.exitCalls, [0])
   assert.equal(fs.existsSync(path.join(f.root, 'data', 'videovault.db-wal')), false,
     'the database is closed only after the drain')
+  assert.throws(() => f.state.select('SELECT COUNT(*) AS n FROM settings'), /not open/)
+})
+
+test('SIGTERM while a probe sits queued rejects it with the sentinel, not an unhandled rejection', async t => {
+  const f = await fixture(t)
+  // Register the library so a probe target exists.
+  const scan = await f.request('POST', '/api/scan-paths', { path: f.library })
+  assert.equal(scan.status, 200, scan.text)
+
+  // Hold both background slots: the meta backfill probe (background priority)
+  // then parks in the waiters queue, its launch deferred until a slot frees.
+  assert.equal(f.state.ffmpegPool.acquire(), true)
+  assert.equal(f.state.ffmpegPool.acquire(), true)
+  const draining = f.state.metaBackfillTest.drainOnce()
+  const raced = await Promise.race([
+    draining.then(() => 'settled'),
+    new Promise(resolve => setTimeout(() => resolve('queued'), 150)),
+  ])
+  assert.equal(raced, 'queued', 'the probe must be parked on the pool, not finished')
+
+  // Shutdown suspends launches one macrotask after the HTTP drain resolves;
+  // by the time the slot is released here every queued launch rejects with
+  // the sentinel instead of spawning. The probe job's cleanup chain derived
+  // from .finally() must carry its own catch — an unhandled rejection fails
+  // the whole node:test run, which is exactly what this test pins.
+  f.signalHandlers.get('SIGTERM')()
+  await new Promise(resolve => setTimeout(resolve, 100))
+  f.state.ffmpegPool.release()
+
+  await until(() => f.exitCalls.length > 0, 'the shutdown with a queued probe to finish')
+  assert.deepEqual(f.exitCalls, [0], 'a cancelled probe must not wedge or fail the shutdown')
+  await draining // resolves through captureProbeMeta's rejection handler
   assert.throws(() => f.state.select('SELECT COUNT(*) AS n FROM settings'), /not open/)
 })

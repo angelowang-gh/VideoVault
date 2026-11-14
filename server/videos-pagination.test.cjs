@@ -5,6 +5,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
+const { makeIsolatedProcess } = require('./test-process.cjs')
 
 // Harness and fixtures identical to video-files.test.cjs (same VM bundle, same
 // fake spawn) so cursor paging and snapshot persistence are tested against the
@@ -32,7 +33,7 @@ const { startServer } = (() => {
       capturedApp.listen = () => capturedApp
       return capturedApp
     }, express)
-    const isolatedProcess = Object.create(process, { cwd: { value: () => tempRoot } })
+    const isolatedProcess = makeIsolatedProcess( { cwd: { value: () => tempRoot } })
     const module = { exports: {} }
     const instrumentation = `
       module.exports.__pagination = {
@@ -101,10 +102,11 @@ const { startServer } = (() => {
           server.closeAllConnections()
         })
       },
-      request(method, route, { body } = {}) {
+      request(method, route, { body, remoteAddress } = {}) {
         return new Promise((resolve, reject) => {
           const payload = body === undefined ? undefined : JSON.stringify(body)
           const key = String(++requestNumber)
+          if (remoteAddress) remotes.set(key, remoteAddress)
           const req = http.request({
             hostname: '127.0.0.1', port: server.address().port, path: route, method, agent: false,
             headers: {
@@ -189,6 +191,32 @@ test('full library without parameters keeps the legacy shape and order', async t
       || (prev.lastModified === cur.lastModified && prev.id < cur.id),
       `row ${i} breaks the (lastModified DESC, id ASC) order`)
   }
+})
+
+test('the unpaginated legacy download is host-only; LAN clients must paginate', async t => {
+  const f = await fixture(t)
+  const LAN_CLIENT = '192.168.1.50'
+
+  // One GET assembling the whole library used to be an amplification target:
+  // a LAN device without parameters is refused with a hint, not served.
+  const lan = await f.server.request('GET', '/api/videos', { remoteAddress: LAN_CLIENT })
+  assert.equal(lan.status, 400, lan.text)
+  assert.match(lan.body.error, /only served to the host machine/)
+  assert.equal(lan.body.success, false)
+
+  // Paging exactly like the SPA does keeps LAN browse fully working.
+  const paged = await f.api('GET', '/api/videos?limit=5', undefined)
+  assert.equal(paged.total, VIDEO_COUNT)
+  assert.equal(paged.videos.length, 5)
+  const next = await f.api('GET', `/api/videos?limit=5&cursor=${encodeURIComponent(paged.nextCursor)}`, undefined)
+  assert.equal(next.videos.length, 5)
+
+  // The host machine keeps the legacy whole-library document (loopback is the
+  // default fixture address, asserted again here so the guard's host branch
+  // stays explicit).
+  const host = await f.server.request('GET', '/api/videos')
+  assert.equal(host.status, 200, host.text)
+  assert.equal(host.body.data.videos.length, VIDEO_COUNT)
 })
 
 test('cursor pages walk the whole library exactly once in order', async t => {

@@ -588,6 +588,28 @@ function scanPathsHealth(scanPaths: string[]): ScanPathHealth[] {
   }))
 }
 
+// The per-call verdict costs statSync + readdirSync on every scan root.
+// Pointed at a slow or unplugged network drive, one call can block the event
+// loop for the whole connect timeout — and the video-list endpoint used to
+// pay that on EVERY page request. In production the answer is therefore
+// cached briefly (the watchers and the background revalidation are the real
+// freshness mechanism; a path coming back online shows up within the TTL).
+// The test harness never marks production listening, so it keeps the live
+// per-call freshness its assertions rely on.
+const SCAN_HEALTH_CACHE_TTL_MS = 2000
+let scanHealthCache: { key: string; at: number; health: ScanPathHealth[] } | null = null
+function scanPathsHealthCached(scanPaths: string[]): ScanPathHealth[] {
+  if (productionListening) {
+    const key = JSON.stringify(scanPaths)
+    const cached = scanHealthCache
+    if (cached && cached.key === key && Date.now() - cached.at < SCAN_HEALTH_CACHE_TTL_MS) return cached.health
+    const health = scanPathsHealth(scanPaths)
+    scanHealthCache = { key, at: Date.now(), health }
+    return health
+  }
+  return scanPathsHealth(scanPaths)
+}
+
 // True only when every loaded folder was fully readable for this scan.
 function isScanComplete(health: ScanPathHealth[]): boolean {
   return health.every(entry => entry.status === 'online' && entry.unreadableDirs === 0)
@@ -769,6 +791,6 @@ export function getScanFreshnessStamp(scanPaths: string[]): string {
 export {
   generateVideoId, classifyDuration, classifyResolution, classifyOrientation, scanDirectoryRaw, invalidateScanCache, scanDirectory,
   getActiveVideoIds, noteLibraryStructureChanged, syncLibraryWatchers, closeLibraryWatchers, purgeVideoData, moveVideoFile,
-  lookupVideoRaw, findVideo, scanPathStatus, scanPathsHealth, isScanComplete, scheduleScanRevalidate,
+  lookupVideoRaw, findVideo, scanPathStatus, scanPathsHealth, scanPathsHealthCached, isScanComplete, scheduleScanRevalidate,
   inferVideoYear, seedScanPathDefaults, applyScanPathDefaults,
 }

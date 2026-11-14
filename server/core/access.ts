@@ -32,6 +32,16 @@ function isLocalControlRequest(req: express.Request): boolean {
 // (*.media.internal). Everything outside this list plus the machine's own
 // identity is still refused: an attacker cannot widen the set through the
 // environment of the machine they are attacking.
+//
+// A wildcard over a public wildcard-DNS service (nip.io and friends) is
+// different in kind: there, ANYONE controls a subdomain that resolves to ANY
+// address — `<lan-ip>.nip.io` needs no rebinding at all — so allowing one
+// switches the host gate off for the whole internet. They stay configurable
+// (an operator may genuinely rely on one inside a firewalled LAN), but the
+// startup log names the risk instead of silently weakening the gate.
+const PUBLIC_WILDCARD_DNS_SUFFIXES = new Set([
+  'nip.io', 'sslip.io', 'xip.io', 'traefik.me', 'localtest.me', 'lvh.me',
+])
 const envAllowedHosts: Array<{ exact?: string; wildcardSuffix?: string }> = (() => {
   const raw = process.env.VIDEOVAULT_ALLOWED_HOSTS ?? ''
   const entries: Array<{ exact?: string; wildcardSuffix?: string }> = []
@@ -40,7 +50,14 @@ const envAllowedHosts: Array<{ exact?: string; wildcardSuffix?: string }> = (() 
     if (!entry) continue
     if (entry.startsWith('*.')) {
       const wildcardSuffix = entry.slice(1) // keeps the leading dot
-      if (wildcardSuffix.length > 1) entries.push({ wildcardSuffix })
+      if (wildcardSuffix.length > 1) {
+        entries.push({ wildcardSuffix })
+        if (PUBLIC_WILDCARD_DNS_SUFFIXES.has(wildcardSuffix.slice(1))) {
+          console.error(`[config] VIDEOVAULT_ALLOWED_HOSTS allows *${wildcardSuffix} — a public wildcard-DNS service. `
+            + 'Anyone can register a subdomain of it that resolves to any address, which defeats the DNS-rebinding '
+            + 'host gate. Keep this only for a trusted LAN and prefer exact host names otherwise.')
+        }
+      }
     } else {
       entries.push({ exact: entry })
     }
@@ -97,9 +114,17 @@ function hostAllowed(host: string | undefined): boolean {
 }
 
 // The current answer to "which Host names does this server accept" — the
-// host-block error page and the settings section both render this list.
+// settings section renders this list, wildcard pseudo-entries included.
 function allowedHostsSummary(): string[] {
   return [...computeAllowedHosts()].sort()
+}
+
+// The subset that can be turned into a working URL: `*.suffix` is a real
+// policy but not a real hostname, and a link like http://*.suffix:3001 is
+// nonsense. The host-block error page renders only these; the full list
+// stays available to the settings endpoint.
+function linkableAllowedHosts(): string[] {
+  return allowedHostsSummary().filter(host => !host.includes('*'))
 }
 
 // Metadata writes are also trusted from same-origin LAN clients: the SPA
@@ -136,4 +161,4 @@ function isTrustedWriteRequest(req: express.Request): boolean {
   }
 }
 
-export { isLocalControlRequest, isTrustedWriteRequest, hostAllowed, allowedHostsSummary }
+export { isLocalControlRequest, isTrustedWriteRequest, hostAllowed, allowedHostsSummary, linkableAllowedHosts }

@@ -10,6 +10,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
+const { makeIsolatedProcess } = require('./test-process.cjs')
 const vm = require('node:vm')
 
 const projectRoot = path.resolve(__dirname, '..')
@@ -23,7 +24,7 @@ const HW_CANDIDATE_IDS = ['h264_nvenc', 'h264_qsv', 'h264_amf', 'h264_mf']
 // Compiles the bundle in a VM whose cwd is a fresh temp root (DATA_DIR).
 // Probe-shaped spawns (`testsrc=`) resolve close(0) after spawnDelayMs so the
 // parallel/serial difference is measurable; anything else refuses to spawn.
-function bootSandbox({ spawnDelayMs = 0, seedAvailable, seedProbedAt, probeExitCode = 0 } = {}) {
+function bootSandbox({ spawnDelayMs = 0, seedAvailable, seedProbedAt, probeExitCode = 0, filterProbeRetryTtlMs, filterProbeCloses = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-encprobe-'))
   if (seedAvailable !== undefined) {
     fs.mkdirSync(path.join(root, 'data'), { recursive: true })
@@ -46,13 +47,17 @@ function bootSandbox({ spawnDelayMs = 0, seedAvailable, seedProbedAt, probeExitC
         return child
       }
       if (Array.isArray(args) && args.includes('-filters')) {
-        // A `-filters` child that streams its listing but NEVER closes: the
-        // probe's timeout must settle the promise from the accumulated output.
+        // A `-filters` child that streams its listing and either closes (a
+        // complete listing) or never closes (a wedged child whose timeout
+        // answer must settle the probe from the accumulated output).
         const child = new events.EventEmitter()
         child.unref = () => {}
         child.kill = () => {}
         child.stdout = new events.EventEmitter()
-        setTimeout(() => child.stdout.emit('data', Buffer.from(' ... zscale ... tonemap ...')), 40)
+        setTimeout(() => {
+          child.stdout.emit('data', Buffer.from(' ... zscale ... tonemap ...'))
+          if (filterProbeCloses) child.emit('close', 0)
+        }, 40)
         return child
       }
       throw new Error('unexpected spawn in encoder-probe test: ' + args.join(' '))
@@ -74,7 +79,7 @@ function bootSandbox({ spawnDelayMs = 0, seedAvailable, seedProbedAt, probeExitC
     exports: module.exports,
     __filename: sourcePath,
     __dirname,
-    process: Object.create(process, {
+    process: makeIsolatedProcess( {
       cwd: { value: () => root },
       env: { value: { ...process.env, VIDEOVAULT_FACE_PIPELINE: '0' } },
     }),
@@ -82,6 +87,9 @@ function bootSandbox({ spawnDelayMs = 0, seedAvailable, seedProbedAt, probeExitC
     setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate,
   }, { filename: sourcePath, timeout: 15000 })
   assert.equal(typeof capturedApp, 'function', 'the server must register its app')
+  if (filterProbeRetryTtlMs !== undefined) {
+    module.exports.__test.encoderProbeTest.setFilterProbeRetryTtl(filterProbeRetryTtlMs)
+  }
   const hooks = {
     root, spawnCalls,
     probe: force => module.exports.__test.encoderProbeTest.probe(force),
@@ -93,6 +101,8 @@ function bootSandbox({ spawnDelayMs = 0, seedAvailable, seedProbedAt, probeExitC
   }
   return hooks
 }
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 function teardown(t, hooks) {
   t.after(async () => {
@@ -186,8 +196,37 @@ test('probeFilterSupport settles on the timeout with the output it already saw',
   assert.equal(filters.zscale, true, 'zscale must be parsed from the accumulated output')
   assert.equal(filters.tonemap, true, 'tonemap must be parsed from the accumulated output')
   assert.ok(elapsed < 5000, `the timeout must settle the probe (${elapsed}ms), never leave it pending`)
-  // Settled once: a second call answers from cache without spawning.
+  // Settled once: an immediate second call answers from the short-TTL cache
+  // without spawning — the truncated listing still serves the current play.
   const before = hooks.spawnCalls.length
   await hooks.probeFilters(200)
-  assert.equal(hooks.spawnCalls.length, before, 'the filter probe is answered from cache afterwards')
+  assert.equal(hooks.spawnCalls.length, before, 'an immediate re-probe is answered from the timeout cache')
+})
+
+test('a timeout filter answer expires and re-probes instead of persisting for the session', async t => {
+  const hooks = bootSandbox({ filterProbeRetryTtlMs: 100 })
+  teardown(t, hooks)
+  await hooks.probeFilters(150)
+  const afterFirst = hooks.spawnCalls.length
+  // Inside the TTL: cached. After it: a wedged -filters child must not poison
+  // the module-level answer forever — the retry spawns again.
+  await hooks.probeFilters(150)
+  assert.equal(hooks.spawnCalls.length, afterFirst, 'the short TTL serves immediate repeats from cache')
+  await sleep(120)
+  await hooks.probeFilters(150)
+  assert.equal(hooks.spawnCalls.length, afterFirst + 1, 'an expired timeout answer must re-probe, not stick for the session')
+})
+
+test('a clean -filters exit is cached for the life of the process', async t => {
+  const hooks = bootSandbox({ filterProbeRetryTtlMs: 100, filterProbeCloses: true })
+  teardown(t, hooks)
+  const filters = await hooks.probeFilters(1000)
+  assert.equal(filters.zscale, true)
+  assert.equal(filters.tonemap, true)
+  const afterFirst = hooks.spawnCalls.length
+  // Well past any TTL a complete listing must keep answering from cache: the
+  // completeness is proven by the child exiting 0, not by the clock.
+  await sleep(150)
+  await hooks.probeFilters(1000)
+  assert.equal(hooks.spawnCalls.length, afterFirst, 'a complete answer is permanent — no re-probe after the retry TTL')
 })
