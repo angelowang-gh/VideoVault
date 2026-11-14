@@ -275,7 +275,13 @@ export const api = {
     })
   },
 
+  // Probing spawns ffmpeg and writes meta: a POST the server only honors for
+  // local clients. Reading the already-probed value is the GET variant below.
   getVideoDevice: (videoId: string) =>
+    request<{ device: string | null }>(`/videos/${videoId}/device`, { method: 'POST' }),
+
+  // Cached-only read. Used when another machine already probed the file.
+  getCachedVideoDevice: (videoId: string) =>
     request<{ device: string | null }>(`/videos/${videoId}/device`),
 
   getPersonNameSuggestions: (videoId: string, text: string) =>
@@ -296,13 +302,21 @@ export const api = {
       body: JSON.stringify({ shotIndex, shotVersion }),
     }),
 
+  // Generation is host-only and lives on a POST; a LAN client reads whatever
+  // the cache already holds.
   getVideoShots: (videoId: string) =>
-    request<{ shots: VideoShot[]; version: number; mode: 'scene' | 'random' }>(`/videos/${videoId}/shots`),
+    isLocalClient
+      ? request<{ shots: VideoShot[]; version: number; mode: 'scene' | 'random' }>(`/videos/${videoId}/shots/ensure`, { method: 'POST' })
+      : request<{ shots: VideoShot[]; version: number; mode: 'scene' | 'random' }>(`/videos/${videoId}/shots`),
 
   regenerateVideoShots: (videoId: string) =>
     request<{ shots: VideoShot[]; version: number; mode: 'scene' | 'random' }>(`/videos/${videoId}/shots`, {
       method: 'POST',
     }),
+
+  // Host-only ffmpeg pass; the card falls back to it when the image GET 404s.
+  generateThumbnail: (videoId: string) =>
+    request<{ generated: boolean }>(`/thumbnails/${videoId}/generate`, { method: 'POST' }),
 
   getTrash: () => request<{ items: TrashItem[] }>('/trash'),
   restoreFromTrash: (videoId: string) =>

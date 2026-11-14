@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api } from './api'
+import { api, isLocalClient } from './api'
 import type { VideoFile } from './types'
 
 // Capture device (EXIF make/model) is probed server-side with ffmpeg and
@@ -30,7 +30,10 @@ function requestDevice(videoId: string) {
   if (cache.has(videoId) || queued.has(videoId)) return
   queued.add(videoId)
   queue.push(() => {
-    api.getVideoDevice(videoId)
+    // Only the host machine may start a probe (ffmpeg + meta write); everyone
+    // else reads what an earlier probe already stored.
+    const pending = isLocalClient ? api.getVideoDevice(videoId) : api.getCachedVideoDevice(videoId)
+    pending
       .then(({ device }) => { cache.set(videoId, device) })
       .catch(() => { cache.set(videoId, null) })
       .finally(() => {
@@ -51,7 +54,7 @@ function requestDevice(videoId: string) {
 const codecQueued = new Set<string>()
 
 function requestCodecProbe(videoId: string) {
-  if (codecQueued.has(videoId)) return
+  if (!isLocalClient || codecQueued.has(videoId)) return
   codecQueued.add(videoId)
   api.getVideoDevice(videoId).catch(() => {}).finally(() => codecQueued.delete(videoId))
 }

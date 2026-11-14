@@ -1964,7 +1964,26 @@ function pruneLibrarySnapshot(scanPath: string) {
 
 // On-demand server-side thumbnail generation with ffmpeg.
 // --- Capture device (EXIF make/model) ---
-app.get('/api/videos/:videoId/device', async (req, res) => {
+// Read-only: answers from what the probe already stored. Probing itself is an
+// ffmpeg run plus a meta write, so it moved to the POST below — a LAN reader
+// must not be able to make the host machine spawn processes through a GET.
+app.get('/api/videos/:videoId/device', (req, res) => {
+  const { videoId } = req.params
+  const data = loadData()
+  const video = findVideo(data, videoId)
+  if (!video || !fs.existsSync(video.path)) {
+    res.status(404).json({ success: false, error: 'Video not found' })
+    return
+  }
+  const existing = data.videoMeta[videoId]?.device
+  res.json({ success: true, data: { device: typeof existing === 'string' && existing ? existing : null } })
+})
+
+app.post('/api/videos/:videoId/device', async (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Device probing is only available to local clients' })
+    return
+  }
   // Express 4 does not forward async-handler rejections to error middleware —
   // a probe or persist failure (disk full: guardedPersist rethrows) would hang
   // this response forever, so catch at the handler boundary.
@@ -1980,18 +1999,10 @@ app.get('/api/videos/:videoId/device', async (req, res) => {
     const existing = data.videoMeta[videoId]?.device
     if (typeof existing === 'string') {
       // Device already probed; the codec may still be missing on older entries.
-      if (typeof data.videoMeta[videoId]?.codec !== 'string' && isTrustedWriteRequest(req)) {
+      if (typeof data.videoMeta[videoId]?.codec !== 'string') {
         void captureProbeMeta(videoId, video.path)
       }
       res.json({ success: true, data: { device: existing || null } })
-      return
-    }
-
-    // The probe writes meta. A read route may only start it for a client that
-    // is already trusted for writes; everyone else gets "not probed yet" and
-    // the SPA can retry when it is the one asking.
-    if (!isTrustedWriteRequest(req)) {
-      res.json({ success: true, data: { device: null } })
       return
     }
 

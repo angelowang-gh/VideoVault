@@ -129,6 +129,14 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
   const thumbnailUrl = getThumbnailUrl(videoId, coverVersion)
   const [loaded, setLoaded] = useState(() => loadedThumbUrls.has(thumbnailUrl))
   const [failed, setFailed] = useState(() => failedThumbUrls.has(thumbnailUrl))
+  // The image GET is read-only now, so a cold cache answers 404. The host
+  // machine then asks the POST generation route and retries the same URL with
+  // a cache-busting token; a LAN client just shows the placeholder.
+  const [retryToken, setRetryToken] = useState(0)
+  const thumbGenerationTried = useRef(false)
+  const imageUrl = retryToken === 0
+    ? thumbnailUrl
+    : `${thumbnailUrl}${thumbnailUrl.includes('?') ? '&' : '?'}retry=${retryToken}`
   // The img's src waits for a scheduler slot; cached thumbnails mount at once.
   const [granted, setGranted] = useState(() => loadedThumbUrls.has(thumbnailUrl))
   const releaseSlotRef = useRef<(() => void) | null>(null)
@@ -159,7 +167,7 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
       setGranted(true)
     })
     return () => { disposed = true; release() }
-  }, [thumbnailUrl])
+  }, [thumbnailUrl, retryToken])
 
   // The slot is held until the bytes are in (load or error) — that window is
   // exactly the server-side on-demand generation this scheduler bounds.
@@ -172,6 +180,19 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
       rememberThumbState(failedThumbUrls, thumbnailUrl)
       setFailed(true)
     }
+  }
+
+  const handleThumbError = () => {
+    if (!isLocalClient || thumbGenerationTried.current) {
+      settleThumb('failed')
+      return
+    }
+    // Free the load slot while the generation POST runs; the retry re-acquires.
+    thumbGenerationTried.current = true
+    releaseSlotRef.current?.()
+    api.generateThumbnail(videoId)
+      .then(() => setRetryToken(token => token + 1))
+      .catch(() => settleThumb('failed'))
   }
 
   const containerRef = useRef<HTMLDivElement>(null)
@@ -278,11 +299,11 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
       )}
     >
       <img
-        src={granted ? thumbnailUrl : undefined}
+        src={granted ? imageUrl : undefined}
         alt=""
         decoding="async"
         onLoad={() => settleThumb('loaded')}
-        onError={() => settleThumb('failed')}
+        onError={handleThumbError}
         className={cn(
           // Only transform/opacity may transition here: a blanket `transition:
           // all` turns any incidental property change into a 0.25s animation,

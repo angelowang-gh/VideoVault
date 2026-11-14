@@ -292,19 +292,52 @@ export const RECLUSTER_ENGINE = FACE_ENGINE_ID
 // second persist could resurrect a cluster the first had just dissolved.
 let activeRecluster: Promise<ReclusterResult> | null = null
 
+// The manual trigger acknowledges the kick-off immediately (the run can take
+// seconds), so its outcome has to be observable somewhere: this snapshot is
+// served by the engine status endpoint and keeps a failure from vanishing into
+// a console log.
+export interface ReclusterStatus {
+  running: boolean
+  lastStartedAt: number | null
+  lastFinishedAt: number | null
+  lastError: string | null
+  mergedCount: number | null
+}
+
+const reclusterStatus: ReclusterStatus = {
+  running: false,
+  lastStartedAt: null,
+  lastFinishedAt: null,
+  lastError: null,
+  mergedCount: null,
+}
+
+export function getReclusterStatus(): ReclusterStatus { return { ...reclusterStatus } }
+
 export function isReclusterInFlight(): boolean { return activeRecluster !== null }
 
 // Shared entry point: a call while a run is active joins it instead of
 // planning a second pass over the same data.
 export function runRecluster(threshold = faceReclusterSimilarity()): Promise<ReclusterResult> {
   if (activeRecluster) return activeRecluster
+  reclusterStatus.running = true
+  reclusterStatus.lastStartedAt = Date.now()
   const work = (async () => {
     const result = await reclusterFaceClusters(loadData(), { threshold })
     if (result.touchedFaceIds.size > 0 || result.touchedClusterIds.size > 0) {
       persistFaces(result.touchedFaceIds, result.touchedClusterIds, [])
     }
     return result
-  })().finally(() => {
+  })().then(result => {
+    reclusterStatus.mergedCount = result.mergedCount
+    reclusterStatus.lastError = null
+    return result
+  }, (err: unknown) => {
+    reclusterStatus.lastError = err instanceof Error ? err.message : String(err)
+    throw err
+  }).finally(() => {
+    reclusterStatus.running = false
+    reclusterStatus.lastFinishedAt = Date.now()
     if (activeRecluster === work) activeRecluster = null
   })
   activeRecluster = work

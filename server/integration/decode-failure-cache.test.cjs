@@ -173,35 +173,40 @@ async function fixture(t) {
 
 test('a failed shots pass is remembered — repeats and thumbnails spawn nothing new', async t => {
   const f = await fixture(t)
-  const first = await f.server.request('GET', `/api/videos/${f.brokenA.id}/shots`)
+  const first = await f.server.request('POST', `/api/videos/${f.brokenA.id}/shots/ensure`)
   assert.equal(first.status, 500, 'an undecodable source cannot produce shots')
   const spent = f.spawnsFor(f.brokenA.path)
   assert.ok(spent >= 1, 'the first pass must actually try ffmpeg')
 
-  // The very failure that just happened is cached: a repeat shots request and
-  // a thumbnail request must answer from memory without another process.
-  const second = await f.server.request('GET', `/api/videos/${f.brokenA.id}/shots`)
+  // Read-only GETs never start a job, cached failure or not.
+  const cachedRead = await f.server.request('GET', `/api/videos/${f.brokenA.id}/shots`)
+  assert.equal(cachedRead.status, 404, 'nothing was cached, and a GET may not generate')
+  const thumbRead = await f.server.request('GET', `/api/thumbnails/${f.brokenA.id}`)
+  assert.equal(thumbRead.status, 404)
+  assert.equal(f.spawnsFor(f.brokenA.path), spent, 'read-only GETs must not spawn ffmpeg')
+
+  // The very failure that just happened is cached: a repeat generation request
+  // answers from memory without another process.
+  const second = await f.server.request('POST', `/api/videos/${f.brokenA.id}/shots/ensure`)
   assert.equal(second.status, 500)
-  const thumb = await f.server.request('GET', `/api/thumbnails/${f.brokenA.id}`)
-  assert.equal(thumb.status, 404)
   assert.equal(f.spawnsFor(f.brokenA.path), spent, 'cached failures must not respawn ffmpeg')
 })
 
 test('a failed thumbnail pass is remembered on its own', async t => {
   const f = await fixture(t)
-  const first = await f.server.request('GET', `/api/thumbnails/${f.brokenB.id}`)
+  const first = await f.server.request('POST', `/api/thumbnails/${f.brokenB.id}/generate`)
   assert.equal(first.status, 404)
   const spent = f.spawnsFor(f.brokenB.path)
   assert.ok(spent >= 1)
 
-  const second = await f.server.request('GET', `/api/thumbnails/${f.brokenB.id}`)
+  const second = await f.server.request('POST', `/api/thumbnails/${f.brokenB.id}/generate`)
   assert.equal(second.status, 404)
   assert.equal(f.spawnsFor(f.brokenB.path), spent, 'repeat thumbnails must not respawn ffmpeg')
 })
 
 test('manual regeneration bypasses the cache exactly once', async t => {
   const f = await fixture(t)
-  const first = await f.server.request('GET', `/api/videos/${f.brokenA.id}/shots`)
+  const first = await f.server.request('POST', `/api/videos/${f.brokenA.id}/shots/ensure`)
   assert.equal(first.status, 500)
   const cached = f.spawnsFor(f.brokenA.path)
 
@@ -209,20 +214,28 @@ test('manual regeneration bypasses the cache exactly once', async t => {
   assert.equal(manual.status, 500, 'the source is still undecodable')
   assert.ok(f.spawnsFor(f.brokenA.path) > cached, 'regeneration must retry for real')
 
-  const after = await f.server.request('GET', `/api/videos/${f.brokenA.id}/shots`)
-  assert.equal(after.status, 500)
   const settled = f.spawnsFor(f.brokenA.path)
-  const again = await f.server.request('GET', `/api/videos/${f.brokenA.id}/shots`)
+  const again = await f.server.request('POST', `/api/videos/${f.brokenA.id}/shots/ensure`)
   assert.equal(again.status, 500)
   assert.equal(f.spawnsFor(f.brokenA.path), settled, 'the fresh failure is cached again')
 })
 
 test('a healthy source keeps generating shots and thumbnails normally', async t => {
   const f = await fixture(t)
-  const shots = await f.server.request('GET', `/api/videos/${f.healthy.id}/shots`)
+  const shots = await f.server.request('POST', `/api/videos/${f.healthy.id}/shots/ensure`)
   assert.equal(shots.status, 200, shots.text)
   assert.ok(shots.body.data.shots.length >= 1, 'shots must exist')
 
+  // The read route serves the cache the POST just filled…
+  const cachedRead = await f.server.request('GET', `/api/videos/${f.healthy.id}/shots`)
+  assert.equal(cachedRead.status, 200)
+  assert.deepEqual(cachedRead.body.data, shots.body.data)
+
+  // …while the thumbnail cache is only filled by the generation POST.
+  const thumbMiss = await f.server.request('GET', `/api/thumbnails/${f.healthy.id}`)
+  assert.equal(thumbMiss.status, 404)
+  const generated = await f.server.request('POST', `/api/thumbnails/${f.healthy.id}/generate`)
+  assert.equal(generated.status, 200, generated.text)
   const thumb = await f.server.request('GET', `/api/thumbnails/${f.healthy.id}`)
   assert.equal(thumb.status, 200)
   assert.equal(thumb.headers['content-type'], 'image/jpeg')
@@ -247,7 +260,7 @@ test('undecodable sources are badged in the library listing', async t => {
   assert.notEqual(before.brokenA.undecodable, true)
   assert.notEqual(before.healthy.undecodable, true)
 
-  const failed = await f.server.request('GET', `/api/videos/${f.brokenA.id}/shots`)
+  const failed = await f.server.request('POST', `/api/videos/${f.brokenA.id}/shots/ensure`)
   assert.equal(failed.status, 500)
 
   // The card badge data rides along on the next listing: only the file whose

@@ -409,18 +409,19 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 90
   const { landscape, portrait } = f.videos
 
   // Use the current width to test the count guard independently.
-  await t.test('GET rebuilds a stale fixed-count cache into an ordered 1280px scene generation', async () => {
+  await t.test('GET refuses a stale fixed-count cache and POST ensure rebuilds it as an ordered 1280px scene generation', async () => {
     const legacy = seedCache(landscape, 20, 1280)
+    await f.api('GET', landscape.route, undefined, 404)
     const start = f.spawnCalls.length
-    const result = await f.api('GET', landscape.route)
+    const result = await f.api('POST', `${landscape.route}/ensure`)
     await assertGenerated(f, landscape, result, legacy.generatedAt)
     assertOneBatch(f, start, result.shots.length)
   })
 
-  await t.test('GET rebuilds a wrong-width cache and preserves portrait aspect ratio', async () => {
+  await t.test('POST ensure rebuilds a wrong-width cache and preserves portrait aspect ratio', async () => {
     const legacy = seedCache(portrait, 36, 480)
     const start = f.spawnCalls.length
-    const result = await f.api('GET', portrait.route)
+    const result = await f.api('POST', `${portrait.route}/ensure`)
     await assertGenerated(f, portrait, result, legacy.generatedAt)
     assertOneBatch(f, start, result.shots.length)
   })
@@ -485,17 +486,19 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 90
     await f.api('PUT', `/api/videos/${portrait.id}/meta`, { rating: 2, country: 'France', scene: 'Nature' })
     // The thumbnail path seeks by meta.duration; fill it through the real
     // probe route (the meta whitelist keeps probed fields user-unwritable).
-    await f.api('GET', `/api/videos/${landscape.id}/device`)
+    await f.api('POST', `/api/videos/${landscape.id}/device`)
     const tag = await f.api('POST', '/api/tags', { name: 'Cover regression', color: 'blue' })
     await f.api('PUT', `/api/videos/${landscape.id}/tags`, { tagIds: [tag.id] })
     const before = fileTree(f.tempRoot, [landscape.thumbPath])
     const start = f.spawnCalls.length
+    // Generation is a host-only POST; the image GET only serves the result.
+    await f.api('POST', `${landscape.thumbRoute}/generate`)
+    assert.equal(f.spawnCalls.length, start + 1, 'one real automatic thumbnail extraction')
     const response = await f.request('GET', landscape.thumbRoute)
     assert.equal(response.status, 200)
     assert.match(response.headers['content-type'], /^image\/jpeg\b/)
     assert.equal(jpegSize(response.body).width, 320)
     assert.deepEqual(response.body, fs.readFileSync(landscape.thumbPath))
-    assert.equal(f.spawnCalls.length, start + 1, 'one real automatic thumbnail extraction')
     assert.equal(fs.existsSync(landscape.coverPath), false)
     assert.equal(readData(f).videoMeta[landscape.id].cover, undefined)
     const cached = fileTree(f.tempRoot)
@@ -546,19 +549,22 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 90
     assert.equal(fs.existsSync(portrait.coverPath), false)
     assert.equal(fs.existsSync(portrait.thumbPath), false)
     const hold = f.holdNextSpawn(args => args.includes('-frames:v') && !args.includes('-ss'))
-    const thumbnail = f.request('GET', portrait.thumbRoute)
+    const thumbnail = f.request('POST', `${portrait.thumbRoute}/generate`)
     let cover
-    let response
+    let generated
     try {
       await hold.reached
       cover = await selectCover(f, portrait, 36)
     } finally {
       hold.release()
-      response = await thumbnail
+      generated = await thumbnail
     }
+    assert.equal(generated.status, 200)
     const bytes = fs.readFileSync(portrait.coverPath)
+    // The GET after the race serves the manually selected cover.
+    const response = await f.request('GET', portrait.thumbRoute)
     assert.equal(response.status, 200)
-    assert.deepEqual(response.body, bytes, 'the already-pending GET also returns the newly selected cover')
+    assert.deepEqual(response.body, bytes, 'a later read returns the newly selected cover')
     assert.deepEqual(readData(f).videoMeta[portrait.id].cover, cover)
     assert.equal(jpegSize(fs.readFileSync(portrait.thumbPath)).width, 320)
     assert.notDeepEqual(fs.readFileSync(portrait.thumbPath), bytes)

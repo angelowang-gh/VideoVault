@@ -48,6 +48,21 @@ export function guardDelete(req: express.Request, res: express.Response): boolea
   return true
 }
 
+// Engine controls do real work — a ~280 MB model download, a whole-library
+// re-analysis, a whole-library re-cluster, or a global pause that also rewrites
+// the thread and night-schedule settings. The write-level guard only proves
+// the request came from the SPA; on a password-less LAN deployment any local
+// script could still pin the CPU and the uplink. Host-only, like deletions.
+const PEOPLE_ENGINE_DENIED = 'Face engine controls are only available to local clients'
+
+export function guardEngine(req: express.Request, res: express.Response): boolean {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: PEOPLE_ENGINE_DENIED })
+    return false
+  }
+  return true
+}
+
 // --- Face clustering helpers ---
 
 // The legacy browser engine's auto-join threshold, in euclidean distance on
@@ -1374,13 +1389,13 @@ app.get('/api/faces/engine/status', (_req, res) => {
 // (the settings panel asks for confirmation first) and follows progress on the
 // status endpoint.
 app.post('/api/faces/engine/model-download', (req, res) => {
-  if (!guardWrite(req, res)) return
+  if (!guardEngine(req, res)) return
   if (!hasFaceModels()) void ensureFaceModels({ force: true }).catch(() => { /* surfaced in the model state */ })
   res.json({ success: true, data: getFacePipelineStatus() })
 })
 
 app.post('/api/faces/engine/pause', (req, res) => {
-  if (!guardWrite(req, res)) return
+  if (!guardEngine(req, res)) return
   const body = req.body ?? {}
   if (typeof body.paused !== 'boolean') {
     res.status(400).json({ success: false, error: 'A boolean `paused` is required' })
@@ -1422,7 +1437,7 @@ app.post('/api/faces/engine/pause', (req, res) => {
 // Re-run face analysis for specific videos or the whole library. Existing
 // analysis of each target is replaced; suppressed false positives stay gone.
 app.post('/api/faces/engine/reanalyze', (req, res) => {
-  if (!guardWrite(req, res)) return
+  if (!guardEngine(req, res)) return
   const body = req.body === undefined ? {} : req.body
   if (!body || typeof body !== 'object' || Array.isArray(body)
     || (body.videoIds !== undefined && (!Array.isArray(body.videoIds)
@@ -1438,7 +1453,7 @@ app.post('/api/faces/engine/reanalyze', (req, res) => {
 // clusters the per-detection auto-join missed. User-named clusters anchor (they
 // absorb but never dissolve), dismissed merge pairs are never auto-merged.
 app.post('/api/faces/engine/recluster', (req, res) => {
-  if (!guardWrite(req, res)) return
+  if (!guardEngine(req, res)) return
   const body = req.body === undefined ? {} : req.body
   const threshold = body?.threshold
   if (threshold !== undefined && (typeof threshold !== 'number' || !(threshold > 0.3) || !(threshold < 1))) {
@@ -1454,6 +1469,7 @@ app.post('/api/faces/engine/recluster', (req, res) => {
   void runRecluster(threshold).then(result => {
     console.log(`[face-recluster] merged ${result.mergedCount} clusters`)
   }).catch(err => {
+    // Also recorded in the run status, which the engine status endpoint serves.
     console.error('[face-recluster] failed:', err)
   })
   // The merge itself may take a few seconds; acknowledge the kick-off and let

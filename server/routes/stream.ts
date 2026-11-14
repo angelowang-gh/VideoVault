@@ -1438,64 +1438,80 @@ app.put('/api/videos/:videoId/cover', (req, res) => {
     }
   }
 })
-app.get('/api/thumbnails/:videoId', async (req, res) => {
-  // Every visible card lands here; an unbounded burst would park one ffmpeg
-  // job per card in the pool queue. The budget below throttles generation
-  // only — an image that is already cached is still served.
+app.get('/api/thumbnails/:videoId', (req, res) => {
+  // Read-only by design: serving a card must never start an ffmpeg job or
+  // write a meta row. Generation lives on the POST route below, so a LAN
+  // script (or a retry loop) cannot park work in the pool through an <img>.
   const { videoId } = req.params
-  if (!thumbnailLimiter.take(clientKey(req))) {
-    // Over budget: a cached image still falls through — the path below never
-    // starts a job when a file already exists — while a cache miss is refused
-    // instead of parking one more ffmpeg launch in the pool queue.
-    if (!fs.existsSync(getCoverPath(videoId)) && !fs.existsSync(getThumbPath(videoId))) {
-      res.setHeader('Retry-After', '2')
-      res.status(429).json({ success: false, error: 'Thumbnail requests are coming too fast' })
-      return
-    }
-  }
   if (!/^\w+$/.test(videoId)) {
     res.status(400).json({ success: false, error: 'Invalid video id' })
     return
   }
   const coverPath = getCoverPath(videoId)
   const thumbPath = getThumbPath(videoId)
-  // A GET that fills the cache is still a write (ffmpeg job + meta row). Only
-  // clients already trusted for writes may start it; an untrusted caller gets
-  // whatever is cached, never a new job.
-  const trusted = isTrustedWriteRequest(req)
-
-  // Every visible card passes here; opportunistically fill in the codec once
-  // so the legacy-codec badge can appear without a full-library scan. Only
-  // remux-list containers need the annotation — native containers (mp4...) 
-  // never fall back.
-  const probedMeta = loadData().videoMeta[videoId]
-  if (trusted && typeof probedMeta?.codec !== 'string') {
-    const video = findVideo(loadData(), videoId)
-    if (video && REMUX_EXTENSIONS.has(video.extension)) void captureProbeMeta(videoId, video.path)
-  }
-
-  if (!fs.existsSync(coverPath) && !fs.existsSync(thumbPath)) {
-    const data = loadData()
-    const video = findVideo(data, videoId)
-    if (!video || !fs.existsSync(video.path)) {
-      res.status(404).json({ success: false, error: 'Video not found' })
-      return
-    }
-    if (trusted) await ensureThumbnail(video)
-  }
-
   // A cover selected while automatic generation was awaiting must still win.
   const imagePath = fs.existsSync(coverPath) ? coverPath : thumbPath
-  if (fs.existsSync(imagePath)) {
-    // Serving deliberately leaves the file untouched: cover/thumbnail mtimes
-    // are part of the observable cache state, and an evicted plain thumbnail
-    // simply regenerates on the next request.
-    res.setHeader('Content-Type', 'image/jpeg')
-    res.setHeader('Cache-Control', 'public, max-age=604800')
-    streamFile(imagePath, res)
-  } else {
-    res.status(404).json({ success: false, error: 'Thumbnail could not be generated' })
+  if (!fs.existsSync(imagePath)) {
+    res.status(404).json({ success: false, error: 'Thumbnail has not been generated yet' })
+    return
   }
+  // Serving deliberately leaves the file untouched: cover/thumbnail mtimes
+  // are part of the observable cache state, and an evicted plain thumbnail
+  // simply regenerates on the next request.
+  res.setHeader('Content-Type', 'image/jpeg')
+  res.setHeader('Cache-Control', 'public, max-age=604800')
+  streamFile(imagePath, res)
+})
+
+// The generation trigger, split out of the GET above. Spawning ffmpeg and
+// writing the opportunistic codec probe are host-machine work: a LAN script
+// must not reach them, and the per-client budget keeps a reload loop from
+// queueing one job per card.
+app.post('/api/thumbnails/:videoId/generate', async (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Thumbnail generation is only available to local clients' })
+    return
+  }
+  const { videoId } = req.params
+  if (!/^\w+$/.test(videoId)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
+    return
+  }
+  if (!thumbnailLimiter.take(clientKey(req))) {
+    res.setHeader('Retry-After', '2')
+    res.status(429).json({ success: false, error: 'Thumbnail requests are coming too fast' })
+    return
+  }
+  const coverPath = getCoverPath(videoId)
+  const thumbPath = getThumbPath(videoId)
+  try {
+    if (!fs.existsSync(coverPath) && !fs.existsSync(thumbPath)) {
+      const data = loadData()
+      const video = findVideo(data, videoId)
+      if (!video || !fs.existsSync(video.path)) {
+        res.status(404).json({ success: false, error: 'Video not found' })
+        return
+      }
+      // Opportunistically fill in the codec once so the legacy-codec badge can
+      // appear without a full-library scan. Only remux-list containers need the
+      // annotation — native containers (mp4...) never fall back.
+      if (typeof data.videoMeta[videoId]?.codec !== 'string' && REMUX_EXTENSIONS.has(video.extension)) {
+        void captureProbeMeta(videoId, video.path)
+      }
+      await ensureThumbnail(video)
+    }
+  } catch (err) {
+    // Express 4 does not forward async-handler rejections to error middleware.
+    console.error('[thumbnail] generation failed:', err)
+    if (!res.headersSent) res.status(500).json({ success: false, error: 'Thumbnail could not be generated' })
+    return
+  }
+  const generated = fs.existsSync(coverPath) || fs.existsSync(thumbPath)
+  if (!generated) {
+    res.status(404).json({ success: false, error: 'Thumbnail could not be generated' })
+    return
+  }
+  res.json({ success: true, data: { generated } })
 })
 
 // Upper bound for an uploaded thumbnail. The data URL arrives base64-encoded,
@@ -2008,18 +2024,21 @@ app.put('/api/videos/convert-settings', (req, res) => {
   persistSettingScalar('convertQuality', quality)
   res.json({ success: true, data: { encoder, quality } })
 })// --- Random preview screenshots ---
-async function handleShotsRequest(req: express.Request, res: express.Response, regenerate: boolean) {
+async function handleShotsGeneration(req: express.Request, res: express.Response, regenerate: boolean) {
   const videoId = String(req.params.videoId)
   if (!/^\w+$/.test(videoId)) {
     res.status(400).json({ success: false, error: 'Invalid video id' })
     return
   }
-  // Generating screenshots is an ffmpeg pass; the read-only GET may only fill
-  // an empty cache for a trusted caller (the SPA itself), and the explicit
-  // regenerate POST is a write and needs the write guard.
-  const trusted = isTrustedWriteRequest(req)
-  if (regenerate && !trusted) {
-    res.status(403).json({ success: false, error: 'Screenshot regeneration is not allowed from this client' })
+  // Both generation modes are real ffmpeg passes on the host machine; the
+  // read route above never spawns anything.
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Screenshot generation is only available to local clients' })
+    return
+  }
+  if (!shotsLimiter.take(clientKey(req))) {
+    res.setHeader('Retry-After', '2')
+    res.status(429).json({ success: false, error: 'Screenshot requests are coming too fast' })
     return
   }
   const data = loadData()
@@ -2028,33 +2047,60 @@ async function handleShotsRequest(req: express.Request, res: express.Response, r
     res.status(404).json({ success: false, error: 'Video not found' })
     return
   }
-  if (!regenerate && !trusted && !fs.existsSync(getShotsDir(videoId))) {
-    // Nothing cached and this caller may not start the job.
-    res.status(404).json({ success: false, error: 'Screenshots have not been generated yet' })
-    return
+  try {
+    const generation = regenerate ? await regenerateShots(video) : await ensureShots(video)
+    if (!generation) {
+      res.status(500).json({ success: false, error: 'Screenshots could not be generated' })
+      return
+    }
+    res.json({ success: true, data: shotsResponse(videoId, generation) })
+  } catch (err) {
+    // Async-handler rejections are not forwarded by Express 4.
+    console.error('[shots] generation failed:', err)
+    if (!res.headersSent) res.status(500).json({ success: false, error: 'Screenshots could not be generated' })
   }
-  const generation = regenerate ? await regenerateShots(video) : await ensureShots(video)
-  if (!generation) {
-    res.status(500).json({ success: false, error: 'Screenshots could not be generated' })
-    return
+}
+
+// The cache format a read-only request may serve: scene caches hold at least
+// one shot, the legacy random format must be complete or it is stale.
+function readCachedShots(videoId: string): { times: number[]; mode: 'scene' | 'random' } | null {
+  try {
+    const meta = JSON.parse(fs.readFileSync(getShotMetaPath(videoId), 'utf-8'))
+    if (!Array.isArray(meta.times) || meta.width !== SHOT_WIDTH) return null
+    const isScene = meta.mode === 'scene'
+    if (isScene ? meta.times.length < 1 : meta.times.length !== SHOT_COUNT) return null
+    return { times: meta.times, mode: isScene ? 'scene' : 'random' }
+  } catch {
+    return null
   }
-  res.json({ success: true, data: {
+}
+
+function shotsResponse(videoId: string, generation: { times: number[]; mode: 'scene' | 'random' }) {
+  return {
     shots: listShots(videoId, generation.times),
     version: readShotsVersion(videoId),
     mode: generation.mode,
-  } })
+  }
 }
 
 app.get('/api/videos/:videoId/shots', (req, res) => {
-  // Shot generation is a multi-frame ffmpeg pass; the list itself is cheap,
-  // but a retry loop against a slow source is exactly what must not queue.
-  if (!shotsLimiter.take(clientKey(req))) {
-    res.status(429).json({ success: false, error: 'Screenshot requests are coming too fast' })
+  const videoId = String(req.params.videoId)
+  if (!/^\w+$/.test(videoId)) {
+    res.status(400).json({ success: false, error: 'Invalid video id' })
     return
   }
-  handleShotsRequest(req, res, false)
+  // Read-only: lists whatever the cache holds. Generation is a host-only POST
+  // below, so watching the library on a LAN device cannot queue ffmpeg passes
+  // on the machine serving it.
+  const cached = readCachedShots(videoId)
+  if (!cached) {
+    res.status(404).json({ success: false, error: 'Screenshots have not been generated yet' })
+    return
+  }
+  res.json({ success: true, data: shotsResponse(videoId, cached) })
 })
-app.post('/api/videos/:videoId/shots', (req, res) => handleShotsRequest(req, res, true))
+app.post('/api/videos/:videoId/shots/ensure', (req, res) => handleShotsGeneration(req, res, false))
+app.post('/api/videos/:videoId/shots', (req, res) => handleShotsGeneration(req, res, true))
 
 app.get('/api/shots/:videoId/:index', (req, res) => {
   const { videoId, index } = req.params

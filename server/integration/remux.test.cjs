@@ -222,7 +222,7 @@ test('the probe records codec, dimensions and duration so cards skip browser dec
   // flv1 is Sorenson Spark H.263 — the codec legacy Flash Videos carry.
   const f = await fixture(t, ['old.flv'], { videoCodec: 'flv1' })
   const id = generateVideoId(path.join(f.dirA, 'old.flv'))
-  const response = await f.server.request('GET', `/api/videos/${id}/device`)
+  const response = await f.server.request('POST', `/api/videos/${id}/device`)
   assert.equal(response.status, 200, response.text)
   const meta = f.server.state.getState().videoMeta[id]
   assert.equal(meta.codec, 'flv1', 'the probed codec must be stored for the legacy badge')
@@ -250,7 +250,7 @@ test('convert transcodes a legacy AVI into a web copy next to the source', async
   const f = await fixture(t, ['xvid.avi'])
   const id = generateVideoId(path.join(f.dirA, 'xvid.avi'))
   // The badge only renders for files the prober knows carry a legacy codec.
-  const probe = await f.server.request('GET', `/api/videos/${id}/device`)
+  const probe = await f.server.request('POST', `/api/videos/${id}/device`)
   assert.equal(probe.status, 200)
   assert.equal(f.server.state.getState().videoMeta[id].codec, 'mpeg4')
 

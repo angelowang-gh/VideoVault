@@ -8,7 +8,7 @@ import {
   getFaceEngine, getFaceModelStatus, hasFaceModels, faceInferenceThreads, setFaceInferenceThreads,
   type EngineDetection, type FaceEngine,
 } from './face-engine'
-import { reclusterAndPersist, isUserNamedCluster } from './face-recluster'
+import { reclusterAndPersist, isUserNamedCluster, getReclusterStatus } from './face-recluster'
 import {
   faceAnchorJoinSimilarity, faceJoinSimilarity, faceReclusterSimilarity, faceThresholds,
   faceThreadsSetting, persistFaceThreshold, persistFaceThreads, FACE_THREADS_MAX,
@@ -483,6 +483,9 @@ export function getFacePipelineStatus() {
     running: processing,
     currentVideoId,
     lastError,
+    // Manual re-clusters acknowledge immediately, so their outcome (including
+    // a failure) is only visible here.
+    recluster: getReclusterStatus(),
     pendingCount: queueSnapshot.pending + priorityQueue.length,
     processedCount: queueSnapshot.processed,
     suppressedCount: Object.keys(data.faceSuppressed).length,
