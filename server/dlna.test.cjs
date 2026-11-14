@@ -424,6 +424,26 @@ test('event subscriptions are acknowledged, renewed and removed', async t => {
   assert.equal(unsubscribed.status, 200)
 })
 
+test('subscriptions refuse callbacks outside the local network', async t => {
+  const f = await fixture(t)
+  const remote = await f.server.request('SUBSCRIBE', '/dlna/events/content-directory', {
+    headers: { CALLBACK: '<http://203.0.113.5:9000/notify>', NT: 'upnp:event' },
+  })
+  assert.equal(remote.status, 412, 'a public callback would turn the host into a request emitter')
+  const hostname = await f.server.request('SUBSCRIBE', '/dlna/events/content-directory', {
+    headers: { CALLBACK: '<http://example.com/notify>', NT: 'upnp:event' },
+  })
+  assert.equal(hostname.status, 412, 'hostnames are not resolved')
+})
+
+test('legacy positional container ids still resolve', async t => {
+  const f = await fixture(t)
+  // The pre-stable-id release cached p<index> ids; a TV must not get 710 for it.
+  const legacy = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('p0') })
+  assert.equal(legacy.status, 200, legacy.text)
+  assert.match(soapField(legacy.text, 'Result'), new RegExp(f.clipId))
+})
+
 test('lan-addresses returns IPv4 entries cast senders can target', async t => {
   const f = await fixture(t)
   const response = await f.server.request('GET', '/api/lan-addresses')

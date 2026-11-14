@@ -1,5 +1,7 @@
 import dgram from 'dgram'
+import fs from 'fs'
 import http from 'http'
+import net from 'net'
 import os from 'os'
 import path from 'path'
 import express from 'express'
@@ -100,28 +102,66 @@ app.get('/api/lan-addresses', (_req, res) => {
 // no separator can collide and traversal attempts fail decoding into a guard.
 
 // FNV-1a over the absolute path, case-folded on Windows the same way the rest
-// of the library compares paths. The id is only a cache key, so a hash is
-// enough; collisions are broken by the resolver picking the first match.
-function scanPathKey(scanPath: string): string {
-  const canonical = process.platform === 'win32'
-    ? path.resolve(scanPath).toLowerCase()
-    : path.resolve(scanPath)
-  let hash = 0x811c9dc5
+// of the library compares paths. Two independent 32-bit passes are joined, so
+// the id is 64 bits wide: with a single pass a collision made the second
+// scan path permanently invisible (the resolver always picked the first match).
+function fnv1a32(canonical: string, seed: number): number {
+  let hash = seed >>> 0
   for (let i = 0; i < canonical.length; i++) {
     hash ^= canonical.charCodeAt(i)
     hash = Math.imul(hash, 0x01000193)
   }
-  return (hash >>> 0).toString(36)
+  return hash >>> 0
+}
+
+function canonicalScanPath(scanPath: string): string {
+  return process.platform === 'win32'
+    ? path.resolve(scanPath).toLowerCase()
+    : path.resolve(scanPath)
+}
+
+function scanPathKey(scanPath: string): string {
+  const canonical = canonicalScanPath(scanPath)
+  // Fixed width keeps the two halves unambiguous when concatenated.
+  return fnv1a32(canonical, 0x811c9dc5).toString(36).padStart(7, '0')
+    + fnv1a32(canonical, 0x9e3779b9).toString(36).padStart(7, '0')
+}
+
+// The previous release keyed containers with the bare 32-bit hash. TVs cache
+// container ids indefinitely, so those ids must keep resolving for a release.
+function legacyScanPathKey(scanPath: string): string {
+  return fnv1a32(canonicalScanPath(scanPath), 0x811c9dc5).toString(36)
 }
 
 // Resolve against the configured list, not the available list: a cached id for
 // a temporarily offline path must map back to that path so the client sees an
 // explicit "no such container" instead of another folder's content.
 function scanPathForKey(key: string): string | null {
-  for (const scanPath of loadData().scanPaths) {
+  const scanPaths = loadData().scanPaths
+  for (const scanPath of scanPaths) {
     if (scanPathKey(scanPath) === key) return scanPath
   }
-  return null
+  // One-version compatibility with the 32-bit scheme. A collision here is
+  // ambiguous, so it resolves to nothing instead of another folder's content.
+  const legacy = scanPaths.filter(scanPath => legacyScanPathKey(scanPath) === key)
+  return legacy.length === 1 ? legacy[0] : null
+}
+
+// The first stable-id release still cached `p<index>` / `d<index>:<relDir>`
+// from the older positional scheme. Those TVs would otherwise get 710 for
+// every cached container until power-cycled.
+function legacyIndexScanPath(index: number): string | null {
+  const scanPaths = loadData().scanPaths.filter(scanPath => {
+    try { return fs.statSync(scanPath).isDirectory() } catch { return false }
+  })
+  return scanPaths[index] ?? null
+}
+
+function resolveScanPathKey(key: string): string | null {
+  const resolved = scanPathForKey(key)
+  if (resolved) return resolved
+  // Old positional ids were plain decimal indexes.
+  return /^\d+$/.test(key) ? legacyIndexScanPath(Number(key)) : null
 }
 
 interface ResolvedContainer { scanPath: string; relDir: string }
@@ -139,12 +179,12 @@ function resolveBrowsable(rawId: string): Browsable | null {
   if (/^v_[a-z0-9]{1,16}$/.test(id)) return { kind: 'item', videoId: id }
   const folder = /^p([a-z0-9]+)$/.exec(id)
   if (folder) {
-    const scanPath = scanPathForKey(folder[1])
+    const scanPath = resolveScanPathKey(folder[1])
     return scanPath ? { kind: 'container', scanPath, relDir: '' } : null
   }
   const dir = /^d([a-z0-9]+):(.+)$/.exec(id)
   if (dir) {
-    const scanPath = scanPathForKey(dir[1])
+    const scanPath = resolveScanPathKey(dir[1])
     if (!scanPath) return null
     const relDir = dir[2]
     const segments = relDir.split('/')
@@ -472,6 +512,30 @@ interface DlnaSubscription {
 
 const dlnaSubscriptions = new Map<string, DlnaSubscription>()
 const DLNA_NOTIFY_INTERVAL_MS = 5000
+// A living-room renderer needs one or two subscriptions; this cap keeps a LAN
+// script from filling the map (and the host's outbound NOTIFY queue) forever.
+const DLNA_MAX_SUBSCRIPTIONS = 64
+
+// Notification targets must stay on the local network. SUBSCRIBE is reachable
+// from any LAN client, and without this check it turned the host into a timer
+// that pushes requests to an arbitrary host:port (including public ones).
+function isAllowedNotifyAddress(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '')
+  if (host === 'localhost') return true
+  const family = net.isIP(host)
+  if (family === 4) {
+    const [a, b] = host.split('.').map(Number)
+    return a === 127 || a === 10 || a === 0
+      || (a === 192 && b === 168)
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 169 && b === 254)
+  }
+  if (family === 6) {
+    return host === '::1' || /^f[cd]/i.test(host) || /^fe[89ab]/i.test(host)
+  }
+  // Hostnames are not resolved on purpose: a DNS name could point anywhere.
+  return false
+}
 
 function headerValue(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value
@@ -488,7 +552,9 @@ function parseSubscriptionCallback(value: string | string[] | undefined): string
   if (!match) return null
   try {
     const target = new URL(match[1])
-    return target.protocol === 'http:' ? target.toString() : null
+    if (target.protocol !== 'http:') return null
+    if (!isAllowedNotifyAddress(target.hostname)) return null
+    return target.toString()
   } catch {
     return null
   }
@@ -502,7 +568,7 @@ function sendDlnaNotify(subscription: DlnaSubscription, updateId: number): void 
     dlnaSubscriptions.delete(subscription.sid)
     return
   }
-  if (target.protocol !== 'http:') {
+  if (target.protocol !== 'http:' || !isAllowedNotifyAddress(target.hostname)) {
     dlnaSubscriptions.delete(subscription.sid)
     return
   }
@@ -510,7 +576,9 @@ function sendDlnaNotify(subscription: DlnaSubscription, updateId: number): void 
     + '<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0">'
     + `<e:property><SystemUpdateID>${updateId}</SystemUpdateID></e:property>`
     + '</e:propertyset>'
-  subscription.seq++
+  // UPnP: the first event after SUBSCRIBE carries SEQ 0, then it increments.
+  const seq = subscription.seq
+  subscription.seq = (subscription.seq + 1) >>> 0
   const request = http.request({
     hostname: target.hostname,
     port: target.port || 80,
@@ -521,7 +589,7 @@ function sendDlnaNotify(subscription: DlnaSubscription, updateId: number): void 
       NT: 'upnp:event',
       NTS: 'upnp:propchange',
       SID: subscription.sid,
-      SEQ: String(subscription.seq),
+      SEQ: String(seq),
       'CONTENT-LENGTH': Buffer.byteLength(body),
     },
   }, response => response.resume())
@@ -533,16 +601,21 @@ function sendDlnaNotify(subscription: DlnaSubscription, updateId: number): void 
 let lastDlnaUpdateId = 0
 let dlnaUpdateTimer: NodeJS.Timeout | null = null
 
+// Expiry must not depend on a library change: the version short-circuit below
+// used to return before this loop, so a long-lived unchanged library kept every
+// expired subscription alive and the map only grew. Runs on the notify timer.
+function pruneExpiredSubscriptions(now = Date.now()): void {
+  for (const subscription of dlnaSubscriptions.values()) {
+    if (subscription.expiresAt <= now) dlnaSubscriptions.delete(subscription.sid)
+  }
+}
+
 function publishDlnaUpdate(): void {
+  pruneExpiredSubscriptions()
   const current = systemUpdateId()
   if (current === lastDlnaUpdateId) return
   lastDlnaUpdateId = current
-  const now = Date.now()
   for (const subscription of [...dlnaSubscriptions.values()]) {
-    if (subscription.expiresAt <= now) {
-      dlnaSubscriptions.delete(subscription.sid)
-      continue
-    }
     if (subscription.service === 'content-directory') sendDlnaNotify(subscription, current)
   }
 }
@@ -567,19 +640,43 @@ app.all('/dlna/events/:service', (req, res) => {
     res.setHeader('SID', existing.sid)
     res.setHeader('TIMEOUT', `Second-${timeout}`)
     res.status(200).end()
+    // A renewal restarts the event channel too; the renderer still needs the
+    // current UpdateID even when the library has not changed since.
+    if (existing.service === 'content-directory') {
+      setImmediate(() => {
+        if (dlnaSubscriptions.get(existing.sid) === existing) sendDlnaNotify(existing, systemUpdateId())
+      })
+    }
     return
   }
   const callback = parseSubscriptionCallback(req.headers.callback)
   if (!callback) {
     // UPnP answers a bad subscription request with 412 Precondition Failed.
+    // A non-LAN callback also lands here: the host must not be used as a
+    // scheduled request emitter for arbitrary addresses.
     res.status(412).end()
     return
   }
+  pruneExpiredSubscriptions()
+  if (dlnaSubscriptions.size >= DLNA_MAX_SUBSCRIPTIONS) {
+    res.status(503).end()
+    return
+  }
   const sid = `uuid:${uuidv4()}`
-  dlnaSubscriptions.set(sid, { sid, service, callback, expiresAt: Date.now() + timeout * 1000, seq: 0 })
+  const subscription: DlnaSubscription = { sid, service, callback, expiresAt: Date.now() + timeout * 1000, seq: 0 }
+  dlnaSubscriptions.set(sid, subscription)
   res.setHeader('SID', sid)
   res.setHeader('TIMEOUT', `Second-${timeout}`)
   res.status(200).end()
+  // UPnP requires an initial event immediately after SUBSCRIBE: without it a
+  // TV has no UpdateID until the next library change. Send it after the
+  // response so the renderer's callback listener is already up.
+  if (service === 'content-directory') {
+    setImmediate(() => {
+      if (dlnaSubscriptions.get(sid) !== subscription) return
+      sendDlnaNotify(subscription, systemUpdateId())
+    })
+  }
 })
 
 function soapEnvelope(action: string, serviceType: string, inner: string): string {
