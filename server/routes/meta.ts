@@ -103,7 +103,7 @@ function pickWritableMeta(input: unknown): Partial<VideoMeta> | null {
       case 'cast':
         if (!Array.isArray(value) || value.length > 50 || value.some(entry => typeof entry !== 'string' || entry.length > 200)) return null
         break
-      case 'cover':
+      case 'cover': {
         // Only the two counters the cover picker maintains; anything else here
         // would let a request fabricate a cover path.
         if (!value || typeof value !== 'object' || Array.isArray(value)) return null
@@ -111,6 +111,7 @@ function pickWritableMeta(input: unknown): Partial<VideoMeta> | null {
         if (Object.keys(cover).some(k => k !== 'version' && k !== 'shotIndex' && k !== 'shotVersion')) return null
         if (![cover.version, cover.shotIndex, cover.shotVersion].every(n => typeof n === 'number' && Number.isInteger(n) && n >= 0)) return null
         break
+      }
       default:
         return null
     }

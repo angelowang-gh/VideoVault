@@ -638,10 +638,6 @@ function estimateSimilarityTransform(src: Array<[number, number]>, dst: Array<[n
   return { c, cos, sin, tx, ty }
 }
 
-function applySimilarity(matrix: { c: number; cos: number; sin: number; tx: number; ty: number }, x: number, y: number): [number, number] {
-  return [matrix.c * (matrix.cos * x - matrix.sin * y) + matrix.tx, matrix.c * (matrix.sin * x + matrix.cos * y) + matrix.ty]
-}
-
 // Warp the source RGBA frame into an aligned 112x112 RGBA crop by inverse
 // mapping (output pixel -> source pixel, bilinear).
 export function alignFace(rgba: Uint8Array, width: number, height: number, kps: Array<[number, number]>): AlignedFace | null {

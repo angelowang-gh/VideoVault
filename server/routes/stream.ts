@@ -9,7 +9,7 @@ import { app } from '../app'
 import { defaultMeta, loadData, persistVideoMeta, persistSettingScalar, resetCacheStatsMemo, readLibrarySnapshotRows, getRecentlyDeleted } from '../core/data'
 import { DATA_DIR, REMUX_DIR, HLS_DIR, SHOTS_DIR, THUMB_DIR, FACES_DIR, ensureDataDir, getThumbPath, getCoverPath, getRemuxPath, getHlsTierDir, toExternalPath } from '../core/paths'
 import {
-  lookupVideoRaw, findVideo, moveVideoFile, noteLibraryStructureChanged, invalidateScanCache, hlsHook,
+  lookupVideoRaw, findVideo, moveVideoFile, noteLibraryStructureChanged, hlsHook,
   isScanComplete, scanPathsHealthCached,
 } from '../core/scan'
 import {

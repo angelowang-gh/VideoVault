@@ -1,6 +1,6 @@
 import express from 'express'
 import compression from 'compression'
-import { isLocalControlRequest, hostAllowed, allowedHostsSummary, linkableAllowedHosts } from './core/access'
+import { isLocalControlRequest, hostAllowed, linkableAllowedHosts } from './core/access'
 import { authGate } from './core/auth'
 import { logInfo } from './core/logger'
 import { TRUST_PROXY, TRUST_PROXY_HOPS } from './core/server-config'

@@ -10,7 +10,7 @@ export interface TitleSuggestion {
   year: number | null
 }
 
-const TECH_TAG_RE = /(?:^|[\s._\-(\[])(?:\d{3,4}[pi]|x264|x265|h\.?264|h\.?265|hevc|avc|BluRay|Blu-Ray|BDRip|WEB-?DL|WEBRip|HDR|10bit|8bit|60fps|HFR|REMUX|AAC|FLAC|DTS(?:-HD)?|AC3|5\.1|7\.1|DualAudio|Sub(?:s|bed)?|Chs|Cht|GB|MP4|AVI|MKV)(?=$|[\s._\)\]]|[.\-_]+)/gi
+const TECH_TAG_RE = /(?:^|[\s._([])(?:\d{3,4}[pi]|x264|x265|h\.?264|h\.?265|hevc|avc|BluRay|Blu-Ray|BDRip|WEB-?DL|WEBRip|HDR|10bit|8bit|60fps|HFR|REMUX|AAC|FLAC|DTS(?:-HD)?|AC3|5\.1|7\.1|DualAudio|Sub(?:s|bed)?|Chs|Cht|GB|MP4|AVI|MKV)(?=$|[\s._)\]]|[.\-_]+)/gi
 
 function cleanTitle(raw: string): string {
   return raw

@@ -1,7 +1,6 @@
 import fs from 'fs'
 import path from 'path'
 import { spawn } from 'child_process'
-import express from 'express'
 import type { AppData } from '../core/types'
 import { app } from '../app'
 import type { DeletedVideoRecord } from '../core/data'
@@ -111,7 +110,7 @@ export async function restoreFromRecycleBin(name: string, size: number, targetPa
     "        $origSize = [BitConverter]::ToInt64($bytes, 8)",
     "        if ($origSize -ne $size) { continue }",
     "        # v1 records carry the bare name, v2 records the full original path.",
-    "        if ($origName.Contains('\')) { if ($origName -ine $target) { continue } } elseif ($origName -cne $name) { continue }",
+    "        if ($origName.Contains('')) { if ($origName -ine $target) { continue } } elseif ($origName -cne $name) { continue }",
     "        $rPath = $metaFile.FullName.Replace('$I', '$R')",
     "        if (-not (Test-Path -LiteralPath $rPath)) { continue }",
     "        $targetDir = Split-Path -Parent $target",

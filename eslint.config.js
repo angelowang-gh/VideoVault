@@ -1,0 +1,63 @@
+import js from '@eslint/js'
+import globals from 'globals'
+import reactHooks from 'eslint-plugin-react-hooks'
+import tseslint from 'typescript-eslint'
+
+// Lint is not typecheck: `tsc -b` already runs as its own script. These rules
+// only catch mistakes the compiler accepts — unused bindings, unreachable
+// branches, re-declared variables, stray debugger statements — so the script
+// stays actionable instead of restating style preferences.
+export default tseslint.config(
+  { ignores: ['dist', 'node_modules', 'data', 'docs', 'server/server-bundle.cjs'] },
+  js.configs.recommended,
+  tseslint.configs.recommended,
+  {
+    files: ['src/**/*.{ts,tsx}'],
+    languageOptions: { globals: globals.browser },
+    plugins: { 'react-hooks': reactHooks },
+    rules: {
+      'react-hooks/rules-of-hooks': 'error',
+      'react-hooks/exhaustive-deps': 'warn',
+    },
+  },
+  {
+    files: ['server/**/*.ts', 'vite.config.ts'],
+    languageOptions: { globals: globals.node },
+  },
+  {
+    rules: {
+      // The codebase reads optional metadata with `any` in a handful of parser
+      // boundaries; flagging those is noise, not a defect signal.
+      '@typescript-eslint/no-explicit-any': 'off',
+      // Unused parameters are often intentional (Express handlers keep the
+      // signature); unused locals still fail.
+      '@typescript-eslint/no-unused-vars': ['error', { args: 'none', caughtErrors: 'none', varsIgnorePattern: '^_' }],
+    },
+  },
+  {
+    // Node test files are plain scripts: some bindings exist only to describe a
+    // scenario, and the harness is not shipped code.
+    files: ['**/*.test.cjs', '**/*.test.mjs'],
+    languageOptions: {
+      sourceType: 'module',
+      globals: { ...globals.node, URLSearchParams: 'readonly' },
+    },
+    rules: {
+      '@typescript-eslint/no-unused-vars': 'off',
+      // Test files re-require modules Node also exposes as globals.
+      'no-redeclare': 'off',
+    },
+  },
+  {
+    // Build/test harnesses are CommonJS runtimes under Node.
+    files: ['**/*.cjs'],
+    languageOptions: {
+      sourceType: 'commonjs',
+      globals: globals.node,
+    },
+    rules: {
+      '@typescript-eslint/no-require-imports': 'off',
+      '@typescript-eslint/no-unused-expressions': 'off',
+    },
+  },
+)

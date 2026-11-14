@@ -1,4 +1,3 @@
-import express from 'express'
 import { v4 as uuidv4 } from 'uuid'
 import type { AppData, Collection, CollectionItem } from '../core/types'
 import { app } from '../app'

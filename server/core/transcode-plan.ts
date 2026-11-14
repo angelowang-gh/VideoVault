@@ -223,7 +223,6 @@ export function liveScaleCap(maxSize: number): string {
   return `scale=w='trunc(min(iw,${maxSize})/2)*2':h=-2,scale=w=-2:h='trunc(min(ih,${maxSize})/2)*2'`
 }
 export const LIVE_SCALE_CAP = liveScaleCap(1920)
-const HDR_TEN_BIT_RE = /10le|12le|p010/
 const HDR_TRANSFER_RE = /smpte2084|arib-std-b67/
 // AAC and MP3 ride inside MPEG-TS and decode in every browser — anything else
 // (eac3, dts, flac, pcm...) is re-encoded to AAC stereo.
@@ -234,7 +233,6 @@ export function planLiveTranscode(input: LiveTranscodeInput): LiveTranscodePlan 
   const videoArgs = videoEncoderArgs(encoder, input.quality)
   const scaleCap = liveScaleCap(input.maxSize ?? 1920)
   const hdr = HDR_TRANSFER_RE.test(input.colorTransfer ?? '')
-  const tenBit = HDR_TEN_BIT_RE.test(input.pixFmt ?? '')
 
   let filterChain: string | null = null
   let inputColorArgs: string[] = []

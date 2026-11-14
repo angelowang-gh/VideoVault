@@ -10,7 +10,7 @@ import { getActiveVideoIds, scanDirectory, findVideo } from '../core/scan'
 import { streamFile } from '../core/media'
 import { getFacePipelineStatus, configureFacePipeline, reanalyzeFaces } from '../core/face-pipeline'
 import {
-  faceAnchorJoinSimilarity, FACE_THRESHOLD_MIN, FACE_THRESHOLD_MAX, FACE_THREADS_MIN, FACE_THREADS_MAX,
+  FACE_THRESHOLD_MIN, FACE_THRESHOLD_MAX, FACE_THREADS_MIN, FACE_THREADS_MAX,
 } from '../core/face-settings'
 import { FACE_ENGINE_ID, FACE_MERGE_SUGGESTION_SIMILARITY, cosineSimilarity, ensureFaceModels, hasFaceModels, isValidFaceDescriptorForEngine } from '../core/face-engine'
 import { FACE_MERGE_EXCLUSIONS_KEY, isReclusterInFlight, runRecluster } from '../core/face-recluster'
@@ -481,7 +481,7 @@ function normalizePersonName(value: unknown): string | null {
   if (typeof value !== 'string' || /[\p{Cc}\p{Cf}]/u.test(value)) return null
   const name = value.normalize('NFKC').trim().replace(/\s+/gu, ' ')
   if (name.length < 2 || name.length > 80 || name.split(' ').length > 6
-    || !/^[\p{L}][\p{L}\p{M} '’·・.\-]*$/u.test(name)
+    || !/^[\p{L}][\p{L}\p{M} '’·・.-]*$/u.test(name)
     || /^(?:other|unknown|新人物|person(?:\s+(?:\d+|n))?|cast|starring|actors?|actress(?:es)?|主演|演员|出演|人物|角色|姓名|名字|name|配音|演出)$/iu.test(name)) return null
   return name
 }
@@ -540,6 +540,9 @@ function readNameSubtitle(filePath: string, directory: string): string {
     text = bytes.toString('utf8')
     if (!Buffer.from(text, 'utf8').equals(bytes)) throw new Error('unsupported subtitle encoding')
   }
+  // Control characters and lone surrogates are what a mis-decoded subtitle
+  // turns into; the range is the point, not an accident.
+  // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\uD800-\uDFFF]/u.test(text)) throw new Error('unsupported subtitle encoding')
   return text
 }

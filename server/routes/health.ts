@@ -1,5 +1,4 @@
 import fs from 'fs'
-import express from 'express'
 import ffmpegPath from 'ffmpeg-static'
 import { app } from '../app'
 import { DATA_DIR } from '../core/paths'
