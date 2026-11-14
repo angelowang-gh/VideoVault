@@ -12,6 +12,10 @@ data/
 # Qoder internal
 .qoder/
 
+# Visual Studio / Trae internal caches
+.vs/
+.trae-html-share-packages/
+
 # Zcode internal (session plans)
 .zcode/
 .zcodeignore
