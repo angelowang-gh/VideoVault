@@ -325,11 +325,38 @@ async function hashDuplicateFile(file: DuplicateFile, run: DuplicateRun, mode: D
   return result
 }
 
-function rejectDuplicateFile(run: DuplicateRun, file: DuplicateFile) {
+// Antivirus scanners, indexers and network shares briefly lock files that are
+// perfectly readable a moment later. Those errors say nothing about the file's
+// identity, so they must not delete a valid persisted hash — the next run would
+// have to re-hash everything and, worse, report the video as "failed" instead of
+// checking it (a false negative).
+const TRANSIENT_READ_CODES = new Set(['EACCES', 'EAGAIN', 'EBUSY', 'EINTR', 'EMFILE', 'ENFILE', 'ENOMEM', 'EPERM', 'ETIMEDOUT'])
+function isTransientReadError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code
+  return typeof code === 'string' && TRANSIENT_READ_CODES.has(code)
+}
+
+async function hashDuplicateFileWithRetry(file: DuplicateFile, run: DuplicateRun, mode: DuplicateHashMode): Promise<string> {
+  try {
+    return await hashDuplicateFile(file, run, mode)
+  } catch (err) {
+    if (!isTransientReadError(err)) throw err
+    requireCurrentDuplicateRun(run)
+    // One short retry clears the usual "scanner still has the handle" window.
+    await new Promise(resolve => setTimeout(resolve, 250))
+    await waitForDuplicateResume(run)
+    requireCurrentDuplicateRun(run)
+    return hashDuplicateFile(file, run, mode)
+  }
+}
+
+function rejectDuplicateFile(run: DuplicateRun, file: DuplicateFile, keepHash = false) {
   run.failed.add(file.path)
   run.processed.add(file.path)
-  duplicateHashes.delete(file.key)
-  hashWriteQueue.set(file.key, null)
+  if (!keepHash) {
+    duplicateHashes.delete(file.key)
+    hashWriteQueue.set(file.key, null)
+  }
   run.groups = run.groups.map(group => group.filter(member => member.id !== file.id)).filter(group => group.length > 1)
 }
 
@@ -347,14 +374,14 @@ async function detectDuplicates(run: DuplicateRun): Promise<void> {
     const bySample = new Map<string, DuplicateFile[]>()
     for (const file of files) {
       try {
-        const sample = file.size > DUPLICATE_SAMPLE_BYTES * 3 ? await hashDuplicateFile(file, run, 'sample') : 'small'
+        const sample = file.size > DUPLICATE_SAMPLE_BYTES * 3 ? await hashDuplicateFileWithRetry(file, run, 'sample') : 'small'
         requireCurrentDuplicateRun(run)
         const group = bySample.get(sample) || []
         group.push(file)
         bySample.set(sample, group)
-      } catch {
+      } catch (err) {
         requireCurrentDuplicateRun(run)
-        rejectDuplicateFile(run, file)
+        rejectDuplicateFile(run, file, isTransientReadError(err))
       }
     }
     for (const candidates of bySample.values()) {
@@ -376,14 +403,14 @@ async function detectDuplicates(run: DuplicateRun): Promise<void> {
         const byPrefix = new Map<string, DuplicateFile[]>()
         for (const file of candidates) {
           try {
-            const digest = await hashDuplicateFile(file, run, 'prefix')
+            const digest = await hashDuplicateFileWithRetry(file, run, 'prefix')
             digestOf.set(file, digest)
             const group = byPrefix.get(digest) || []
             group.push(file)
             byPrefix.set(digest, group)
-          } catch {
+          } catch (err) {
             requireCurrentDuplicateRun(run)
-            rejectDuplicateFile(run, file)
+            rejectDuplicateFile(run, file, isTransientReadError(err))
           }
         }
         for (const group of byPrefix.values()) pool.push(group)
@@ -408,7 +435,7 @@ async function detectDuplicates(run: DuplicateRun): Promise<void> {
             // confirm a duplicate.
             const digest = prefixDigest !== undefined && file.size <= prefixBytes
               ? prefixDigest
-              : await hashDuplicateFile(file, run, 'full')
+              : await hashDuplicateFileWithRetry(file, run, 'full')
             await waitForDuplicateResume(run)
             const key = `${file.size}:${digest}`
             const members = confirmed.get(key) || []
@@ -420,9 +447,9 @@ async function detectDuplicates(run: DuplicateRun): Promise<void> {
               .filter(members => members.length > 1)
               .map(members => members.sort((a, b) => compareStableIds(a.id, b.id)))
               .sort((a, b) => compareStableIds(a[0].id, b[0].id))
-          } catch {
+          } catch (err) {
             requireCurrentDuplicateRun(run)
-            rejectDuplicateFile(run, file)
+            rejectDuplicateFile(run, file, isTransientReadError(err))
           }
         }
       }
