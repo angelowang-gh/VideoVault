@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { GitMerge, ScanFace } from 'lucide-react'
-import { api } from '@/lib/api'
+import { api, isLocalClient } from '@/lib/api'
 import { Button } from '../ui/button'
 import { useConfirm } from '../ui/confirm'
 import { RenameMergeConfirmDialog, findSameNameClusters } from '../person-rename-merge'
@@ -138,13 +138,17 @@ export function FaceManagementSection({
                     >
                       Merge
                     </button>
-                    <button
-                      onClick={() => { setMergeId(null); void handleDelete(c.id) }}
-                      disabled={deleteBusy === c.id}
-                      className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth disabled:opacity-50"
-                    >
-                      {deleteBusy === c.id ? 'Checking…' : 'Delete'}
-                    </button>
+                    {/* Deleting a person is host-only; hide the affordance on
+                        LAN devices rather than answering 403. */}
+                    {isLocalClient && (
+                      <button
+                        onClick={() => { setMergeId(null); void handleDelete(c.id) }}
+                        disabled={deleteBusy === c.id}
+                        className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth disabled:opacity-50"
+                      >
+                        {deleteBusy === c.id ? 'Checking…' : 'Delete'}
+                      </button>
+                    )}
                   </div>
                 </div>
                 {mergeId === c.id && (

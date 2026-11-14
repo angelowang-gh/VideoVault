@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { api } from '@/lib/api'
+import { api, isLocalClient } from '@/lib/api'
 import { useApp } from '@/lib/store'
 import {
   BookmarkPlus, ChevronDown, ChevronRight, ChevronUp, ListVideo,
@@ -267,17 +267,21 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
             >
               <Pencil className="h-3.5 w-3.5" />
             </button>
-            <button
-              type="button"
-              title="Delete collection"
-              onClick={e => { e.stopPropagation(); void handleDelete(collection) }}
-              className={cn(
-                'rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth focus-visible:opacity-100',
-                isTouch ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
-              )}
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
+            {/* Deleting a list is host-only; hide the affordance on LAN devices
+                instead of letting it fail with a 403. */}
+            {isLocalClient && (
+              <button
+                type="button"
+                title="Delete collection"
+                onClick={e => { e.stopPropagation(); void handleDelete(collection) }}
+                className={cn(
+                  'rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth focus-visible:opacity-100',
+                  isTouch ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+                )}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )}
           </span>
         </div>
 

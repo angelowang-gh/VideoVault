@@ -19,7 +19,14 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const json: ApiResponse<T> = await res.json().catch(() => {
     throw new ApiError(`Request failed (${res.status})`, res.status)
   })
-  if (!res.ok || !json.success) throw new ApiError(json.error || 'Request failed', res.status)
+  const message = json.error || 'Request failed'
+  // Host-only routes answer 403 on LAN devices; the server's wording is
+  // internal, so every surface that catches this shows one actionable sentence
+  // instead of "…only available to local clients".
+  if (res.status === 403 && /only available to local clients/i.test(message)) {
+    throw new ApiError('This action is only available on the host machine', res.status)
+  }
+  if (!res.ok || !json.success) throw new ApiError(message, res.status)
   return json.data as T
 }
 

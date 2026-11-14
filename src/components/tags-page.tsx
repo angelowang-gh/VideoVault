@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { api } from '@/lib/api'
+import { api, isLocalClient } from '@/lib/api'
 import { useApp } from '@/lib/store'
 import { useIsTouchDevice } from '@/lib/use-touch'
 import { ChevronDown, ChevronRight, Pencil, Plus, Tags, Trash2 } from 'lucide-react'
@@ -163,17 +163,21 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
         >
           <Pencil className="h-3 w-3" />
         </button>
-        <button
-          type="button"
-          title="Delete tag"
-          onClick={e => { e.stopPropagation(); void handleDelete(tag) }}
-          className={cn(
-            'rounded p-0.5 hover:bg-destructive/10 hover:text-destructive hover:opacity-100 transition-smooth focus-visible:opacity-100',
-            isTouch ? 'opacity-100' : 'opacity-0 group-hover:opacity-60',
-          )}
-        >
-          <Trash2 className="h-3 w-3" />
-        </button>
+        {/* Deleting is host-only (it cascades through every video_tags row), so
+            a LAN device does not get a button that can only answer 403. */}
+        {isLocalClient && (
+          <button
+            type="button"
+            title="Delete tag"
+            onClick={e => { e.stopPropagation(); void handleDelete(tag) }}
+            className={cn(
+              'rounded p-0.5 hover:bg-destructive/10 hover:text-destructive hover:opacity-100 transition-smooth focus-visible:opacity-100',
+              isTouch ? 'opacity-100' : 'opacity-0 group-hover:opacity-60',
+            )}
+          >
+            <Trash2 className="h-3 w-3" />
+          </button>
+        )}
       </div>
     )
   }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useApp } from '@/lib/store'
-import { api } from '@/lib/api'
+import { api, isLocalClient } from '@/lib/api'
 import { usePoll } from '@/lib/use-poll'
 import { Pencil, Check, X, Users, User, Film, Merge, RefreshCw, Sparkles, Wand2, UserX, LayoutGrid, ChevronDown, ChevronRight, Trash2, Loader2 } from 'lucide-react'
 import { Button } from './ui/button'
@@ -458,7 +458,7 @@ function OrphanCleanupPanel({ orphanCount }: { orphanCount: number }) {
                     {busy ? 'Reviewing…' : `Review ${report.merges.length} suggested merge pair(s)`}
                   </Button>
                 )}
-                {report.unmatchedIds.length > 0 && (
+                {report.unmatchedIds.length > 0 && isLocalClient && (
                   <Button variant="ghost" size="sm" disabled={busy} onClick={() => void purge()}>
                     <Trash2 className="mr-1 h-3.5 w-3.5" />
                     Delete {report.totals.unmatched} unmatched

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api } from '@/lib/api'
+import { api, isLocalClient } from '@/lib/api'
 import { Cpu, RefreshCw, Loader2 } from 'lucide-react'
 import { Button } from '../ui/button'
 import { toast } from '../ui/toast'
@@ -70,15 +70,19 @@ export function ConvertSection() {
                 </option>
               ))}
             </select>
-            <button
-              onClick={() => void load(true)}
-              disabled={busy !== null}
-              title="Re-probe available hardware encoders"
-              className="flex items-center gap-1 rounded-md border border-border px-2 py-1.5 text-xs text-muted-foreground transition-smooth hover:border-primary hover:text-primary disabled:opacity-40"
-            >
-              <RefreshCw className={busy === 'probing' ? 'h-3 w-3 animate-spin' : 'h-3 w-3'} />
-              Re-probe
-            </button>
+            {/* Re-probing spends a GPU/CPU pass and is host-only; a LAN device
+                would only get a 403 from it. */}
+            {isLocalClient && (
+              <button
+                onClick={() => void load(true)}
+                disabled={busy !== null}
+                title="Re-probe available hardware encoders"
+                className="flex items-center gap-1 rounded-md border border-border px-2 py-1.5 text-xs text-muted-foreground transition-smooth hover:border-primary hover:text-primary disabled:opacity-40"
+              >
+                <RefreshCw className={busy === 'probing' ? 'h-3 w-3 animate-spin' : 'h-3 w-3'} />
+                Re-probe
+              </button>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-3">
             <label className="flex items-center gap-2 text-xs text-muted-foreground">

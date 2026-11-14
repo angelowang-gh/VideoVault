@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { api } from '@/lib/api'
+import { api, isLocalClient } from '@/lib/api'
 import { FileWarning, ScanSearch, Trash2, Loader2, Unplug } from 'lucide-react'
 import { Button } from '../ui/button'
 import { useConfirm } from '../ui/confirm'
@@ -72,7 +72,7 @@ export function OrphanDataSection() {
           {scanning ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <ScanSearch className="mr-1 h-3.5 w-3.5" />}
           Scan for orphaned data
         </Button>
-        {entries && entries.length > 0 && (
+        {isLocalClient && entries && entries.length > 0 && (
           <Button
             variant="outline"
             size="sm"
@@ -121,16 +121,18 @@ export function OrphanDataSection() {
                   <span className="ml-2 rounded bg-surface-hover px-1 text-[10px] uppercase">{entry.kinds.join('/')}</span>
                 </p>
               </div>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="text-destructive hover:text-destructive shrink-0"
-                disabled={cleaning !== null || unreachable.length > 0}
-                title={unreachable.length > 0 ? 'Cleanup is blocked while some folders are unreachable' : 'Clean this orphaned entry'}
-                onClick={() => clean([entry.id])}
-              >
-                {cleaning === entry.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
-              </Button>
+              {isLocalClient && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-destructive hover:text-destructive shrink-0"
+                  disabled={cleaning !== null || unreachable.length > 0}
+                  title={unreachable.length > 0 ? 'Cleanup is blocked while some folders are unreachable' : 'Clean this orphaned entry'}
+                  onClick={() => clean([entry.id])}
+                >
+                  {cleaning === entry.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                </Button>
+              )}
             </div>
           ))}
         </div>
