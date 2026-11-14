@@ -207,6 +207,22 @@ test('manual watched toggle overrides progress, and unwatching clears the record
   assert.deepEqual(listed.videos.find(v => v.id === f.id).watch, null)
 })
 
+test('progress follows server arrival order, never the client clock', async t => {
+  const f = await fixture(t)
+  // A device with a slow clock (an unsynchronised TV box) sends playedAt far in
+  // the past; it must still own the progress instead of being rejected forever.
+  const slow = await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 30, duration: 600, playedAt: 1 })
+  assertWatchShape(slow, { position: 30, duration: 600, watched: false })
+
+  const fast = await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 300, duration: 600, playedAt: Date.now() + 86400000 })
+  assertWatchShape(fast, { position: 300, duration: 600, watched: false })
+
+  // A late report is simply the latest arrival on this server; comparing it
+  // against the stored wall clock would have discarded it.
+  const late = await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 310, duration: 600, playedAt: 1 })
+  assertWatchShape(late, { position: 310, duration: 600, watched: false })
+})
+
 test('clearing the watch history wipes every record in exactly one save', async t => {
   const f = await fixture(t)
   await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 100, duration: 600 })

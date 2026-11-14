@@ -12,12 +12,12 @@ function isWatchComplete(position: number, duration: number): boolean {
   return position / duration >= 0.95 || duration - position <= 5
 }
 
-// Two clients playing the same video report every few seconds. A report that
-// arrives after a newer one (reordered delivery, a paused tab flushing late)
-// must not rewind the other client's progress, so the caller's capture time is
-// compared with the stored write. The grace absorbs plain network jitter; it is
-// not a clock-skew correction.
-const PROGRESS_CLOCK_GRACE_MS = 2000
+// Progress reports are ordered by the server's receive order, never by the
+// client's playedAt: the client clock is not synchronised with ours, and a TV
+// box or VM with a slow clock would otherwise have every report rejected as
+// stale (progress frozen forever), while a fast clock would own the record.
+// Within one server the event loop already serialises the handlers, so the
+// latest arrived report is the latest state.
 
 app.put('/api/videos/:id/progress', (req, res) => {
   if (!isTrustedWriteRequest(req)) {
@@ -43,12 +43,6 @@ app.put('/api/videos/:id/progress', (req, res) => {
   }
   const data = loadData()
   const previous = data.watchState[id]
-  if (previous && typeof playedAt === 'number' && previous.lastPlayedAt > playedAt + PROGRESS_CLOCK_GRACE_MS) {
-    // A newer report already owns this position; hand it back so the client
-    // resumes from the authoritative state instead of overwriting it.
-    res.json({ success: true, data: previous })
-    return
-  }
   const safeDuration = duration ?? previous?.duration ?? 0
   const watched = (Number.isFinite(safeDuration) && isWatchComplete(position, safeDuration)) || previous?.watched === true
   const state: WatchState = {
@@ -159,7 +153,6 @@ app.post('/api/watch-events/clear', (req, res) => {
     res.status(415).json({ success: false, error: 'A JSON request is required' })
     return
   }
-  const cleared = getPlayStats(1).totals.plays
-  clearPlayEvents()
+  const cleared = clearPlayEvents()
   res.json({ success: true, data: { cleared } })
 })

@@ -984,11 +984,17 @@ function prunePlayEvents(now = Date.now()): void {
 // Clearing the log alone: the watch_state rows (progress and watched flags)
 // stay, so statistics reset without losing resume positions. The history page
 // offers this next to the destructive full clear.
-function clearPlayEvents(): void {
+function clearPlayEvents(): number {
+  let cleared = 0
   guardedPersist(() => {
+    // Read the exact row count inside the same transaction: the caller reports
+    // this number back to the UI, and a windowed statistics query only counts
+    // the rows inside its date range.
+    cleared = (db.prepare('SELECT COUNT(*) AS count FROM play_events').get() as { count: number }).count
     db.prepare('DELETE FROM play_events').run()
   })
   maybeAutoBackupDatabase()
+  return cleared
 }
 
 // Records one progress report into the session log: extends the open session
