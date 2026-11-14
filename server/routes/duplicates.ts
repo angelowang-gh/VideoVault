@@ -1,13 +1,12 @@
 import fs from 'fs'
 import path from 'path'
 import { createHash } from 'crypto'
-import express from 'express'
 import { app } from '../app'
 import { v4 as uuidv4 } from 'uuid'
 import { loadData, execSql, selectSql, getSettingValue, persistSettingScalar } from '../core/data'
 import { VIDEO_EXTENSIONS } from '../core/paths'
 import { generateVideoId } from '../core/scan'
-import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
+import { isLocalControlRequest } from '../core/access'
 import { compareStableIds } from './people'
 
 // --- Read-only duplicate detection ---
@@ -41,6 +40,11 @@ export interface DuplicateRun {
   deferred: Set<string>
   total: number
   done: boolean
+  // Last host-only validation pass. Read-only polls report only this cache, so
+  // observing the run can never restart hashing or stat the library; a group
+  // view is stale whenever run.groups was republished after it.
+  validatedSource?: DuplicateFile[][]
+  validatedGroups?: string[][]
   stream?: fs.ReadStream
   resume?: () => void
 }
@@ -530,9 +534,8 @@ function enqueueDuplicateFiles(run: DuplicateRun) {
 }
 
 // A new generation inherits the client's previous intent and starts its
-// buckets here: the first GET after a library change is what re-schedules the
-// inherited scope, so the polling client sees the run progress without an
-// extra write request.
+// buckets here. Only the host-only refresh route calls this: a read must not
+// restart hashing as a side effect of being polled.
 function scheduleDuplicateSnapshot(snapshot: DuplicateSnapshot): DuplicateRun {
   if (!duplicateRun || duplicateRun.snapshot.signature !== snapshot.signature) {
     cancelDuplicateRun()
@@ -551,25 +554,70 @@ function scheduleDuplicateSnapshot(snapshot: DuplicateSnapshot): DuplicateRun {
       snapshot, generation: uuidv4(), bySize, scheduledSizes: new Set(), pendingSizes: new Set(),
       confirmed: new Map(), groups: [], processed: new Set(), failed: new Set(), deferred: new Set(), total: 0, done: true,
     }
+    duplicateRun.validatedSource = duplicateRun.groups
+    duplicateRun.validatedGroups = []
     enqueueDuplicateFiles(duplicateRun)
   }
   return duplicateRun
 }
 // --- Routes ---
 
-app.get('/api/video-duplicates', async (_req, res) => {
+function emptyDuplicateState() {
+  return {
+    groups: [] as string[][], running: false, paused: duplicatePaused, processed: 0, total: 0, failed: 0, deferred: 0,
+    generation: '', scope: duplicateCheckAll ? 'all' : duplicateAllowedIds ? 'filtered' : 'visible', libraryTotal: 0,
+    prefixMb: duplicatePrefixMb,
+  }
+}
+
+// Everything here comes from memory: the run's counters and the id groups the
+// last host-only validation pass admitted. A poll therefore cannot rebuild the
+// snapshot, reschedule hashing, or stat a single file.
+function duplicateStateForRun(run: DuplicateRun) {
+  const failedIds = new Set(run.snapshot.files.filter(file => run.failed.has(file.path)).map(file => file.id))
+  // The ids the last validation pass admitted; a republished group view only
+  // flips `running`, exactly like the validation pass that used to live here.
+  const validated = run.validatedGroups ?? []
+  return {
+    groups: validated.map(group => group.filter(id => !failedIds.has(id))).filter(group => group.length > 1)
+      .sort((a, b) => compareStableIds(a[0], b[0])),
+    // A republished group view has not been validated yet: keep reporting the
+    // run as active so the host keeps refreshing instead of settling on stale ids.
+    running: (!run.done || run.validatedSource !== run.groups) && !duplicatePaused,
+    paused: duplicatePaused,
+    processed: run.processed.size,
+    total: run.total,
+    failed: run.failed.size,
+    deferred: run.deferred.size,
+    generation: run.generation,
+    scope: duplicateCheckAll ? 'all' : duplicateAllowedIds ? 'filtered' : 'visible',
+    libraryTotal: run.snapshot.files.length + run.snapshot.rejected.length,
+    prefixMb: duplicatePrefixMb,
+  }
+}
+
+app.get('/api/video-duplicates', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store')
+  const run = duplicateRun
+  res.json({ success: true, data: run ? duplicateStateForRun(run) : emptyDuplicateState() })
+})
+
+// The one place that indexes the library, schedules hashing and re-validates
+// published groups. Host-only like check/scope/state: those all argue the host
+// owns scan control, but this work used to ride on the unguarded GET.
+app.post('/api/video-duplicates/refresh', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store')
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Scan control is only available to local clients' })
+    return
+  }
   try {
     const data = loadData(true)
     syncDuplicatePaths(data.scanPaths)
     const version = duplicatePathVersion
     const snapshot = await getDuplicateSnapshot(data.scanPaths)
     if (version !== duplicatePathVersion) {
-      res.json({ success: true, data: {
-        groups: [], running: false, paused: duplicatePaused, processed: 0, total: 0, failed: 0, deferred: 0,
-        generation: '', scope: duplicateCheckAll ? 'all' : duplicateAllowedIds ? 'filtered' : 'visible', libraryTotal: 0,
-        prefixMb: duplicatePrefixMb,
-      } })
+      res.json({ success: true, data: emptyDuplicateState() })
       return
     }
     const run = scheduleDuplicateSnapshot(snapshot)
@@ -590,30 +638,12 @@ app.get('/api/video-duplicates', async (_req, res) => {
     }
     syncDuplicatePaths(loadData(true).scanPaths)
     if (duplicateRun !== run) {
-      res.json({ success: true, data: {
-        groups: [], running: false, paused: duplicatePaused, processed: 0, total: 0, failed: 0, deferred: 0,
-        generation: '', scope: duplicateCheckAll ? 'all' : duplicateAllowedIds ? 'filtered' : 'visible', libraryTotal: 0,
-        prefixMb: duplicatePrefixMb,
-      } })
+      res.json({ success: true, data: emptyDuplicateState() })
       return
     }
-    const failedIds = new Set(snapshot.files.filter(file => run.failed.has(file.path)).map(file => file.id))
-    res.json({ success: true, data: {
-      groups: groups.map(group => group.filter(id => !failedIds.has(id))).filter(group => group.length > 1)
-        .sort((a, b) => compareStableIds(a[0], b[0])),
-      // Validation yields to the worker; an older group view cannot signal completion.
-      running: (!run.done || run.groups !== publishedGroups) && !duplicatePaused,
-      paused: duplicatePaused,
-      processed: run.processed.size,
-      total: run.total,
-      failed: run.failed.size,
-      // Retried next run, not hidden as failures.
-      deferred: run.deferred.size,
-      generation: run.generation,
-      scope: duplicateCheckAll ? 'all' : duplicateAllowedIds ? 'filtered' : 'visible',
-      libraryTotal: snapshot.files.length + snapshot.rejected.length,
-      prefixMb: duplicatePrefixMb,
-    } })
+    run.validatedSource = publishedGroups
+    run.validatedGroups = groups
+    res.json({ success: true, data: duplicateStateForRun(run) })
   } catch {
     res.status(500).json({ success: false, error: 'Video duplicates could not be read' })
   }

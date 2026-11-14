@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, ApiError } from '../api'
+import { api, ApiError, isLocalClient } from '../api'
 import type { VideoFile, VideoDuplicatesResult } from '../types'
 
 export interface DuplicatesEngineInput {
@@ -157,7 +157,11 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
       const stale = () => disposed || controller.signal.aborted || revision !== libraryRevision.current || requestRevision !== duplicateRequestRevision.current
       let delay = 3000
       try {
-        const data = await api.getVideoDuplicates(controller.signal)
+        // Indexing and per-file re-validation are host-only side effects; a LAN
+        // client only ever observes the run the host already scheduled.
+        const data = isLocalClient
+          ? await api.refreshVideoDuplicates(controller.signal)
+          : await api.getVideoDuplicates(controller.signal)
         if (stale()) return
         if (snapshot?.generation !== data.generation) {
           needsScope = true

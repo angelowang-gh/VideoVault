@@ -20,6 +20,7 @@ const sourcePath = path.join(__dirname, 'index.ts')
 // Exercise actual routes without starting the production listener or loading its data.
 const compiledServer = require('./server-bundle.cjs')
 const duplicateRoute = '/api/video-duplicates'
+const duplicateRefreshRoute = `${duplicateRoute}/refresh`
 const duplicateStateRoute = `${duplicateRoute}/state`
 const duplicateCheckRoute = `${duplicateRoute}/check`
 const duplicateScopeRoute = `${duplicateRoute}/scope`
@@ -389,7 +390,7 @@ async function startServer(root, { platform = 'win32', paused = false } = {}) {
     io, launches, launcher, origin: `http://127.0.0.1:${port}`,
     state: module.exports.__test,
     request(method, route, body, { headers = {}, remoteAddress, rawBody } = {}) {
-      if ([duplicateRoute, duplicateStateRoute, duplicateCheckRoute, duplicateScopeRoute].includes(route.split('?')[0])) requestedDuplicates = true
+      if ([duplicateRoute, duplicateRefreshRoute, duplicateStateRoute, duplicateCheckRoute, duplicateScopeRoute].includes(route.split('?')[0])) requestedDuplicates = true
       return new Promise((resolve, reject) => {
         const payload = rawBody === undefined ? (body === undefined ? undefined : JSON.stringify(body)) : rawBody
         const key = String(++requestNumber)
@@ -428,7 +429,7 @@ async function startServer(root, { platform = 'win32', paused = false } = {}) {
           const resumed = await harness.request('POST', duplicateStateRoute, { paused: false })
           assert.deepEqual(resumed, { status: 200, body: { success: true, data: { paused: false, prefixMb: 0 } } })
           await until(async () => {
-            const response = await harness.request('GET', duplicateRoute)
+            const response = await harness.request('POST', duplicateRefreshRoute, {})
             assert.equal(response.status, 200)
             return !response.body.data.running && !response.body.data.paused
           }, 'unpaused requested work to finish before fixture cleanup')
@@ -508,7 +509,9 @@ async function fixture(t, files = {}, options = {}) {
       return response.body.data
     },
     async snapshot() {
-      const data = await f.api('GET', duplicateRoute)
+      // Scheduling and group validation moved off the read: the host-only POST
+      // is what indexes the library, the plain GET only reports the run.
+      const data = await f.api('POST', duplicateRefreshRoute, {})
       assertDuplicateShape(data)
       return data
     },
@@ -1164,7 +1167,7 @@ test('a root change during held metadata indexing returns the temporary empty ge
   const indexed = await f.snapshot()
   const library = path.join(f.root, 'library')
   const hold = f.io.holdMetadata((file, method) => file === library && method === 'readdir')
-  const pending = f.request('GET', duplicateRoute)
+  const pending = f.request('POST', duplicateRefreshRoute, {})
   try {
     await until(() => hold.hits > 0, 'metadata traversal held before root removal')
     await f.remove('library')
@@ -1199,6 +1202,32 @@ test('check before any duplicate index returns 409 and never creates cold app da
       'check must not build a missing snapshot on behalf of the caller')
   })
   assert.ok(fs.existsSync(path.join(f.root, 'data', 'videovault.db')), 'the startup database exists')
+})
+
+test('GET only reports the run; indexing and validation live behind the host-only refresh', async t => {
+  const f = await fixture(t, scopedFiles)
+  await f.readOnly(async () => {
+    const idle = await f.api('GET', duplicateRoute)
+    assertDuplicateShape(idle)
+    assert.equal(idle.generation, '')
+    assert.equal(f.io.metadata.some(entry => /^readdir/.test(entry.method)), false,
+      'a read must not walk the scan paths')
+    assertNoMediaIO(f.io)
+    for (const options of [
+      { headers: { Origin: 'https://attacker.example' } },
+      { remoteAddress: '192.0.2.15', headers: { Origin: f.origin } },
+    ]) {
+      const response = await f.request('POST', duplicateRefreshRoute, {}, options)
+      assert.equal(response.status, 403)
+      assert.equal(response.body.success, false)
+    }
+    assert.equal(f.io.metadata.some(entry => /^readdir/.test(entry.method)), false,
+      'a rejected refresh must not index the library')
+    const indexed = await f.snapshot()
+    assertIdleVisible(indexed, 7)
+    assert.deepEqual(await f.api('GET', duplicateRoute), indexed, 'a read answers the run the host scheduled')
+    assertNoMediaIO(f.io)
+  })
 })
 
 test('check rejects invalid bodies, stale generations, remote clients, media types and oversized input without IO', async t => {
@@ -1869,7 +1898,7 @@ for (const paused of [false, true]) {
   })
 }
 
-test('a GET held while validating old groups cannot publish them after the scope generation changes', async t => {
+test('a refresh held while validating old groups cannot publish them after the scope generation changes', async t => {
   const f = await fixture(t, scopedFiles)
   const indexed = await f.snapshot()
   await f.check(indexed.generation, { videoIds: [f.ids[visibleCopies[0]]] })
@@ -1879,10 +1908,10 @@ test('a GET held while validating old groups cannot publish them after the scope
     const groupIds = new Set(complete.groups.flat())
     const hold = f.io.holdMetadata((file, method) => method === 'realpath'
       && visibleCopies.some(name => f.paths[name] === file))
-    const pending = f.request('GET', duplicateRoute)
+    const pending = f.request('POST', duplicateRefreshRoute, {})
     let scoped
     try {
-      await until(() => hold.hits > 0, 'GET validating the old completed group')
+      await until(() => hold.hits > 0, 'refresh validating the old completed group')
       scoped = await f.setScope(indexed.generation, remainingCopies.map(name => f.ids[name]), true)
       assert.notEqual(scoped.generation, indexed.generation)
     } finally { hold.release() }
@@ -1892,7 +1921,7 @@ test('a GET held while validating old groups cannot publish them after the scope
     const stale = response.body.data
     assertDuplicateShape(stale)
     assert.equal(stale.groups.flat().some(id => groupIds.has(id)), false)
-    assert.equal(stale.generation, '', 'an invalidated in-flight GET returns a temporary empty generation')
+    assert.equal(stale.generation, '', 'an invalidated in-flight refresh returns a temporary empty generation')
     assert.deepEqual(stale.groups, [])
     assert.equal(stale.total, 0)
     assert.equal(stale.processed, 0)

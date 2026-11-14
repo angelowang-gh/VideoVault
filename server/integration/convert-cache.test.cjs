@@ -302,11 +302,11 @@ test('duplicate hashes persist across a restart and invalidate on file change', 
   const idOf = name => generateVideoId(path.join(dirA, name))
 
   const runCheck = async () => {
-    const snap = JSON.parse((await server.request('GET', '/api/video-duplicates')).text).data
+    const snap = JSON.parse((await server.request('POST', '/api/video-duplicates/refresh', { body: {} })).text).data
     const check = await server.request('POST', '/api/video-duplicates/check', { body: { generation: snap.generation, videoIds: [idOf('one.avi'), idOf('two.avi')] } })
     assert.equal(check.status, 200, check.text)
     return pollUntil(
-      () => server.request('GET', '/api/video-duplicates').then(r => JSON.parse(r.text).data),
+      () => server.request('POST', '/api/video-duplicates/refresh', { body: {} }).then(r => JSON.parse(r.text).data),
       data => !data.running,
     )
   }
