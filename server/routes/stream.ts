@@ -17,7 +17,7 @@ import {
   acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, trackFfmpegProcess,
   type FfmpegPriority,
 } from '../core/media'
-import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
+import { clientKey, isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { createRateLimiter } from '../core/rate-limit'
 import { ensureSubtitleVtt, listPlaybackTracks, subtitleCachePath } from '../core/subtitles'
 import { clearJob, journalJob, readJob } from '../core/job-journal'
@@ -80,7 +80,7 @@ app.get('/video-stream/:videoId', async (req, res) => {
     } else if (req.query.remux === '1') {
       // A remux is a full-file transcode trigger; only the per-client budget
       // stops a retry loop from queueing one per request.
-      if (!remuxLimiter.take(req.ip ?? 'local')) {
+      if (!remuxLimiter.take(clientKey(req))) {
         res.status(429).json({ success: false, error: 'Too many remux requests — try again in a moment' })
         return
       }
@@ -143,7 +143,7 @@ app.get('/api/videos/:videoId/tracks', async (req, res) => {
   try {
     // The first call per video runs a header probe, so it needs the same
     // per-client budget as the other job-triggering GETs.
-    if (!subtitleLimiter.take(req.ip ?? 'local')) {
+    if (!subtitleLimiter.take(clientKey(req))) {
       res.status(429).json({ success: false, error: 'Too many track requests — try again in a moment' })
       return
     }
@@ -172,7 +172,7 @@ app.get('/api/videos/:videoId/subtitles/:file', async (req, res) => {
       res.status(404).json({ success: false, error: 'Not found' })
       return
     }
-    if (!subtitleLimiter.take(req.ip ?? 'local')) {
+    if (!subtitleLimiter.take(clientKey(req))) {
       res.status(429).json({ success: false, error: 'Too many subtitle requests' })
       return
     }
@@ -227,7 +227,7 @@ app.get('/api/videos/:videoId/subtitles/:file', async (req, res) => {
 app.get('/video-stream/:videoId/hls/index.m3u8', (req, res) => {
   // The manifest request is what starts a live transcode; the per-client budget
   // keeps a manifest retry loop from queuing one job after another.
-  if (!hlsManifestLimiter.take(req.ip ?? 'local')) {
+  if (!hlsManifestLimiter.take(clientKey(req))) {
     res.status(429).json({ success: false, error: 'Too many HLS manifest requests' })
     return
   }
@@ -1424,7 +1424,7 @@ app.get('/api/thumbnails/:videoId', async (req, res) => {
   // job per card in the pool queue. The budget below throttles generation
   // only — an image that is already cached is still served.
   const { videoId } = req.params
-  if (!thumbnailLimiter.take(req.ip ?? 'local')) {
+  if (!thumbnailLimiter.take(clientKey(req))) {
     // Over budget: a cached image still falls through — the path below never
     // starts a job when a file already exists — while a cache miss is refused
     // instead of parking one more ffmpeg launch in the pool queue.
@@ -2029,7 +2029,7 @@ async function handleShotsRequest(req: express.Request, res: express.Response, r
 app.get('/api/videos/:videoId/shots', (req, res) => {
   // Shot generation is a multi-frame ffmpeg pass; the list itself is cheap,
   // but a retry loop against a slow source is exactly what must not queue.
-  if (!shotsLimiter.take(req.ip ?? 'local')) {
+  if (!shotsLimiter.take(clientKey(req))) {
     res.status(429).json({ success: false, error: 'Screenshot requests are coming too fast' })
     return
   }

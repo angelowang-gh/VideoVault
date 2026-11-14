@@ -10,13 +10,13 @@ import { scanPathsHealth } from '../core/scan'
 import { getFacePipelineStatus } from '../core/face-pipeline'
 import { getMetaBackfillStatus } from '../core/meta-backfill'
 import { hasFaceModels } from '../core/face-engine'
-import { activeFfmpegCount, decodeFailureCount, runFfmpegCapture } from '../core/media'
+import { activeFfmpegCount, decodeFailureCount, isFfmpegQueueFull, runFfmpegCapture } from '../core/media'
 
 // ffmpeg-static only promises a path; a broken install (deleted binary,
 // quarantined by antivirus) would still report "available". Actually running
 // `-version` — cheap, and cached for a minute so monitor polling does not
 // spawn-storm — turns that into a real signal.
-type FfmpegVersionCheck = { outcome: 'ok' | 'failed' | 'timeout'; checkedAt: number }
+type FfmpegVersionCheck = { outcome: 'ok' | 'failed' | 'timeout' | 'busy'; checkedAt: number }
 let ffmpegVersionCache: FfmpegVersionCheck | null = null
 const FFMPEG_VERSION_CACHE_MS = 60 * 1000
 
@@ -27,11 +27,23 @@ async function checkFfmpegVersion(): Promise<FfmpegVersionCheck> {
   // Through the shared ffmpeg pool: `-version` is trivial, but spawning it
   // outside the pool made a polling monitor able to run alongside every
   // transcode without the concurrency accounting noticing.
-  const outcome = runFfmpegCapture(['-version'], { timeoutMs: 3000 }).then(
-    capture => capture.exitCode === 0 && !capture.timedOut ? 'ok' as const : 'timeout' as const,
-    () => 'timeout' as const,
-  )
-  const check = { outcome: await outcome, checkedAt: Date.now() }
+  let check: FfmpegVersionCheck
+  try {
+    const capture = await runFfmpegCapture(['-version'], { timeoutMs: 3000 })
+    // A child that ran and exited non-zero is a broken install, not a slow
+    // one. Reporting it as "timeout" sent operators chasing load instead of
+    // the binary (deleted, quarantined by antivirus, wrong architecture); a
+    // spawn failure lands here the same way with a null exit code.
+    check = {
+      outcome: capture.timedOut ? 'timeout' : capture.exitCode === 0 ? 'ok' : 'failed',
+      checkedAt: Date.now(),
+    }
+  } catch (err) {
+    // No verdict: shutdown cancellation or a momentarily full pool. Return a
+    // transient answer without caching it, so the next poll asks again and a
+    // busy queue is never remembered as a broken binary.
+    return { outcome: isFfmpegQueueFull(err) ? 'busy' : 'timeout', checkedAt: Date.now() }
+  }
   ffmpegVersionCache = check
   return check
 }

@@ -161,4 +161,27 @@ function isTrustedWriteRequest(req: express.Request): boolean {
   }
 }
 
+// Key for the per-client rate limiters. It differs from the access gate on
+// purpose: behind a reverse proxy that was never opted in via
+// VIDEOVAULT_TRUST_PROXY, every household device arrives from the proxy's
+// loopback address, so keying on req.ip alone puts the whole family in one
+// bucket — one person browsing the library throttles everyone else. When the
+// peer is loopback, the last X-Forwarded-For entry gives each proxied client
+// its own bucket. The header is used for bucketing only (never for access
+// control), so forging it merely buys a fresh bucket — something a script
+// hitting the API directly could already do — while the SPA itself cannot set
+// it at all.
+export function clientKey(req: express.Request): string {
+  if (TRUST_PROXY) return req.ip || 'local'
+  const socket = req.socket.remoteAddress || ''
+  if (/^(?:::ffff:)?127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(socket) || socket === '::1') {
+    const forwarded = req.get('X-Forwarded-For')
+    if (forwarded) {
+      const last = forwarded.split(',').map(part => part.trim()).filter(Boolean).pop()
+      if (last) return last
+    }
+  }
+  return socket || 'local'
+}
+
 export { isLocalControlRequest, isTrustedWriteRequest, hostAllowed, allowedHostsSummary, linkableAllowedHosts }
