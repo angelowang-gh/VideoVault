@@ -16,7 +16,8 @@ import { startDlna, stopDlna } from './routes/dlna'
 import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode } from './routes/stream'
 import { seedEncoderProbeForTests, resetEncoderProbeForTests, probeEncoders, cachedEncoders, hasSettledEncoderProbe, probeFilterSupport, setFilterProbeRetryTtlForTests } from './core/transcode-plan'
-import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, terminateAllFfmpeg, suspendFfmpegLaunch, drainFfmpeg, activeFfmpegCount, recordDecodeFailure, isDecodeFailureCached, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT } from './core/media'
+import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, terminateAllFfmpeg, suspendFfmpegLaunch, drainFfmpeg, activeFfmpegCount, recordDecodeFailure, isDecodeFailureCached, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT, parseProbeOutput } from './core/media'
+import { __subtitleTest } from './core/subtitles'
 import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
 import { BIND_LOOPBACK } from './core/server-config'
 import { startFacePipeline, stopFacePipeline, drainFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, configureFacePipeline, isWithinNightWindow, getNightWindow, reanalyzeFaces, isAcceptableFaceDetection, resumeInterruptedFaceJob } from './core/face-pipeline'
@@ -452,5 +453,9 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     seedEncoderProbe: seedEncoderProbeForTests,
     remuxToMp4,
     runTranscode,
+    // Subtitle/audio track discovery is pure filesystem + probe parsing, so the
+    // tests drive it directly instead of standing up a library fixture.
+    subtitleTest: __subtitleTest,
+    probeParse: parseProbeOutput,
   }
 }

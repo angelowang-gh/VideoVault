@@ -224,6 +224,33 @@ export interface HlsTranscodeStatus {
   error?: string
 }
 
+// One subtitle stream the player can turn on: a sidecar file next to the video
+// or a text stream embedded in the container. `id` addresses the server-side
+// WebVTT conversion endpoint.
+export interface SubtitleTrack {
+  id: string
+  label: string
+  language: string | null
+  source: 'sidecar' | 'embedded'
+  format: string
+  default: boolean
+}
+
+// An embedded audio stream; `index` is the ordinal the HLS transcode maps.
+export interface AudioTrackInfo {
+  index: number
+  label: string
+  language: string | null
+  codec: string
+  channels: number | null
+  default: boolean
+}
+
+export interface PlaybackTracks {
+  subtitles: SubtitleTrack[]
+  audio: AudioTrackInfo[]
+}
+
 // A video deleted to the Windows recycle bin, kept restorable in-app.
 export interface TrashItem {
   videoId: string

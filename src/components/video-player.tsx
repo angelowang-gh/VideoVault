@@ -1,5 +1,5 @@
 import { useApp } from '@/lib/store'
-import { api, getVideoStreamUrl, isLocalClient } from '@/lib/api'
+import { api, getSubtitleUrl, getVideoStreamUrl, isLocalClient } from '@/lib/api'
 import { formatDuration } from '@/lib/utils'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { Cast, Download, FolderOpen, Maximize } from 'lucide-react'
@@ -8,7 +8,7 @@ import { toast } from './ui/toast'
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react'
 import type { CSSProperties, MouseEvent as ReactMouseEvent, TouchEvent as ReactTouchEvent } from 'react'
 import { cn } from '@/lib/utils'
-import { RatioMenu, SpeedMenu, ChapterMenu, QualityMenu, RATIO_VALUES, SPEED_OPTIONS, PLAYBACK_RATE_STORAGE_KEY } from './player/controls'
+import { RatioMenu, SpeedMenu, ChapterMenu, QualityMenu, SubtitleMenu, AudioMenu, RATIO_VALUES, SPEED_OPTIONS, PLAYBACK_RATE_STORAGE_KEY } from './player/controls'
 import type { FitMode, RatioOption, QualityChoice } from './player/controls'
 import { pickRecommendations, ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, RecommendationsOverlay } from './player/overlays'
 import { useHlsPlayback } from './player/use-hls'
@@ -19,7 +19,7 @@ import { usePlaybackShortcuts } from './player/use-playback-shortcuts'
 import { PlayerHeader } from './player/player-header'
 import { PlaylistSidebar, PlaylistStrip } from './player/playlist-sidebar'
 import { MetaEditor } from './player/meta-editor'
-import type { VideoFile, ConvertSettings } from '@/lib/types'
+import type { VideoFile, ConvertSettings, PlaybackTracks } from '@/lib/types'
 
 // True when the server has no usable hardware encoder, so a live transcode runs
 // on libx264. Mirrors the fallback rule the settings page shows: an explicit
@@ -34,6 +34,7 @@ function usesSoftwareEncoder(settings: ConvertSettings | null): boolean {
 }
 
 const AUTO_NEXT_SECONDS = 10
+const SUBTITLE_STORAGE_PREFIX = 'videovault-subtitle:'
 
 /* ── Video Player Page ── */
 export function VideoPlayerPage() {
@@ -175,6 +176,42 @@ export function VideoPlayerPage() {
   const resumePendingRef = useRef(false)
   const videoId = video?.id
 
+  // Subtitle discovery: sidecar files next to the video plus text streams
+  // embedded in the container. The menu appears once the list resolves; a
+  // failed request only means no subtitle UI, never a blocked player.
+  const [playbackTracks, setPlaybackTracks] = useState<PlaybackTracks | null>(null)
+  const [subtitleId, setSubtitleId] = useState<string | null>(null)
+  useEffect(() => {
+    setPlaybackTracks(null)
+    if (!videoId) return
+    let cancelled = false
+    api.getPlaybackTracks(videoId)
+      .then(tracks => { if (!cancelled) setPlaybackTracks(tracks) })
+      .catch(() => { /* playback does not depend on the track list */ })
+    return () => { cancelled = true }
+  }, [videoId])
+  // The chosen subtitle is remembered per video, so reopening an episode keeps
+  // the language the viewer picked last time.
+  useEffect(() => {
+    if (!videoId) { setSubtitleId(null); return }
+    try { setSubtitleId(localStorage.getItem(SUBTITLE_STORAGE_PREFIX + videoId)) } catch { setSubtitleId(null) }
+  }, [videoId])
+  const selectSubtitle = (trackId: string | null) => {
+    setSubtitleId(trackId)
+    if (!videoId) return
+    try {
+      if (trackId) localStorage.setItem(SUBTITLE_STORAGE_PREFIX + videoId, trackId)
+      else localStorage.removeItem(SUBTITLE_STORAGE_PREFIX + videoId)
+    } catch { /* private mode */ }
+  }
+  // A remembered id can point at a file that was deleted or a renamed stream.
+  useEffect(() => {
+    if (!playbackTracks || !subtitleId) return
+    if (playbackTracks.subtitles.some(track => track.id === subtitleId)) return
+    setSubtitleId(null)
+    if (videoId) { try { localStorage.removeItem(SUBTITLE_STORAGE_PREFIX + videoId) } catch { /* private mode */ } }
+  }, [playbackTracks, subtitleId, videoId])
+
   // The browser cannot decode every container/codec the library indexes (HEVC,
   // AVI, WMV...); when the <video> element errors out, offer the OS player.
   const [decodeFailed, setDecodeFailed] = useState(false)
@@ -205,7 +242,7 @@ export function VideoPlayerPage() {
   // quality tier, live status (whose polling keeps the server transcode alive)
   // and hls.js attachment. Every fatal path drops back to the decode-failure
   // panel via onUnplayable.
-  const { hlsMode, hlsStatus, lastError: hlsLastError, quality: hlsQuality, start: startHls, stop: stopHls, setQuality: setHlsQuality } = useHlsPlayback(videoId, videoRef, markDecodeFailed)
+  const { hlsMode, hlsStatus, lastError: hlsLastError, quality: hlsQuality, audio: hlsAudio, start: startHls, stop: stopHls, setQuality: setHlsQuality, setAudio: setHlsAudio } = useHlsPlayback(videoId, videoRef, markDecodeFailed)
   // Chromecast sender: the Cast button only appears in Chrome (the only
   // browser with the Cast SDK), and pushes the direct /video-stream URL to
   // the Default Media Receiver with a LAN-reachable absolute address.
@@ -243,6 +280,17 @@ export function VideoPlayerPage() {
     }
     setHlsQuality(choice, resumeFrom ?? undefined)
     if (!hlsMode) startHls()
+  }
+  // Browsers expose no audio-track switch on a native <video> (only Safari's
+  // audioTracks API), so picking a non-default track hands the job to the live
+  // transcode, which maps that stream server-side. HLS mode merely reloads with
+  // the same position.
+  const handleAudioPick = (index: number) => {
+    const el = videoRef.current
+    const time = el && Number.isFinite(el.currentTime) ? el.currentTime : 0
+    const resumeFrom = time > 3 ? time : null
+    setHlsAudio(index, resumeFrom ?? undefined)
+    if (!hlsMode && index > 0) startHls()
   }
   useEffect(() => {
     clearDecodeFailed()
@@ -310,6 +358,24 @@ export function VideoPlayerPage() {
     const el = videoRef.current
     if (el) el.playbackRate = playbackRate
   }, [playbackRate, videoId, decodeRetry, hlsMode])
+
+  // Subtitles are browser-managed text tracks: switching one is a mode flip.
+  // The element is remounted on decode retry / HLS switches, so the selection
+  // is re-applied on exactly those identity changes.
+  useEffect(() => {
+    const el = videoRef.current
+    if (!el) return
+    const apply = () => {
+      for (const node of Array.from(el.querySelectorAll('track'))) {
+        if (!(node instanceof HTMLTrackElement)) continue
+        node.track.mode = node.dataset.trackId === subtitleId ? 'showing' : 'disabled'
+      }
+    }
+    apply()
+    // Text tracks are populated asynchronously after the element mounts.
+    el.addEventListener('loadedmetadata', apply)
+    return () => el.removeEventListener('loadedmetadata', apply)
+  }, [subtitleId, videoId, decodeRetry, hlsMode, playbackTracks])
 
   useEffect(() => {
     setShowRecommend(false)
@@ -698,6 +764,19 @@ export function VideoPlayerPage() {
               setShowRecommend(true)
             }}
           >
+            {/* One <track> per discovered subtitle; the WebVTT URL converts
+                sidecar/embedded sources on demand. Works for native playback
+                and for hls.js-fed MSE streams alike. */}
+            {playbackTracks?.subtitles.map(track => (
+              <track
+                key={track.id}
+                kind="subtitles"
+                src={getSubtitleUrl(video.id, track.id)}
+                srcLang={track.language ?? 'und'}
+                label={track.label}
+                data-track-id={track.id}
+              />
+            ))}
             Your browser does not support the video tag.
           </video>
 
@@ -773,6 +852,8 @@ export function VideoPlayerPage() {
             >
               <Maximize className="h-4 w-4" />
             </button>
+            <SubtitleMenu tracks={playbackTracks?.subtitles ?? []} value={subtitleId} onPick={selectSubtitle} />
+            <AudioMenu tracks={playbackTracks?.audio ?? []} value={hlsAudio} onPick={handleAudioPick} />
             <ChapterMenu times={chapterTimes} onSeek={seekToTime} />
             <SpeedMenu rate={playbackRate} onRate={changePlaybackRate} />
             <QualityMenu value={hlsMode ? hlsQuality : 'source'} onPick={handleQualityPick} software={softwareTranscode} />

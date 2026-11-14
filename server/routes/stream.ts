@@ -19,6 +19,7 @@ import {
 } from '../core/media'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { createRateLimiter } from '../core/rate-limit'
+import { ensureSubtitleVtt, listPlaybackTracks, subtitleCachePath } from '../core/subtitles'
 import { clearJob, journalJob, readJob } from '../core/job-journal'
 import {
   HW_ENCODER_CANDIDATES, LIVE_SCALE_CAP, cachedEncoders,
@@ -41,6 +42,8 @@ const thumbnailLimiter = createRateLimiter({ capacity: 100, refillPerSecond: 25 
 const hlsManifestLimiter = createRateLimiter({ capacity: 20, refillPerSecond: 2 })
 const shotsLimiter = createRateLimiter({ capacity: 30, refillPerSecond: 1 })
 const remuxLimiter = createRateLimiter({ capacity: 6, refillPerSecond: 0.2 })
+// Listing is a cheap probe; fetching a .vtt can convert one track on demand.
+const subtitleLimiter = createRateLimiter({ capacity: 40, refillPerSecond: 3 })
 
 // --- Video streaming ---
 app.get('/video-stream/:videoId', async (req, res) => {
@@ -131,6 +134,90 @@ app.get('/video-stream/:videoId', async (req, res) => {
     else res.destroy()
   }
 })
+// --- Playback tracks (subtitles + audio) ---
+// The player renders one <track> per subtitle entry; each .vtt URL converts the
+// sidecar or embedded stream on demand. The same list works for native and
+// live-transcode playback: HTML text tracks sit on top of the media element
+// regardless of whether hls.js feeds it through MSE.
+app.get('/api/videos/:videoId/tracks', async (req, res) => {
+  try {
+    // The first call per video runs a header probe, so it needs the same
+    // per-client budget as the other job-triggering GETs.
+    if (!subtitleLimiter.take(req.ip ?? 'local')) {
+      res.status(429).json({ success: false, error: 'Too many track requests — try again in a moment' })
+      return
+    }
+    const { videoId } = req.params
+    const resolved = lookupVideoRaw(videoId)
+    if (!resolved) {
+      res.status(404).json({ success: false, error: 'Video not found' })
+      return
+    }
+    const tracks = await listPlaybackTracks(videoId, resolved.path)
+    res.json({ success: true, data: tracks })
+  } catch (err) {
+    console.error('[playback-tracks] failed:', err)
+    if (!res.headersSent) res.status(500).json({ success: false, error: 'Could not read this video\'s tracks' })
+  }
+})
+
+app.get('/api/videos/:videoId/subtitles/:file', async (req, res) => {
+  try {
+    const { videoId } = req.params
+    // Sidecar ids are `sc-<hash>`, embedded ones `em-<stream ordinal>`; the
+    // strict shape keeps path separators and traversal attempts out.
+    const file = String(req.params.file)
+    const match = /^((?:sc-[0-9a-f]{1,16})|(?:em-\d{1,3}))\.vtt$/i.exec(file)
+    if (!match) {
+      res.status(404).json({ success: false, error: 'Not found' })
+      return
+    }
+    if (!subtitleLimiter.take(req.ip ?? 'local')) {
+      res.status(429).json({ success: false, error: 'Too many subtitle requests' })
+      return
+    }
+    const trackId = match[1]
+    const resolved = lookupVideoRaw(videoId)
+    if (!resolved) {
+      res.status(404).json({ success: false, error: 'Video not found' })
+      return
+    }
+    const { subtitles } = await listPlaybackTracks(videoId, resolved.path)
+    const track = subtitles.find(entry => entry.id === trackId)
+    if (!track) {
+      res.status(404).json({ success: false, error: 'Subtitle track not found' })
+      return
+    }
+    let ready: boolean
+    try {
+      ready = await ensureSubtitleVtt(videoId, resolved.path, track)
+    } catch (err) {
+      if (isFfmpegQueueFull(err)) {
+        res.status(503).json({ success: false, error: 'The subtitle converter is busy — try again in a moment' })
+        return
+      }
+      throw err
+    }
+    if (!ready) {
+      res.status(404).json({ success: false, error: 'This subtitle track could not be converted' })
+      return
+    }
+    const cachePath = subtitleCachePath(videoId, track.id)
+    const stat = fs.statSync(cachePath)
+    res.writeHead(200, {
+      'Content-Type': 'text/vtt; charset=utf-8',
+      'Content-Length': stat.size,
+      // Short-lived: regenerating a sidecar is as cheap as re-reading it, and a
+      // subtitle file edited next to the video should show up on the next play.
+      // Private: subtitle text is content, not a shared proxy asset.
+      'Cache-Control': 'private, max-age=300',
+    })
+    streamFile(cachePath, res)
+  } catch (err) {
+    console.error('[subtitle-vtt] failed:', err)
+    if (!res.headersSent) res.status(500).json({ success: false, error: 'Subtitle unavailable' })
+  }
+})
 // --- HLS live-transcode playback ---
 // The manifest request doubles as the transcode trigger: the first fetcher
 // starts ffmpeg and waits for the first segment, later fetchers join the run
@@ -147,7 +234,7 @@ app.get('/video-stream/:videoId/hls/index.m3u8', (req, res) => {
   // Express 4 leaves an async rejection unanswered (no error middleware hop),
   // and the fire-and-forget form below hides it as an unhandledRejection —
   // attach a terminal catch so the player gets a real 500 instead of hanging.
-  requestHlsManifest(res, req.params.videoId, parseHlsQuality(req.query.q)).catch(err => {
+  requestHlsManifest(res, req.params.videoId, parseHlsQuality(req.query.q), parseHlsAudio(req.query.a)).catch(err => {
     console.error('[hls-manifest] failed:', err)
     if (!res.headersSent) res.status(500).json({ success: false, error: 'HLS manifest unavailable' })
   })
@@ -157,15 +244,17 @@ app.get('/video-stream/:videoId/hls/:file', (req, res) => {
   const { videoId } = req.params
   const file = String(req.params.file)
   const quality = parseHlsQuality(req.query.q)
+  const audio = parseHlsAudio(req.query.a)
   // Only run-token segment names are served; anything else (and any path
   // separator) is a miss. .ts.tmp files stay invisible for the same reason.
   if (!/^seg[a-z0-9]+_\d{5}\.ts$/i.test(file)) {
     res.status(404).json({ success: false, error: 'Not found' })
     return
   }
-  touchHlsActivity(videoId, quality)
-  bumpCacheAccess(getHlsTierDir(videoId, quality))
-  const segPath = path.join(getHlsTierDir(videoId, quality), file)
+  touchHlsActivity(videoId, quality, audio)
+  const tierDir = getHlsTierDir(videoId, quality, audio)
+  bumpCacheAccess(tierDir)
+  const segPath = path.join(tierDir, file)
   let stat: fs.Stats
   try {
     stat = fs.statSync(segPath)
@@ -195,8 +284,9 @@ app.get('/api/videos/:videoId/hls-status', (req, res) => {
     return
   }
   const quality = parseHlsQuality(req.query.q)
-  const key = hlsJobKey(videoId, quality)
-  touchHlsActivity(videoId, quality)
+  const audio = parseHlsAudio(req.query.a)
+  const key = hlsJobKey(videoId, quality, audio)
+  touchHlsActivity(videoId, quality, audio)
   const progress = hlsProgress.get(key)
   if (progress) {
     res.json({ success: true, data: progress })
@@ -209,7 +299,7 @@ app.get('/api/videos/:videoId/hls-status', (req, res) => {
       running: false,
       percent: 0,
       speed: null,
-      done: hlsManifestCompleted(videoId, quality),
+      done: hlsManifestCompleted(videoId, quality, audio),
       // A cooled-down failure rides along so the player can explain why the
       // transcode button won't help right now.
       ...(cooled ? { error: cooled.error } : {}),
@@ -499,9 +589,16 @@ const HLS_QUALITY_LONG_SIDE: Record<HlsQuality, number> = { '1080': 1920, '720':
 function parseHlsQuality(raw: unknown): HlsQuality {
   return raw === '720' || raw === '480' ? raw : '1080'
 }
-// Jobs and progress are keyed per video AND per tier: two tiers of one video
-// can transcode side by side (e.g. a phone on 720p and the desktop on 1080p).
-const hlsJobKey = (videoId: string, quality: HlsQuality) => `${videoId}:${quality}`
+// Audio stream ordinal for `-map 0:a:<n>`. Native playback cannot switch audio
+// tracks, so a mismatch simply asks for a separate transcode tier.
+function parseHlsAudio(raw: unknown): number {
+  const value = Number(raw)
+  return Number.isInteger(value) && value >= 0 && value <= 15 ? value : 0
+}
+// Jobs and progress are keyed per video, per tier AND per audio stream: two
+// tiers or two audio tracks of one video can transcode side by side (e.g. a
+// phone on 720p and the desktop on 1080p with Japanese audio).
+const hlsJobKey = (videoId: string, quality: HlsQuality, audio: number) => `${videoId}:${quality}:${audio}`
 
 export interface HlsProgress { percent: number; speed: number | null; running: boolean; done?: boolean; error?: string; degraded?: boolean }
 const hlsProgress = new Map<string, HlsProgress>()
@@ -509,6 +606,8 @@ const hlsProgress = new Map<string, HlsProgress>()
 export interface HlsJob {
   videoId: string
   quality: HlsQuality
+  /** Audio stream ordinal mapped by this run (`0:a:<audio>`). */
+  audio: number
   runId: string
   dir: string
   proc: ReturnType<typeof spawn> | null
@@ -548,48 +647,49 @@ function activeHlsFailureCooldown(key: string): { at: number; error: string } | 
   return entry
 }
 
-function hlsManifestPath(videoId: string, quality: HlsQuality): string {
-  return path.join(getHlsTierDir(videoId, quality), 'index.m3u8')
+function hlsManifestPath(videoId: string, quality: HlsQuality, audio: number): string {
+  return path.join(getHlsTierDir(videoId, quality, audio), 'index.m3u8')
 }
 
 // A completed transcode is a self-contained VOD: ffmpeg only writes
 // #EXT-X-ENDLIST once the whole source has been converted.
-function hlsManifestCompleted(videoId: string, quality: HlsQuality): boolean {
+function hlsManifestCompleted(videoId: string, quality: HlsQuality, audio: number): boolean {
   try {
-    return fs.readFileSync(hlsManifestPath(videoId, quality), 'utf8').includes('#EXT-X-ENDLIST')
+    return fs.readFileSync(hlsManifestPath(videoId, quality, audio), 'utf8').includes('#EXT-X-ENDLIST')
   } catch {
     return false
   }
 }
 
-function touchHlsActivity(videoId: string, quality: HlsQuality): void {
-  const job = hlsJobs.get(hlsJobKey(videoId, quality))
+function touchHlsActivity(videoId: string, quality: HlsQuality, audio: number): void {
+  const job = hlsJobs.get(hlsJobKey(videoId, quality, audio))
   if (job) job.lastActivity = Date.now()
 }
 
 // Wipes the only state a finished-but-never-completed run can leave: a
 // directory whose EVENT playlist has no ENDLIST. Called before a fresh
 // transcode starts and once at server startup.
-function removeUnfinishedHlsDir(videoId: string, quality: HlsQuality): void {
-  try { fs.rmSync(getHlsTierDir(videoId, quality), { recursive: true, force: true }) } catch { /* best effort */ }
-  hlsProgress.delete(hlsJobKey(videoId, quality))
+function removeUnfinishedHlsDir(videoId: string, quality: HlsQuality, audio: number): void {
+  try { fs.rmSync(getHlsTierDir(videoId, quality, audio), { recursive: true, force: true }) } catch { /* best effort */ }
+  hlsProgress.delete(hlsJobKey(videoId, quality, audio))
 }
 
 function settleHlsJob(job: HlsJob, ok: boolean, error?: string): void {
   if (job.settled) return
   job.settled = true
   if (job.idleTimer) { clearInterval(job.idleTimer); job.idleTimer = null }
-  if (hlsJobs.get(hlsJobKey(job.videoId, job.quality)) === job) hlsJobs.delete(hlsJobKey(job.videoId, job.quality))
+  const key = hlsJobKey(job.videoId, job.quality, job.audio)
+  if (hlsJobs.get(key) === job) hlsJobs.delete(key)
   const degradedFlag = job.softwareFallback ? { degraded: true } : {}
-  if (ok && hlsManifestCompleted(job.videoId, job.quality)) {
-    hlsProgress.set(hlsJobKey(job.videoId, job.quality), { percent: 100, speed: null, running: false, done: true, ...degradedFlag })
-    hlsFailureCooldowns.delete(hlsJobKey(job.videoId, job.quality))
+  if (ok && hlsManifestCompleted(job.videoId, job.quality, job.audio)) {
+    hlsProgress.set(key, { percent: 100, speed: null, running: false, done: true, ...degradedFlag })
+    hlsFailureCooldowns.delete(key)
     enforceCacheLimitQuietly()
   } else {
-    removeUnfinishedHlsDir(job.videoId, job.quality)
-    hlsProgress.set(hlsJobKey(job.videoId, job.quality), { percent: 0, speed: null, running: false, error: error ?? 'Transcoding failed', ...degradedFlag })
+    removeUnfinishedHlsDir(job.videoId, job.quality, job.audio)
+    hlsProgress.set(key, { percent: 0, speed: null, running: false, error: error ?? 'Transcoding failed', ...degradedFlag })
     if (!job.abortReason) {
-      hlsFailureCooldowns.set(hlsJobKey(job.videoId, job.quality), { at: Date.now(), error: error ?? 'Transcoding failed' })
+      hlsFailureCooldowns.set(key, { at: Date.now(), error: error ?? 'Transcoding failed' })
     }
   }
 }
@@ -603,14 +703,14 @@ function abandonHlsJob(job: HlsJob, reason: string): void {
   if (!job.launched) settleHlsJob(job, false, reason)
 }
 
-function startHlsTranscode(videoId: string, quality: HlsQuality, srcPath: string, durationSeconds: number | undefined): HlsJob {
-  const key = hlsJobKey(videoId, quality)
+function startHlsTranscode(videoId: string, quality: HlsQuality, srcPath: string, durationSeconds: number | undefined, audio: number): HlsJob {
+  const key = hlsJobKey(videoId, quality, audio)
   const existing = hlsJobs.get(key)
   if (existing) return existing
-  const dir = getHlsTierDir(videoId, quality)
+  const dir = getHlsTierDir(videoId, quality, audio)
   fs.mkdirSync(dir, { recursive: true })
   const job: HlsJob = {
-    videoId, quality, runId: Date.now().toString(36), dir,
+    videoId, quality, audio, runId: Date.now().toString(36), dir,
     proc: null, launched: false, settled: false, abortReason: null,
     lastActivity: Date.now(), idleTimer: null,
     softwareFallback: false, lastErrorTail: '', manifestWaiters: 0,
@@ -706,15 +806,14 @@ function startHlsTranscode(videoId: string, quality: HlsQuality, srcPath: string
       // Capital -map 0:V:0 for the same reason as the remux path: embedded
       // cover art is a real "Video: mjpeg (attached pic)" stream, and a file
       // that puts it first would get its poster transcoded instead.
-      '-map', '0:V:0', '-map', '0:a:0?',
+      '-map', '0:V:0', '-map', `0:a:${audio}?`,
       ...activePlan.videoArgs,
       '-vf', activePlan.filterChain ?? LIVE_SCALE_CAP,
       ...activePlan.audioArgs,
       // -sn is a hard constraint, not a preference: MPEG-TS carries only
       // bitmap subtitles (DVB), so text tracks (SRT/ASS) cannot ride along.
-      // Embedded subtitles are reachable through the remux path instead —
-      // surfacing them here needs a WebVTT rendition plus player-side track
-      // selection, which the player does not have yet.
+      // Both sidecar and embedded text subtitles reach the player as external
+      // WebVTT <track>s instead (see /api/videos/:id/subtitles/*.vtt).
       '-sn', '-dn',
       '-force_key_frames', `expr:gte(t,n_forced*${HLS_SEGMENT_SECONDS})`,
       '-f', 'hls',
@@ -803,20 +902,39 @@ function startHlsTranscode(videoId: string, quality: HlsQuality, srcPath: string
 
 // A directory left behind by a crashed server or an abandoned run holds an
 // EVENT playlist that can never finish — wipe it so a fresh play re-transcodes.
-function ensureFreshHlsState(videoId: string, quality: HlsQuality): void {
-  if (hlsJobs.has(hlsJobKey(videoId, quality))) return
-  if (!fs.existsSync(getHlsTierDir(videoId, quality))) return
-  if (!hlsManifestCompleted(videoId, quality)) removeUnfinishedHlsDir(videoId, quality)
+function ensureFreshHlsState(videoId: string, quality: HlsQuality, audio: number): void {
+  if (hlsJobs.has(hlsJobKey(videoId, quality, audio))) return
+  if (!fs.existsSync(getHlsTierDir(videoId, quality, audio))) return
+  if (!hlsManifestCompleted(videoId, quality, audio)) removeUnfinishedHlsDir(videoId, quality, audio)
 }
 
-async function answerHlsManifest(res: express.Response, videoId: string, quality: HlsQuality): Promise<void> {
-  const manifestPath = hlsManifestPath(videoId, quality)
-  bumpCacheAccess(getHlsTierDir(videoId, quality))
+// Segment URIs are relative, so a browser resolving them against the manifest
+// URL drops its query string. Without re-attaching q/a the segment route cannot
+// tell 720p from 1080p or audio track 2 from the default one. Rewriting the
+// playlist lines keeps every request self-describing.
+function decorateHlsManifest(text: string, quality: HlsQuality, audio: number): string {
+  // Plain string assembly: the server bundle runs in a bare VM context in the
+  // tests, where URLSearchParams is not a global.
+  const params = [
+    quality !== '1080' ? `q=${quality}` : '',
+    audio > 0 ? `a=${audio}` : '',
+  ].filter(Boolean).join('&')
+  if (!params) return text
+  const query = `?${params}`
+  return text
+    .split('\n')
+    .map(line => (/^seg[a-z0-9]+_\d{5}\.ts$/i.test(line.trim()) ? `${line.trim()}${query}` : line))
+    .join('\n')
+}
+
+async function answerHlsManifest(res: express.Response, videoId: string, quality: HlsQuality, audio: number): Promise<void> {
+  const manifestPath = hlsManifestPath(videoId, quality, audio)
+  bumpCacheAccess(getHlsTierDir(videoId, quality, audio))
   // The playlist is rewritten in place on every segment completion, so one
   // unlucky read can land mid-write; retry briefly before giving up.
   for (let attempt = 0; ; attempt++) {
     try {
-      const text = fs.readFileSync(manifestPath, 'utf8')
+      const text = decorateHlsManifest(fs.readFileSync(manifestPath, 'utf8'), quality, audio)
       res.writeHead(200, {
         'Content-Type': 'application/vnd.apple.mpegurl',
         'Content-Length': Buffer.byteLength(text),
@@ -836,21 +954,21 @@ async function answerHlsManifest(res: express.Response, videoId: string, quality
   }
 }
 
-async function requestHlsManifest(res: express.Response, videoId: string, quality: HlsQuality): Promise<void> {
+async function requestHlsManifest(res: express.Response, videoId: string, quality: HlsQuality, audio: number): Promise<void> {
   const resolved = lookupVideoRaw(videoId)
   if (!resolved) {
     res.status(404).json({ success: false, error: 'Video not found' })
     return
   }
-  if (hlsManifestCompleted(videoId, quality)) {
-    await answerHlsManifest(res, videoId, quality)
+  if (hlsManifestCompleted(videoId, quality, audio)) {
+    await answerHlsManifest(res, videoId, quality, audio)
     return
   }
-  ensureFreshHlsState(videoId, quality)
+  ensureFreshHlsState(videoId, quality, audio)
   // A recent genuine failure (ffmpeg died on the source) blocks immediate
   // restarts — the retry would burn a transcode slot to fail the same way.
-  const cooled = activeHlsFailureCooldown(hlsJobKey(videoId, quality))
-  if (cooled && !hlsJobs.has(hlsJobKey(videoId, quality))) {
+  const cooled = activeHlsFailureCooldown(hlsJobKey(videoId, quality, audio))
+  if (cooled && !hlsJobs.has(hlsJobKey(videoId, quality, audio))) {
     res.status(503).json({
       success: false,
       error: `Live transcoding of this video failed recently (${cooled.error}). Retry is paused for a few minutes — the source file may be corrupt or unreadable.`,
@@ -876,10 +994,10 @@ async function requestHlsManifest(res: express.Response, videoId: string, qualit
     }
   }
   const duration = loadData().videoMeta[videoId]?.duration
-  const job = startHlsTranscode(videoId, quality, resolved.path, duration)
+  const job = startHlsTranscode(videoId, quality, resolved.path, duration, audio)
   job.manifestWaiters += 1
   try {
-    touchHlsActivity(videoId, quality)
+    touchHlsActivity(videoId, quality, audio)
     // A player that navigates away while this request still waits for the first
     // segment must not keep the job alive: the 200ms touch below would otherwise
     // refresh the idle clock for the full 30 seconds and hold one of the two HLS
@@ -904,14 +1022,14 @@ async function requestHlsManifest(res: express.Response, videoId: string, qualit
       // would wait forever on a segment the new run will never write.
       const firstSegment = path.join(job.dir, `seg${job.runId}_00000.ts`)
       if (fs.existsSync(firstSegment)) {
-        await answerHlsManifest(res, videoId, quality)
+        await answerHlsManifest(res, videoId, quality, audio)
         return
       }
       // The player is right here waiting for the stream — that is activity too,
       // or a slow-to-start run would be abandoned mid-startup.
-      touchHlsActivity(videoId, quality)
+      touchHlsActivity(videoId, quality, audio)
       if (job.settled) {
-        const reason = hlsProgress.get(hlsJobKey(videoId, quality))?.error ?? 'The live transcode could not start'
+        const reason = hlsProgress.get(hlsJobKey(videoId, quality, audio))?.error ?? 'The live transcode could not start'
         res.status(503).json({ success: false, error: reason })
         return
       }
@@ -1949,10 +2067,12 @@ app.get('/api/shots/:videoId/:index', (req, res) => {
 // A cache directory is either `<id>` (the 1080p tier) or `<id>-p<height>`;
 // the startup sweep judges each tier's playlist on its own and leaves
 // unrecognized names alone.
-function hlsDirTier(name: string): { videoId: string; quality: HlsQuality } | null {
-  const tier = /^(v_[a-z0-9]{1,16})-p(720|480)$/.exec(name)
-  if (tier) return { videoId: tier[1], quality: tier[2] as HlsQuality }
-  if (/^v_[a-z0-9]{1,16}$/.test(name)) return { videoId: name, quality: '1080' }
+function hlsDirTier(name: string): { videoId: string; quality: HlsQuality; audio: number } | null {
+  if (/^v_[a-z0-9]{1,16}$/.test(name)) return { videoId: name, quality: '1080', audio: 0 }
+  const tier = /^(v_[a-z0-9]{1,16})(?:-p(720|480))?(?:-a(\d{1,2}))?$/.exec(name)
+  if (tier && (tier[2] || tier[3])) {
+    return { videoId: tier[1], quality: (tier[2] as HlsQuality) ?? '1080', audio: Number(tier[3] ?? 0) }
+  }
   return null
 }
 
@@ -1962,7 +2082,7 @@ export function cleanupStaleHlsDirs(): number {
     for (const entry of fs.readdirSync(HLS_DIR, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue
       const tier = hlsDirTier(entry.name)
-      if (tier && !hlsManifestCompleted(tier.videoId, tier.quality)) {
+      if (tier && !hlsManifestCompleted(tier.videoId, tier.quality, tier.audio)) {
         try { fs.rmSync(path.join(HLS_DIR, entry.name), { recursive: true, force: true }); wiped++ } catch { /* best effort */ }
       }
     }

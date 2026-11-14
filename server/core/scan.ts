@@ -3,7 +3,7 @@ import fsp from 'fs/promises'
 import path from 'path'
 import chokidar, { type FSWatcher } from 'chokidar'
 import type { AppData, ScanPathDefault, VideoInfo, VideoMeta, WatchState } from './types'
-import { VIDEO_EXTENSIONS, SHOTS_DIR, THUMB_DIR, getThumbPath, getCoverPath, getFaceThumbPath, getRemuxPath, getAllHlsDirs } from './paths'
+import { VIDEO_EXTENSIONS, SHOTS_DIR, THUMB_DIR, getThumbPath, getCoverPath, getFaceThumbPath, getRemuxPath, getAllHlsDirs, getSubtitleDir } from './paths'
 import { defaultMeta, loadData, persistVideoPurge, persistScanSnapshot, loadScanSnapshot, persistVideoMetas } from './data'
 import { getMetaVersion, getCollectionsVersion } from './library-version'
 
@@ -654,6 +654,7 @@ function purgeVideoData(data: AppData, videoId: string) {
     try { fs.rmSync(path.join(THUMB_DIR, `${videoId}${suffix}`), { force: true }) } catch { /* best effort */ }
   }
   try { fs.rmSync(path.join(SHOTS_DIR, videoId), { recursive: true, force: true }) } catch { /* best effort */ }
+  try { fs.rmSync(getSubtitleDir(videoId), { recursive: true, force: true }) } catch { /* best effort */ }
   try { fs.rmSync(getRemuxPath(videoId), { force: true }) } catch { /* best effort */ }
   for (const dir of getAllHlsDirs(videoId)) {
     try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* best effort */ }

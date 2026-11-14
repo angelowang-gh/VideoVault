@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks } from './types'
 
 const BASE = '/api'
 
@@ -105,8 +105,14 @@ export const api = {
     body: JSON.stringify({}),
   }),
   getRemuxProgress: (videoId: string) => request<{ running: boolean; percent: number; speed: number | null; done?: boolean; error?: string }>(`/videos/${videoId}/remux-progress`),
-  getHlsStatus: (videoId: string, quality?: HlsQuality) =>
-    request<HlsTranscodeStatus>(`/videos/${videoId}/hls-status${quality && quality !== '1080' ? `?q=${quality}` : ''}`),
+  getHlsStatus: (videoId: string, quality?: HlsQuality, audio = 0) => {
+    const params = new URLSearchParams()
+    if (quality && quality !== '1080') params.set('q', quality)
+    if (audio > 0) params.set('a', String(audio))
+    const query = params.toString()
+    return request<HlsTranscodeStatus>(`/videos/${videoId}/hls-status${query ? `?${query}` : ''}`)
+  },
+  getPlaybackTracks: (videoId: string) => request<PlaybackTracks>(`/videos/${videoId}/tracks`),
   convertVideo: (videoId: string) => request<{ started: boolean }>(`/videos/${videoId}/convert`, { method: 'POST', body: JSON.stringify({}) }),
   batchConvert: (videoIds: string[]) =>
     request<{ queued: number; skipped: Array<{ videoId: string; reason: string }> }>('/videos/batch-convert', {
@@ -490,12 +496,26 @@ export function getVideoStreamUrl(videoId: string): string {
   return `/video-stream/${videoId}`
 }
 
+// Subtitle tracks plus embedded audio streams, read once per player open.
+export function getPlaybackTracksUrl(videoId: string): string {
+  return `/api/videos/${videoId}/tracks`
+}
+
+// The WebVTT rendition of one subtitle track (converted server-side on demand).
+export function getSubtitleUrl(videoId: string, trackId: string): string {
+  return `/api/videos/${videoId}/subtitles/${trackId}.vtt`
+}
+
 // The on-the-fly transcode stream for codecs the browser cannot decode. The
 // first fetch of the manifest starts the transcode server-side, so opening
 // this URL is what kicks the conversion off. Each quality tier caches in its
 // own server-side directory.
-export function getHlsManifestUrl(videoId: string, quality?: HlsQuality): string {
-  return `/video-stream/${videoId}/hls/index.m3u8${quality && quality !== '1080' ? `?q=${quality}` : ''}`
+export function getHlsManifestUrl(videoId: string, quality?: HlsQuality, audio = 0): string {
+  const params = new URLSearchParams()
+  if (quality && quality !== '1080') params.set('q', quality)
+  if (audio > 0) params.set('a', String(audio))
+  const query = params.toString()
+  return `/video-stream/${videoId}/hls/index.m3u8${query ? `?${query}` : ''}`
 }
 
 // Whether the app itself runs on the machine that hosts the server. On the

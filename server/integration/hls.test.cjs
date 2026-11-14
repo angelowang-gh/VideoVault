@@ -148,7 +148,49 @@ function makeHevcMp4(dir, name) {
   return out
 }
 
-async function fixture(t, files) {
+// Same HEVC source with two audio tracks, so the audio-selector tier can be
+// observed: `-map 0:a:1` must read a different stream than the default.
+function makeHevcMp4MultiAudio(dir, name) {
+  const out = path.join(dir, name)
+  const result = spawnSync(ffmpegPath, [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', 'testsrc=duration=30:size=320x180:rate=10',
+    '-f', 'lavfi', '-i', 'sine=duration=30:frequency=440',
+    '-f', 'lavfi', '-i', 'sine=duration=30:frequency=880',
+    '-map', '0:v:0', '-map', '1:a:0', '-map', '2:a:0',
+    '-c:v', 'libx265', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-tag:v', 'hvc1',
+    '-c:a', 'aac',
+    '-metadata:s:a:0', 'language=eng', '-metadata:s:a:1', 'language=jpn',
+    '-shortest', '-movflags', '+faststart',
+    '-f', 'mp4', out,
+  ], { timeout: 120000 })
+  assert.equal(result.status, 0, `ffmpeg could not generate the dual-audio HEVC MP4: ${result.stderr}`)
+  return out
+}
+
+// HEVC source with a real mov_text subtitle stream, so the embedded-subtitle
+// extraction path (`-map 0:s:<n>` → WebVTT) runs end to end.
+function makeHevcMp4WithSubtitles(dir, name) {
+  const srt = path.join(dir, `sub-${Math.random().toString(36).slice(2)}.srt`)
+  fs.writeFileSync(srt, '1\n00:00:01,000 --> 00:00:03,000\nEmbedded line\n')
+  const out = path.join(dir, name)
+  const result = spawnSync(ffmpegPath, [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', 'testsrc=duration=30:size=320x180:rate=10',
+    '-f', 'lavfi', '-i', 'sine=duration=30:frequency=440',
+    '-i', srt,
+    '-map', '0:v:0', '-map', '1:a:0', '-map', '2:s:0',
+    '-c:v', 'libx265', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-tag:v', 'hvc1',
+    '-c:a', 'aac', '-c:s', 'mov_text', '-metadata:s:s:0', 'language=eng',
+    '-t', '30', '-movflags', '+faststart',
+    '-f', 'mp4', out,
+  ], { timeout: 120000 })
+  fs.rmSync(srt, { force: true })
+  assert.equal(result.status, 0, `ffmpeg could not generate the subtitle HEVC MP4: ${result.stderr}`)
+  return out
+}
+
+async function fixture(t, files, { dualAudio = false, embeddedSubtitles = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-hls-'))
   let server
   t.after(async () => {
@@ -158,11 +200,15 @@ async function fixture(t, files) {
   })
   const dirA = path.join(root, 'library-a')
   fs.mkdirSync(dirA)
+  const make = embeddedSubtitles ? makeHevcMp4WithSubtitles : dualAudio ? makeHevcMp4MultiAudio : makeHevcMp4
   for (const name of files) {
-    if (name.endsWith('.mp4')) fs.copyFileSync(makeHevcMp4(path.join(os.tmpdir()), 'seed.mp4'), path.join(dirA, name))
-    else fs.writeFileSync(path.join(dirA, name), Buffer.alloc(2048, 7))
+    if (name.endsWith('.mp4')) {
+      const seedName = `seed-${Math.random().toString(36).slice(2)}.mp4`
+      make(os.tmpdir(), seedName)
+      fs.copyFileSync(path.join(os.tmpdir(), seedName), path.join(dirA, name))
+      fs.rmSync(path.join(os.tmpdir(), seedName), { force: true })
+    } else fs.writeFileSync(path.join(dirA, name), Buffer.alloc(2048, 7))
   }
-  fs.rmSync(path.join(os.tmpdir(), 'seed.mp4'), { force: true })
   server = await startServer(root)
   const scan = await server.request('POST', '/api/scan-paths', { body: { path: dirA } })
   assert.equal(scan.status, 200, scan.text)
@@ -174,7 +220,7 @@ async function fixture(t, files) {
 function segmentNames(manifestText) {
   return manifestText
     .split('\n')
-    .map(line => line.trim())
+    .map(line => line.trim().replace(/\?.*$/, ''))
     .filter(line => /^seg[a-z0-9]+_\d{5}\.ts$/.test(line))
 }
 
@@ -302,6 +348,13 @@ test('a ?q=720 request caches into its own tier directory', async t => {
 
   const seg = segmentNames(manifest.text)[0]
   assert.ok(seg, 'the 720p manifest lists real segments')
+  // Segment URIs are relative, so the browser drops the manifest's query when
+  // resolving them. The playlist must re-attach the tier selector or the
+  // segment request would look in the default directory.
+  const rawSegment = manifest.text.split('\n').map(line => line.trim()).find(line => /^seg[a-z0-9]+_\d{5}\.ts\?q=720$/.test(line))
+  assert.ok(rawSegment, '720p segment URIs carry the tier query')
+  const resolved = await f.server.request('GET', `/video-stream/${id}/hls/${rawSegment}`)
+  assert.equal(resolved.status, 200, resolved.text)
   const fetched = await f.server.request('GET', `/video-stream/${id}/hls/${seg}?q=720`)
   assert.equal(fetched.status, 200, fetched.text)
   assert.equal(fetched.headers['content-type'], 'video/mp2t')
@@ -340,6 +393,68 @@ test('two quality tiers of one video transcode side by side', async t => {
   // own directory actually holds.
   const crossFetch = await f.server.request('GET', `/video-stream/${id}/hls/${seg720}`)
   assert.equal(crossFetch.status, 404, 'a 720p segment is invisible to the default tier')
+})
+
+test('an ?a=1 manifest transcodes the second audio stream into its own tier', async t => {
+  const f = await fixture(t, ['multi.mp4'], { dualAudio: true })
+  const id = generateVideoId(path.join(f.dirA, 'multi.mp4'))
+
+  // Discovery feeds the player's audio menu: both streams, in container order.
+  const tracks = JSON.parse((await f.server.request('GET', `/api/videos/${id}/tracks`)).text).data
+  assert.equal(tracks.audio.length, 2)
+  assert.equal(tracks.audio[0].language, 'en')
+  assert.equal(tracks.audio[1].language, 'ja')
+
+  const manifest = await f.server.request('GET', `/video-stream/${id}/hls/index.m3u8?a=1`)
+  assert.equal(manifest.status, 200, manifest.text)
+  assert.ok(fs.existsSync(path.join(f.dataDir, 'hls', `${id}-a1`, 'index.m3u8')), 'the second audio stream caches in its own tier')
+  assert.ok(!fs.existsSync(path.join(f.dataDir, 'hls', id)), 'the default audio tier stays untouched')
+  const rawSegment = manifest.text.split('\n').map(line => line.trim()).find(line => /^seg[a-z0-9]+_\d{5}\.ts\?a=1$/.test(line))
+  assert.ok(rawSegment, 'audio-tier segment URIs carry the audio selector')
+  const seg = await f.server.request('GET', `/video-stream/${id}/hls/${rawSegment}`)
+  assert.equal(seg.status, 200, seg.text)
+
+  const status = JSON.parse((await f.server.request('GET', `/api/videos/${id}/hls-status?a=1`)).text).data
+  assert.ok(status.running || status.done, 'status is tracked per audio tier')
+  const fallback = JSON.parse((await f.server.request('GET', `/api/videos/${id}/hls-status?a=bogus`)).text).data
+  assert.equal(fallback.running, false, 'an invalid audio selector falls back to the default tier')
+})
+
+test('sidecar subtitles are discovered and converted to WebVTT on demand', async t => {
+  const f = await fixture(t, ['clip.mp4'])
+  const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
+  fs.writeFileSync(path.join(f.dirA, 'clip.en.srt'), '1\n00:00:01,000 --> 00:00:03,000\nHello sidecar\n')
+
+  const tracks = JSON.parse((await f.server.request('GET', `/api/videos/${id}/tracks`)).text).data
+  const sidecar = tracks.subtitles.find(track => track.source === 'sidecar')
+  assert.ok(sidecar, 'the .en.srt next to the video must be listed')
+  assert.equal(sidecar.label, 'English')
+  assert.equal(sidecar.language, 'en')
+
+  const vtt = await f.server.request('GET', `/api/videos/${id}/subtitles/${sidecar.id}.vtt`)
+  assert.equal(vtt.status, 200, vtt.text)
+  assert.match(vtt.headers['content-type'], /text\/vtt/)
+  assert.match(vtt.text, /^WEBVTT/)
+  assert.match(vtt.text, /Hello sidecar/)
+  // Unknown track ids and traversal-looking names are simple misses.
+  assert.equal((await f.server.request('GET', `/api/videos/${id}/subtitles/sc-00000000.vtt`)).status, 404)
+  assert.equal((await f.server.request('GET', `/api/videos/${id}/subtitles/..%2F..%2Fetc%2Fpasswd.vtt`)).status, 404)
+})
+
+test('embedded text subtitles are extracted to WebVTT on demand', async t => {
+  const f = await fixture(t, ['subs.mp4'], { embeddedSubtitles: true })
+  const id = generateVideoId(path.join(f.dirA, 'subs.mp4'))
+
+  const tracks = JSON.parse((await f.server.request('GET', `/api/videos/${id}/tracks`)).text).data
+  const embedded = tracks.subtitles.find(track => track.source === 'embedded')
+  assert.ok(embedded, 'the mov_text stream must be listed')
+  assert.equal(embedded.label, 'English')
+  assert.match(embedded.id, /^em-\d+$/)
+
+  const vtt = await f.server.request('GET', `/api/videos/${id}/subtitles/${embedded.id}.vtt`)
+  assert.equal(vtt.status, 200, vtt.text)
+  assert.match(vtt.text, /^WEBVTT/)
+  assert.match(vtt.text, /Embedded line/)
 })
 
 test('transcode plans cap the long side per quality tier', async t => {

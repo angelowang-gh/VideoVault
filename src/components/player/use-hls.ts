@@ -17,6 +17,9 @@ export function useHlsPlayback(
 ) {
   const [hlsMode, setHlsMode] = useState(false)
   const [quality, setQualityState] = useState<HlsQuality>('1080')
+  // Audio stream ordinal mapped by the server-side transcode. Switching tracks
+  // means a different ffmpeg mapping, so it gets its own cache tier and reload.
+  const [audio, setAudioState] = useState(0)
   const [hlsStatus, setHlsStatus] = useState<HlsTranscodeStatus | null>(null)
   // The server's reason for the last transcode failure (cooldown text rides
   // along in the status), shown in the decode-failure panel so a corrupt
@@ -37,6 +40,7 @@ export function useHlsPlayback(
   useEffect(() => {
     setHlsMode(false)
     setQualityState('1080')
+    setAudioState(0)
     setHlsStatus(null)
     setLastError(null)
   }, [videoId])
@@ -46,12 +50,12 @@ export function useHlsPlayback(
   // Keeps the status poll alive only until the transcode reports done; once
   // settled there is nothing left to watch.
   const [hlsSettled, setHlsSettled] = useState(false)
-  useEffect(() => { setHlsSettled(false) }, [hlsMode, videoId, quality])
+  useEffect(() => { setHlsSettled(false) }, [hlsMode, videoId, quality, audio])
   useEffect(() => { if (!hlsMode || !videoId) setHlsStatus(null) }, [hlsMode, videoId])
 
   const pollHlsStatus = () => {
     if (!hlsMode || !videoId) return
-    api.getHlsStatus(videoId, quality)
+    api.getHlsStatus(videoId, quality, audio)
       .then(s => {
         setHlsStatus(s)
         if (s.done) setHlsSettled(true)
@@ -81,7 +85,7 @@ export function useHlsPlayback(
     if (!el) return
     let cancelled = false
     let instance: { destroy: () => void } | null = null
-    const manifestUrl = getHlsManifestUrl(videoId, quality)
+    const manifestUrl = getHlsManifestUrl(videoId, quality, audio)
     void (async () => {
       let streamReady = false
       let failureDetail: string | null = null
@@ -134,7 +138,7 @@ export function useHlsPlayback(
       cancelled = true
       instance?.destroy()
     }
-  }, [hlsMode, videoId, quality, videoRef, markUnplayable])
+  }, [hlsMode, videoId, quality, audio, videoRef, markUnplayable])
 
   const start = useCallback(() => {
     setLastError(null)
@@ -149,14 +153,22 @@ export function useHlsPlayback(
     pendingSeekRef.current = seekFrom ?? null
     setQualityState(next)
   }, [])
+  // Audio switching restarts the transcode on the same tier; the position is
+  // carried over exactly like a tier switch.
+  const setAudio = useCallback((next: number, seekFrom?: number) => {
+    pendingSeekRef.current = seekFrom ?? null
+    setAudioState(next)
+  }, [])
 
   return {
     hlsMode,
     hlsStatus,
     lastError,
     quality,
+    audio,
     start,
     stop,
     setQuality,
+    setAudio,
   }
 }

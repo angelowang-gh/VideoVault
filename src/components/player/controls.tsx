@@ -1,7 +1,7 @@
 import { useState } from 'react'
-import { Scaling, Milestone, Layers } from 'lucide-react'
+import { Captions, Languages, Layers, Milestone, Scaling } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import type { HlsQuality } from '@/lib/types'
+import type { AudioTrackInfo, HlsQuality, SubtitleTrack } from '@/lib/types'
 
 export type FitMode = 'contain' | 'cover' | 'fill'
 export type RatioOption = 'auto' | '16:9' | '4:3' | '3:2' | '1:1' | '2.35:1'
@@ -233,6 +233,106 @@ export function ChapterMenu({ times, onSeek }: {
               >
                 <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">#{i + 1}</span>
                 <span className="ml-auto tabular-nums text-foreground">{format(time)}</span>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+const MENU_ITEM_CLS = (active: boolean) =>
+  cn(
+    "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-surface-hover transition-smooth",
+    active ? "text-primary font-medium" : "text-foreground"
+  )
+
+// Subtitle picker: off plus every sidecar/embedded track the server found.
+// Selecting one flips the corresponding <track>'s mode; the choice is persisted
+// per video by the player, so the same subtitle comes back on the next open.
+export function SubtitleMenu({ tracks, value, onPick }: {
+  tracks: SubtitleTrack[]
+  value: string | null
+  onPick: (trackId: string | null) => void
+}) {
+  const [open, setOpen] = useState(false)
+  if (tracks.length === 0) return null
+  return (
+    <div className="relative" onKeyDown={e => { if (e.key === 'Escape' && open) { e.stopPropagation(); setOpen(false) } }}>
+      <button
+        onClick={() => setOpen(!open)}
+        title="Subtitles"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        className={cn(
+          'rounded-md bg-background/70 p-1.5 transition-smooth hover:text-foreground',
+          value ? 'text-primary' : 'text-muted-foreground',
+        )}
+      >
+        <Captions className="h-4 w-4" />
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" aria-hidden="true" onClick={() => setOpen(false)} />
+          <div className="absolute right-0 top-full z-50 mt-1 max-h-72 w-52 overflow-y-auto scrollbar-thin rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
+            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Subtitles</p>
+            <button onClick={() => { onPick(null); setOpen(false) }} className={MENU_ITEM_CLS(value === null)}>
+              Off
+            </button>
+            {tracks.map(track => (
+              <button
+                key={track.id}
+                onClick={() => { onPick(track.id); setOpen(false) }}
+                className={MENU_ITEM_CLS(value === track.id)}
+                title={track.source === 'sidecar' ? `Sidecar file (${track.format})` : `Embedded stream (${track.format})`}
+              >
+                <span className="truncate">{track.label}</span>
+                <span className="ml-auto shrink-0 text-[10px] uppercase text-muted-foreground">{track.format}</span>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+// Audio picker for multi-track sources. Native playback cannot switch tracks,
+// so a non-default choice starts the live transcode where the server maps that
+// audio stream; the caller owns that decision.
+export function AudioMenu({ tracks, value, onPick }: {
+  tracks: AudioTrackInfo[]
+  value: number
+  onPick: (audioIndex: number) => void
+}) {
+  const [open, setOpen] = useState(false)
+  if (tracks.length < 2) return null
+  return (
+    <div className="relative" onKeyDown={e => { if (e.key === 'Escape' && open) { e.stopPropagation(); setOpen(false) } }}>
+      <button
+        onClick={() => setOpen(!open)}
+        title="Audio track"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        className="flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
+      >
+        <Languages className="h-4 w-4" />
+        {tracks[value]?.language ?? value + 1}
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" aria-hidden="true" onClick={() => setOpen(false)} />
+          <div className="absolute right-0 top-full z-50 mt-1 max-h-72 w-56 overflow-y-auto scrollbar-thin rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
+            <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Audio</p>
+            {tracks.map(track => (
+              <button
+                key={track.index}
+                onClick={() => { onPick(track.index); setOpen(false) }}
+                className={MENU_ITEM_CLS(value === track.index)}
+              >
+                <span className="truncate">{track.label}</span>
+                {track.default && <span className="ml-auto shrink-0 text-[10px] text-muted-foreground">default</span>}
               </button>
             ))}
           </div>

@@ -1,0 +1,395 @@
+import fs from 'fs'
+import path from 'path'
+import { getSubtitleDir, toExternalPath } from './paths'
+import {
+  isFfmpegCancelled, isFfmpegQueueFull, runFfmpeg, probeVideoInfoCached,
+  type ProbeInfo,
+} from './media'
+
+// Subtitle discovery for the player. Two sources feed the same WebVTT files:
+// sidecar subtitles next to the video (movie.en.srt, movie.zh-CN.vtt...) and
+// text subtitle streams embedded in the container. Conversion never happens on
+// this side up front — the player asks for a track list, then the <track>
+// element fetches a .vtt URL, which converts on demand and caches the result
+// under data/subtitles/<videoId>/.
+
+export type SubtitleSource = 'sidecar' | 'embedded'
+
+export interface SubtitleTrack {
+  /** Stable across requests; also the cache file name (`sc-<hash>` / `em-<n>`). */
+  id: string
+  label: string
+  /** BCP-47-ish language code for `<track srclang>`, or null when unknown. */
+  language: string | null
+  source: SubtitleSource
+  /** Source container/codec, shown in the menu (srt, ass, subrip...). */
+  format: string
+  default: boolean
+}
+
+export interface AudioTrackInfo {
+  /** Ordinal among audio streams — the `-map 0:a:<index>` value. */
+  index: number
+  label: string
+  language: string | null
+  codec: string
+  channels: number | null
+  default: boolean
+}
+
+export interface PlaybackTracks {
+  subtitles: SubtitleTrack[]
+  audio: AudioTrackInfo[]
+}
+
+const SUBTITLE_EXTENSIONS = new Set(['.srt', '.vtt', '.ass', '.ssa'])
+
+// Recognized language tokens: the name is what the menu shows, the code goes
+// into `srclang`. Matching is case-insensitive and tolerates the usual ISO
+// 639-1/639-2 forms plus common "chs/cht" style suffixes.
+const LANGUAGES: Record<string, { code: string; label: string }> = {
+  en: { code: 'en', label: 'English' },
+  eng: { code: 'en', label: 'English' },
+  zh: { code: 'zh', label: 'Chinese' },
+  chi: { code: 'zh', label: 'Chinese' },
+  zho: { code: 'zh', label: 'Chinese' },
+  chs: { code: 'zh-CN', label: 'Chinese (Simplified)' },
+  hans: { code: 'zh-CN', label: 'Chinese (Simplified)' },
+  'zh-cn': { code: 'zh-CN', label: 'Chinese (Simplified)' },
+  'zh-hans': { code: 'zh-CN', label: 'Chinese (Simplified)' },
+  cht: { code: 'zh-TW', label: 'Chinese (Traditional)' },
+  hant: { code: 'zh-TW', label: 'Chinese (Traditional)' },
+  'zh-tw': { code: 'zh-TW', label: 'Chinese (Traditional)' },
+  'zh-hant': { code: 'zh-TW', label: 'Chinese (Traditional)' },
+  ja: { code: 'ja', label: 'Japanese' },
+  jpn: { code: 'ja', label: 'Japanese' },
+  ko: { code: 'ko', label: 'Korean' },
+  kor: { code: 'ko', label: 'Korean' },
+  fr: { code: 'fr', label: 'French' },
+  fre: { code: 'fr', label: 'French' },
+  fra: { code: 'fr', label: 'French' },
+  de: { code: 'de', label: 'German' },
+  ger: { code: 'de', label: 'German' },
+  deu: { code: 'de', label: 'German' },
+  es: { code: 'es', label: 'Spanish' },
+  spa: { code: 'es', label: 'Spanish' },
+  it: { code: 'it', label: 'Italian' },
+  ita: { code: 'it', label: 'Italian' },
+  pt: { code: 'pt', label: 'Portuguese' },
+  por: { code: 'pt', label: 'Portuguese' },
+  'pt-br': { code: 'pt-BR', label: 'Portuguese (Brazil)' },
+  ru: { code: 'ru', label: 'Russian' },
+  rus: { code: 'ru', label: 'Russian' },
+  ar: { code: 'ar', label: 'Arabic' },
+  ara: { code: 'ar', label: 'Arabic' },
+  th: { code: 'th', label: 'Thai' },
+  tha: { code: 'th', label: 'Thai' },
+  vi: { code: 'vi', label: 'Vietnamese' },
+  vie: { code: 'vi', label: 'Vietnamese' },
+  nl: { code: 'nl', label: 'Dutch' },
+  dut: { code: 'nl', label: 'Dutch' },
+  nld: { code: 'nl', label: 'Dutch' },
+  pl: { code: 'pl', label: 'Polish' },
+  pol: { code: 'pl', label: 'Polish' },
+  tr: { code: 'tr', label: 'Turkish' },
+  tur: { code: 'tr', label: 'Turkish' },
+  sv: { code: 'sv', label: 'Swedish' },
+  swe: { code: 'sv', label: 'Swedish' },
+  da: { code: 'da', label: 'Danish' },
+  dan: { code: 'da', label: 'Danish' },
+  fi: { code: 'fi', label: 'Finnish' },
+  fin: { code: 'fi', label: 'Finnish' },
+  no: { code: 'no', label: 'Norwegian' },
+  nor: { code: 'no', label: 'Norwegian' },
+  cs: { code: 'cs', label: 'Czech' },
+  cze: { code: 'cs', label: 'Czech' },
+  ces: { code: 'cs', label: 'Czech' },
+  hu: { code: 'hu', label: 'Hungarian' },
+  hun: { code: 'hu', label: 'Hungarian' },
+  el: { code: 'el', label: 'Greek' },
+  gre: { code: 'el', label: 'Greek' },
+  ell: { code: 'el', label: 'Greek' },
+  he: { code: 'he', label: 'Hebrew' },
+  heb: { code: 'he', label: 'Hebrew' },
+  hi: { code: 'hi', label: 'Hindi' },
+  hin: { code: 'hi', label: 'Hindi' },
+  uk: { code: 'uk', label: 'Ukrainian' },
+  ukr: { code: 'uk', label: 'Ukrainian' },
+  ro: { code: 'ro', label: 'Romanian' },
+  rum: { code: 'ro', label: 'Romanian' },
+  ron: { code: 'ro', label: 'Romanian' },
+  id: { code: 'id', label: 'Indonesian' },
+  ind: { code: 'id', label: 'Indonesian' },
+  ms: { code: 'ms', label: 'Malay' },
+  may: { code: 'ms', label: 'Malay' },
+  msa: { code: 'ms', label: 'Malay' },
+  fa: { code: 'fa', label: 'Persian' },
+  per: { code: 'fa', label: 'Persian' },
+  fas: { code: 'fa', label: 'Persian' },
+  bn: { code: 'bn', label: 'Bengali' },
+  ben: { code: 'bn', label: 'Bengali' },
+  ta: { code: 'ta', label: 'Tamil' },
+  tam: { code: 'ta', label: 'Tamil' },
+  te: { code: 'te', label: 'Telugu' },
+  tel: { code: 'te', label: 'Telugu' },
+  ml: { code: 'ml', label: 'Malayalam' },
+  mal: { code: 'ml', label: 'Malayalam' },
+  tl: { code: 'tl', label: 'Filipino' },
+  fil: { code: 'fil', label: 'Filipino' },
+}
+
+const FORCED_TOKENS = new Set(['forced', 'for'])
+const SDH_TOKENS = new Set(['sdh', 'cc', 'hi', 'hoh'])
+
+function lookupLanguage(token: string | undefined): { code: string; label: string } | null {
+  if (!token) return null
+  const normalized = token.trim().toLowerCase().replace(/_/g, '-')
+  const direct = LANGUAGES[normalized]
+  if (direct) return direct
+  const primary = normalized.split('-')[0]
+  return primary ? LANGUAGES[primary] ?? null : null
+}
+
+// 32-bit FNV-1a. The id only needs stability across requests, not uniqueness
+// against an adversary: it is looked up in the freshly scanned sidecar list.
+function fnv1a(value: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+interface SidecarEntry extends SubtitleTrack {
+  sourcePath: string
+}
+
+// Sidecar files share the video's base name and add dot-separated suffixes
+// before the subtitle extension: "Movie.srt", "Movie.en.srt",
+// "Movie.zh-CN.forced.srt". Only files in the same directory count.
+function scanSidecars(videoPath: string): SidecarEntry[] {
+  const dir = path.dirname(videoPath)
+  const videoExt = path.extname(videoPath)
+  const base = path.basename(videoPath, videoExt)
+  const prefix = `${base.toLowerCase()}.`
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const tracks: SidecarEntry[] = []
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    const lower = entry.name.toLowerCase()
+    const ext = path.extname(lower)
+    if (!SUBTITLE_EXTENSIONS.has(ext)) continue
+    if (!lower.startsWith(prefix)) continue
+    // "Movie.srt" has no suffix at all; "Movie.en.srt" carries the language.
+    const tail = entry.name.slice(base.length, entry.name.length - ext.length)
+    const tokens = tail.split('.').filter(Boolean)
+    const language = tokens.map(lookupLanguage).find(Boolean) ?? null
+    const forced = tokens.some(token => FORCED_TOKENS.has(token.toLowerCase()))
+    const sdh = tokens.some(token => SDH_TOKENS.has(token.toLowerCase()))
+    const suffix = [forced ? 'Forced' : '', sdh ? 'SDH' : ''].filter(Boolean).join(' ')
+    const label = language
+      ? `${language.label}${suffix ? ` (${suffix})` : ''}`
+      : suffix || tokens.join(' ') || 'Subtitles'
+    tracks.push({
+      id: `sc-${fnv1a(entry.name)}`,
+      label,
+      language: language?.code ?? null,
+      source: 'sidecar',
+      format: ext.slice(1),
+      default: false,
+      sourcePath: path.join(dir, entry.name),
+    })
+  }
+  // Stable menu order: language first, then file name (folded into the id).
+  tracks.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id))
+  return uniquifyLabels(tracks)
+}
+
+function uniquifyLabels<T extends SubtitleTrack>(tracks: T[]): T[] {
+  const seen = new Map<string, number>()
+  for (const track of tracks) {
+    const count = (seen.get(track.label) ?? 0) + 1
+    seen.set(track.label, count)
+    if (count > 1) track.label = `${track.label} (${count})`
+  }
+  return tracks
+}
+
+export function listSidecarSubtitles(videoPath: string): SubtitleTrack[] {
+  return scanSidecars(videoPath).map(({ sourcePath: _sourcePath, ...track }) => track)
+}
+
+export function listEmbeddedSubtitles(info: ProbeInfo): SubtitleTrack[] {
+  return (info.subtitleStreams ?? []).map((stream, i) => {
+    const language = lookupLanguage(stream.language)
+    return {
+      id: `em-${stream.ordinal}`,
+      label: language?.label ?? `Embedded ${i + 1} (${stream.codec})`,
+      language: language?.code ?? null,
+      source: 'embedded',
+      format: stream.codec,
+      default: stream.default,
+    }
+  })
+}
+
+const CHANNEL_LABELS: Record<number, string> = { 1: 'Mono', 2: 'Stereo', 6: '5.1', 8: '7.1' }
+
+export function listAudioTracks(info: ProbeInfo): AudioTrackInfo[] {
+  return (info.audioStreams ?? []).map((stream, index) => {
+    const language = lookupLanguage(stream.language)
+    const parts = [
+      language?.label ?? `Track ${index + 1}`,
+      stream.codec.toUpperCase(),
+      stream.channels ? CHANNEL_LABELS[stream.channels] ?? `${stream.channels}ch` : '',
+    ]
+    return {
+      index,
+      label: parts.filter(Boolean).join(' · '),
+      language: language?.code ?? null,
+      codec: stream.codec,
+      channels: stream.channels ?? null,
+      default: stream.default,
+    }
+  })
+}
+
+// --- Track listing (cached probe) ---
+// The endpoint is polled once per player open; a probe per open would spawn an
+// ffmpeg just to read the container header. Sidecars are cheap enough to rescan
+// every time (they can appear without a library rescan), the embedded streams
+// come from a short-lived cache.
+const TRACK_CACHE_TTL_MS = 60_000
+const trackCache = new Map<string, { at: number; embedded: SubtitleTrack[]; audio: AudioTrackInfo[] }>()
+const trackJobs = new Map<string, Promise<PlaybackTracks>>()
+
+// A sidecar and an embedded stream can describe the same language; suffixing
+// duplicates keeps the menu unambiguous. Embedded entries are cloned because
+// uniquifyLabels mutates labels and the cache reuses those objects.
+function composeTracks(sidecars: SubtitleTrack[], embedded: SubtitleTrack[], audio: AudioTrackInfo[]): PlaybackTracks {
+  return {
+    subtitles: uniquifyLabels([...sidecars, ...embedded.map(track => ({ ...track }))]),
+    audio,
+  }
+}
+
+export function listPlaybackTracks(videoId: string, videoPath: string): Promise<PlaybackTracks> {
+  const cached = trackCache.get(videoId)
+  if (cached && Date.now() - cached.at < TRACK_CACHE_TTL_MS) {
+    // Sidecars may have changed since the cache entry was written; only the
+    // embedded streams and audio come from the cached probe.
+    return Promise.resolve(composeTracks(listSidecarSubtitles(videoPath), cached.embedded, cached.audio))
+  }
+  const pending = trackJobs.get(videoId)
+  if (pending) return pending
+  const job = (async () => {
+    const sidecars = listSidecarSubtitles(videoPath)
+    let info: ProbeInfo = {}
+    try {
+      info = await probeVideoInfoCached(videoId, videoPath)
+    } catch (err) {
+      // Shutdown cancels the probe; a full queue is a temporary miss. Either
+      // way sidecars still work — only embedded tracks/audio stay empty.
+      if (isFfmpegCancelled(err)) throw err
+    }
+    const embedded = listEmbeddedSubtitles(info)
+    const audio = listAudioTracks(info)
+    trackCache.set(videoId, { at: Date.now(), embedded, audio })
+    return composeTracks(sidecars, embedded, audio)
+  })()
+  trackJobs.set(videoId, job)
+  void job.finally(() => trackJobs.delete(videoId)).catch(() => {})
+  return job
+}
+
+export function resetPlaybackTrackCache(): void {
+  trackCache.clear()
+}
+
+// --- WebVTT conversion ---
+const vttJobs = new Map<string, Promise<boolean>>()
+
+export function subtitleCachePath(videoId: string, trackId: string): string {
+  return path.join(getSubtitleDir(videoId), `${trackId}.vtt`)
+}
+
+function isFresh(cachePath: string, sourcePath: string): boolean {
+  try {
+    return fs.statSync(cachePath).size > 0
+      && fs.statSync(cachePath).mtimeMs >= fs.statSync(sourcePath).mtimeMs
+  } catch {
+    return false
+  }
+}
+
+// Converts (or extracts) one track into its cached WebVTT file. Concurrent
+// requests for the same track share one ffmpeg job; conversion runs through the
+// shared pool, so playback and thumbnails keep their slots.
+export function ensureSubtitleVtt(videoId: string, videoPath: string, track: SubtitleTrack): Promise<boolean> {
+  const outPath = subtitleCachePath(videoId, track.id)
+  let sourcePath: string | null = null
+  if (track.source === 'sidecar') {
+    sourcePath = scanSidecars(videoPath).find(entry => entry.id === track.id)?.sourcePath ?? null
+    if (!sourcePath) return Promise.resolve(false)
+  }
+  if (isFresh(outPath, sourcePath ?? videoPath)) return Promise.resolve(true)
+
+  const key = `${videoId}:${track.id}`
+  const pending = vttJobs.get(key)
+  if (pending) return pending
+  const job = (async () => {
+    fs.mkdirSync(path.dirname(outPath), { recursive: true })
+    const tmpPath = `${outPath}.tmp-${Date.now()}.vtt`
+    try {
+      let ok = false
+      if (track.source === 'sidecar' && sourcePath) {
+        if (path.extname(sourcePath).toLowerCase() === '.vtt') {
+          // Already WebVTT — a byte copy avoids an ffmpeg round trip.
+          fs.copyFileSync(sourcePath, tmpPath)
+          ok = true
+        } else {
+          ok = await runFfmpeg(['-i', toExternalPath(sourcePath), '-f', 'webvtt', toExternalPath(tmpPath)], 60_000)
+        }
+      } else {
+        const ordinal = Number(track.id.slice('em-'.length))
+        if (Number.isInteger(ordinal) && ordinal >= 0) {
+          // Demux only: `-map 0:s:<n>` extracts the stream without decoding
+          // video or audio, so a feature-length file settles in seconds.
+          ok = await runFfmpeg([
+            '-i', toExternalPath(videoPath),
+            '-map', `0:s:${ordinal}`,
+            '-f', 'webvtt', toExternalPath(tmpPath),
+          ], 120_000)
+        }
+      }
+      const converted = ok && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0
+      if (converted) fs.renameSync(tmpPath, outPath)
+      else fs.rmSync(tmpPath, { force: true })
+      return converted
+    } catch (err) {
+      try { fs.rmSync(tmpPath, { force: true }) } catch { /* gone already */ }
+      // Cancellation and a full queue are not conversion verdicts — let the
+      // route answer 503 instead of caching a failure.
+      if (isFfmpegCancelled(err) || isFfmpegQueueFull(err)) throw err
+      return false
+    }
+  })()
+  vttJobs.set(key, job)
+  void job.finally(() => vttJobs.delete(key)).catch(() => {})
+  return job
+}
+
+/** Test hook: the sidecar scan with its source paths, and cache invalidation. */
+export const __subtitleTest = {
+  scanSidecars,
+  listEmbeddedSubtitles,
+  listAudioTracks,
+  subtitleCachePath,
+  resetTrackCache: resetPlaybackTrackCache,
+}

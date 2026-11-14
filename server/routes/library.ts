@@ -18,7 +18,7 @@ import {
   seedScanPathDefaults, applyScanPathDefaults, lookupVideoRaw,
 } from '../core/scan'
 import type { RawVideoEntry, ScanPathHealth } from '../core/scan'
-import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs, toExternalPath } from '../core/paths'
+import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs, getSubtitleDir, toExternalPath } from '../core/paths'
 import { captureProbeMeta, probeVideoInfoCached, isDecodeFailureCached } from '../core/media'
 import { getVideoMetaDeltaSince, getMetaVersion, getFacetVersion, getCollectionsVersion, getFaceVersion } from '../core/library-version'
 import { getMetaBackfillStatus, setMetaBackfillPaused } from '../core/meta-backfill'
@@ -1794,6 +1794,11 @@ function migrateVideoData(data: AppData, oldId: string, newId: string) {
   if (fs.existsSync(fromDir) && !fs.existsSync(toDir)) {
     try { fs.renameSync(fromDir, toDir) } catch { /* keep the cache under the old id */ }
   }
+  const fromSubs = getSubtitleDir(oldId)
+  const toSubs = getSubtitleDir(newId)
+  if (fs.existsSync(fromSubs) && !fs.existsSync(toSubs)) {
+    try { fs.renameSync(fromSubs, toSubs) } catch { /* keep the cache under the old id */ }
+  }
   const fromRemux = getRemuxPath(oldId)
   const toRemux = getRemuxPath(newId)
   if (fs.existsSync(fromRemux) && !fs.existsSync(toRemux)) {
@@ -1803,10 +1808,14 @@ function migrateVideoData(data: AppData, oldId: string, newId: string) {
   // abandoned rather than renamed; finished VOD caches just follow the id.
   hlsHook.abandon(oldId, 'The video moved — live transcoding restarts on the next play')
   const fromHlsDirs = getAllHlsDirs(oldId)
-  const toHlsDirs = getAllHlsDirs(newId)
-  for (let i = 0; i < fromHlsDirs.length; i++) {
-    if (fs.existsSync(fromHlsDirs[i]) && !fs.existsSync(toHlsDirs[i])) {
-      try { fs.renameSync(fromHlsDirs[i], toHlsDirs[i]) } catch { /* keep the cache under the old id */ }
+  for (const fromDir of fromHlsDirs) {
+    // Pair by the tier suffix (`-p720`, `-a1`...) instead of list position:
+    // alternate-audio tiers are discovered on disk and the two lists can differ
+    // in length.
+    const suffix = path.basename(fromDir).slice(oldId.length)
+    const toDir = path.join(HLS_DIR, `${newId}${suffix}`)
+    if (fs.existsSync(fromDir) && !fs.existsSync(toDir)) {
+      try { fs.renameSync(fromDir, toDir) } catch { /* keep the cache under the old id */ }
     }
   }
   persistVideoMigration(oldId, newId)

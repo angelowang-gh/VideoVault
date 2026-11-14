@@ -308,6 +308,23 @@ export function runFfmpegCapture(
 // `ffmpeg -i` prints the input's metadata (duration, EXIF make/model) to
 // stderr and exits non-zero because no output file is given. Shares the
 // ffmpeg process pool with thumbnail generation.
+export interface ProbeStreamInfo {
+  /** Absolute stream index in the container (`#0:<index>`). */
+  index: number
+  codec: string
+  language?: string
+  /** ffmpeg marks the container's default disposition with `(default)`. */
+  default: boolean
+}
+export interface ProbeAudioStream extends ProbeStreamInfo {
+  /** Channel count parsed from the stream line (2 = stereo, 6 = 5.1...). */
+  channels?: number
+}
+export interface ProbeSubtitleStream extends ProbeStreamInfo {
+  /** Ordinal among ALL subtitle streams — what `-map 0:s:<ordinal>` wants. */
+  ordinal: number
+}
+
 export interface ProbeInfo {
   /** First video stream's codec name (h264, vp6f, mpeg4...). */
   codec?: string
@@ -322,11 +339,34 @@ export interface ProbeInfo {
   audioCodec?: string
   duration?: number
   device?: string
+  /** Every audio stream, in container order (index = `-map 0:a:<n>` ordinal). */
+  audioStreams?: ProbeAudioStream[]
+  /** Text subtitle streams only — bitmap formats (PGS, DVD, DVB) cannot become WebVTT. */
+  subtitleStreams?: ProbeSubtitleStream[]
 }
 
 const probeJobs = new Map<string, Promise<ProbeInfo>>()
 
-function parseProbeOutput(stderr: string): ProbeInfo {
+// Subtitle codecs the WebVTT conversion can actually carry. Bitmap formats
+// (hdmv_pgs_subtitle, dvd_subtitle, dvb_subtitle, xsub) are intentionally
+// absent: rendering them as text is impossible without OCR.
+const TEXT_SUBTITLE_CODECS = new Set([
+  'subrip', 'srt', 'ass', 'ssa', 'mov_text', 'webvtt', 'text', 'microdvd',
+  'subviewer', 'subviewer1', 'jacosub', 'sami', 'realtext', 'mpl2', 'pjs',
+  'vplayer', 'stl', 'scc', 'aqtitle',
+])
+
+function parseChannelCount(rest: string): number | undefined {
+  const explicit = /(\d+) channels/i.exec(rest)
+  if (explicit) return Number(explicit[1])
+  if (/\bmono\b/i.test(rest)) return 1
+  if (/\bstereo\b/i.test(rest)) return 2
+  if (/\b7\.1\b/.test(rest)) return 8
+  if (/\b5\.1\b/.test(rest)) return 6
+  return undefined
+}
+
+export function parseProbeOutput(stderr: string): ProbeInfo {
   const result: ProbeInfo = {}
   const durationMatch = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/)
   if (durationMatch) {
@@ -354,6 +394,34 @@ function parseProbeOutput(stderr: string): ProbeInfo {
   // "Stream #0:1: Audio: aac (LC), 48000 Hz, ..." — bare audio codec name.
   const audioMatch = stderr.match(/:\s*Audio:\s*([a-zA-Z0-9_]+)/)
   if (audioMatch) result.audioCodec = audioMatch[1].toLowerCase()
+  // Every audio/subtitle stream, for the player's track menus. The stream line
+  // carries the language in parentheses and `(default)` in its disposition;
+  // bitmap subtitle formats are left out because they cannot become WebVTT.
+  const streamPattern = /^\s*Stream #0:(\d+)(?:\[[^\]]*\])?(?:\(([^)]*)\))?: (Video|Audio|Subtitle): ([a-zA-Z0-9_]+)(.*)$/
+  let subtitleOrdinal = 0
+  // ffmpeg's stderr uses CRLF on Windows; split on either ending (a lone `\n`
+  // would leave a trailing `\r` that the line-anchored pattern cannot match).
+  for (const line of stderr.split(/\r?\n/)) {
+    const match = streamPattern.exec(line)
+    if (!match) continue
+    const index = Number(match[1])
+    const language = match[2] && match[2] !== 'und' ? match[2] : undefined
+    const kind = match[3]
+    const codec = match[4].toLowerCase()
+    const isDefault = /\(default\)/.test(line)
+    if (kind === 'Audio') {
+      ;(result.audioStreams ??= []).push({
+        index, codec, language, default: isDefault,
+        channels: parseChannelCount(match[5]),
+      })
+    } else if (kind === 'Subtitle') {
+      // The ordinal must count bitmap subtitles too: `-map 0:s:<n>` indexes
+      // all subtitle streams, not just the convertible ones.
+      const ordinal = subtitleOrdinal++
+      if (!TEXT_SUBTITLE_CODECS.has(codec)) continue
+      ;(result.subtitleStreams ??= []).push({ index, ordinal, codec, language, default: isDefault })
+    }
+  }
   const make = stderr.match(/^\s*make\s*:\s*(.+)$/mi)?.[1]?.trim()
   const model = stderr.match(/^\s*model\s*:\s*(.+)$/mi)?.[1]?.trim()
   if (make && model && make.toLowerCase() !== model.toLowerCase()) {
