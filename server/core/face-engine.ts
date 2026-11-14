@@ -342,9 +342,13 @@ async function downloadModels(): Promise<void> {
 
 // Kick the download off once; `force` lets the settings panel retry after a
 // failure. Resolves only when the models are on disk.
-export function ensureFaceModels(options: { force?: boolean } = {}): Promise<void> {
+export function ensureFaceModels(_options: { force?: boolean } = {}): Promise<void> {
   if (hasModels()) return Promise.resolve()
-  if (download && !options.force) return download
+  // Never start a second writer on the same `.part` file: two concurrent
+  // downloads interleave into one stream and extract a corrupt archive. A
+  // force retry only matters after the previous attempt settled (the finally
+  // clears `download`), so an active job is always joined instead.
+  if (download) return download
   download = downloadModels().finally(() => { download = null })
   return download
 }
