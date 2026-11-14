@@ -15,7 +15,7 @@ import {
 import { FACE_ENGINE_ID, FACE_MERGE_SUGGESTION_SIMILARITY, cosineSimilarity, ensureFaceModels, hasFaceModels, isValidFaceDescriptorForEngine } from '../core/face-engine'
 import { FACE_MERGE_EXCLUSIONS_KEY, reclusterFaceClusters } from '../core/face-recluster'
 import { getFaceVersion, noteFacesChanged } from '../core/library-version'
-import { isTrustedWriteRequest } from '../core/access'
+import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { prepareFaceMerge, listFaceMergeHistory, undoFaceMerge } from '../core/face-merge-history'
 import type { MergePair } from '../core/face-merge-history'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
@@ -30,6 +30,19 @@ const PEOPLE_WRITE_DENIED = 'People changes are only available to the host machi
 export function guardWrite(req: express.Request, res: express.Response): boolean {
   if (!isTrustedWriteRequest(req)) {
     res.status(403).json({ success: false, error: PEOPLE_WRITE_DENIED })
+    return false
+  }
+  return true
+}
+
+// Irreversible face/cluster deletions are host-only. The write-level guard
+// only proves the request came from the SPA, which on a password-less
+// deployment would let any LAN script delete faces and groups permanently.
+const PEOPLE_DELETE_DENIED = 'Destructive face changes are only available to local clients'
+
+export function guardDelete(req: express.Request, res: express.Response): boolean {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: PEOPLE_DELETE_DENIED })
     return false
   }
   return true
@@ -1265,7 +1278,7 @@ app.get('/api/face-clusters/:id/delete-impact', (req, res) => {
 })
 
 app.delete('/api/face-clusters/:id', (req, res) => {
-  if (!guardWrite(req, res)) return
+  if (!guardDelete(req, res)) return
   const { id } = req.params
   const data = loadData()
   const cluster = data.faceClusters[id]
@@ -1612,7 +1625,7 @@ app.get('/api/faces/:faceId/delete-impact', (req, res) => {
 })
 
 app.delete('/api/faces/:faceId', (req, res) => {
-  if (!guardWrite(req, res)) return
+  if (!guardDelete(req, res)) return
   const { faceId } = req.params
   const suppress = req.query.suppress !== '0'
   const data = loadData()

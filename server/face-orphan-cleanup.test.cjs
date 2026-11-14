@@ -468,6 +468,26 @@ test('purge deletes only single-face auto-named fragments and never reschedules 
   assert.equal(Object.keys(data.faceProcessed).length, 0, 'purge must not mark or unmark any video for re-analysis')
 })
 
+test('a purge whose thumbnail cannot be removed still commits the database and answers 200', async t => {
+  const { f, api } = await cleanupFixture(t)
+  const thumb = path.join(f.state.DATA_DIR, 'faces', 'noise-a.jpg')
+  // A directory at the thumbnail path makes the removal fail — the same shape
+  // as Windows' EPERM when an antivirus/indexer still holds the file open.
+  // The old loop deleted faces from memory and unlinked as it walked, so this
+  // failure answered 500 with the first clusters already gone from memory but
+  // still present on disk.
+  fs.rmSync(thumb, { force: true })
+  fs.mkdirSync(thumb)
+
+  const outcome = await purgeOrphans(api, ['unmatched'])
+  assert.equal(outcome.purged, 1, 'the purge is committed before any file is removed')
+  const data = f.state.getState()
+  assert.equal(data.faces['noise-a'], undefined, 'the face is gone from memory')
+  assert.equal(data.faceClusters.unmatched, undefined)
+  assert.equal(f.state.select("SELECT COUNT(*) AS n FROM faces WHERE id = 'noise-a'")[0].n, 0,
+    'the face row is gone from the database')
+})
+
 test('purge validates its payload', async t => {
   const { api } = await cleanupFixture(t)
   await api('POST', '/api/faces/orphan-cleanup/purge', { clusterIds: [] }, 400)

@@ -4,7 +4,7 @@ import type { AppData, Tag, VideoMeta } from '../core/types'
 import { app } from '../app'
 import { defaultMeta, loadData, persistSetting, persistTags, persistDeletedTag, persistVideoTags, persistVideoMeta, withDbTransaction } from '../core/data'
 import { findVideo } from '../core/scan'
-import { isTrustedWriteRequest } from '../core/access'
+import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
 
 // --- Shared write guards ---
@@ -34,6 +34,18 @@ function guardWrite(req: express.Request, res: express.Response): boolean {
 
 const VIDEO_ID_RE = /^v_[a-z0-9]{1,16}$/
 const isVideoId = (id: unknown): boolean => typeof id === 'string' && VIDEO_ID_RE.test(id)
+
+// A tag delete removes its id from every video at once and has no undo. The
+// write-level guard only proves the request came from the SPA, so on a
+// password-less deployment any LAN script could erase the whole taxonomy —
+// destructive deletes stay host-only, exactly like the orphan cleanup.
+function guardDelete(req: express.Request, res: express.Response): boolean {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Deleting is only available to local clients' })
+    return false
+  }
+  return guardWrite(req, res)
+}
 
 // VideoMeta is a closed shape: ffmpeg owns the probed fields, the user owns the
 // rest. Only the latter may arrive from a request, so an unknown key is
@@ -183,7 +195,7 @@ app.get('/api/tags/:id/impact', (req, res) => {
 })
 
 app.delete('/api/tags/:id', (req, res) => {
-  if (!guardWrite(req, res)) return
+  if (!guardDelete(req, res)) return
   const { id } = req.params
   const data = loadData()
   if (!data.tags.some(t => t.id === id)) {

@@ -6,7 +6,7 @@ import path from 'path'
 import express from 'express'
 import type { AppData, FaceCluster, FaceRecord } from '../core/types'
 import { app } from '../app'
-import { loadData, persistFaces } from '../core/data'
+import { loadData, persistFaces, reloadData, withDbTransaction } from '../core/data'
 import { getFaceThumbPath } from '../core/paths'
 import { getActiveVideoIds, scanDirectory } from '../core/scan'
 import { faceAnchorJoinSimilarity } from '../core/face-settings'
@@ -16,7 +16,7 @@ import type { MergePair } from '../core/face-merge-history'
 import {
   AUTO_CLUSTER_NAME_RE, compareStableIds, computeFaceCentroid, confirmFaceMerge,
   faceClusterEngine, faceMergeDraft, facesByClusterIndex, getExcludedMergePairs,
-  guardWrite, mergePairKey, personNameKey, tokenizeNameCandidates,
+  guardDelete, mergePairKey, personNameKey, tokenizeNameCandidates,
 } from './people'
 
 // --- Orphan cleanup ---
@@ -208,7 +208,7 @@ app.get('/api/faces/orphan-cleanup', async (_req, res) => {
 // the live library at apply time — the report may be minutes old and the
 // pipeline keeps mutating clusters underneath it.
 function mergeOrphanClusters(req: express.Request, res: express.Response, previewOnly: boolean): void {
-  if (!guardWrite(req, res)) return
+  if (!guardDelete(req, res)) return
   const { pairs } = req.body ?? {}
   if (!Array.isArray(pairs) || pairs.length === 0 || pairs.length > 1000
     || !pairs.every((pair: unknown) => !!pair && typeof pair === 'object' && !Array.isArray(pair)
@@ -324,7 +324,7 @@ function readClusterIds(req: express.Request, res: express.Response): string[] |
 }
 
 app.post('/api/faces/orphan-cleanup/purge/preview', (req, res) => {
-  if (!guardWrite(req, res)) return
+  if (!guardDelete(req, res)) return
   const clusterIds = readClusterIds(req, res)
   if (!clusterIds) return
   const data = loadData(true)
@@ -334,7 +334,7 @@ app.post('/api/faces/orphan-cleanup/purge/preview', (req, res) => {
 })
 
 app.post('/api/faces/orphan-cleanup/purge', (req, res) => {
-  if (!guardWrite(req, res)) return
+  if (!guardDelete(req, res)) return
   const clusterIds = readClusterIds(req, res)
   if (!clusterIds) return
   const data = loadData()
@@ -351,6 +351,11 @@ app.post('/api/faces/orphan-cleanup/purge', (req, res) => {
   const skipped: Array<{ clusterId: string; reason: string }> = []
   const facesByCluster = facesByClusterIndex(data)
   const activeIds = getActiveVideoIds(data)
+  // Decide first, mutate second: the old loop deleted faces from memory and
+  // unlinked thumbnails as it walked, so a later unlink failure (EPERM on a
+  // Windows thumbnail that is still open) answered 500 after the first
+  // clusters had already vanished from memory without ever reaching disk.
+  const accepted: Array<{ clusterId: string; faceIds: string[] }> = []
   for (const clusterId of [...new Set(clusterIds)]) {
     const cluster = data.faceClusters[clusterId]
     const activeMembers = (facesByCluster.get(clusterId) ?? [])
@@ -361,16 +366,32 @@ app.post('/api/faces/orphan-cleanup/purge', (req, res) => {
       skipped.push({ clusterId, reason: 'not-an-orphan' })
       continue
     }
-    for (const face of facesByCluster.get(clusterId) ?? []) {
-      delete data.faces[face.id]
-      removedFaceIds.push(face.id)
-      const thumb = getFaceThumbPath(face.id)
-      if (fs.existsSync(thumb)) fs.unlinkSync(thumb)
-    }
-    delete data.faceClusters[clusterId]
-    removedClusterIds.push(clusterId)
+    accepted.push({ clusterId, faceIds: (facesByCluster.get(clusterId) ?? []).map(face => face.id) })
   }
-  if (removedClusterIds.length > 0) persistFaces(removedFaceIds, removedClusterIds, [])
+  if (accepted.length > 0) {
+    // One transaction for the whole purge; a failure rolls every cluster back
+    // and the memory is reloaded so it cannot keep the half-applied state.
+    try {
+      withDbTransaction(() => {
+        for (const entry of accepted) {
+          for (const faceId of entry.faceIds) delete data.faces[faceId]
+          delete data.faceClusters[entry.clusterId]
+          removedFaceIds.push(...entry.faceIds)
+          removedClusterIds.push(entry.clusterId)
+        }
+        persistFaces(removedFaceIds, removedClusterIds, [])
+      })
+    } catch (err) {
+      reloadData()
+      res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Orphan cleanup failed' })
+      return
+    }
+    // Thumbnails are derived cache: delete them only after the database says
+    // the faces are gone, and never let a locked file fail the request.
+    for (const faceId of removedFaceIds) {
+      try { fs.rmSync(getFaceThumbPath(faceId), { force: true }) } catch { /* leftover cache file */ }
+    }
+  }
   res.json({ success: true, data: { purged: removedClusterIds.length, skipped } })
 })
 

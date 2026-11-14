@@ -3,7 +3,7 @@ import { v4 as uuidv4 } from 'uuid'
 import type { AppData, Collection, CollectionItem } from '../core/types'
 import { app } from '../app'
 import { loadData, persistCollections } from '../core/data'
-import { isTrustedWriteRequest } from '../core/access'
+import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
 
 // --- Collections (ordered manual lists) ---
@@ -91,8 +91,10 @@ app.get('/api/collections/:id/impact', (req, res) => {
 })
 
 app.delete('/api/collections/:id', (req, res) => {
-  if (!isTrustedWriteRequest(req)) {
-    res.status(403).json({ success: false, error: 'Collection changes are only available to the host machine or same-origin clients' })
+  // Deleting a list discards every entry in it and has no undo, so it stays
+  // host-only; the write-level guard would let any LAN script erase it.
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Deleting a collection is only available to local clients' })
     return
   }
   const data = loadData()

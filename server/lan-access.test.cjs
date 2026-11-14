@@ -340,3 +340,50 @@ test('filesystem enumeration and scan-path changes stay host-only', async t => {
   const hostAdd = await f.server.request('POST', '/api/scan-paths', { body: { path: f.root } })
   assert.equal(hostAdd.status, 200)
 })
+
+test('irreversible deletes stay host-only even for a same-origin LAN client', async t => {
+  const f = await fixture(t)
+  // Real rows to delete, so a regression would show up as lost data and not
+  // just as a status code.
+  const tag = await f.server.request('POST', '/api/tags', { body: { name: 'Keep me', color: 'blue' } })
+  assert.equal(tag.status, 200, tag.text)
+  const tagId = tag.body.data.id
+  const collection = await f.server.request('POST', '/api/collections', { body: { name: 'Keep me too' } })
+  assert.equal(collection.status, 200, collection.text)
+  const collectionId = collection.body.data.id
+  const sameOrigin = { Origin: `http://127.0.0.1:${f.server.port}` }
+  const deletes = [
+    ['DELETE', `/api/tags/${tagId}`],
+    ['DELETE', `/api/collections/${collectionId}`],
+    ['DELETE', '/api/faces/f_unknown'],
+    ['DELETE', '/api/face-clusters/c_unknown'],
+    ['POST', '/api/faces/orphan-cleanup/merge', { clusterIds: ['c_unknown'], confirm: true }],
+    ['POST', '/api/faces/orphan-cleanup/purge/preview', { clusterIds: ['c_unknown'] }],
+    ['POST', '/api/faces/orphan-cleanup/purge', { clusterIds: ['c_unknown'], token: 'x' }],
+    ['GET', '/api/videos/convert-settings?refresh=1'],
+  ]
+  for (const [method, route, body] of deletes) {
+    const response = await f.server.request(method, route, { body, remoteAddress: LAN_CLIENT, headers: sameOrigin })
+    assert.equal(response.status, 403,
+      `${method} ${route} must be host-only, got ${response.status}: ${response.text}`)
+    assert.match(response.body.error, /only available to local clients/)
+  }
+  const state = f.server.state.getState()
+  assert.equal(state.tags.some(entry => entry.id === tagId), true, 'the LAN delete must not remove the tag')
+  assert.equal(state.collections.some(entry => entry.id === collectionId), true,
+    'the LAN delete must not remove the collection')
+
+  // The host still owns these operations (with the usual preview token).
+  const tagImpact = await f.server.request('GET', `/api/tags/${tagId}/impact`)
+  assert.equal(tagImpact.status, 200, tagImpact.text)
+  const hostDelete = await f.server.request('DELETE', `/api/tags/${tagId}`, {
+    body: { previewToken: tagImpact.body.data.previewToken },
+  })
+  assert.equal(hostDelete.status, 200, hostDelete.text)
+  const collectionImpact = await f.server.request('GET', `/api/collections/${collectionId}/impact`)
+  assert.equal(collectionImpact.status, 200, collectionImpact.text)
+  const hostCollectionDelete = await f.server.request('DELETE', `/api/collections/${collectionId}`, {
+    body: { previewToken: collectionImpact.body.data.previewToken },
+  })
+  assert.equal(hostCollectionDelete.status, 200, hostCollectionDelete.text)
+})
