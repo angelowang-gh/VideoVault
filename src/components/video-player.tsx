@@ -45,6 +45,15 @@ export function VideoPlayerPage() {
   // link (refresh, bookmark, history entry) can point at a video that is not
   // loaded yet — fetch its record by id instead of giving up on it.
   const [fetchedVideo, setFetchedVideo] = useState<VideoFile | null>(null)
+  // One playback session per mounted player, with a monotonically increasing
+  // seq on every report. The server uses it to drop a late report (tab wake,
+  // buffered tunnel) that would otherwise drag progress backwards.
+  const progressSessionRef = useRef<string>(
+    (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+      ? crypto.randomUUID()
+      : `s_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`
+  )
+  const progressSeqRef = useRef(0)
   const fetchedVideoIdRef = useRef<string | null>(null)
   const video = videos.find(v => v.id === id) ?? fetchedVideo
   // Playback context arrives through the URL so it survives opening the player
@@ -487,10 +496,11 @@ export function VideoPlayerPage() {
       if (!el.duration || Number.isNaN(el.duration) || el.currentTime <= 0) return
       if (mode === 'throttled' && Date.now() - lastSaved < 4500) return
       lastSaved = Date.now()
+      const meta = { session: progressSessionRef.current, seq: ++progressSeqRef.current }
       if (mode === 'keepalive') {
-        api.saveProgressKeepalive(currentId, el.currentTime, el.duration)
+        api.saveProgressKeepalive(currentId, el.currentTime, el.duration, meta)
       } else {
-        saveProgress(currentId, el.currentTime, el.duration).catch(() => {})
+        saveProgress(currentId, el.currentTime, el.duration, meta).catch(() => {})
       }
     }
     const timer = setInterval(() => {

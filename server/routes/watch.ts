@@ -1,7 +1,7 @@
 import express from 'express'
 import type { WatchState } from '../core/types'
 import { app } from '../app'
-import { loadData, persistWatch, clearWatchRows, clearPlayEvents, recordPlayEvent, getPlayStats, readLibrarySnapshotRows } from '../core/data'
+import { loadData, persistWatch, persistWatchProgress, clearWatchRows, clearPlayEvents, getPlayStats, readLibrarySnapshotRows } from '../core/data'
 import { isTrustedWriteRequest } from '../core/access'
 
 // --- Watch state (progress + watched) ---
@@ -16,8 +16,32 @@ function isWatchComplete(position: number, duration: number): boolean {
 // client's playedAt: the client clock is not synchronised with ours, and a TV
 // box or VM with a slow clock would otherwise have every report rejected as
 // stale (progress frozen forever), while a fast clock would own the record.
-// Within one server the event loop already serialises the handlers, so the
-// latest arrived report is the latest state.
+//
+// Arrival order alone is still not enough. A phone that wakes from suspend or
+// a tunnel that buffers can deliver an old report after a newer one from
+// another device, which would drag the stored position backwards. Each client
+// playback session therefore stamps a monotonically increasing seq; anything at
+// or below the last seq that session sent is a late duplicate and is dropped.
+// The response always carries the authoritative state so the lagging client
+// can converge without a reload.
+const lastReportSeq = new Map<string, number>()
+const LAST_REPORT_SEQ_LIMIT = 4096
+
+function noteReportSeq(videoId: string, session: string, seq: number): boolean {
+  const key = `${videoId}\u0000${session}`
+  const last = lastReportSeq.get(key)
+  if (last !== undefined) return seq > last
+  // Insertion order is a fine eviction proxy here: sessions are short-lived.
+  if (lastReportSeq.size >= LAST_REPORT_SEQ_LIMIT) {
+    const oldest = lastReportSeq.keys().next().value
+    if (oldest !== undefined) lastReportSeq.delete(oldest)
+  }
+  return true
+}
+
+function storeReportSeq(videoId: string, session: string, seq: number): void {
+  lastReportSeq.set(`${videoId}\u0000${session}`, seq)
+}
 
 app.put('/api/videos/:id/progress', (req, res) => {
   if (!isTrustedWriteRequest(req)) {
@@ -34,15 +58,28 @@ app.put('/api/videos/:id/progress', (req, res) => {
     return
   }
   const body = req.body ?? {}
-  const { position, duration, playedAt } = body
+  const { position, duration, playedAt, session, seq } = body
   if (!Number.isFinite(position) || position < 0 || position > 2592000
     || (duration !== undefined && (!Number.isFinite(duration) || duration <= 0 || duration > 2592000))
-    || (playedAt !== undefined && (!Number.isFinite(playedAt) || playedAt < 0))) {
-    res.status(400).json({ success: false, error: 'Valid position, optional duration and optional playedAt are required' })
+    || (playedAt !== undefined && (!Number.isFinite(playedAt) || playedAt < 0))
+    || (session !== undefined && (typeof session !== 'string' || session.length === 0 || session.length > 128))
+    || (seq !== undefined && (!Number.isInteger(seq) || seq < 0))) {
+    res.status(400).json({ success: false, error: 'Valid position, optional duration, playedAt, session and seq are required' })
     return
   }
   const data = loadData()
   const previous = data.watchState[id]
+  // A report without a session/seq pair is accepted on arrival order alone
+  // (older clients); one that carries them is checked against that session.
+  if (typeof session === 'string' && Number.isInteger(seq)) {
+    if (!noteReportSeq(id, session, seq)) {
+      // Late duplicate from this session: keep the newer server state and send
+      // it back so the client corrects its local progress bar.
+      res.json({ success: true, applied: false, data: previous ?? null })
+      return
+    }
+    storeReportSeq(id, session, seq)
+  }
   const safeDuration = duration ?? previous?.duration ?? 0
   const watched = (Number.isFinite(safeDuration) && isWatchComplete(position, safeDuration)) || previous?.watched === true
   const state: WatchState = {
@@ -52,10 +89,9 @@ app.put('/api/videos/:id/progress', (req, res) => {
     lastPlayedAt: Date.now(),
   }
   data.watchState[id] = state
-  persistWatch(id)
-  // The same report feeds the per-session statistics log.
-  recordPlayEvent(id, position)
-  res.json({ success: true, data: state })
+  // Resume position and the statistics log land in one transaction.
+  persistWatchProgress(id, position)
+  res.json({ success: true, applied: true, data: state })
 })
 
 app.put('/api/videos/:id/watched', (req, res) => {

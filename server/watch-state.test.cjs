@@ -223,6 +223,27 @@ test('progress follows server arrival order, never the client clock', async t =>
   assertWatchShape(late, { position: 310, duration: 600, watched: false })
 })
 
+test('a late report from the same playback session cannot move progress backwards', async t => {
+  const f = await fixture(t)
+  const start = await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 30, duration: 600, session: 'device-a', seq: 7 })
+  assertWatchShape(start, { position: 30, duration: 600, watched: false })
+
+  const newer = await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 80, duration: 600, session: 'device-a', seq: 9 })
+  assertWatchShape(newer, { position: 80, duration: 600, watched: false })
+
+  // The 30% report was stuck in a tunnel and arrives after the 80% one: its
+  // seq is older, so it is dropped and the authoritative state is echoed back.
+  const stale = await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 30, duration: 600, session: 'device-a', seq: 8 })
+  assertWatchShape(stale, { position: 80, duration: 600, watched: false })
+
+  const listed = await f.api('GET', '/api/videos')
+  assert.equal(listed.videos.find(v => v.id === f.id).watch.position, 80, 'the stale report was not persisted')
+
+  // A different session is another device: arrival order still decides.
+  const other = await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 85, duration: 600, session: 'device-b', seq: 1 })
+  assertWatchShape(other, { position: 85, duration: 600, watched: false })
+})
+
 test('clearing the watch history wipes every record in exactly one save', async t => {
   const f = await fixture(t)
   await f.api('PUT', `/api/videos/${f.id}/progress`, { position: 100, duration: 600 })
@@ -252,6 +273,9 @@ test('progress requests are validated and rejected bodies never save', async t =
     { duration: 600 },
     { position: 120, duration: 0 },
     { position: 120, duration: -5 },
+    { position: 120, session: 42 },
+    { position: 120, seq: -1 },
+    { position: 120, seq: 1.5 },
   ]
   for (const body of invalidProgressBodies) {
     await f.api('PUT', `/api/videos/${f.id}/progress`, body, 400)

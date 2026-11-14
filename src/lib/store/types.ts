@@ -122,7 +122,7 @@ export interface AppContextType extends AppState {
     moved: Array<{ oldId: string; newId: string; name: string }>
     failed: Array<{ id: string; error: string }>
   }>
-  saveProgress: (videoId: string, position: number, duration: number) => Promise<void>
+  saveProgress: (videoId: string, position: number, duration: number, meta?: { session: string; seq: number }) => Promise<void>
   setVideoWatched: (videoId: string, watched: boolean) => Promise<void>
   clearWatchHistory: () => Promise<number>
   setSelectionMode: (on: boolean) => void

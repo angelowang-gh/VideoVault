@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react'
-import { api } from '../api'
+import { api, type ProgressMeta } from '../api'
 import { buildSeriesIndex } from '../series'
 import { toast } from '../../components/ui/toast'
 import type { Collection, VideoFile, VideoMeta, VideoClassification, VideoTagChanges, SortField, SortDirection, PersonNameConfirmation, WatchState } from '../types'
@@ -802,8 +802,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, watch } : v) }))
   }, [])
 
-  const saveProgress = useCallback(async (videoId: string, position: number, duration: number) => {
-    const watch = await api.saveProgress(videoId, position, duration)
+  const saveProgress = useCallback(async (videoId: string, position: number, duration: number, meta?: ProgressMeta) => {
+    // The response is the authoritative state; a dropped late report answers
+    // with the newer server value, which this write-through then applies.
+    const watch = await api.saveProgress(videoId, position, duration, meta)
     applyWatchState(videoId, watch)
   }, [applyWatchState])
 

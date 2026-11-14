@@ -794,6 +794,8 @@ function stopWalCheckpointTimer(): void {
 // VM-based test harness, which must close the database before deleting the
 // temporary fixture directory (Windows keeps open files locked).
 function closeDatabase(): void {
+  // A reopen (restore) must not run a transaction bound to the old handle.
+  persistWatchProgressTx = null
   try { db.pragma('wal_checkpoint(TRUNCATE)') } catch { /* already closed */ }
   try { db.close() } catch { /* already closed */ }
 }
@@ -1002,23 +1004,69 @@ function refreshWatchFacetSignatures(): void {
   }
 }
 
+// The two writes that make up one progress report. Shared by the separate
+// helpers below and by the combined transactional path.
+function writeWatchRow(videoId: string): void {
+  const watch = data.watchState[videoId]
+  if (watch) {
+    upsertWatchRow().run(videoId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
+  } else {
+    // Removing the history record also removes the video's contribution to
+    // watch statistics, so both views always tell the same story.
+    db.prepare('DELETE FROM watch_state WHERE video_id = ?').run(videoId)
+    db.prepare('DELETE FROM play_events WHERE video_id = ?').run(videoId)
+  }
+}
+
+function writePlayEventRow(videoId: string, position: number): void {
+  const now = Date.now()
+  const open = db.prepare(
+    'SELECT id, last_active_at, last_position FROM play_events WHERE video_id = ? ORDER BY started_at DESC, id DESC LIMIT 1'
+  ).get(videoId) as { id: number; last_active_at: number; last_position: number } | undefined
+  if (open && now - open.last_active_at <= PLAY_SESSION_GAP_MS) {
+    const credit = position - open.last_position
+    db.prepare('UPDATE play_events SET last_active_at = ?, last_position = ?, seconds_watched = seconds_watched + ? WHERE id = ?')
+      .run(now, position, credit > 0 && credit <= PLAY_EVENT_MAX_CREDIT_S ? credit : 0, open.id)
+  } else {
+    db.prepare('INSERT INTO play_events (video_id, started_at, last_active_at, last_position, seconds_watched) VALUES (?, ?, ?, ?, 0)')
+      .run(videoId, now, now, position)
+  }
+}
+
+// One progress report updates the resume position and the statistics log. A
+// crash between two independent autocommits left the log missing the report
+// the stored position came from, so both statements share one transaction.
+// Built lazily: this module is imported before the database is opened.
+let persistWatchProgressTx: ((videoId: string, position: number) => void) | null = null
+
+function runWatchProgressTx(videoId: string, position: number): void {
+  if (!persistWatchProgressTx) {
+    persistWatchProgressTx = db.transaction((id: string, pos: number) => {
+      writeWatchRow(id)
+      writePlayEventRow(id, pos)
+    })
+  }
+  persistWatchProgressTx(videoId, position)
+}
+
+function persistWatchProgress(videoId: string, position: number): void {
+  const signature = watchFacetSignature(data.watchState[videoId] ?? null)
+  if (watchFacetSignatures.get(videoId) !== signature) {
+    watchFacetSignatures.set(videoId, signature)
+    noteFacetsChanged()
+  }
+  prunePlayEvents()
+  guardedPersist(() => { runWatchProgressTx(videoId, position) })
+  maybeAutoBackupDatabase()
+}
+
 function persistWatch(videoId: string): void {
   const signature = watchFacetSignature(data.watchState[videoId] ?? null)
   if (watchFacetSignatures.get(videoId) !== signature) {
     watchFacetSignatures.set(videoId, signature)
     noteFacetsChanged()
   }
-  guardedPersist(() => {
-    const watch = data.watchState[videoId]
-    if (watch) {
-      upsertWatchRow().run(videoId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
-    } else {
-      // Removing the history record also removes the video's contribution to
-      // watch statistics, so both views always tell the same story.
-      db.prepare('DELETE FROM watch_state WHERE video_id = ?').run(videoId)
-      db.prepare('DELETE FROM play_events WHERE video_id = ?').run(videoId)
-    }
-  })
+  guardedPersist(() => { writeWatchRow(videoId) })
   maybeAutoBackupDatabase()
 }
 
@@ -1078,20 +1126,7 @@ function clearPlayEvents(): number {
 // while reports keep arriving, otherwise opens a new one.
 function recordPlayEvent(videoId: string, position: number): void {
   prunePlayEvents()
-  guardedPersist(() => {
-    const now = Date.now()
-    const open = db.prepare(
-      'SELECT id, last_active_at, last_position FROM play_events WHERE video_id = ? ORDER BY started_at DESC, id DESC LIMIT 1'
-    ).get(videoId) as { id: number; last_active_at: number; last_position: number } | undefined
-    if (open && now - open.last_active_at <= PLAY_SESSION_GAP_MS) {
-      const credit = position - open.last_position
-      db.prepare('UPDATE play_events SET last_active_at = ?, last_position = ?, seconds_watched = seconds_watched + ? WHERE id = ?')
-        .run(now, position, credit > 0 && credit <= PLAY_EVENT_MAX_CREDIT_S ? credit : 0, open.id)
-    } else {
-      db.prepare('INSERT INTO play_events (video_id, started_at, last_active_at, last_position, seconds_watched) VALUES (?, ?, ?, ?, 0)')
-        .run(videoId, now, now, position)
-    }
-  })
+  guardedPersist(() => { writePlayEventRow(videoId, position) })
   maybeAutoBackupDatabase()
 }
 
@@ -2171,5 +2206,5 @@ export {
   persistVideoMigration, persistVideoPurge, persistAllData, listLegacyBackups, readLegacyAppData,
   readLegacySnapshot, renameMigratedFile, loadData, stashDeletedVideo, persistDeletedRecord,
   deleteDeletedRow, deleteSnapshotRow, scrubVideoFromBackups, defaultMeta, DB_FILE, DATA_DIR,
-  recordPlayEvent, getPlayStats, getBackupHealth, stopWalCheckpointTimer,
+  recordPlayEvent, persistWatchProgress, getPlayStats, getBackupHealth, stopWalCheckpointTimer,
 }

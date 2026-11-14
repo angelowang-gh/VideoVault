@@ -68,6 +68,11 @@ export async function setAccessPassword(password: string): Promise<{ enabled: bo
   return json.data as { enabled: boolean; message: string }
 }
 
+export interface ProgressMeta {
+  session: string
+  seq: number
+}
+
 export const api = {
   getVideos: (page?: { cursor?: string; limit?: number; query?: Record<string, string> }) => {
     const params = new URLSearchParams()
@@ -208,21 +213,27 @@ export const api = {
       body: JSON.stringify({ videoIds, targetPath }),
     }),
 
-  // playedAt is the client's capture time; it lets the server prefer a newer
-  // report from another device over a late-arriving older one.
-  saveProgress: (videoId: string, position: number, duration: number) =>
-    request<WatchState>(`/videos/${videoId}/progress`, {
+  // session + seq let the server drop a late report that would move progress
+  // backwards; the response carries the authoritative state either way.
+  saveProgress: (videoId: string, position: number, duration: number, meta?: ProgressMeta) =>
+    request<WatchState | null>(`/videos/${videoId}/progress`, {
       method: 'PUT',
-      body: JSON.stringify({ position, duration, playedAt: Date.now() }),
+      body: JSON.stringify({ position, duration, playedAt: Date.now(), ...meta }),
     }),
 
-  // Sent on page hide, where a regular request may be dropped.
-  saveProgressKeepalive: (videoId: string, position: number, duration: number) =>
+  // Sent on page hide, where a regular request may be dropped. A failed hide
+  // save has no retry left, but it must at least be visible instead of
+  // rejecting an unobserved promise.
+  saveProgressKeepalive: (videoId: string, position: number, duration: number, meta?: ProgressMeta) =>
     fetch(`${BASE}/videos/${videoId}/progress`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ position, duration, playedAt: Date.now() }),
+      body: JSON.stringify({ position, duration, playedAt: Date.now(), ...meta }),
       keepalive: true,
+    }).then(response => {
+      if (!response.ok) throw new Error(`Progress save failed (${response.status})`)
+    }).catch(err => {
+      console.warn('[progress] final save on page hide failed:', err)
     }),
 
   setVideoWatched: (videoId: string, watched: boolean) =>
