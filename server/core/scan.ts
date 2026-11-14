@@ -468,11 +468,56 @@ let libraryChangeTimer: NodeJS.Timeout | null = null
 
 // Bursts (a move, a batch delete, a download finishing) settle before the
 // version bumps, so one change window costs a single client refresh.
-function noteLibraryStructureChanged(): void {
+// Events are attributed to the scan path that contains them and only that path
+// is refreshed: the old unconditional global invalidation made the first list
+// request after a single download walk every scan path synchronously, stalling
+// playback and thumbnails on network drives or ten-thousand-file libraries.
+const pendingScanRefreshes = new Set<string>()
+let pendingGlobalRefresh = false
+
+// Longest matching root wins, so nested scan paths stay independent.
+function scanPathForChange(changedPath: string): string | null {
+  const resolved = path.resolve(changedPath)
+  let match: string | null = null
+  for (const scanPath of loadData().scanPaths) {
+    const rel = path.relative(scanPath, resolved)
+    if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue
+    if (!match || scanPath.length > match.length) match = scanPath
+  }
+  return match
+}
+
+// Keep the current entries (requests stay non-blocking) and let the background
+// revalidation replace them; a cold path loads its persisted snapshot and is
+// revalidated in the same way.
+function refreshScanPathInBackground(dirPath: string): void {
+  scanCacheInvalidatedPaths.delete(dirPath)
+  scanRevalidateStartedAt.delete(dirPath)
+  scheduleScanRevalidate(dirPath)
+}
+
+function noteLibraryStructureChanged(changedPath?: string): void {
+  if (changedPath) {
+    const scanPath = scanPathForChange(changedPath)
+    if (scanPath) pendingScanRefreshes.add(scanPath)
+    else pendingGlobalRefresh = true
+  } else {
+    pendingGlobalRefresh = true
+  }
   if (libraryChangeTimer) return
   const timer = setTimeout(() => {
     libraryChangeTimer = null
-    invalidateScanCache()
+    const global = pendingGlobalRefresh
+    const paths = [...pendingScanRefreshes]
+    pendingGlobalRefresh = false
+    pendingScanRefreshes.clear()
+    if (global) {
+      invalidateScanCache()
+    } else {
+      for (const dirPath of paths) refreshScanPathInBackground(dirPath)
+      scanCacheGeneration++
+      videoRawIndex = null
+    }
     structureVersion++
   }, 800)
   // The bump must never delay shutdown or test exit by itself.
@@ -514,8 +559,8 @@ function syncLibraryWatchers(scanPaths: string[]): void {
     ignored: isDownloadTempPath,
   })
   const relevant = new Set(['add', 'change', 'unlink', 'addDir', 'unlinkDir'])
-  watcher.on('all', (event: string) => {
-    if (relevant.has(event)) noteLibraryStructureChanged()
+  watcher.on('all', (event: string, changedPath: string) => {
+    if (relevant.has(event)) noteLibraryStructureChanged(changedPath)
   })
   watcher.on('error', (err: unknown) => console.error('[watch]', err instanceof Error ? err.message : err))
   libraryWatcher = watcher
