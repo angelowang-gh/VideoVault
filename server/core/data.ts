@@ -40,7 +40,10 @@ export const DEFAULT_CACHE_LIMIT_BYTES = 20 * 1024 * 1024 * 1024
 export const DEFAULT_SHOTS_CACHE_LIMIT_BYTES = 4 * 1024 * 1024 * 1024
 
 // Auto thumbnails are ~20 KB per video (≈170 MB for the whole library) and are
-// never evicted: a thumbnail gone means an ffmpeg pass on every card browse.
+// outside the byte-limit tiers: evicting them by size would cost an ffmpeg
+// pass on every card browse. Orphans (videos that left the library, faces that
+// no longer exist) are removed by the cache-eviction pass instead, so deleting
+// videos or removing a scan path does not leave jpgs behind forever.
 
 // A truncated file can still parse as JSON (e.g. `null`), so require a known
 // top-level section before trusting a parsed payload.

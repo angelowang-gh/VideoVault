@@ -6,10 +6,11 @@ import ffmpegPath from 'ffmpeg-static'
 import type { AppData, VideoInfo } from '../core/types'
 import { v4 as uuidv4 } from 'uuid'
 import { app } from '../app'
-import { defaultMeta, loadData, persistVideoMeta, persistSettingScalar, resetCacheStatsMemo } from '../core/data'
-import { DATA_DIR, REMUX_DIR, HLS_DIR, SHOTS_DIR, THUMB_DIR, ensureDataDir, getThumbPath, getCoverPath, getRemuxPath, getHlsTierDir, toExternalPath } from '../core/paths'
+import { defaultMeta, loadData, persistVideoMeta, persistSettingScalar, resetCacheStatsMemo, readLibrarySnapshotRows, getRecentlyDeleted } from '../core/data'
+import { DATA_DIR, REMUX_DIR, HLS_DIR, SHOTS_DIR, THUMB_DIR, FACES_DIR, ensureDataDir, getThumbPath, getCoverPath, getRemuxPath, getHlsTierDir, toExternalPath } from '../core/paths'
 import {
   lookupVideoRaw, findVideo, moveVideoFile, noteLibraryStructureChanged, invalidateScanCache, hlsHook,
+  isScanComplete, scanPathsHealthCached,
 } from '../core/scan'
 import {
   streamFile, parseRangeHeader, THUMB_WIDTH, runFfmpeg, runFfmpegCollect, captureProbeMeta, probeVideoInfoCached,
@@ -486,6 +487,51 @@ function enforceCacheLimitQuietly(): void {
   try { enforceDerivedCacheLimit() } catch (err) { console.error('[cache-evict]', err) }
 }
 
+// Removes caches whose owning record no longer exists: auto thumbnails for
+// videos that left the library and face crops for deleted faces. The library
+// snapshot is the keep-list (it already carries entries for temporarily
+// offline scan paths, and prunes removed scan paths), while user-chosen
+// covers (.cover.jpg) and recently deleted videos are never touched so a
+// recycle-bin restore keeps working. Guarded by scan completeness: an offline
+// drive must never look like "every video disappeared" and wipe the cache.
+function evictOrphanCaches(data: AppData): { freedBytes: number; evicted: string[] } {
+  const health = scanPathsHealthCached(data.scanPaths)
+  if (!isScanComplete(health)) return { freedBytes: 0, evicted: [] }
+  const snapshot = readLibrarySnapshotRows()
+  // A fresh database (or one whose snapshot was just cleared) is not evidence
+  // that every cached file is an orphan.
+  if (Object.keys(snapshot).length === 0) return { freedBytes: 0, evicted: [] }
+  const keepVideos = new Set(Object.keys(snapshot))
+  for (const record of getRecentlyDeleted()) keepVideos.add(record.videoId)
+  const freed: string[] = []
+  let freedBytes = 0
+  const removeFile = (filePath: string): void => {
+    try {
+      const stat = fs.statSync(filePath)
+      fs.rmSync(filePath, { force: true })
+      freedBytes += stat.size
+      freed.push(path.basename(filePath))
+    } catch { /* vanished or locked — retried next pass */ }
+  }
+  try {
+    for (const name of fs.readdirSync(THUMB_DIR)) {
+      // Only the automatic `<id>.jpg`; `<id>.cover.jpg` is a user choice.
+      const match = /^(v_[a-z0-9]{1,16})\.jpg$/.exec(name)
+      if (!match || keepVideos.has(match[1])) continue
+      removeFile(path.join(THUMB_DIR, name))
+    }
+  } catch { /* no thumbnails dir yet */ }
+  const keepFaces = new Set(Object.keys(data.faces))
+  try {
+    for (const name of fs.readdirSync(FACES_DIR)) {
+      if (!name.endsWith('.jpg')) continue
+      if (keepFaces.has(name.slice(0, -'.jpg'.length))) continue
+      removeFile(path.join(FACES_DIR, name))
+    }
+  } catch { /* no faces dir yet */ }
+  return { freedBytes, evicted: freed }
+}
+
 // Evicts least-recently-used cache entries per tier until each tier fits its
 // own byte limit: hls tier dirs + remux twins under cacheLimitBytes, chapter
 // shot dirs under shotsCacheLimitBytes. The split is the point — sharing one
@@ -564,9 +610,12 @@ export function enforceDerivedCacheLimit(): CacheEvictionResult {
 
   const transcode = evictTier(transcodeCandidates, data.cacheLimitBytes ?? 0)
   const shots = evictTier(shotCandidates, data.shotsCacheLimitBytes ?? 0)
-  const freedBytes = transcode.freedBytes + shots.freedBytes
+  // Orphans are removed regardless of the byte limits: they belong to records
+  // that no longer exist, so keeping them only grows the cache forever.
+  const orphans = evictOrphanCaches(data)
+  const freedBytes = transcode.freedBytes + shots.freedBytes + orphans.freedBytes
   if (freedBytes > 0) resetCacheStatsMemo()
-  return { freedBytes, evicted: [...transcode.evicted, ...shots.evicted] }
+  return { freedBytes, evicted: [...transcode.evicted, ...shots.evicted, ...orphans.evicted] }
 }
 
 // --- On-the-fly HLS transcoding ("transcode while playing") ---
