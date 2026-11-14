@@ -179,10 +179,14 @@ export function probeFilterSupport(timeoutMs = 15_000): Promise<{ zscale: boolea
       expiresAt: complete ? Number.POSITIVE_INFINITY : Date.now() + FILTER_PROBE_RETRY_TTL_MS,
     }
     return value
-  }, () => {
-    // Shutdown cancellation or a full queue: no answer at all. Nothing is
-    // cached, so the next probe after the pool frees up asks for real.
-    return { zscale: false, tonemap: false }
+  }, err => {
+    // Shutdown cancellation or a full queue: there is no answer at all, and
+    // guessing one is worse than failing. A fabricated "no zscale / tonemap"
+    // result silently drops the HDR tone-mapping chain, produces a washed-out
+    // picture, and — because the failed play still writes its VOD segments —
+    // caches that rendition for every later viewer. Reject so the caller can
+    // refuse the transcode (503) and retry when the pool frees up.
+    throw err
   })
 }
 

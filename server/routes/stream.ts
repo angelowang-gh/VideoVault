@@ -156,6 +156,12 @@ app.get('/api/videos/:videoId/tracks', async (req, res) => {
     const tracks = await listPlaybackTracks(videoId, resolved.path)
     res.json({ success: true, data: tracks })
   } catch (err) {
+    if (isFfmpegQueueFull(err)) {
+      // The track list is temporarily unknowable, not empty: the player should
+      // retry instead of treating embedded tracks as absent.
+      res.status(503).json({ success: false, error: 'The media probe is busy — try again in a moment' })
+      return
+    }
     console.error('[playback-tracks] failed:', err)
     if (!res.headersSent) res.status(500).json({ success: false, error: 'Could not read this video\'s tracks' })
   }
@@ -214,6 +220,10 @@ app.get('/api/videos/:videoId/subtitles/:file', async (req, res) => {
     })
     streamFile(cachePath, res)
   } catch (err) {
+    if (isFfmpegQueueFull(err)) {
+      res.status(503).json({ success: false, error: 'The media probe is busy — try again in a moment' })
+      return
+    }
     console.error('[subtitle-vtt] failed:', err)
     if (!res.headersSent) res.status(500).json({ success: false, error: 'Subtitle unavailable' })
   }
@@ -767,6 +777,15 @@ function startHlsTranscode(videoId: string, quality: HlsQuality, srcPath: string
         // in the failure cooldown so retry storms cannot re-plan forever.
         if (isFfmpegCancelled(err)) {
           abandonHlsJob(job, 'Server is shutting down')
+          return
+        }
+        if (isFfmpegQueueFull(err)) {
+          // The filter probe could not run because the pool is momentarily
+          // full. Refusing is the honest answer: a fabricated "no zscale /
+          // tonemap" plan would silently wash out an HDR source and cache that
+          // rendition as a finished VOD. Abandoning (not failing) skips the
+          // multi-minute cooldown, so the next play retries for real.
+          abandonHlsJob(job, 'The transcoder is busy — try again in a moment')
           return
         }
         console.error('[hls] transcode plan failed:', err)

@@ -294,9 +294,15 @@ export function listPlaybackTracks(videoId: string, videoPath: string): Promise<
     try {
       info = await probeVideoInfoCached(videoId, videoPath)
     } catch (err) {
-      // Shutdown cancels the probe; a full queue is a temporary miss. Either
-      // way sidecars still work — only embedded tracks/audio stay empty.
-      if (isFfmpegCancelled(err)) throw err
+      // Shutdown cancels the probe; a full queue is a temporary miss. Neither
+      // is an answer about the file, so neither may be cached: writing an empty
+      // track list here hid embedded subtitles and audio for the whole TTL
+      // whenever the pool was busy. The caller gets the busy signal instead.
+      if (isFfmpegCancelled(err) || isFfmpegQueueFull(err)) throw err
+      // A genuine probe failure (unreadable/corrupt header) still leaves the
+      // sidecars usable, and the next request retries rather than serving a
+      // cached "there is nothing embedded".
+      return composeTracks(sidecars, [], [])
     }
     const embedded = listEmbeddedSubtitles(info)
     const audio = listAudioTracks(info)
