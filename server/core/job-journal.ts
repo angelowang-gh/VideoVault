@@ -42,24 +42,47 @@ function removeJournal(): void {
   try { fs.rmSync(JOURNAL_FILE, { force: true }) } catch { /* already gone */ }
 }
 
+// A batch id scopes one run of a repeatable job. Without it two overlapping
+// batches shared one key ("batch-delete"), so the first to finish cleared the
+// other's pending compensation record — the survivor was then never recovered.
+function entryKey(kind: string, batchId?: string): string {
+  return batchId ? `${kind}:${batchId}` : kind
+}
+
+function kindOf(key: string): string {
+  const separator = key.indexOf(':')
+  return separator === -1 ? key : key.slice(0, separator)
+}
+
 // Records (or replaces) one subsystem's current work. Call at job boundaries.
-export function journalJob(kind: string, data: unknown): void {
+export function journalJob(kind: string, data: unknown, batchId?: string): void {
   const journal = readJournal()
-  journal[kind] = { at: Date.now(), data }
+  journal[entryKey(kind, batchId)] = { at: Date.now(), data }
   writeJournal(journal)
 }
 
-// Removes a subsystem's entry (job finished) — no write when nothing changed,
-// so completing an empty queue never touches the disk.
-export function clearJob(kind: string): void {
+// Removes one entry (job finished) — no write when nothing changed, so
+// completing an empty queue never touches the disk. With a batch id only that
+// batch is cleared; other batches of the same kind keep their journal.
+export function clearJob(kind: string, batchId?: string): void {
   const journal = readJournal()
-  if (!journal[kind]) return
-  delete journal[kind]
+  const key = entryKey(kind, batchId)
+  if (!journal[key]) return
+  delete journal[key]
   if (Object.keys(journal).length === 0) removeJournal()
   else writeJournal(journal)
 }
 
-export function readJob<T>(kind: string): { at: number; data: T } | null {
-  const entry = readJournal()[kind]
+export function readJob<T>(kind: string, batchId?: string): { at: number; data: T } | null {
+  const entry = readJournal()[entryKey(kind, batchId)]
   return entry ? entry as { at: number; data: T } : null
+}
+
+// Every pending entry of one kind, newest first — the startup recovery must
+// see all interrupted batches, not just the one that wrote last.
+export function readJobs<T>(kind: string): Array<{ at: number; data: T }> {
+  return Object.entries(readJournal())
+    .filter(([key]) => kindOf(key) === kind)
+    .map(([, entry]) => entry as { at: number; data: T })
+    .sort((a, b) => b.at - a.at)
 }

@@ -14,8 +14,13 @@
 //     alongside the other journal resume paths — finishes the database side
 //     for exactly the items the files say were mutated. Ids are path-derived,
 //     so the completion is deterministic.
+//
+// Each batch gets its own journal entry (batch id in the key). Two overlapping
+// batches used to share one key, and the first to finish erased the other's
+// still-pending compensation record.
 
-import { clearJob, journalJob, readJob } from '../core/job-journal'
+import { randomUUID } from 'crypto'
+import { clearJob, journalJob, readJobs } from '../core/job-journal'
 
 export interface BatchDeleteItem {
   videoId: string
@@ -35,30 +40,35 @@ export interface BatchMoveItem {
 const BATCH_DELETE_KIND = 'batch-delete'
 const BATCH_MOVE_KIND = 'batch-move'
 
-export function journalBatchDelete(items: BatchDeleteItem[]): void {
-  journalJob(BATCH_DELETE_KIND, { startedAt: Date.now(), items })
+export type BatchJournal<T> = { batchId: string; startedAt: number; items: T[] }
+
+// Returns the batch id: only the run that owns an entry may clear it.
+export function journalBatchDelete(items: BatchDeleteItem[]): string {
+  const batchId = randomUUID()
+  journalJob(BATCH_DELETE_KIND, { batchId, startedAt: Date.now(), items }, batchId)
+  return batchId
 }
 
-export function clearBatchDelete(): void {
-  clearJob(BATCH_DELETE_KIND)
+export function clearBatchDelete(batchId: string): void {
+  clearJob(BATCH_DELETE_KIND, batchId)
 }
 
-export function journalBatchMove(items: BatchMoveItem[]): void {
-  journalJob(BATCH_MOVE_KIND, { startedAt: Date.now(), items })
+export function journalBatchMove(items: BatchMoveItem[]): string {
+  const batchId = randomUUID()
+  journalJob(BATCH_MOVE_KIND, { batchId, startedAt: Date.now(), items }, batchId)
+  return batchId
 }
 
-export function clearBatchMove(): void {
-  clearJob(BATCH_MOVE_KIND)
+export function clearBatchMove(batchId: string): void {
+  clearJob(BATCH_MOVE_KIND, batchId)
 }
 
-export type BatchJournal<T> = { startedAt: number; items: T[] }
-
-// readJob wraps the payload in its own { at, data } envelope; these unwrap it
-// so callers see the journaled batch directly.
-export function readBatchDeleteJournal(): BatchJournal<BatchDeleteItem> | null {
-  return readJob<BatchJournal<BatchDeleteItem>>(BATCH_DELETE_KIND)?.data ?? null
+// readJobs returns the raw journal entries; the batch payload is what each
+// route and the startup recovery need.
+export function readBatchDeleteJournals(): Array<BatchJournal<BatchDeleteItem>> {
+  return readJobs<BatchJournal<BatchDeleteItem>>(BATCH_DELETE_KIND).map(entry => entry.data)
 }
 
-export function readBatchMoveJournal(): BatchJournal<BatchMoveItem> | null {
-  return readJob<BatchJournal<BatchMoveItem>>(BATCH_MOVE_KIND)?.data ?? null
+export function readBatchMoveJournals(): Array<BatchJournal<BatchMoveItem>> {
+  return readJobs<BatchJournal<BatchMoveItem>>(BATCH_MOVE_KIND).map(entry => entry.data)
 }

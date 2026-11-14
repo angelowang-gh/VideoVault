@@ -208,3 +208,50 @@ test('an interrupted batch move migrates the id at startup', async t => {
   assert.equal(again.body.data.videos.some(entry => entry.id === moved.id), true,
     'a second recovery pass must not disturb the migrated state')
 })
+
+test('two overlapping delete journals are both recovered instead of the last one winning', async t => {
+  const f = await fixture(t, {
+    'a.mp4': Buffer.alloc(2048, 1), 'b.mp4': Buffer.alloc(2048, 2),
+    'c.mp4': Buffer.alloc(2048, 3), 'd.mp4': Buffer.alloc(2048, 4),
+  })
+  // Two independent batches interrupted: each journal entry used to share one
+  // key, so the second write erased the first batch's pending compensation.
+  fs.unlinkSync(f.paths['a.mp4'])
+  fs.unlinkSync(f.paths['b.mp4'])
+  f.state.journalBatchDelete([{ videoId: f.ids['a.mp4'], path: f.paths['a.mp4'], name: 'a.mp4', size: 2048 }])
+  f.state.journalBatchDelete([{ videoId: f.ids['b.mp4'], path: f.paths['b.mp4'], name: 'b.mp4', size: 2048 }])
+
+  f.state.completeBatchOps()
+
+  for (const name of ['a.mp4', 'b.mp4']) {
+    assert.equal(scalar(f.state, `SELECT COUNT(*) AS n FROM recently_deleted WHERE video_id = '${f.ids[name]}'`, 'n'), 1,
+      `${name}'s trash record must be written by the recovery`)
+    assert.equal(scalar(f.state, `SELECT COUNT(*) AS n FROM library_snapshot WHERE video_id = '${f.ids[name]}'`, 'n'), 0,
+      `${name}'s snapshot row must be purged by the recovery`)
+  }
+})
+
+test('a journal whose video only carries tags or watch progress is still finished', async t => {
+  const f = await fixture(t, { 'a.mp4': Buffer.alloc(2048, 1) })
+  const id = f.ids['a.mp4']
+  // Strip the two rows the old committed-check looked at, leaving only the
+  // records it ignored — the exact shape that used to be skipped and then
+  // cleared, orphaning those rows forever.
+  f.state.exec('DELETE FROM library_snapshot WHERE video_id = ?', id)
+  f.state.exec('DELETE FROM video_meta WHERE video_id = ?', id)
+  f.state.exec('INSERT INTO video_tags (video_id, tags) VALUES (?, ?)', id, JSON.stringify(['t_orphan']))
+  f.state.exec('INSERT INTO watch_state (video_id, position, duration, watched, last_played_at) VALUES (?, ?, ?, ?, ?)',
+    id, 12, 120, 0, 1)
+  f.state.reload()
+  fs.unlinkSync(f.paths['a.mp4'])
+  f.state.journalBatchDelete([{ videoId: id, path: f.paths['a.mp4'], name: 'a.mp4', size: 2048 }])
+
+  f.state.completeBatchOps()
+
+  assert.equal(scalar(f.state, `SELECT COUNT(*) AS n FROM video_tags WHERE video_id = '${id}'`, 'n'), 0,
+    'tag membership must not be left orphaned')
+  assert.equal(scalar(f.state, `SELECT COUNT(*) AS n FROM watch_state WHERE video_id = '${id}'`, 'n'), 0,
+    'watch progress must not be left orphaned')
+  assert.equal(scalar(f.state, `SELECT COUNT(*) AS n FROM recently_deleted WHERE video_id = '${id}'`, 'n'), 1,
+    'the recycled file still needs its restorable trash record')
+})

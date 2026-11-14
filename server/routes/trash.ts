@@ -5,7 +5,7 @@ import express from 'express'
 import type { AppData } from '../core/types'
 import { app } from '../app'
 import type { DeletedVideoRecord } from '../core/data'
-import { loadData, getRecentlyDeleted, setRecentlyDeleted, deleteDeletedRow, scrubVideoFromBackups, persistCollections, persistVideoMeta, persistVideoTags, persistWatch } from '../core/data'
+import { loadData, getRecentlyDeleted, setRecentlyDeleted, deleteDeletedRow, scrubVideoFromBackups, persistCollections, persistVideoMeta, persistVideoTags, persistWatch, reloadData, withDbTransaction } from '../core/data'
 import { purgeVideoData, invalidateScanCache } from '../core/scan'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
 import { isLocalControlRequest } from '../core/access'
@@ -188,9 +188,26 @@ app.post('/api/trash/:videoId/restore', async (req, res) => {
     return
   }
   const data = loadData()
-  reinstateDeletedVideo(data, record)
-  setRecentlyDeleted(getRecentlyDeleted().filter(entry => entry.videoId !== videoId))
-  deleteDeletedRow(videoId)
+  // The metadata restore and the trash-record removal must land together: the
+  // file is already back at its original path, so a half-applied write would
+  // leave a video the scan sees but whose labels/rating/watch state are stuck
+  // in a trash row nobody will look at again.
+  try {
+    withDbTransaction(() => {
+      reinstateDeletedVideo(data, record)
+      setRecentlyDeleted(getRecentlyDeleted().filter(entry => entry.videoId !== videoId))
+      deleteDeletedRow(videoId)
+    })
+  } catch (err) {
+    // Put memory back in line with the rolled-back database. The trash record
+    // and the file both remain, so running the restore again completes it.
+    reloadData()
+    res.status(500).json({
+      success: false,
+      error: `Restore could not be saved (${err instanceof Error ? err.message : 'unknown error'}). The file is back at its original location and the trash record is kept — retry the restore.`,
+    })
+    return
+  }
   invalidateScanCache()
   res.json({ success: true, data: { videoId, path: record.path, name: record.name } })
 })

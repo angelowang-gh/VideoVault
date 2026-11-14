@@ -8,6 +8,7 @@ import {
   loadData, stashDeletedVideo, persistSetting, persistVideoMeta, deleteDeletedRow, deleteSnapshotRow, scrubVideoFromBackups,
   getRecentlyDeleted, setRecentlyDeleted, readLibrarySnapshotRows, saveLibrarySnapshot,
   persistVideoMigration, defaultMeta, collectCacheStats, persistSettingScalar, withDbTransaction, purgeScanSnapshot,
+  reloadData,
 } from '../core/data'
 import {
   getLibraryVersion, getScanFreshnessStamp, noteLibraryStructureChanged, syncLibraryWatchers, invalidateScanCache,
@@ -30,7 +31,7 @@ import { parseSeriesInfo } from '../../src/lib/series'
 import { getPinyinKeys, warmPinyin } from '../../src/lib/pinyin'
 import { ensureThumbnail, ensureShots, enforceDerivedCacheLimit } from './stream'
 import { startDlna, stopDlna } from './dlna'
-import { journalBatchDelete, clearBatchDelete, journalBatchMove, clearBatchMove, readBatchDeleteJournal, readBatchMoveJournal } from './batch-ops'
+import { journalBatchDelete, clearBatchDelete, journalBatchMove, clearBatchMove, readBatchDeleteJournals, readBatchMoveJournals } from './batch-ops'
 import { restoreFromRecycleBin } from './trash'
 import { syncDuplicatePaths, isInsideVideoRoot, videoStatKey, scanPathsKey, validateDuplicateFile } from './duplicates'
 
@@ -1284,13 +1285,13 @@ app.post('/api/videos/batch-delete', async (req, res) => {
   // Journal the intent before the first file moves: files-first leaves one
   // dangerous window (recycled, database not committed) and the startup
   // recovery in routes/batch-ops.ts finishes exactly that state.
-  journalBatchDelete(videos.map(video => ({
+  const batchId = journalBatchDelete(videos.map(video => ({
     videoId: video.id, path: path.resolve(video.path), name: video.name, size: video.size,
   })))
   try {
     await deleteToRecycleBin(videos.map(video => path.resolve(video.path)))
   } catch (err) {
-    clearBatchDelete() // nothing was recycled
+    clearBatchDelete(batchId) // nothing was recycled
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Recycle bin deletion failed' })
     return
   }
@@ -1320,17 +1321,22 @@ app.post('/api/videos/batch-delete', async (req, res) => {
     })
   } catch (err) {
     // The transaction rolled back, so the database still knows every video —
-    // but the files are already in the recycle bin. Put them back so both
-    // sides agree the deletion did not happen; whatever cannot be restored
-    // stays journaled for the startup recovery, which finishes the database
-    // side for exactly those files.
+    // but the in-memory state does not: stash/purge already ran inside the
+    // transaction and only the database was undone. Reload before answering,
+    // otherwise a later persistAllData (backup import, seed) writes this
+    // half-purged state back and the loss becomes permanent.
+    reloadData()
+    // The files are already in the recycle bin. Put them back so both sides
+    // agree the deletion did not happen; whatever cannot be restored stays
+    // journaled for the startup recovery, which finishes the database side for
+    // exactly those files.
     const restored = await Promise.all(videos.map(video =>
       restoreFromRecycleBin(video.name, video.size, path.resolve(video.path)).catch(() => false)))
-    if (restored.every(ok => ok)) clearBatchDelete()
+    if (restored.every(ok => ok)) clearBatchDelete(batchId)
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Batch delete failed' })
     return
   }
-  clearBatchDelete()
+  clearBatchDelete(batchId)
   invalidateScanCache()
   const body = { success: true, data: { deleted, kept } }
   rememberIdempotentBatch(req, 200, body)
@@ -1372,7 +1378,7 @@ app.post('/api/videos/batch-move', (req, res) => {
   // must not hold the write lock for minutes, and the journal covers the
   // crash window (see routes/batch-ops.ts). Per-file failures land in
   // `failed` exactly as before.
-  journalBatchMove(videos.map(video => ({
+  const batchId = journalBatchMove(videos.map(video => ({
     videoId: video.id, from: path.resolve(video.path), to: path.join(target, video.name),
     name: video.name, size: video.size,
   })))
@@ -1411,10 +1417,13 @@ app.post('/api/videos/batch-move', (req, res) => {
       }
     })
   } catch (err) {
-    // The database rolled back to the old ids — move the files back so both
-    // sides agree the move did not happen. Whatever cannot move back stays
-    // journaled for the startup recovery, which re-runs the migration for
-    // exactly those files.
+    // The transaction rolled back to the old ids, but the in-memory state was
+    // already migrated inside it — reload so a later persist cannot write the
+    // migrated shape back under the old database ids.
+    reloadData()
+    // Move the files back so both sides agree the move did not happen.
+    // Whatever cannot move back stays journaled for the startup recovery,
+    // which re-runs the migration for exactly those files.
     let allRestored = true
     for (const movedFile of movedFiles) {
       try {
@@ -1423,11 +1432,11 @@ app.post('/api/videos/batch-move', (req, res) => {
         allRestored = false
       }
     }
-    if (allRestored) clearBatchMove()
+    if (allRestored) clearBatchMove(batchId)
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Batch move failed' })
     return
   }
-  clearBatchMove()
+  clearBatchMove(batchId)
   invalidateScanCache()
   const response = { success: true, data: { moved, failed } }
   rememberIdempotentBatch(req, 200, response)
@@ -1576,51 +1585,84 @@ type LibrarySnapshot = Record<string, LibrarySnapshotEntry>
 // ids are path-derived, so finishing the database side is deterministic. A
 // committed purge/migration leaves no old-id records behind — re-running one
 // would downgrade the trash record the commit kept — so only videos whose
-// records are still documented are completed.
+// records are still documented are completed. Testing videoMeta alone was not
+// enough: a journal whose videos only carried tags, watch progress, faces or
+// collection membership looked "already purged", the entry was cleared and
+// those rows became permanent orphans.
+function hasResidualVideoData(data: AppData, videoId: string): boolean {
+  return data.videoMeta[videoId] !== undefined
+    || data.videoTags[videoId] !== undefined
+    || data.watchState[videoId] !== undefined
+    || data.faceProcessed[videoId] !== undefined
+    || Object.keys(data.faceSuppressed ?? {}).some(id => data.faceSuppressed[id]?.videoId === videoId)
+    || Object.values(data.faces).some(face => face?.videoId === videoId)
+    || (data.collections ?? []).some(collection => collection.items.some(item => item.videoId === videoId))
+}
+
 export function completeInterruptedBatchOps(): void {
-  const deleteJournal = readBatchDeleteJournal()
-  if (deleteJournal?.items?.length) {
+  for (const deleteJournal of readBatchDeleteJournals()) {
+    if (!deleteJournal?.items?.length) {
+      if (deleteJournal?.batchId) clearBatchDelete(deleteJournal.batchId)
+      continue
+    }
     const missing = deleteJournal.items.filter(item => !fs.existsSync(item.path))
     if (missing.length > 0) {
       const snapshot = loadLibrarySnapshot()
       let snapshotChanged = false
       const data = loadData()
-      withDbTransaction(() => {
-        for (const item of missing) {
-          if (data.videoMeta[item.videoId] === undefined && !snapshot[item.videoId]) continue
-          stashDeletedVideo(data, { id: item.videoId, path: item.path, name: item.name, size: item.size } as VideoInfo)
-          purgeVideoData(data, item.videoId)
-          if (snapshot[item.videoId]) { delete snapshot[item.videoId]; snapshotChanged = true }
-        }
-        if (snapshotChanged) saveLibrarySnapshot(snapshot)
-      })
+      try {
+        withDbTransaction(() => {
+          for (const item of missing) {
+            if (!hasResidualVideoData(data, item.videoId) && !snapshot[item.videoId]) continue
+            stashDeletedVideo(data, { id: item.videoId, path: item.path, name: item.name, size: item.size } as VideoInfo)
+            purgeVideoData(data, item.videoId)
+            if (snapshot[item.videoId]) { delete snapshot[item.videoId]; snapshotChanged = true }
+          }
+          if (snapshotChanged) saveLibrarySnapshot(snapshot)
+        })
+      } catch (err) {
+        // Keep the journal so the next start retries, and put memory back in
+        // line with the rolled-back database before anything else reads it.
+        reloadData()
+        console.error('[batch-ops] interrupted batch delete recovery failed:', err instanceof Error ? err.message : err)
+        continue
+      }
       console.log(`[batch-ops] finished the interrupted batch delete: ${missing.length} video(s)`)
     }
-    clearBatchDelete()
+    clearBatchDelete(deleteJournal.batchId)
   }
-  const moveJournal = readBatchMoveJournal()
-  if (moveJournal?.items?.length) {
+  for (const moveJournal of readBatchMoveJournals()) {
+    if (!moveJournal?.items?.length) {
+      if (moveJournal?.batchId) clearBatchMove(moveJournal.batchId)
+      continue
+    }
     const moved = moveJournal.items.filter(item => fs.existsSync(item.to) && !fs.existsSync(item.from))
     if (moved.length > 0) {
       const snapshot = loadLibrarySnapshot()
       let snapshotChanged = false
       const data = loadData()
-      withDbTransaction(() => {
-        for (const item of moved) {
-          if (data.videoMeta[item.videoId] === undefined && !snapshot[item.videoId]) continue
-          const newId = generateVideoId(item.to)
-          migrateVideoData(data, item.videoId, newId)
-          if (snapshot[item.videoId]) {
-            delete snapshot[item.videoId]
-            snapshot[newId] = { path: item.to, name: item.name, size: fs.statSync(item.to).size }
-            snapshotChanged = true
+      try {
+        withDbTransaction(() => {
+          for (const item of moved) {
+            if (!hasResidualVideoData(data, item.videoId) && !snapshot[item.videoId]) continue
+            const newId = generateVideoId(item.to)
+            migrateVideoData(data, item.videoId, newId)
+            if (snapshot[item.videoId]) {
+              delete snapshot[item.videoId]
+              snapshot[newId] = { path: item.to, name: item.name, size: fs.statSync(item.to).size }
+              snapshotChanged = true
+            }
           }
-        }
-        if (snapshotChanged) saveLibrarySnapshot(snapshot)
-      })
+          if (snapshotChanged) saveLibrarySnapshot(snapshot)
+        })
+      } catch (err) {
+        reloadData()
+        console.error('[batch-ops] interrupted batch move recovery failed:', err instanceof Error ? err.message : err)
+        continue
+      }
       console.log(`[batch-ops] finished the interrupted batch move: ${moved.length} video(s)`)
     }
-    clearBatchMove()
+    clearBatchMove(moveJournal.batchId)
   }
 }
 
