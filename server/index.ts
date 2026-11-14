@@ -92,6 +92,129 @@ if (servingDist) {
   })
 }
 
+// --- Single-instance lock ---
+// Two servers sharing one database corrupt WAL state, fight over the same
+// derived-cache directories and silently answer on whichever port was free.
+// The pid file next to the database makes the second start fail with a clear
+// message. The check runs at module load, BEFORE the HLS sweep and the
+// background pipelines below: those clean up what looks like leftovers, and a
+// duplicate start must never treat the running instance's live transcode
+// directories as garbage on its way out.
+const INSTANCE_LOCK_FILE = path.join(DATA_DIR, 'server.lock')
+// The owner refreshes the file's mtime every minute. A lock older than this
+// belongs to a process that died without cleaning up — or to a pid the OS has
+// since handed to something else, which would otherwise block startup forever.
+const INSTANCE_LOCK_STALE_MS = 10 * 60 * 1000
+const INSTANCE_LOCK_BEAT_MS = 60 * 1000
+// This process's start time, used to tell "our lock" from one a previous
+// process with the same (recycled) pid left behind.
+const PROCESS_STARTED_AT = Date.now() - process.uptime() * 1000
+let instanceLockHeartbeat: NodeJS.Timeout | null = null
+
+interface InstanceLockRecord { pid: number; startedAt: number | null }
+
+function readInstanceLock(): InstanceLockRecord | null {
+  try {
+    const raw = fs.readFileSync(INSTANCE_LOCK_FILE, 'utf8').trim()
+    if (!raw) return null
+    if (raw.startsWith('{')) {
+      const parsed = JSON.parse(raw) as { pid?: unknown; startedAt?: unknown }
+      const pid = Number(parsed.pid)
+      const startedAt = Number(parsed.startedAt)
+      if (!Number.isInteger(pid) || pid <= 0) return null
+      return { pid, startedAt: Number.isFinite(startedAt) ? startedAt : null }
+    }
+    // Locks written by older builds are a bare pid with no start time.
+    const legacy = Number(raw)
+    return Number.isInteger(legacy) && legacy > 0 ? { pid: legacy, startedAt: null } : null
+  } catch {
+    return null // no lock file yet — first start
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    // EPERM means the process exists but belongs to someone else.
+    return (err as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+function lockHeldByLiveOwner(record: InstanceLockRecord): boolean {
+  if (record.pid === process.pid) {
+    // Ours, unless the OS recycled our pid for a previous process: the
+    // recorded start time then differs from this process's own.
+    return record.startedAt !== null && Math.abs(record.startedAt - PROCESS_STARTED_AT) <= 5000
+  }
+  if (!isProcessAlive(record.pid)) return false
+  // A live pid alone proves nothing after pid reuse. Only the owner refreshes
+  // the mtime, so an old file means the number now belongs to someone else.
+  try {
+    return Date.now() - fs.statSync(INSTANCE_LOCK_FILE).mtimeMs <= INSTANCE_LOCK_STALE_MS
+  } catch {
+    return false
+  }
+}
+
+function findOtherInstance(): InstanceLockRecord | null {
+  const record = readInstanceLock()
+  return record && record.pid !== process.pid && lockHeldByLiveOwner(record) ? record : null
+}
+
+// Read-only: never writes, so the VM test harness still loads the server
+// without creating a lock file.
+function assertInstanceAvailable(): void {
+  const other = findOtherInstance()
+  if (!other) return
+  console.error(`[startup] VideoVault is already running (pid ${other.pid}) — refusing to start a second instance on the same data directory.`)
+  process.exit(1)
+}
+
+assertInstanceAvailable()
+
+function acquireInstanceLock(): void {
+  // Re-check after the port is ours: another start may have claimed the data
+  // directory between module load and listening.
+  const other = findOtherInstance()
+  if (other) {
+    console.error(`[startup] VideoVault is already running (pid ${other.pid}) — refusing to start a second instance on the same data directory.`)
+    process.exit(1)
+    return
+  }
+  try {
+    fs.writeFileSync(INSTANCE_LOCK_FILE, JSON.stringify({ pid: process.pid, startedAt: PROCESS_STARTED_AT }))
+  } catch (err) {
+    // A read-only data directory already fails loudly elsewhere; never let the
+    // lock itself prevent serving.
+    console.error('[startup] could not write the instance lock file:', err)
+    return
+  }
+  if (!instanceLockHeartbeat) {
+    instanceLockHeartbeat = setInterval(() => {
+      try {
+        const now = new Date()
+        fs.utimesSync(INSTANCE_LOCK_FILE, now, now)
+      } catch { /* the lock was removed — release is a no-op anyway */ }
+    }, INSTANCE_LOCK_BEAT_MS)
+    instanceLockHeartbeat.unref?.()
+  }
+}
+
+function releaseInstanceLock(): void {
+  if (instanceLockHeartbeat) {
+    clearInterval(instanceLockHeartbeat)
+    instanceLockHeartbeat = null
+  }
+  // Only the owner may remove the file: a refused duplicate start (or a crash
+  // between the check and the write) must never delete the running instance's
+  // lock. The pid check is what makes release safe to call unconditionally.
+  const record = readInstanceLock()
+  if (!record || record.pid !== process.pid) return
+  try { fs.rmSync(INSTANCE_LOCK_FILE, { force: true }) } catch { /* already gone */ }
+}
+
 // The wiped stale directories are also the fingerprint of orphaned ffmpeg
 // writers, remembered for the post-listen sweep.
 const staleHlsDirs = cleanupStaleHlsDirs()
@@ -233,9 +356,9 @@ function sweepOrphanFfmpeg(staleHlsDirs: number): void {
 // database behind it.
 const onListening = () => {
   // Only a process that actually owns the port may claim the data directory.
-  // The lock lives here (not at module load) so the test harness — which stubs
-  // app.listen and asserts that loading the server writes nothing but the
-  // database — never creates it.
+  // The conflict check already ran at module load; the file is written here so
+  // the test harness — which stubs app.listen and asserts that loading the
+  // server writes nothing but the database — never creates it.
   acquireInstanceLock()
   markProductionListening()
   // A force-killed run leaves its queues in an in-memory void. Three
@@ -269,45 +392,6 @@ const onListening = () => {
   console.log(servingDist
     ? `VideoVault running at http://localhost:${PORT} (production, serving dist/)`
     : `VideoVault API server running at http://localhost:${PORT}`)
-}
-// Two servers sharing one database corrupt WAL state, fight over the same
-// derived-cache directories and silently answer on whichever port was free.
-// The pid file next to the database makes the second start fail with a clear
-// message. A pid equal to our own is a reclaim (the same process reopening a
-// temp root), not a conflict.
-const INSTANCE_LOCK_FILE = path.join(DATA_DIR, 'server.lock')
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (err) {
-    // EPERM means the process exists but belongs to someone else.
-    return (err as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
-
-function acquireInstanceLock(): void {
-  try {
-    const recorded = Number(fs.readFileSync(INSTANCE_LOCK_FILE, 'utf8').trim())
-    if (recorded === process.pid) return // already ours — rewriting it would only churn the mtime
-    if (Number.isInteger(recorded) && recorded > 0 && isProcessAlive(recorded)) {
-      console.error(`[startup] VideoVault is already running (pid ${recorded}) — refusing to start a second instance on the same data directory.`)
-      process.exit(1)
-      return
-    }
-  } catch { /* no lock file yet — first start */ }
-  try {
-    fs.writeFileSync(INSTANCE_LOCK_FILE, String(process.pid))
-  } catch (err) {
-    // A read-only data directory already fails loudly elsewhere; never let the
-    // lock itself prevent serving.
-    console.error('[startup] could not write the instance lock file:', err)
-  }
-}
-
-function releaseInstanceLock(): void {
-  try { fs.rmSync(INSTANCE_LOCK_FILE, { force: true }) } catch { /* already gone */ }
 }
 
 const httpServer = BIND_LOOPBACK
