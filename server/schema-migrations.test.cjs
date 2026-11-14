@@ -21,6 +21,7 @@ const { createRequire } = require('node:module')
 const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
+const { makeIsolatedProcess } = require('./test-process.cjs')
 const vm = require('node:vm')
 
 const projectRoot = path.resolve(__dirname, '..')
@@ -56,7 +57,7 @@ function loadSandbox(tempRoot) {
     exports: module.exports,
     __filename: sourcePath,
     __dirname,
-    process: Object.create(process, {
+    process: makeIsolatedProcess( {
       cwd: { value: () => tempRoot },
       // No face tick: a tick would scan folders and, on an equipped install,
       // download models — neither belongs in a schema test.

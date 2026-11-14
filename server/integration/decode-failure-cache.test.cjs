@@ -15,15 +15,16 @@ const { createRequire } = require('node:module')
 const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
+const { makeIsolatedProcess } = require('../test-process.cjs')
 const vm = require('node:vm')
 
-const projectRoot = path.resolve(__dirname, '..')
+const projectRoot = path.resolve(__dirname, '../..')
 const projectRequire = createRequire(path.join(projectRoot, 'package.json'))
 const express = projectRequire('express')
 const ffmpegPath = projectRequire('ffmpeg-static')
 const { spawnSync } = projectRequire('child_process')
-const sourcePath = path.join(__dirname, 'index.ts')
-const compiledServer = require('./server-bundle.cjs')
+const sourcePath = path.join(__dirname, '..', 'index.ts')
+const compiledServer = require('../server-bundle.cjs')
 // The background scene upgrader would race the spawn-count assertions.
 process.env.VIDEOVAULT_SCENE_UPGRADE = '0'
 
@@ -44,7 +45,7 @@ async function startServer(tempRoot) {
       return childProcess.spawn(command, args, { ...options, timeout: 30000 })
     },
   }
-  const isolatedProcess = Object.create(process, { cwd: { value: () => tempRoot } })
+  const isolatedProcess = makeIsolatedProcess( { cwd: { value: () => tempRoot } })
   const module = { exports: {} }
   vm.runInNewContext(compiledServer, {
     require: id => {
@@ -81,7 +82,11 @@ async function startServer(tempRoot) {
     spawnCalls,
     state: module.exports.__test,
     async stop() {
-      if (typeof module.exports.__test.hlsStopAll === 'function') {
+      // Drain every in-flight ffmpeg job (transcodes, shots, thumbnails,
+      // probes) so a late verdict never lands on the closing database.
+      if (typeof module.exports.__test.mediaWaitIdle === 'function') {
+        await module.exports.__test.mediaWaitIdle()
+      } else if (typeof module.exports.__test.hlsStopAll === 'function') {
         module.exports.__test.hlsStopAll()
         await module.exports.__test.hlsWaitIdle()
       }

@@ -12,6 +12,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { createRequire } = require('node:module')
 const { test } = require('node:test')
+const { makeIsolatedProcess } = require('./test-process.cjs')
 const vm = require('node:vm')
 
 const projectRoot = path.resolve(__dirname, '..')
@@ -54,7 +55,7 @@ function bootServer(tempRoot, options = {}) {
     }
     return projectRequire(id)
   }
-  const isolatedProcess = Object.create(process, { cwd: { value: () => tempRoot } })
+  const isolatedProcess = makeIsolatedProcess( { cwd: { value: () => tempRoot } })
   const module = { exports: {} }
   vm.runInNewContext(compiledServer, {
     require: isolatedRequire,

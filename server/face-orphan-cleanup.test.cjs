@@ -14,6 +14,7 @@ const { createRequire } = require('node:module')
 const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
+const { makeIsolatedProcess } = require('./test-process.cjs')
 const vm = require('node:vm')
 
 const projectRoot = path.resolve(__dirname, '..')
@@ -31,7 +32,7 @@ async function startServer(tempRoot) {
     capturedApp.listen = () => capturedApp
     return capturedApp
   }, express)
-  const isolatedProcess = Object.create(process, {
+  const isolatedProcess = makeIsolatedProcess( {
     cwd: { value: () => tempRoot },
     env: { value: { ...process.env, VIDEOVAULT_FACE_PIPELINE: '0' } },
   })

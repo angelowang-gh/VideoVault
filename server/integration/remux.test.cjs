@@ -12,15 +12,16 @@ const { createRequire } = require('node:module')
 const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
+const { makeIsolatedProcess } = require('../test-process.cjs')
 const vm = require('node:vm')
 
-const projectRoot = path.resolve(__dirname, '..')
+const projectRoot = path.resolve(__dirname, '../..')
 const projectRequire = createRequire(path.join(projectRoot, 'package.json'))
 const express = projectRequire('express')
 const ffmpegPath = projectRequire('ffmpeg-static')
 const { spawnSync } = projectRequire('child_process')
-const sourcePath = path.join(__dirname, 'index.ts')
-const compiledServer = require('./server-bundle.cjs')
+const sourcePath = path.join(__dirname, '..', 'index.ts')
+const compiledServer = require('../server-bundle.cjs')
 
 function generateVideoId(filePath) {
   let hash = 0
@@ -40,7 +41,7 @@ async function startServer(tempRoot) {
     capturedApp.listen = () => capturedApp
     return capturedApp
   }, express)
-  const isolatedProcess = Object.create(process, { cwd: { value: () => tempRoot } })
+  const isolatedProcess = makeIsolatedProcess( { cwd: { value: () => tempRoot } })
   const module = { exports: {} }
   vm.runInNewContext(compiledServer, {
     require: id => {
@@ -50,7 +51,7 @@ async function startServer(tempRoot) {
     module,
     exports: module.exports,
     __filename: sourcePath,
-    __dirname,
+    __dirname: path.dirname(sourcePath),
     process: isolatedProcess,
     Buffer,
     TextDecoder,
@@ -64,6 +65,12 @@ async function startServer(tempRoot) {
     clearImmediate,
   }, { filename: sourcePath, timeout: 10000 })
   assert.equal(typeof capturedApp, 'function')
+  // Seed the encoder probe as settled: without it every fresh fixture pays the
+  // background hardware-probe storm (up to 4×10s of competing ffmpeg spawns)
+  // while the convert queue is expected to make progress.
+  if (typeof module.exports.__test.encoderProbeTest?.seed === 'function') {
+    module.exports.__test.encoderProbeTest.seed(['libx264'])
+  }
   const closeDatabase = typeof module.exports.__closeDatabase === 'function'
     ? module.exports.__closeDatabase
     : null
@@ -76,6 +83,11 @@ async function startServer(tempRoot) {
     state: module.exports.__test,
     port: server.address().port,
     async stop() {
+      // Drain every in-flight ffmpeg job (transcodes, shots, thumbnails,
+      // probes) so a late verdict never lands on the closing database.
+      if (typeof module.exports.__test.mediaWaitIdle === 'function') {
+        await module.exports.__test.mediaWaitIdle()
+      }
       if (typeof closeDatabase === 'function') closeDatabase()
       if (!server.listening) return
       await new Promise((resolve, reject) => {

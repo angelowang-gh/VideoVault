@@ -26,6 +26,7 @@ vibe_images/
 # Local test / debug scratch
 test-*.log
 build.log
+tmp-*.log
 tmp-*.mjs
 tmp-*.txt
 vv-*.mjs

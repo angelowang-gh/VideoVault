@@ -5,6 +5,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
+const { makeIsolatedProcess } = require('./test-process.cjs')
 
 // Disaster-recovery acceptance: list backups, restore against the live server
 // with the manifest cache diff, and the wiped-database boot (deleted
@@ -29,7 +30,7 @@ const { startServer } = (() => {
       capturedApp.listen = () => capturedApp
       return capturedApp
     }, express)
-    const isolatedProcess = Object.create(process, { cwd: { value: () => tempRoot } })
+    const isolatedProcess = makeIsolatedProcess( { cwd: { value: () => tempRoot } })
     const module = { exports: {} }
     vm.runInNewContext(compiledServer, {
       require: id => {

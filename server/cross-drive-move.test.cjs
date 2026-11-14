@@ -9,6 +9,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
+const { makeIsolatedProcess } = require('./test-process.cjs')
 const vm = require('node:vm')
 
 const projectRoot = path.resolve(__dirname, '..')
@@ -37,7 +38,7 @@ function loadVerify() {
     exports: module.exports,
     __filename: sourcePath,
     __dirname,
-    process: Object.create(process, {
+    process: makeIsolatedProcess( {
       cwd: { value: () => sandboxRoot },
       env: { value: { ...process.env, VIDEOVAULT_FACE_PIPELINE: '0' } },
     }),

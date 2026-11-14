@@ -13,15 +13,16 @@ const { createRequire } = require('node:module')
 const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
+const { makeIsolatedProcess } = require('../test-process.cjs')
 const { promisify } = require('node:util')
 const vm = require('node:vm')
 
-const projectRoot = path.resolve(__dirname, '..')
+const projectRoot = path.resolve(__dirname, '../..')
 const projectRequire = createRequire(path.join(projectRoot, 'package.json'))
 const express = projectRequire('express')
 const ffmpegPath = projectRequire('ffmpeg-static')
-const sourcePath = path.join(__dirname, 'index.ts')
-const compiledServer = require('./server-bundle.cjs')
+const sourcePath = path.join(__dirname, '..', 'index.ts')
+const compiledServer = require('../server-bundle.cjs')
 const execFile = promisify(childProcess.execFile)
 
 async function startServer(tempRoot) {
@@ -32,7 +33,7 @@ async function startServer(tempRoot) {
     capturedApp.listen = () => capturedApp
     return capturedApp
   }, express)
-  const isolatedProcess = Object.create(process, {
+  const isolatedProcess = makeIsolatedProcess( {
     cwd: { value: () => tempRoot },
     env: { value: { ...process.env, VIDEOVAULT_FACE_PIPELINE: '0', VIDEOVAULT_SCENE_UPGRADE: '0' } },
   })

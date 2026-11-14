@@ -17,14 +17,15 @@ const { createRequire } = require('node:module')
 const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
+const { makeIsolatedProcess } = require('../test-process.cjs')
 const vm = require('node:vm')
 
-const projectRoot = path.resolve(__dirname, '..')
+const projectRoot = path.resolve(__dirname, '../..')
 const projectRequire = createRequire(path.join(projectRoot, 'package.json'))
 const express = projectRequire('express')
 const ffmpegPath = projectRequire('ffmpeg-static')
 const { spawnSync } = projectRequire('child_process')
-const compiledServer = require('./server-bundle.cjs')
+const compiledServer = require('../server-bundle.cjs')
 
 function generateVideoId(filePath) {
   let hash = 0
@@ -44,7 +45,13 @@ async function startServer(tempRoot) {
     capturedApp.listen = () => capturedApp
     return capturedApp
   }, express)
-  const isolatedProcess = Object.create(process, { cwd: { value: () => tempRoot } })
+  const isolatedProcess = makeIsolatedProcess({
+    cwd: { value: () => tempRoot },
+    // The background scene upgrade decodes the whole video (120s budget) into
+    // the same ffmpeg pool the assertions wait on; disabling it keeps the
+    // rebuild/convert windows about the work under test only.
+    env: { value: { ...process.env, VIDEOVAULT_SCENE_UPGRADE: '0' } },
+  })
   const module = { exports: {} }
   vm.runInNewContext(compiledServer, {
     require: id => {
@@ -54,7 +61,7 @@ async function startServer(tempRoot) {
     module,
     exports: module.exports,
     __filename: sourceFile,
-    __dirname,
+    __dirname: path.dirname(sourceFile),
     process: isolatedProcess,
     Buffer,
     TextDecoder,
@@ -68,6 +75,12 @@ async function startServer(tempRoot) {
     clearImmediate,
   }, { filename: sourceFile, timeout: 20000 })
   assert.equal(typeof capturedApp, 'function')
+  // Seed the encoder probe as settled: without it every fresh fixture pays the
+  // background hardware-probe storm (up to 4×10s of competing ffmpeg spawns)
+  // while the convert/rebuild work under test is expected to make progress.
+  if (typeof module.exports.__test.encoderProbeTest?.seed === 'function') {
+    module.exports.__test.encoderProbeTest.seed(['libx264'])
+  }
   const closeDatabase = typeof module.exports.__closeDatabase === 'function'
     ? module.exports.__closeDatabase
     : null
@@ -80,7 +93,11 @@ async function startServer(tempRoot) {
     state: module.exports.__test,
     port: server.address().port,
     async stop() {
-      if (typeof module.exports.__test.hlsStopAll === 'function') {
+      // Drain every in-flight ffmpeg job (transcodes, shots, thumbnails,
+      // probes) so a late verdict never lands on the closing database.
+      if (typeof module.exports.__test.mediaWaitIdle === 'function') {
+        await module.exports.__test.mediaWaitIdle()
+      } else if (typeof module.exports.__test.hlsStopAll === 'function') {
         module.exports.__test.hlsStopAll()
         await module.exports.__test.hlsWaitIdle()
       }
@@ -120,7 +137,7 @@ async function startServer(tempRoot) {
   }
 }
 
-const sourceFile = path.join(__dirname, 'index.ts')
+const sourceFile = path.join(__dirname, '..', 'index.ts')
 
 // A real MPEG-4 part 2 AVI (Xvid-style): a codec browsers cannot decode whose
 // conversion exercises the queue. The near-zero-duration variant keeps the
@@ -247,9 +264,13 @@ test('cache rebuild regenerates missing thumbnails and shots, and stats report t
 
   const started = await f.server.request('POST', '/api/library/cache-rebuild', { body: {} })
   assert.equal(started.status, 200, started.text)
+  // The rebuild holds at most half the ffmpeg pool (2 slots here), so one
+  // video's thumbnail + full 36-shot set genuinely takes tens of seconds on a
+  // small machine — the default 30s poll budget is not enough.
   const progress = await pollUntil(
     () => f.server.request('GET', '/api/library/cache-rebuild/progress').then(r => JSON.parse(r.text).data),
     data => !data.running && data.done === data.total,
+    { attempts: 300, delay: 250 },
   )
   assert.equal(progress.done, 1)
   assert.equal(progress.failed, 0)

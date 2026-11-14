@@ -8,16 +8,17 @@ const { createRequire } = require('node:module')
 const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
+const { makeIsolatedProcess } = require('../test-process.cjs')
 const { promisify } = require('node:util')
 const vm = require('node:vm')
 
-const projectRoot = path.resolve(__dirname, '..')
+const projectRoot = path.resolve(__dirname, '../..')
 const projectRequire = createRequire(path.join(projectRoot, 'package.json'))
 const express = projectRequire('express')
 const ffmpegPath = projectRequire('ffmpeg-static')
-const sourcePath = path.join(__dirname, 'index.ts')
+const sourcePath = path.join(__dirname, '..', 'index.ts')
 // Compile the unchanged real entry point without importing its production listener.
-const compiledServer = require('./server-bundle.cjs')
+const compiledServer = require('../server-bundle.cjs')
 const execFile = promisify(childProcess.execFile)
 const duration = 3
 // The background scene upgrader would race the cache assertions with a real
@@ -71,7 +72,7 @@ async function startServer(tempRoot) {
       return proc
     },
   }
-  const isolatedProcess = Object.create(process, { cwd: { value: () => tempRoot } })
+  const isolatedProcess = makeIsolatedProcess( { cwd: { value: () => tempRoot } })
   const module = { exports: {} }
   vm.runInNewContext(compiledServer, {
     require: id => {

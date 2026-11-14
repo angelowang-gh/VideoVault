@@ -20,6 +20,7 @@ const { createRequire } = require('node:module')
 const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
+const { makeIsolatedProcess } = require('./test-process.cjs')
 const vm = require('node:vm')
 
 const projectRoot = path.resolve(__dirname, '..')
@@ -63,7 +64,7 @@ async function startServer(tempRoot) {
     // paths.ts resolves DATA_DIR from process.cwd() at module load, so the
     // sandbox needs the spoofed cwd or every fixture would read and write the
     // real data/ directory.
-    process: Object.create(process, { cwd: { value: () => tempRoot } }),
+    process: makeIsolatedProcess( { cwd: { value: () => tempRoot } }),
     Buffer,
     TextDecoder,
     TextEncoder,

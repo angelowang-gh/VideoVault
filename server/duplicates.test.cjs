@@ -10,6 +10,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { fileURLToPath } = require('node:url')
 const { test } = require('node:test')
+const { makeIsolatedProcess } = require('./test-process.cjs')
 const vm = require('node:vm')
 
 const projectRoot = path.resolve(__dirname, '..')
@@ -345,7 +346,7 @@ async function startServer(root, { platform = 'win32', paused = false } = {}) {
     app.listen = () => app
     return app
   }, express)
-  const isolatedProcess = Object.create(process, {
+  const isolatedProcess = makeIsolatedProcess( {
     cwd: { value: () => root }, platform: { value: platform },
     env: { value: { ...process.env, SystemRoot: 'C:\\Windows', WINDIR: 'C:\\Windows',
       VIDEOVAULT_DUPLICATES_PAUSED: paused ? '1' : '0' } },
