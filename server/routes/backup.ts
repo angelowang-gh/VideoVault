@@ -3,7 +3,7 @@ import path from 'path'
 import express from 'express'
 import type { AppData } from '../core/types'
 import { app } from '../app'
-import { loadData, persistAllData, replaceState, backupDatabaseFile, getState, DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_SHOTS_CACHE_LIMIT_BYTES, listDatabaseBackupsDetailed, restoreDatabaseBackup, readSupplementalExport } from '../core/data'
+import { loadData, persistAllData, replaceState, backupDatabaseFile, getState, DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_SHOTS_CACHE_LIMIT_BYTES, listDatabaseBackupsDetailed, restoreDatabaseBackup, readSupplementalExport, defaultMeta } from '../core/data'
 import type { SupplementalExport, DeletedVideoRecord } from '../core/data'
 import { DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS } from '../core/paths'
 import { isLocalControlRequest } from '../core/access'
@@ -92,6 +92,96 @@ function normalizeSupplement(raw: unknown): { supplement?: Partial<SupplementalE
 
 // Structural gate for imports: a file missing core keys is rejected instead of
 // silently replacing live data with defaults. Optional sections are normalized.
+// Entry-level validation is just as important as the top-level shape: the
+// persist path binds every field straight into SQLite, so a single malformed
+// face/watch row used to surface as a raw "better-sqlite3: values were not
+// provided" error after the live data had already been cleared. Malformed
+// entries are dropped row by row instead.
+
+const isNumberArray = (value: unknown): value is number[] =>
+  Array.isArray(value) && value.every(entry => isFiniteNumber(entry))
+
+function normalizeImportedMeta(raw: unknown): AppData['videoMeta'][string] | null {
+  if (!isRecord(raw)) return null
+  const meta = { ...defaultMeta, ...(raw as unknown as AppData['videoMeta'][string]) }
+  // The required columns are what the rest of the server assumes; coerce them
+  // here so an import can never leave undefined in a persisted row.
+  meta.rating = isFiniteNumber(meta.rating) ? meta.rating : 0
+  meta.country = typeof meta.country === 'string' ? meta.country : ''
+  meta.scene = typeof meta.scene === 'string' ? meta.scene : ''
+  meta.person = typeof meta.person === 'string' ? meta.person : ''
+  return meta
+}
+
+function normalizeImportedFaces(raw: Record<string, unknown>): AppData['faces'] {
+  const faces: AppData['faces'] = {}
+  for (const entry of Object.values(raw)) {
+    if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.videoId !== 'string'
+      || typeof entry.clusterId !== 'string' || !isNumberArray(entry.descriptor)
+      || !isFiniteNumber(entry.createdAt)) continue
+    faces[entry.id] = {
+      id: entry.id,
+      videoId: entry.videoId,
+      clusterId: entry.clusterId,
+      descriptor: entry.descriptor,
+      createdAt: entry.createdAt,
+      engine: typeof entry.engine === 'string' ? entry.engine : undefined,
+    }
+  }
+  return faces
+}
+
+function normalizeImportedClusters(raw: Record<string, unknown>): AppData['faceClusters'] {
+  const clusters: AppData['faceClusters'] = {}
+  for (const entry of Object.values(raw)) {
+    if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.name !== 'string'
+      || !isNumberArray(entry.centroid) || !Array.isArray(entry.faceIds)
+      || !entry.faceIds.every(id => typeof id === 'string') || !isFiniteNumber(entry.createdAt)) continue
+    clusters[entry.id] = {
+      id: entry.id,
+      name: entry.name,
+      centroid: entry.centroid,
+      faceIds: entry.faceIds,
+      createdAt: entry.createdAt,
+      engine: typeof entry.engine === 'string' ? entry.engine : undefined,
+      anchored: entry.anchored === true ? true : undefined,
+    }
+  }
+  return clusters
+}
+
+function normalizeImportedSuppressed(raw: Record<string, unknown>): AppData['faceSuppressed'] {
+  const suppressed: AppData['faceSuppressed'] = {}
+  for (const entry of Object.values(raw)) {
+    if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.videoId !== 'string'
+      || !isNumberArray(entry.descriptor) || !isFiniteNumber(entry.createdAt)) continue
+    suppressed[entry.id] = {
+      id: entry.id,
+      videoId: entry.videoId,
+      descriptor: entry.descriptor,
+      createdAt: entry.createdAt,
+      engine: typeof entry.engine === 'string' ? entry.engine : undefined,
+    }
+  }
+  return suppressed
+}
+
+function normalizeImportedWatchState(raw: Record<string, unknown>): AppData['watchState'] {
+  const watchState: AppData['watchState'] = {}
+  for (const [videoId, entry] of Object.entries(raw)) {
+    if (!isRecord(entry) || !isFiniteNumber(entry.position) || entry.position < 0
+      || !isFiniteNumber(entry.duration) || entry.duration < 0
+      || typeof entry.watched !== 'boolean' || !isFiniteNumber(entry.lastPlayedAt)) continue
+    watchState[videoId] = {
+      position: entry.position,
+      duration: entry.duration,
+      watched: entry.watched,
+      lastPlayedAt: entry.lastPlayedAt,
+    }
+  }
+  return watchState
+}
+
 function validateImportedAppData(raw: unknown): { data: AppData; supplement?: Partial<SupplementalExport> } | { error: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { error: 'The import must be a JSON object' }
@@ -106,14 +196,33 @@ function validateImportedAppData(raw: unknown): { data: AppData; supplement?: Pa
   if (!Array.isArray(value.scanPaths) || value.scanPaths.some(p => typeof p !== 'string')) {
     return { error: 'scanPaths must be an array of strings' }
   }
+  const videoTags: AppData['videoTags'] = {}
+  for (const [videoId, tagIds] of Object.entries(value.videoTags as Record<string, unknown>)) {
+    if (!Array.isArray(tagIds)) continue
+    const cleaned = tagIds.filter(tagId => typeof tagId === 'string')
+    if (cleaned.length > 0) videoTags[videoId] = cleaned
+  }
+  const videoMeta: AppData['videoMeta'] = {}
+  for (const [videoId, meta] of Object.entries(value.videoMeta as Record<string, unknown>)) {
+    const normalized = normalizeImportedMeta(meta)
+    if (normalized) videoMeta[videoId] = normalized
+  }
+  const faceProcessed: AppData['faceProcessed'] = {}
+  if (isRecord(value.faceProcessed)) {
+    for (const [videoId, processed] of Object.entries(value.faceProcessed)) {
+      if (processed === true) faceProcessed[videoId] = true
+    }
+  }
   const data: AppData = {
     tags: (value.tags as Array<{ id: string; name: string; color?: string }>).map(t => ({
       id: t.id,
       name: t.name,
       color: typeof t.color === 'string' ? t.color : 'blue',
     })),
-    videoTags: value.videoTags as AppData['videoTags'],
-    videoMeta: value.videoMeta as AppData['videoMeta'],
+    // Malformed rows are dropped, never fatal: one bad entry must not abort a
+    // restore that is otherwise valid.
+    videoTags,
+    videoMeta,
     countries: Array.isArray(value.countries) ? (value.countries as string[]) : DEFAULT_COUNTRIES,
     scenes: Array.isArray(value.scenes) ? (value.scenes as string[]) : DEFAULT_SCENES,
     persons: Array.isArray(value.persons) ? (value.persons as string[]) : DEFAULT_PERSONS,
@@ -129,13 +238,13 @@ function validateImportedAppData(raw: unknown): { data: AppData; supplement?: Pa
       ? (value.shotsCacheLimitBytes as number)
       : DEFAULT_SHOTS_CACHE_LIMIT_BYTES,
     dlnaEnabled: typeof value.dlnaEnabled === 'boolean' ? value.dlnaEnabled : true,
-    faceProcessed: isRecord(value.faceProcessed) ? (value.faceProcessed as AppData['faceProcessed']) : {},
-    faces: isRecord(value.faces) ? (value.faces as AppData['faces']) : {},
-    faceClusters: isRecord(value.faceClusters) ? (value.faceClusters as AppData['faceClusters']) : {},
+    faceProcessed,
+    faces: isRecord(value.faces) ? normalizeImportedFaces(value.faces) : {},
+    faceClusters: isRecord(value.faceClusters) ? normalizeImportedClusters(value.faceClusters) : {},
     // Suppressed false-positive faces are optional like the rest of the face
     // sections; older backups predate them.
-    faceSuppressed: isRecord(value.faceSuppressed) ? (value.faceSuppressed as AppData['faceSuppressed']) : {},
-    watchState: isRecord(value.watchState) ? (value.watchState as AppData['watchState']) : {},
+    faceSuppressed: isRecord(value.faceSuppressed) ? normalizeImportedSuppressed(value.faceSuppressed) : {},
+    watchState: isRecord(value.watchState) ? normalizeImportedWatchState(value.watchState) : {},
     // Collections are optional on import; malformed entries are dropped, not fatal.
     collections: Array.isArray(value.collections)
       ? (value.collections as unknown[]).flatMap(entry => {

@@ -322,6 +322,44 @@ test('import validation rejects malformed payloads and leaves stored data unchan
   assert.deepEqual(await f.exportData(), before, 'rejected imports must not change stored data')
 })
 
+test('import drops malformed entry-level rows instead of aborting the restore', async t => {
+  const f = await fixture(t)
+  const payload = minimalPayload({
+    scanPaths: [f.library],
+    videoTags: { [f.id]: [42, 't1'] },
+    videoMeta: { [f.id]: { rating: 'high', country: 5 } },
+    faces: {
+      broken: null,
+      missing_id: { videoId: f.id, clusterId: 'c1', descriptor: [0.1], createdAt: 1 },
+      ok: { id: 'face_ok', videoId: f.id, clusterId: 'c_ok', descriptor: [0.1, 0.2], createdAt: 1 },
+    },
+    faceClusters: {
+      broken: { id: 'c_broken', name: 'X' },
+      ok: { id: 'c_ok', name: 'Alice', centroid: [0.1], faceIds: ['face_ok'], createdAt: 1 },
+    },
+    faceSuppressed: {
+      broken: { id: 's1', descriptor: 'nope' },
+      ok: { id: 's_ok', videoId: f.id, descriptor: [0.3], createdAt: 1 },
+    },
+    watchState: {
+      broken: { position: 'x', duration: 600, watched: false, lastPlayedAt: 1 },
+      [f.id]: { position: 10, duration: 600, watched: false, lastPlayedAt: 1 },
+    },
+  })
+
+  const result = await f.api('POST', '/api/app-data/import', payload)
+  assert.equal(result.counts.faces, 1, 'only the well-formed face is persisted')
+
+  const exported = await f.exportData()
+  assert.deepEqual(Object.keys(exported.faces), ['face_ok'])
+  assert.deepEqual(Object.keys(exported.faceClusters), ['c_ok'])
+  assert.deepEqual(Object.keys(exported.faceSuppressed), ['s_ok'])
+  assert.deepEqual(exported.watchState[f.id].position, 10)
+  assert.equal(exported.watchState.broken, undefined)
+  assert.equal(exported.videoMeta[f.id].rating, 0, 'a malformed rating falls back instead of reaching SQLite')
+  assert.deepEqual(exported.videoTags[f.id], ['t1'], 'non-string tag ids are dropped')
+})
+
 test('import replaces live data, backs up the database, and survives a restart', async t => {
   const f = await fixture(t)
   await f.api('POST', '/api/tags', { name: 'Old' })
