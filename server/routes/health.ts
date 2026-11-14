@@ -1,5 +1,4 @@
 import fs from 'fs'
-import { spawn } from 'child_process'
 import express from 'express'
 import ffmpegPath from 'ffmpeg-static'
 import { app } from '../app'
@@ -11,7 +10,7 @@ import { scanPathsHealth } from '../core/scan'
 import { getFacePipelineStatus } from '../core/face-pipeline'
 import { getMetaBackfillStatus } from '../core/meta-backfill'
 import { hasFaceModels } from '../core/face-engine'
-import { activeFfmpegCount, decodeFailureCount } from '../core/media'
+import { activeFfmpegCount, decodeFailureCount, runFfmpegCapture } from '../core/media'
 
 // ffmpeg-static only promises a path; a broken install (deleted binary,
 // quarantined by antivirus) would still report "available". Actually running
@@ -25,13 +24,13 @@ async function checkFfmpegVersion(): Promise<FfmpegVersionCheck> {
   if (ffmpegVersionCache && Date.now() - ffmpegVersionCache.checkedAt < FFMPEG_VERSION_CACHE_MS) {
     return ffmpegVersionCache
   }
-  const outcome = new Promise<FfmpegVersionCheck['outcome']>(resolve => {
-    if (!ffmpegPath) { resolve('failed'); return }
-    const child = spawn(ffmpegPath, ['-version'], { windowsHide: true })
-    const timer = setTimeout(() => { try { child.kill() } catch { /* already gone */ } resolve('timeout') }, 3000)
-    child.on('close', code => { clearTimeout(timer); resolve(code === 0 ? 'ok' : 'failed') })
-    child.on('error', () => { clearTimeout(timer); resolve('failed') })
-  })
+  // Through the shared ffmpeg pool: `-version` is trivial, but spawning it
+  // outside the pool made a polling monitor able to run alongside every
+  // transcode without the concurrency accounting noticing.
+  const outcome = runFfmpegCapture(['-version'], { timeoutMs: 3000 }).then(
+    capture => capture.exitCode === 0 && !capture.timedOut ? 'ok' as const : 'timeout' as const,
+    () => 'timeout' as const,
+  )
   const check = { outcome: await outcome, checkedAt: Date.now() }
   ffmpegVersionCache = check
   return check

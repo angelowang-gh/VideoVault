@@ -13,11 +13,12 @@ import {
 } from '../core/scan'
 import {
   streamFile, parseRangeHeader, THUMB_WIDTH, runFfmpeg, runFfmpegCollect, captureProbeMeta, probeVideoInfoCached,
-  isDecodeFailureCached, recordDecodeFailure, clearDecodeFailure, isFfmpegCancelled, waitProbeJobsIdle,
+  isDecodeFailureCached, recordDecodeFailure, clearDecodeFailure, isFfmpegCancelled, isFfmpegQueueFull, waitProbeJobsIdle,
   acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, trackFfmpegProcess,
   type FfmpegPriority,
 } from '../core/media'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
+import { createRateLimiter } from '../core/rate-limit'
 import { clearJob, journalJob, readJob } from '../core/job-journal'
 import {
   HW_ENCODER_CANDIDATES, LIVE_SCALE_CAP, cachedEncoders,
@@ -31,6 +32,15 @@ import {
 // keeping the name resolvable from here avoids touching that wiring.
 export { planLiveTranscode }
 export type { LiveTranscodeInput, LiveTranscodePlan }
+
+// Per-client budgets for the GET routes that can start an ffmpeg job. The pool
+// caps concurrency; these cap how fast one client can queue work into it.
+// Whatever is still cached keeps serving over the stream/static paths, which
+// carry no limiter — only job-triggering requests are throttled.
+const thumbnailLimiter = createRateLimiter({ capacity: 100, refillPerSecond: 25 })
+const hlsManifestLimiter = createRateLimiter({ capacity: 20, refillPerSecond: 2 })
+const shotsLimiter = createRateLimiter({ capacity: 30, refillPerSecond: 1 })
+const remuxLimiter = createRateLimiter({ capacity: 6, refillPerSecond: 0.2 })
 
 // --- Video streaming ---
 app.get('/video-stream/:videoId', async (req, res) => {
@@ -65,6 +75,12 @@ app.get('/video-stream/:videoId', async (req, res) => {
       contentType = 'video/mp4'
       bumpCacheAccess(remuxedPath)
     } else if (req.query.remux === '1') {
+      // A remux is a full-file transcode trigger; only the per-client budget
+      // stops a retry loop from queueing one per request.
+      if (!remuxLimiter.take(req.ip ?? 'local')) {
+        res.status(429).json({ success: false, error: 'Too many remux requests — try again in a moment' })
+        return
+      }
       if (!REMUX_EXTENSIONS.has(resolved.extension)) {
         res.status(409).json({ success: false, error: 'This file already uses a browser-friendly container; remuxing cannot help' })
         return
@@ -122,6 +138,12 @@ app.get('/video-stream/:videoId', async (req, res) => {
 // what proves somebody is still watching.
 
 app.get('/video-stream/:videoId/hls/index.m3u8', (req, res) => {
+  // The manifest request is what starts a live transcode; the per-client budget
+  // keeps a manifest retry loop from queuing one job after another.
+  if (!hlsManifestLimiter.take(req.ip ?? 'local')) {
+    res.status(429).json({ success: false, error: 'Too many HLS manifest requests' })
+    return
+  }
   // Express 4 leaves an async rejection unanswered (no error middleware hop),
   // and the fire-and-forget form below hides it as an unhandledRejection —
   // attach a terminal catch so the player gets a real 500 instead of hanging.
@@ -501,6 +523,9 @@ export interface HlsJob {
   // The most recent failure's stderr tail — preserved across the software
   // fallback so a final error message can name both attempts.
   lastErrorTail: string
+  // Manifest requests currently waiting for the first segment. One of them
+  // navigating away must not abandon a job another client is still waiting on.
+  manifestWaiters: number
 }
 const hlsJobs = new Map<string, HlsJob>()
 
@@ -588,7 +613,7 @@ function startHlsTranscode(videoId: string, quality: HlsQuality, srcPath: string
     videoId, quality, runId: Date.now().toString(36), dir,
     proc: null, launched: false, settled: false, abortReason: null,
     lastActivity: Date.now(), idleTimer: null,
-    softwareFallback: false, lastErrorTail: '',
+    softwareFallback: false, lastErrorTail: '', manifestWaiters: 0,
   }
   hlsJobs.set(key, job)
   hlsProgress.set(key, { percent: 0, speed: null, running: true })
@@ -652,17 +677,14 @@ function startHlsTranscode(videoId: string, quality: HlsQuality, srcPath: string
     launchWithPlan(plan)
   }
 
-  // Wipes the half-written segments + manifest from a failed attempt so the
-  // software fallback restarts from a clean directory. A new runId prevents
-  // any surviving segment filename from colliding with the next attempt.
-  const resetAttemptDir = () => {
-    try {
-      for (const name of fs.readdirSync(dir)) {
-        if (name.startsWith('seg') || name === 'index.m3u8' || name.endsWith('.tmp')) {
-          fs.rmSync(path.join(dir, name), { force: true })
-        }
-      }
-    } catch { /* best effort — spawn will overwrite with -y anyway */ }
+  // Rotates the run id for the software-fallback retry. The failed attempt's
+  // segments and playlist are deliberately NOT deleted: the client that asked
+  // for this stream may already be fetching them, and removing the files out
+  // from under hls.js turns a recoverable restart into 404s mid-playback. The
+  // new run writes under a fresh prefix and rewrites index.m3u8; whatever the
+  // old attempt left behind is unreferenced and is removed with the directory
+  // when the job settles or is abandoned.
+  const rotateAttemptId = () => {
     job.runId = Date.now().toString(36) + 's'
   }
 
@@ -756,7 +778,7 @@ function startHlsTranscode(videoId: string, quality: HlsQuality, srcPath: string
         job.softwareFallback = true
         job.lastErrorTail = tail
         console.warn(`[hls] ${activePlan.encoder} failed (code ${code}); retrying ${videoId}/${quality} with libx264`)
-        resetAttemptDir()
+        rotateAttemptId()
         const softwarePlan = planLiveTranscode({ ...planInput, encoder: 'libx264', availableEncoders: [] })
         hlsProgress.set(key, { percent: 0, speed: null, running: true, degraded: true })
         launchWithPlan(softwarePlan)
@@ -855,32 +877,50 @@ async function requestHlsManifest(res: express.Response, videoId: string, qualit
   }
   const duration = loadData().videoMeta[videoId]?.duration
   const job = startHlsTranscode(videoId, quality, resolved.path, duration)
-  touchHlsActivity(videoId, quality)
-  // Gate the first answer on the first finished segment: a manifest with no
-  // segments yet is valid HLS but sends the player into a stall-retry loop.
-  // The settled check comes second — a short source can legitimately finish
-  // before this poll notices, which is just a completed VOD.
-  const deadline = Date.now() + 30_000
-  while (Date.now() < deadline) {
-    // Re-read runId every tick: a hardware-encoder failure swaps it when the
-    // software fallback relaunches (resetAttemptDir), and a cached path here
-    // would wait forever on a segment the new run will never write.
-    const firstSegment = path.join(job.dir, `seg${job.runId}_00000.ts`)
-    if (fs.existsSync(firstSegment)) {
-      await answerHlsManifest(res, videoId, quality)
-      return
-    }
-    // The player is right here waiting for the stream — that is activity too,
-    // or a slow-to-start run would be abandoned mid-startup.
+  job.manifestWaiters += 1
+  try {
     touchHlsActivity(videoId, quality)
-    if (job.settled) {
-      const reason = hlsProgress.get(hlsJobKey(videoId, quality))?.error ?? 'The live transcode could not start'
-      res.status(503).json({ success: false, error: reason })
-      return
+    // A player that navigates away while this request still waits for the first
+    // segment must not keep the job alive: the 200ms touch below would otherwise
+    // refresh the idle clock for the full 30 seconds and hold one of the two HLS
+    // slots for nobody. `close` also fires on an aborted fetch — the response is
+    // only ended on the answer paths, so `writableEnded` distinguishes them.
+    let clientGone = res.destroyed
+    res.on('close', () => { if (!res.writableEnded) clientGone = true })
+    // Gate the first answer on the first finished segment: a manifest with no
+    // segments yet is valid HLS but sends the player into a stall-retry loop.
+    // The settled check comes second — a short source can legitimately finish
+    // before this poll notices, which is just a completed VOD.
+    const deadline = Date.now() + 30_000
+    while (Date.now() < deadline) {
+      if (clientGone) {
+        // Only when the last waiter leaves: another client may be waiting on
+        // the same job and killing it would 503 a viewer who is still here.
+        if (job.manifestWaiters <= 1) abandonHlsJob(job, 'Client disconnected before the stream started')
+        return
+      }
+      // Re-read runId every tick: a hardware-encoder failure swaps it when the
+      // software fallback relaunches (rotateAttemptId), and a cached path here
+      // would wait forever on a segment the new run will never write.
+      const firstSegment = path.join(job.dir, `seg${job.runId}_00000.ts`)
+      if (fs.existsSync(firstSegment)) {
+        await answerHlsManifest(res, videoId, quality)
+        return
+      }
+      // The player is right here waiting for the stream — that is activity too,
+      // or a slow-to-start run would be abandoned mid-startup.
+      touchHlsActivity(videoId, quality)
+      if (job.settled) {
+        const reason = hlsProgress.get(hlsJobKey(videoId, quality))?.error ?? 'The live transcode could not start'
+        res.status(503).json({ success: false, error: reason })
+        return
+      }
+      await new Promise(resolve => setTimeout(resolve, 200))
     }
-    await new Promise(resolve => setTimeout(resolve, 200))
+    res.status(503).json({ success: false, error: 'The live transcode is still starting' })
+  } finally {
+    job.manifestWaiters -= 1
   }
-  res.status(503).json({ success: false, error: 'The live transcode is still starting' })
 }
 async function writeThumbnailFrame(videoPath: string, seekPos: number | null, outPath: string, width = THUMB_WIDTH, priority: FfmpegPriority = 'foreground'): Promise<boolean> {
   const args = seekPos !== null ? ['-ss', seekPos.toFixed(1)] : []
@@ -924,9 +964,10 @@ export function ensureThumbnail(video: VideoInfo, priority: FfmpegPriority = 'fo
       recordDecodeFailure(video.id)
       return false
     } catch (err) {
-      // Shutdown cancelled the launch: not a decode failure — the thumbnail
-      // is simply not generated yet, and the next boot retries for real.
-      if (isFfmpegCancelled(err)) return false
+      // Shutdown cancelled the launch, or the pool queue was full: not a
+      // decode failure — the thumbnail is simply not generated yet, and the
+      // next request retries for real.
+      if (isFfmpegCancelled(err) || isFfmpegQueueFull(err)) return false
       throw err
     }
   })()
@@ -1049,10 +1090,10 @@ async function generateShots(video: VideoInfo, options: { scene: boolean }, prio
     clearDecodeFailure(video.id)
     return { times, mode: scene ? 'scene' : 'random' }
   } catch (err) {
-    // Shutdown cancelled the launches mid-generation: bail out without the
-    // CORRUPT mark and without a meta.json for a half-written set — the next
-    // boot regenerates the whole cache.
-    if (isFfmpegCancelled(err)) return null
+    // Shutdown cancelled the launches (or the pool queue was full) mid-
+    // generation: bail out without the CORRUPT mark and without a meta.json
+    // for a half-written set — the next request regenerates the cache.
+    if (isFfmpegCancelled(err) || isFfmpegQueueFull(err)) return null
     throw err
   }
 }
@@ -1261,7 +1302,20 @@ app.put('/api/videos/:videoId/cover', (req, res) => {
   }
 })
 app.get('/api/thumbnails/:videoId', async (req, res) => {
+  // Every visible card lands here; an unbounded burst would park one ffmpeg
+  // job per card in the pool queue. The budget below throttles generation
+  // only — an image that is already cached is still served.
   const { videoId } = req.params
+  if (!thumbnailLimiter.take(req.ip ?? 'local')) {
+    // Over budget: a cached image still falls through — the path below never
+    // starts a job when a file already exists — while a cache miss is refused
+    // instead of parking one more ffmpeg launch in the pool queue.
+    if (!fs.existsSync(getCoverPath(videoId)) && !fs.existsSync(getThumbPath(videoId))) {
+      res.setHeader('Retry-After', '2')
+      res.status(429).json({ success: false, error: 'Thumbnail requests are coming too fast' })
+      return
+    }
+  }
   if (!/^\w+$/.test(videoId)) {
     res.status(400).json({ success: false, error: 'Invalid video id' })
     return
@@ -1430,6 +1484,10 @@ function pumpConvertQueue(): void {
   convertCurrent = item
   persistConvertQueue()
   void (async () => {
+    // When the pool queue is saturated the item goes back to the head of the
+    // queue, and the finally must not immediately pump it again — that would
+    // spin through the same probe/launch until the queue frees.
+    let deferPump = false
     // The probe, the transcode and the progress write all sit inside the guard
     // because any of them can throw. convertRunning gates the whole queue, so
     // an escape here left it stuck true and every later convert request became
@@ -1458,12 +1516,13 @@ function pumpConvertQueue(): void {
         else convertFailures.push({ videoId: item.videoId, name: item.name, reason, at: Date.now() })
       }
     } catch (err) {
-      if (isFfmpegCancelled(err)) {
-        // Shutdown cancelled the launch: put the item back at the head of the
-        // queue so the persistConvertQueue in the finally re-journals it and
-        // the next boot resumes it — recording it as a failure would poison
-        // the queue panel, and dropping it from the journal would lose it.
+      if (isFfmpegCancelled(err) || isFfmpegQueueFull(err)) {
+        // Shutdown cancelled the launch (or the pool queue was full): put the
+        // item back at the head of the queue so the persistConvertQueue in the
+        // finally re-journals it — recording it as a failure would poison the
+        // queue panel, and dropping it from the journal would lose it.
         convertPending.unshift(item)
+        deferPump = isFfmpegQueueFull(err)
         return
       }
       // An unexpected throw (unreadable source, a full disk, a rename race) must
@@ -1478,7 +1537,15 @@ function pumpConvertQueue(): void {
       convertRunning = false
       convertCurrent = null
       persistConvertQueue()
-      pumpConvertQueue()
+      if (deferPump) {
+        // Retry after the saturation clears instead of re-entering the queue
+        // immediately. unref: a pending retry must never keep the process
+        // alive during shutdown (the pump itself bails on streamShuttingDown).
+        const timer = setTimeout(pumpConvertQueue, 5000)
+        timer.unref?.()
+      } else {
+        pumpConvertQueue()
+      }
     }
   })()
 }
@@ -1841,7 +1908,15 @@ async function handleShotsRequest(req: express.Request, res: express.Response, r
   } })
 }
 
-app.get('/api/videos/:videoId/shots', (req, res) => handleShotsRequest(req, res, false))
+app.get('/api/videos/:videoId/shots', (req, res) => {
+  // Shot generation is a multi-frame ffmpeg pass; the list itself is cheap,
+  // but a retry loop against a slow source is exactly what must not queue.
+  if (!shotsLimiter.take(req.ip ?? 'local')) {
+    res.status(429).json({ success: false, error: 'Screenshot requests are coming too fast' })
+    return
+  }
+  handleShotsRequest(req, res, false)
+})
 app.post('/api/videos/:videoId/shots', (req, res) => handleShotsRequest(req, res, true))
 
 app.get('/api/shots/:videoId/:index', (req, res) => {

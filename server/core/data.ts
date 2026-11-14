@@ -736,8 +736,36 @@ function resyncMemoryFromDb(): void {
   }
 }
 
+// Write gate for a full volume. SQLite only reports SQLITE_FULL *after* it has
+// attempted the write, and a metadata burst (probe write-backs, batch edits)
+// then fails one request at a time with the same opaque error. One statfs
+// before the write turns that into the same clear error one step earlier.
+// Throttled so a burst costs one syscall, and skipped entirely when statfs is
+// unavailable (the real write still runs and reports for itself).
+const MIN_FREE_BYTES = 64 * 1024 * 1024
+const DISK_GATE_INTERVAL_MS = 30_000
+let lastDiskGateCheckAt = 0
+
+function assertDiskSpace(): void {
+  const now = Date.now()
+  if (now - lastDiskGateCheckAt < DISK_GATE_INTERVAL_MS) return
+  lastDiskGateCheckAt = now
+  let freeBytes: number
+  try {
+    const stats = fs.statfsSync(DATA_DIR)
+    freeBytes = stats.bavail * stats.bsize
+  } catch { return /* statfs unsupported or the directory is gone */ }
+  if (freeBytes >= MIN_FREE_BYTES) return
+  const err = new Error(
+    `Disk full: ${Math.round(freeBytes / 1024 / 1024)} MB free — the write was rejected before touching the database`,
+  ) as NodeJS.ErrnoException
+  err.code = 'ENOSPC'
+  throw err
+}
+
 function guardedPersist(write: () => void): void {
   try {
+    assertDiskSpace()
     write()
   } catch (err) {
     // Disk-full is an operational fact, not a generic write error: distinguish

@@ -128,6 +128,35 @@ export function isFfmpegCancelled(err: unknown): boolean {
   return err instanceof FfmpegCancelledError
 }
 
+// Every queued launch is a request body the server already accepted (a
+// thumbnail GET, a probe, a scene pass...). Nothing upstream bounds how many
+// of those arrive, so the wait list used to grow without limit: a client
+// scrolling a large library during a transcode could park hundreds of jobs,
+// each holding its resolved video row and closure, and every freed slot handed
+// work to an ever-older request. The cap turns that into a fast "busy" answer
+// the caller can surface instead of unbounded memory growth.
+export const FFMPEG_QUEUE_LIMIT = 64
+
+export class FfmpegQueueFullError extends Error {
+  readonly code = 'FFMPEG_QUEUE_FULL'
+  constructor() {
+    super('ffmpeg is busy: the launch queue is full')
+    this.name = 'FfmpegQueueFullError'
+  }
+}
+
+export function isFfmpegQueueFull(err: unknown): boolean {
+  return err instanceof FfmpegQueueFullError
+}
+
+// Parks a launch until a slot frees. Returns false when the queue is already
+// at its cap — the caller must then fail fast instead of extending the list.
+function queueWaiter(run: () => void, background: boolean): boolean {
+  if (ffmpegWaiters.length >= FFMPEG_QUEUE_LIMIT) return false
+  ffmpegWaiters.push({ run, background })
+  return true
+}
+
 // Run a pooled ffmpeg process and collect stderr for parsing (scene
 // detection, probing). The pool bounds concurrency with thumbnail generation.
 function runFfmpegCollect(args: string[], timeoutMs = 60000, priority: FfmpegPriority = 'foreground'): Promise<string> {
@@ -148,7 +177,7 @@ function runFfmpegCollect(args: string[], timeoutMs = 60000, priority: FfmpegPri
       // taken) — resolving '' would make callers persist empty parses.
       if (launchSuspended) { reject(new FfmpegCancelledError()); return }
       if (!canHoldSlot(background)) {
-        ffmpegWaiters.push({ run: launch, background })
+        if (!queueWaiter(launch, background)) reject(new FfmpegQueueFullError())
         return
       }
       if (!ffmpegPath) { finish(() => reject(new Error('ffmpeg is unavailable'))); return }
@@ -196,7 +225,7 @@ function runFfmpeg(args: string[], timeoutMs = 60000, priority: FfmpegPriority =
       // taken) — resolving false would read as a decode failure downstream.
       if (launchSuspended) { reject(new FfmpegCancelledError()); return }
       if (!canHoldSlot(background)) {
-        ffmpegWaiters.push({ run: launch, background })
+        if (!queueWaiter(launch, background)) reject(new FfmpegQueueFullError())
         return
       }
       if (!ffmpegPath) { resolve(false); return }
@@ -215,6 +244,66 @@ function runFfmpeg(args: string[], timeoutMs = 60000, priority: FfmpegPriority =
     launch()
   })
 }
+
+// Runs a short-lived diagnostic ffmpeg child through the same pool as every
+// other job and reports raw streams plus the exit code. Encoder probing, filter
+// support and `/api/health`'s `-version` check used to spawn their children
+// directly, so they could push the process count past every budget the pool
+// enforces — and their own concurrency was invisible to it.
+export interface FfmpegCapture {
+  stdout: string
+  stderr: string
+  exitCode: number | null
+  timedOut: boolean
+}
+
+export function runFfmpegCapture(
+  args: string[],
+  options: { timeoutMs?: number; priority?: FfmpegPriority } = {},
+): Promise<FfmpegCapture> {
+  const { timeoutMs = 60_000, priority = 'foreground' } = options
+  const background = priority === 'background'
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let timer: NodeJS.Timeout | undefined
+    const finish = (capture: FfmpegCapture) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      activeFfmpeg--
+      wakeNextWaiter()
+      resolve(capture)
+    }
+    const launch = () => {
+      // Shutdown: reject with the cancellation sentinel rather than a
+      // failure-shaped capture (an empty `-encoders` list would be cached).
+      if (launchSuspended) { reject(new FfmpegCancelledError()); return }
+      if (!canHoldSlot(background)) {
+        if (!queueWaiter(launch, background)) reject(new FfmpegQueueFullError())
+        return
+      }
+      if (!ffmpegPath) {
+        resolve({ stdout: '', stderr: '', exitCode: null, timedOut: false })
+        return
+      }
+      activeFfmpeg++
+      let stdout = ''
+      let stderr = ''
+      const proc = spawn(ffmpegPath, toExternalArgs(['-hide_banner', ...backgroundThreadArgs(background), ...args]), { windowsHide: true })
+      trackFfmpegProcess(proc)
+      timer = setTimeout(() => {
+        try { proc.kill() } catch { /* already gone */ }
+        finish({ stdout, stderr, exitCode: null, timedOut: true })
+      }, timeoutMs)
+      proc.stdout?.on('data', (d: Buffer) => { stdout += d.toString() })
+      proc.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
+      proc.on('close', code => finish({ stdout, stderr, exitCode: code, timedOut: false }))
+      proc.on('error', () => finish({ stdout, stderr, exitCode: null, timedOut: false }))
+    }
+    launch()
+  })
+}
+
 // --- Container metadata probing ---
 // `ffmpeg -i` prints the input's metadata (duration, EXIF make/model) to
 // stderr and exits non-zero because no output file is given. Shares the
@@ -290,7 +379,7 @@ function probeVideoInfo(videoPath: string, priority: FfmpegPriority = 'foregroun
       // file; the next boot probes for real.
       if (launchSuspended) { reject(new FfmpegCancelledError()); return }
       if (!canHoldSlot(background)) {
-        ffmpegWaiters.push({ run: launch, background })
+        if (!queueWaiter(launch, background)) reject(new FfmpegQueueFullError())
         return
       }
       if (!ffmpegPath) { resolve({}); return }
@@ -387,8 +476,10 @@ function probeVideoInfoCached(videoId: string, videoPath: string, priority: Ffmp
     else recordDecodeFailure(videoId, info === PROBE_TIMEOUT_INFO ? PROBE_TIMEOUT_TTL_MS : DECODE_FAILURE_TTL_MS)
   }, err => {
     // A shutdown-cancelled probe is neither a verdict nor a failure: nothing
-    // recorded, nothing persisted — the next boot probes for real.
-    if (!isFfmpegCancelled(err)) recordDecodeFailure(videoId)
+    // recorded, nothing persisted — the next boot probes for real. A probe
+    // that never launched because the pool queue was full is the same kind of
+    // non-answer: the source may be perfectly healthy.
+    if (!isFfmpegCancelled(err) && !isFfmpegQueueFull(err)) recordDecodeFailure(videoId)
   })
   return job
 }

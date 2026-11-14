@@ -20,7 +20,7 @@ import {
 import type { RawVideoEntry, ScanPathHealth } from '../core/scan'
 import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs, toExternalPath } from '../core/paths'
 import { captureProbeMeta, probeVideoInfoCached, isDecodeFailureCached } from '../core/media'
-import { getVideoMetaDeltaSince, getMetaVersion, getFacetVersion } from '../core/library-version'
+import { getVideoMetaDeltaSince, getMetaVersion, getFacetVersion, getCollectionsVersion, getFaceVersion } from '../core/library-version'
 import { getMetaBackfillStatus, setMetaBackfillPaused } from '../core/meta-backfill'
 import { clearJob, journalJob, readJob } from '../core/job-journal'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
@@ -285,6 +285,66 @@ interface LibraryRowsMemo {
   migrations: Array<{ videoId: string; oldId: string; name: string }>
 }
 let libraryRowsMemo: LibraryRowsMemo | null = null
+
+// Query pages arrive in bursts rather than one at a time: the client re-reads
+// its loaded window (up to 40 pages) after a probe write-back bumps the meta
+// version, and every page used to repeat the identical full filter+sort over
+// the whole library. This short-lived memo collapses a burst into one
+// computation. The key carries every version the filter reads (meta, facets,
+// collections, faces) plus the query itself, so a real change invalidates
+// immediately; the TTL only covers facets that bump no counter (a tag rename),
+// and it is shorter than any user-visible edit round trip.
+const QUERY_ORDER_MEMO_TTL_MS = 2_000
+const QUERY_ORDER_MEMO_LIMIT = 16
+interface QueryOrderMemo {
+  at: number
+  ordered: RawVideoEntry[]
+  cursorKeyOf: (entry: RawVideoEntry) => number
+  cursorDir: 'asc' | 'desc'
+}
+const queryOrderMemo = new Map<string, QueryOrderMemo>()
+
+function getQueryOrder(rows: RawVideoEntry[], data: AppData, query: VideoQuery, rowsKey: string): QueryOrderMemo {
+  const key = JSON.stringify([
+    rowsKey, getMetaVersion(), getFacetVersion(), getCollectionsVersion(), getFaceVersion(), query,
+  ])
+  const cached = queryOrderMemo.get(key)
+  if (cached && Date.now() - cached.at < QUERY_ORDER_MEMO_TTL_MS) return cached
+  const activeIds = new Set(rows.map(entry => entry.id))
+  const filtered = filterRowsForQuery(rows, data, query, activeIds)
+  const entry = { at: Date.now(), ...orderRowsForQuery(filtered, data, query) }
+  if (queryOrderMemo.size >= QUERY_ORDER_MEMO_LIMIT) {
+    const oldest = queryOrderMemo.keys().next().value
+    if (oldest !== undefined) queryOrderMemo.delete(oldest)
+  }
+  queryOrderMemo.set(key, entry)
+  return entry
+}
+
+// The ordered array is total and monotonic in the cursor's key order (ties are
+// broken by id in the same direction), so the cursor position is a binary
+// search instead of the linear findIndex this used to run on every page.
+function findCursorIndex(
+  ordered: RawVideoEntry[],
+  cursorKeyOf: (entry: RawVideoEntry) => number,
+  cursorDir: 'asc' | 'desc',
+  cursorKey: number,
+  cursorId: string,
+): number {
+  let lo = 0
+  let hi = ordered.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    const entry = ordered[mid]
+    const key = cursorKeyOf(entry)
+    const after = cursorDir === 'asc'
+      ? key > cursorKey || (key === cursorKey && entry.id > cursorId)
+      : key < cursorKey || (key === cursorKey && entry.id > cursorId)
+    if (after) hi = mid
+    else lo = mid + 1
+  }
+  return lo
+}
 
 // Every /api/videos response carries the full-library facet census, and in
 // query mode the 200ms search debounce amplifies request frequency — so the
@@ -628,16 +688,19 @@ function shuffleKey(seed: number, id: string): number {
 function orderRowsForQuery(filtered: RawVideoEntry[], data: AppData, query: VideoQuery): { ordered: RawVideoEntry[]; cursorKeyOf: (entry: RawVideoEntry) => number; cursorDir: 'asc' | 'desc' } {
   if (query.shuffle !== undefined) {
     const seed = query.shuffle >>> 0
-    const keyOf = (entry: RawVideoEntry): number => shuffleKey(seed, entry.id)
-    const ordered = [...filtered].sort((a, b) => {
-      const cmp = keyOf(a) - keyOf(b)
-      return cmp !== 0 ? cmp : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
-    })
-    return { ordered, cursorKeyOf: keyOf, cursorDir: 'asc' }
+    // Keys are materialized once per row and then reused by the sort, the
+    // cursor lookup and the next cursor — recomputing the FNV-1a hash inside
+    // the comparator cost O(n log n) passes over every id.
+    const decorated = filtered.map(entry => ({ entry, key: shuffleKey(seed, entry.id) }))
+    decorated.sort((a, b) => a.key - b.key
+      || (a.entry.id < b.entry.id ? -1 : a.entry.id > b.entry.id ? 1 : 0))
+    const keyById = new Map(decorated.map(item => [item.entry.id, item.key]))
+    const keyOf = (entry: RawVideoEntry): number => keyById.get(entry.id) ?? shuffleKey(seed, entry.id)
+    return { ordered: decorated.map(item => item.entry), cursorKeyOf: keyOf, cursorDir: 'asc' }
   }
   if (query.sort) {
     const dir = query.dir === 'asc' ? 1 : -1
-    const keyOf = (entry: RawVideoEntry): number => {
+    const rawKeyOf = (entry: RawVideoEntry): number => {
       const meta = data.videoMeta[entry.id] || defaultMeta
       switch (query.sort) {
         case 'duration': return meta.duration || 0
@@ -647,11 +710,16 @@ function orderRowsForQuery(filtered: RawVideoEntry[], data: AppData, query: Vide
         default: return entry.lastModified
       }
     }
-    const ordered = [...filtered].sort((a, b) => {
-      const cmp = keyOf(a) - keyOf(b)
-      return cmp !== 0 ? dir * cmp : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
-    })
-    return { ordered, cursorKeyOf: keyOf, cursorDir: query.dir }
+    // Same materialization as the shuffle branch: one key read per row.
+    const decorated = filtered.map(entry => ({ entry, key: rawKeyOf(entry) }))
+    decorated.sort((a, b) => dir * (a.key - b.key)
+      || (a.entry.id < b.entry.id ? -1 : a.entry.id > b.entry.id ? 1 : 0))
+    const keyById = new Map(decorated.map(item => [item.entry.id, item.key]))
+    return {
+      ordered: decorated.map(item => item.entry),
+      cursorKeyOf: entry => keyById.get(entry.id) ?? rawKeyOf(entry),
+      cursorDir: query.dir,
+    }
   }
   if (query.collectionOrder && query.collectionId) {
     const order = new Map<string, number>()
@@ -686,9 +754,7 @@ function orderRowsForQuery(filtered: RawVideoEntry[], data: AppData, query: Vide
 }
 
 function serveVideoQuery(res: express.Response, rows: RawVideoEntry[], data: AppData, query: VideoQuery, cursorParam: unknown, limit: number, migrations: LibraryRowsMemo['migrations'], rowsKey: string) {
-  const activeIds = new Set(rows.map(entry => entry.id))
-  const filtered = filterRowsForQuery(rows, data, query, activeIds)
-  const { ordered, cursorKeyOf, cursorDir } = orderRowsForQuery(filtered, data, query)
+  const { ordered, cursorKeyOf, cursorDir } = getQueryOrder(rows, data, query, rowsKey)
 
   let startIndex = 0
   if (cursorParam !== undefined) {
@@ -708,13 +774,7 @@ function serveVideoQuery(res: express.Response, rows: RawVideoEntry[], data: App
     // id ascending inside a tie. cursorDir is the direction the ORDER BY
     // actually grows in — the shuffle order is ascending by hash even though
     // the default direction is 'desc'.
-    startIndex = ordered.findIndex(entry => {
-      const key = cursorKeyOf(entry)
-      return cursorDir === 'asc'
-        ? key > cursorKey || (key === cursorKey && entry.id > cursorId)
-        : key < cursorKey || (key === cursorKey && entry.id > cursorId)
-    })
-    if (startIndex < 0) startIndex = ordered.length
+    startIndex = findCursorIndex(ordered, cursorKeyOf, cursorDir, cursorKey, cursorId)
   }
 
   const pageRows = ordered.slice(startIndex, startIndex + limit)
@@ -836,9 +896,7 @@ app.get('/api/videos', (req, res) => {
     }
     // After "<lm>:<id>" come the rows sorting later: older files, or files at
     // the same moment with a larger id.
-    startIndex = rows.findIndex(v => v.lastModified < cursorModified
-      || (v.lastModified === cursorModified && v.id > cursorId))
-    if (startIndex < 0) startIndex = rows.length
+    startIndex = findCursorIndex(rows, entry => entry.lastModified, 'desc', cursorModified, cursorId)
   }
 
   const pageRows = rows.slice(startIndex, startIndex + limit)

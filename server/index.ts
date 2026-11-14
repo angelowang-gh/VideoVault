@@ -124,6 +124,7 @@ process.on('exit', () => {
   killAllHlsTranscodes()
   terminateAllFfmpeg()
   stopDlna()
+  releaseInstanceLock()
 })
 
 // 'exit' only runs on a graceful Node shutdown. Ctrl+C and SIGTERM used to
@@ -230,6 +231,11 @@ function sweepOrphanFfmpeg(staleHlsDirs: number): void {
 // the signal handler drains through httpServer.close() before closing the
 // database behind it.
 const onListening = () => {
+  // Only a process that actually owns the port may claim the data directory.
+  // The lock lives here (not at module load) so the test harness — which stubs
+  // app.listen and asserts that loading the server writes nothing but the
+  // database — never creates it.
+  acquireInstanceLock()
   markProductionListening()
   // A force-killed run leaves its queues in an in-memory void. Three
   // subsystems keep a small journal for exactly this moment; the rest
@@ -263,9 +269,63 @@ const onListening = () => {
     ? `VideoVault running at http://localhost:${PORT} (production, serving dist/)`
     : `VideoVault API server running at http://localhost:${PORT}`)
 }
+// Two servers sharing one database corrupt WAL state, fight over the same
+// derived-cache directories and silently answer on whichever port was free.
+// The pid file next to the database makes the second start fail with a clear
+// message. A pid equal to our own is a reclaim (the same process reopening a
+// temp root), not a conflict.
+const INSTANCE_LOCK_FILE = path.join(DATA_DIR, 'server.lock')
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    // EPERM means the process exists but belongs to someone else.
+    return (err as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+function acquireInstanceLock(): void {
+  try {
+    const recorded = Number(fs.readFileSync(INSTANCE_LOCK_FILE, 'utf8').trim())
+    if (recorded === process.pid) return // already ours — rewriting it would only churn the mtime
+    if (Number.isInteger(recorded) && recorded > 0 && isProcessAlive(recorded)) {
+      console.error(`[startup] VideoVault is already running (pid ${recorded}) — refusing to start a second instance on the same data directory.`)
+      process.exit(1)
+      return
+    }
+  } catch { /* no lock file yet — first start */ }
+  try {
+    fs.writeFileSync(INSTANCE_LOCK_FILE, String(process.pid))
+  } catch (err) {
+    // A read-only data directory already fails loudly elsewhere; never let the
+    // lock itself prevent serving.
+    console.error('[startup] could not write the instance lock file:', err)
+  }
+}
+
+function releaseInstanceLock(): void {
+  try { fs.rmSync(INSTANCE_LOCK_FILE, { force: true }) } catch { /* already gone */ }
+}
+
 const httpServer = BIND_LOOPBACK
   ? app.listen(PORT, '127.0.0.1', onListening)
   : app.listen(PORT, onListening)
+
+// EADDRINUSE used to surface as an unhandled 'error' event and a raw stack
+// trace after every startup step had already run. Say what actually happened
+// (another copy is bound to this port) and release the lock so the next start
+// is not blocked by a server that never listened.
+httpServer.on('error', (err: NodeJS.ErrnoException) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`[startup] port ${PORT} is already in use — another VideoVault (or another program) is listening there. Set PORT to use a different port.`)
+  } else {
+    console.error('[startup] HTTP server failed:', err)
+  }
+  releaseInstanceLock()
+  process.exit(1)
+})
 
 // Flush pending WAL content and release the file handle. Exported for the
 // VM-based test harness, which must close the database before deleting the

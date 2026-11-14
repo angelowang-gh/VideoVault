@@ -1,8 +1,7 @@
 import fs from 'fs'
-import { spawn } from 'child_process'
 import ffmpegPath from 'ffmpeg-static'
 import { ENCODER_PROBE_FILE } from './paths'
-import { trackFfmpegProcess } from './media'
+import { runFfmpegCapture } from './media'
 
 // ── Pure transcode decision logic ──
 // Everything in this file is a *decision*: which encoder to use, how to
@@ -76,16 +75,16 @@ function persistProbe(available: string[]): void {
 
 // Probes run at most two encodes at a time: all four at once compete with the
 // first play's transcode for CPU/GPU, and the results land in the background
-// anyway. Each child is registered with the ffmpeg registry so shutdown can
-// account for it.
+// anyway. The children go through the shared ffmpeg pool (as background work)
+// so they queue behind — and are counted by — everything else instead of
+// stacking on top of the pool's own budget.
 const PROBE_CONCURRENCY = 2
 
 export function probeEncoders(force = false): Promise<string[]> {
   if (!force && encoderProbe && Date.now() - encoderProbe.probedAt < 5 * 60_000) return Promise.resolve(encoderProbe.available)
   if (encoderProbe?.probing) return encoderProbe.probing
   const probing = (async () => {
-    const ff = ffmpegPath
-    if (!ff) {
+    if (!ffmpegPath) {
       encoderProbe = { probedAt: Date.now(), available: [], probing: null }
       return []
     }
@@ -94,18 +93,11 @@ export function probeEncoders(force = false): Promise<string[]> {
     for (let index = 0; index < candidates.length; index += PROBE_CONCURRENCY) {
       const batch = candidates.slice(index, index + PROBE_CONCURRENCY)
       results.push(...await Promise.all(batch.map(async candidate => {
-        const ok = await new Promise<boolean>(resolve => {
-          const child = spawn(ff, [
-            '-hide_banner', '-loglevel', 'error', '-y',
-            '-f', 'lavfi', '-i', 'testsrc=duration=0.3:size=256x256:rate=10', '-frames:v', '3',
-            '-c:v', candidate.id, '-f', 'null', '-',
-          ], { windowsHide: true })
-          trackFfmpegProcess(child)
-          const timer = setTimeout(() => { try { child.kill() } catch { /* already gone */ } resolve(false) }, 10_000)
-          child.on('close', code => { clearTimeout(timer); resolve(code === 0) })
-          child.on('error', () => { clearTimeout(timer); resolve(false) })
-        })
-        return ok ? candidate.id as string : null
+        const capture = await runFfmpegCapture([
+          '-f', 'lavfi', '-i', 'testsrc=duration=0.3:size=256x256:rate=10', '-frames:v', '3',
+          '-c:v', candidate.id, '-f', 'null', '-',
+        ], { timeoutMs: 10_000, priority: 'background' }).catch(() => null)
+        return capture?.exitCode === 0 ? candidate.id as string : null
       })))
     }
     const available = results.filter((id): id is string => id !== null)
@@ -171,38 +163,26 @@ export function setFilterProbeRetryTtlForTests(ms: number): void {
 
 export function probeFilterSupport(timeoutMs = 15_000): Promise<{ zscale: boolean; tonemap: boolean }> {
   if (filterProbe && Date.now() < filterProbe.expiresAt) return Promise.resolve(filterProbe.value)
-  const ff = ffmpegPath
-  if (!ff) return Promise.resolve({ zscale: false, tonemap: false })
-  return new Promise(resolve => {
-    let settled = false
-    const settle = (result: { zscale: boolean; tonemap: boolean }, complete: boolean) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      filterProbe = {
-        value: result,
-        expiresAt: complete ? Number.POSITIVE_INFINITY : Date.now() + FILTER_PROBE_RETRY_TTL_MS,
-      }
-      resolve(result)
+  if (!ffmpegPath) return Promise.resolve({ zscale: false, tonemap: false })
+  // The shared pool counts this child like any other, and its timeout is the
+  // same resolution (not a hang): a child that ignores the kill still settles
+  // through the capture's own deadline. The listing comes back on stdout.
+  return runFfmpegCapture(['-filters'], { timeoutMs }).then(capture => {
+    const listing = `${capture.stdout}\n${capture.stderr}`
+    const value = { zscale: /zscale/.test(listing), tonemap: /tonemap/.test(listing) }
+    // A zero exit means the full listing was seen: cache permanently. A
+    // timeout answer is a TRUNCATED listing — it is used for this play but only
+    // remembered briefly, so the next probe after the TTL starts over.
+    const complete = !capture.timedOut && capture.exitCode === 0
+    filterProbe = {
+      value,
+      expiresAt: complete ? Number.POSITIVE_INFINITY : Date.now() + FILTER_PROBE_RETRY_TTL_MS,
     }
-    const parse = () => ({ zscale: /zscale/.test(out), tonemap: /tonemap/.test(out) })
-    const child = spawn(ff, ['-hide_banner', '-filters'], { windowsHide: true })
-    let out = ''
-    child.stdout?.on('data', (d: Buffer) => { out += d.toString() })
-    // The timeout must RESOLVE, not just kill: a child that ignores SIGTERM
-    // used to leave this promise pending forever, wedging the HLS job (and
-    // its concurrency slot) until eviction. Whatever output arrived before
-    // the deadline is parsed, but as an incomplete listing it only gets the
-    // short TTL — the next probe after it expires starts over.
-    const timer = setTimeout(() => {
-      try { child.kill() } catch { /* already gone */ }
-      settle(parse(), false)
-    }, timeoutMs)
-    // A zero exit means the full listing was seen: cache permanently. The
-    // settled guard keeps a late close (timeout fired first, or the error+
-    // close double event of a failed spawn) from overriding the first answer.
-    child.on('close', code => settle(parse(), code === 0))
-    child.on('error', () => settle({ zscale: false, tonemap: false }, false))
+    return value
+  }, () => {
+    // Shutdown cancellation or a full queue: no answer at all. Nothing is
+    // cached, so the next probe after the pool frees up asks for real.
+    return { zscale: false, tonemap: false }
   })
 }
 
