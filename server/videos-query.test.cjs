@@ -5,6 +5,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
+const { makeIsolatedProcess } = require('./test-process.cjs')
 
 // Query-mode tests for /api/videos: filters, search (incl. pinyin), structured
 // predicates, sort+dir keyset cursors and the filtered-total vs whole-library-
@@ -30,7 +31,7 @@ const { startServer } = (() => {
       capturedApp.listen = () => capturedApp
       return capturedApp
     }, express)
-    const isolatedProcess = Object.create(process, { cwd: { value: () => tempRoot } })
+    const isolatedProcess = makeIsolatedProcess( { cwd: { value: () => tempRoot } })
     const module = { exports: {} }
     const instrumentation = `
       module.exports.__query = {
@@ -337,4 +338,96 @@ test('invalid query values are a 400, not a silent match-everything', async t =>
   await f.api('GET', `/api/videos?${q({ limit: 5, rating: '9' })}`, undefined, 400)
   await f.api('GET', `/api/videos?${q({ limit: 5, sort: 'bogus' })}`, undefined, 400)
   await f.api('GET', `/api/videos?${q({ limit: 5, watchFilter: 'someday' })}`, undefined, 400)
+})
+
+test('shuffle: the same seed always yields the same order, a different seed another', async t => {
+  const f = await fixture(t)
+  const order = async seed => (await f.api('GET', `/api/videos?${q({ limit: 50, shuffle: seed })}`)).videos.map(v => v.id)
+  const first = await order(1234)
+  assert.equal(first.length, 8, 'the shuffle covers the whole scope, not one page')
+  assert.deepEqual(await order(1234), first, 'the same seed must reproduce the same order')
+  const second = await order(5678)
+  assert.notDeepEqual(second, first, 'a different seed must produce a different order')
+  // The random order is not the library order in disguise.
+  const libraryOrder = (await f.api('GET', `/api/videos?${q({ limit: 50 })}`)).videos.map(v => v.id)
+  assert.notDeepEqual(first, libraryOrder)
+})
+
+test('shuffle: the cursor walks the shuffled order without dropping or repeating a row', async t => {
+  const f = await fixture(t)
+  const seen = []
+  let cursor
+  for (let page = 0; page < 10; page++) {
+    const params = new URLSearchParams({ limit: '3', shuffle: '42' })
+    if (cursor) params.set('cursor', cursor)
+    const data = await f.api('GET', `/api/videos?${params.toString()}`)
+    seen.push(...data.videos.map(v => v.id))
+    if (!data.nextCursor) break
+    cursor = data.nextCursor
+  }
+  assert.equal(seen.length, 8)
+  assert.equal(new Set(seen).size, 8, 'no row may appear twice')
+  const full = (await f.api('GET', `/api/videos?${q({ limit: 50, shuffle: 42 })}`)).videos.map(v => v.id)
+  assert.deepEqual(seen, full, 'the paged walk must reproduce the shuffled order exactly')
+})
+
+test('shuffle: filters still bound the scope and the total is the filtered count', async t => {
+  const f = await fixture(t)
+  const data = await f.api('GET', `/api/videos?${q({ limit: 50, shuffle: 7, year: 2023 })}`)
+  assert.equal(data.total, 2)
+  assert.deepEqual(data.videos.map(v => v.name.replace(/\.[^.]+$/, '')).sort(), ['clip-delta', 'solo-movie'])
+  assert.equal(data.counts.total, 8, 'the census stays whole-library')
+})
+
+test('an invalid shuffle seed is a 400, not a silent match-everything', async t => {
+  const f = await fixture(t)
+  await f.api('GET', `/api/videos?${q({ limit: 5, shuffle: 'abc' })}`, undefined, 400)
+  await f.api('GET', `/api/videos?${q({ limit: 5, shuffle: '-1' })}`, undefined, 400)
+  await f.api('GET', `/api/videos?${q({ limit: 5, shuffle: '4294967296' })}`, undefined, 400)
+})
+
+test('the ids lookup returns exactly the requested videos, in the requested order', async t => {
+  const f = await fixture(t)
+  const ids = [f.id('solo-movie'), f.id('clip-alpha'), f.id('clip-beta')]
+  const data = await f.api('GET', `/api/videos/ids?${q({ ids: ids.join(',') })}`)
+  assert.deepEqual(data.map(v => v.id), ids, 'the answer keeps the requested order')
+  // An unknown id is skipped, not fatal.
+  const withGhost = await f.api('GET', `/api/videos/ids?${q({ ids: [ids[0], 'no-such-id', ids[1]].join(',') })}`)
+  assert.deepEqual(withGhost.map(v => v.id), [ids[0], ids[1]])
+  // An empty list is a 400 rather than an empty success.
+  await f.api('GET', `/api/videos/ids?${q({ ids: '' })}`, undefined, 400)
+})
+
+test('a collection view pages through the stored order without repeating a row', async t => {
+  const f = await fixture(t)
+  const collection = await f.api('POST', '/api/collections', { name: 'Best of' })
+  await f.api('POST', `/api/collections/${collection.id}/videos`, { videoIds: [f.id('solo-movie'), f.id('clip-alpha'), f.id('clip-beta')] })
+  const seen = []
+  let cursor
+  for (let page = 0; page < 5; page++) {
+    const params = new URLSearchParams({ limit: '2', collectionId: collection.id })
+    if (cursor) params.set('cursor', cursor)
+    const data = await f.api('GET', `/api/videos?${params.toString()}`)
+    seen.push(...data.videos.map(v => v.id))
+    if (!data.nextCursor) break
+    cursor = data.nextCursor
+  }
+  assert.equal(seen.length, 3, 'every member appears exactly once')
+  assert.equal(new Set(seen).size, 3)
+  assert.deepEqual(seen, [f.id('solo-movie'), f.id('clip-alpha'), f.id('clip-beta')], 'the stored order is kept')
+})
+
+test('a series view pages through the episode order without repeating a row', async t => {
+  const f = await fixture(t)
+  const seen = []
+  let cursor
+  for (let page = 0; page < 5; page++) {
+    const params = new URLSearchParams({ limit: '1', seriesKey: 'show' })
+    if (cursor) params.set('cursor', cursor)
+    const data = await f.api('GET', `/api/videos?${params.toString()}`)
+    seen.push(...data.videos.map(v => v.id))
+    if (!data.nextCursor) break
+    cursor = data.nextCursor
+  }
+  assert.deepEqual(seen, [f.id('Show S01E01'), f.id('Show S01E02')], 'episodes come in episode order')
 })

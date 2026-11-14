@@ -13,7 +13,7 @@ import {
   getLibraryVersion, getScanFreshnessStamp, noteLibraryStructureChanged, syncLibraryWatchers, invalidateScanCache,
   scanDirectoryRaw, scanDirectory, scheduleScanRevalidate, isProductionListening,
   purgeVideoData, moveVideoFile, hlsHook,
-  classifyDuration, findVideo, generateVideoId, scanPathsHealth, isScanComplete,
+  classifyDuration, findVideo, generateVideoId, scanPathsHealth, scanPathsHealthCached, isScanComplete,
   seedScanPathDefaults, applyScanPathDefaults, lookupVideoRaw,
 } from '../core/scan'
 import type { RawVideoEntry, ScanPathHealth } from '../core/scan'
@@ -387,6 +387,11 @@ interface VideoQuery {
   seriesKey?: string
   watchFilter?: 'continue' | 'recent'
   sort?: 'duration' | 'size' | 'date' | 'rating'
+  // Random order seed (unsigned 32-bit). When present the rows are ordered by
+  // a deterministic hash of the seed and the video id, so the shuffle covers
+  // the whole filtered scope — not just the page the client has loaded — and
+  // the same seed always yields the same order.
+  shuffle?: number
   collectionOrder?: boolean
   seriesOrder?: boolean
   dir: 'asc' | 'desc'
@@ -458,6 +463,11 @@ function parseVideoQuery(search: Record<string, unknown>): VideoQuery | null {
     if (typeof search.sort !== 'string' || !QUERY_SORTS.includes(search.sort)) throw new Error('invalid sort')
     query.sort = search.sort as VideoQuery['sort']
   }
+  if (search.shuffle !== undefined) {
+    const seed = Number(search.shuffle)
+    if (!Number.isInteger(seed) || seed < 0 || seed > 4294967295) throw new Error('invalid shuffle seed')
+    query.shuffle = seed
+  }
   // Without an explicit sort, collection and series views keep their stored /
   // episode order (mirrors computeView's ordering rules).
   if (query.sort === undefined && query.collectionId) query.collectionOrder = true
@@ -472,7 +482,7 @@ function parseVideoQuery(search: Record<string, unknown>): VideoQuery | null {
     || query.country !== undefined || query.scene !== undefined || query.person !== undefined
     || query.codec !== undefined || query.favorite !== undefined || query.faceClusterId !== undefined
     || query.collectionId !== undefined || query.seriesKey !== undefined || query.watchFilter !== undefined
-    || query.sort !== undefined
+    || query.sort !== undefined || query.shuffle !== undefined
   return hasCriteria ? query : null
 }
 
@@ -590,11 +600,40 @@ function ratingMatchesMeta(meta: VideoMeta, rating: ReturnType<typeof parseSearc
   }
 }
 
-// Orders the filtered rows. Explicit sort > collection position order >
-// series episode order > library order (lastModified DESC, id ASC). Ties are
-// broken by id ascending in every mode, keeping the order total so the
-// keyset cursor can never straddle a tie differently between requests.
-function orderRowsForQuery(filtered: RawVideoEntry[], data: AppData, query: VideoQuery): { ordered: RawVideoEntry[]; cursorKeyOf: (entry: RawVideoEntry) => number } {
+// Deterministic 32-bit hash (FNV-1a plus an avalanche step) of the shuffle
+// seed and the video id. The same seed always produces the same order — on
+// every request, in every page and after every restart — and neighbouring
+// ids do not produce neighbouring keys, so the order looks random.
+function shuffleKey(seed: number, id: string): number {
+  let hash = (0x811c9dc5 ^ (seed >>> 0)) >>> 0
+  for (let i = 0; i < id.length; i++) {
+    hash = (hash ^ id.charCodeAt(i)) >>> 0
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  hash ^= hash >>> 16
+  hash = Math.imul(hash, 0x7feb352d) >>> 0
+  hash ^= hash >>> 15
+  hash = Math.imul(hash, 0x846ca68b) >>> 0
+  hash ^= hash >>> 16
+  return hash >>> 0
+}
+
+// Orders the filtered rows. Shuffle > explicit sort > collection position
+// order > series episode order > library order (lastModified DESC, id ASC).
+// Ties are broken by id ascending in every mode, keeping the order total so
+// the keyset cursor can never straddle a tie differently between requests.
+// cursorDir tells the cursor which way the key grows, which is what makes a
+// hash-ordered (ascending) page work with the same keyset format.
+function orderRowsForQuery(filtered: RawVideoEntry[], data: AppData, query: VideoQuery): { ordered: RawVideoEntry[]; cursorKeyOf: (entry: RawVideoEntry) => number; cursorDir: 'asc' | 'desc' } {
+  if (query.shuffle !== undefined) {
+    const seed = query.shuffle >>> 0
+    const keyOf = (entry: RawVideoEntry): number => shuffleKey(seed, entry.id)
+    const ordered = [...filtered].sort((a, b) => {
+      const cmp = keyOf(a) - keyOf(b)
+      return cmp !== 0 ? cmp : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    })
+    return { ordered, cursorKeyOf: keyOf, cursorDir: 'asc' }
+  }
   if (query.sort) {
     const dir = query.dir === 'asc' ? 1 : -1
     const keyOf = (entry: RawVideoEntry): number => {
@@ -611,7 +650,7 @@ function orderRowsForQuery(filtered: RawVideoEntry[], data: AppData, query: Vide
       const cmp = keyOf(a) - keyOf(b)
       return cmp !== 0 ? dir * cmp : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
     })
-    return { ordered, cursorKeyOf: keyOf }
+    return { ordered, cursorKeyOf: keyOf, cursorDir: query.dir }
   }
   if (query.collectionOrder && query.collectionId) {
     const order = new Map<string, number>()
@@ -623,7 +662,9 @@ function orderRowsForQuery(filtered: RawVideoEntry[], data: AppData, query: Vide
       const cmp = keyOf(a) - keyOf(b)
       return cmp !== 0 ? cmp : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
     })
-    return { ordered, cursorKeyOf: keyOf }
+    // The stored position order grows with the index, so the cursor advances
+    // upwards — the request direction does not describe this order.
+    return { ordered, cursorKeyOf: keyOf, cursorDir: 'asc' }
   }
   if (query.seriesOrder && query.seriesKey) {
     const keyOf = (entry: RawVideoEntry): number => {
@@ -634,17 +675,19 @@ function orderRowsForQuery(filtered: RawVideoEntry[], data: AppData, query: Vide
       const cmp = keyOf(a) - keyOf(b)
       return cmp !== 0 ? cmp : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
     })
-    return { ordered, cursorKeyOf: keyOf }
+    // Episode order grows with the episode number: same as the stored order.
+    return { ordered, cursorKeyOf: keyOf, cursorDir: 'asc' }
   }
   // Library order: rows are already sorted (lastModified DESC, id ASC); the
-  // cursor key is the lastModified, matching the existing page format.
-  return { ordered: filtered, cursorKeyOf: entry => entry.lastModified }
+  // cursor key is the lastModified, matching the existing page format. The
+  // order always descends, whatever `dir` says — the library order ignores it.
+  return { ordered: filtered, cursorKeyOf: entry => entry.lastModified, cursorDir: 'desc' }
 }
 
 function serveVideoQuery(res: express.Response, rows: RawVideoEntry[], data: AppData, query: VideoQuery, cursorParam: unknown, limit: number, migrations: LibraryRowsMemo['migrations'], rowsKey: string) {
   const activeIds = new Set(rows.map(entry => entry.id))
   const filtered = filterRowsForQuery(rows, data, query, activeIds)
-  const { ordered, cursorKeyOf } = orderRowsForQuery(filtered, data, query)
+  const { ordered, cursorKeyOf, cursorDir } = orderRowsForQuery(filtered, data, query)
 
   let startIndex = 0
   if (cursorParam !== undefined) {
@@ -661,10 +704,12 @@ function serveVideoQuery(res: express.Response, rows: RawVideoEntry[], data: App
     }
     // Rows sorting strictly after the cursor position in the array order:
     // smaller keys first when descending, larger keys first when ascending,
-    // id ascending inside a tie.
+    // id ascending inside a tie. cursorDir is the direction the ORDER BY
+    // actually grows in — the shuffle order is ascending by hash even though
+    // the default direction is 'desc'.
     startIndex = ordered.findIndex(entry => {
       const key = cursorKeyOf(entry)
-      return query.dir === 'asc'
+      return cursorDir === 'asc'
         ? key > cursorKey || (key === cursorKey && entry.id > cursorId)
         : key < cursorKey || (key === cursorKey && entry.id > cursorId)
     })
@@ -694,15 +739,15 @@ function stampDecodeFailuresForPage(videos: VideoInfo[]) {
 
 app.get('/api/videos', (req, res) => {
   const data = loadData()
-  // This GET intentionally carries write-side effects, all idempotent and
-  // self-healing for a filesystem-backed library: start watchers, reconcile ids
-  // whose file was renamed outside the app (rewriting the snapshot), and
-  // schedule a throttled revalidation walk. A "pure read" here would strand
-  // externally renamed files on their old ids until the next restart.
-  // Restarts and imports change the folder list without touching the endpoints
-  // above; the no-op key check keeps this free in the steady state.
-  syncLibraryWatchers(data.scanPaths)
-  const health = scanPathsHealth(data.scanPaths)
+  // Reads stay read-shaped: watcher sync lives in the routes that change scan
+  // paths (and in POST /api/library/refresh for import/restore follow-ups),
+  // and the path-health verdict — statSync + readdirSync per scan root, which
+  // a slow or offline network drive turns into an event-loop stall on EVERY
+  // page request — is served from a short production-only cache. The
+  // remaining side effect is the throttled, fully asynchronous revalidation
+  // walk below: a "pure read" there would strand externally renamed files on
+  // their old ids until the next restart, and it costs nothing but a schedule.
+  const health = scanPathsHealthCached(data.scanPaths)
   const scanComplete = isScanComplete(health)
   const keyOf = () => JSON.stringify([
     getScanFreshnessStamp(data.scanPaths),
@@ -759,6 +804,16 @@ app.get('/api/videos', (req, res) => {
   }
 
   if (cursorParam === undefined && limitParam === undefined) {
+    // The legacy unpaginated download — a multi-megabyte JSON document — is a
+    // host-machine affordance only now. The SPA has been windowed
+    // (limit/cursor) for a long time, so the only clients without params are
+    // old tabs and scripts; letting any LAN device assemble and zip the whole
+    // library with one GET was an easy amplification target. Everyone else
+    // pages like the client does.
+    if (!isLocalControlRequest(req)) {
+      res.status(400).json({ success: false, error: 'Unpaginated /api/videos is only served to the host machine — pass limit (and cursor)' })
+      return
+    }
     const videos = rows.map(entry => projectRawVideo(entry, data))
     stampDecodeFailuresForPage(videos)
     res.json({ success: true, data: { videos, total: rows.length, counts: buildLibraryCountsCached(rows, data, memo.key), migrations } })
@@ -792,6 +847,32 @@ app.get('/api/videos', (req, res) => {
   const page = pageRows.map(entry => projectRawVideo(entry, data))
   stampDecodeFailuresForPage(page)
   res.json({ success: true, data: { videos: page, nextCursor, total: rows.length, counts: buildLibraryCountsCached(rows, data, memo.key), migrations } })
+})
+
+// Batch lookup by id. The player's navigation chain — a collection's stored
+// order, a series' episode order — reaches far beyond the 500-row window the
+// grid holds, so the player asks for the exact ids it needs instead of
+// rebuilding the order from whatever happens to be loaded. Registered before
+// /api/videos/:videoId so the literal path wins over the id parameter.
+const VIDEO_IDS_MAX = 200
+app.get('/api/videos/ids', (req, res) => {
+  const raw = typeof req.query.ids === 'string' ? req.query.ids : ''
+  const ids = raw.split(',').map(id => id.trim()).filter(Boolean).slice(0, VIDEO_IDS_MAX)
+  if (ids.length === 0) {
+    res.status(400).json({ success: false, error: 'ids must be a comma-separated list of video ids' })
+    return
+  }
+  const data = loadData()
+  const videos: VideoInfo[] = []
+  // The answer keeps the requested order — the caller asked for a chain, not
+  // for a set.
+  for (const id of ids) {
+    const entry = lookupVideoRaw(id)
+    if (!entry) continue
+    videos.push(projectRawVideo(entry, data))
+  }
+  stampDecodeFailuresForPage(videos)
+  res.json({ success: true, data: videos })
 })
 
 // --- Scan paths ---
@@ -989,6 +1070,23 @@ app.delete('/api/scan-paths', (req, res) => {
   syncDuplicatePaths(data.scanPaths)
   syncLibraryWatchers(data.scanPaths)
   res.json({ success: true, data: data.scanPaths })
+})
+
+// Explicit refresh: re-syncs the folder watchers against the current scan
+// paths and answers live (uncached) path health. The routes above change scan
+// paths and sync inline, an app-data import / backup restore syncs after the
+// swap; this endpoint covers everything else — including a manual "the
+// library looks stale" click — without the read endpoints having to carry the
+// side effects (and the synchronous stat/readdir cost) themselves.
+app.post('/api/library/refresh', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Library refresh is only available to local clients' })
+    return
+  }
+  const data = loadData()
+  syncLibraryWatchers(data.scanPaths)
+  const health = scanPathsHealth(data.scanPaths)
+  res.json({ success: true, data: { scanPaths: data.scanPaths, health: { complete: isScanComplete(health), paths: health } } })
 })
 // --- Batch file management (delete to recycle bin, move between folders) ---
 
