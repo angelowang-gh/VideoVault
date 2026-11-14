@@ -538,9 +538,14 @@ function MergeSuggestions() {
   // full recompute while thousands of videos are still queued. The server
   // answers instantly with its last snapshot and computing:true while its
   // chunked background scan grinds; poll until the fresh page lands.
-  const fetchSuggestions = useCallback(async () => {
-    setSelected(null)
-    setExtraPages([])
+  // `keepSelection` is for the polling call below: it refreshes the page data
+  // without dismissing the merge confirmation the user is reading (the poll
+  // used to null the selection every two seconds).
+  const fetchSuggestions = useCallback(async (keepSelection = false) => {
+    if (!keepSelection) {
+      setSelected(null)
+      setExtraPages([])
+    }
     setRefreshing(true)
     try {
       const data = await api.getFaceMergeSuggestions()
@@ -553,11 +558,17 @@ function MergeSuggestions() {
   }, [])
   // While the server is still grinding, keep asking for the fresh page — but
   // only while somebody is looking at it.
-  usePoll(() => { void fetchSuggestions() }, 2000, { enabled: result?.data?.computing === true })
+  usePoll(() => { void fetchSuggestions(true) }, 2000, { enabled: result?.data?.computing === true })
 
   const suggestions = result?.data?.suggestions ?? []
   const shown = [...suggestions, ...extraPages]
-  const activeSelection = selected && shown.includes(selected) ? selected : null
+  // A poll replaces every suggestion object, so identity cannot hold the open
+  // confirmation together — match the pair instead. Dismissing is reserved for
+  // a pair that actually left the list (merged, excluded or no longer similar).
+  const selectedKey = selected ? `${selected.left.id}:${selected.right.id}` : null
+  const activeSelection = selectedKey
+    ? shown.find(entry => `${entry.left.id}:${entry.right.id}` === selectedKey) ?? null
+    : null
   const remaining = result?.data ? result.data.total - shown.length : 0
   const computing = result?.data?.computing ?? false
 

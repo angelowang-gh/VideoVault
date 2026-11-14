@@ -11,7 +11,7 @@ import { toast } from './ui/toast'
 // one-click restore (the file returns to its original path and its tags,
 // rating, watch progress and collection membership come back with it).
 export function TrashPage() {
-  const { trashItems, restoreFromTrash, discardTrashRecord, purgeTrashItem } = useApp()
+  const { trashItems, restoreFromTrash, restoreAllFromTrash, discardTrashRecord, purgeTrashItem } = useApp()
   const { confirm, dialog } = useConfirm()
   const [busyId, setBusyId] = useState<string | null>(null)
   const [restoringAll, setRestoringAll] = useState(false)
@@ -81,19 +81,14 @@ export function TrashPage() {
 
   const restoreAll = async () => {
     if (restoringAll || trashItems.length === 0) return
-    const ok = await confirm(`Restore all ${trashItems.length} video(s) to their original locations?`)
+    const ids = trashItems.map(item => item.videoId)
+    const ok = await confirm(`Restore all ${ids.length} video(s) to their original locations?`)
     if (!ok) return
     setRestoringAll(true)
-    let restored = 0
-    let failed = 0
-    for (const item of [...trashItems]) {
-      try {
-        await restoreFromTrash(item.videoId)
-        restored++
-      } catch {
-        failed++
-      }
-    }
+    // One library reload at the end instead of one per item: the old loop made
+    // "restore all" progressively slower and hammered the server with N full
+    // video-list fetches.
+    const { restored, failed } = await restoreAllFromTrash(ids)
     setRestoringAll(false)
     if (failed > 0) toast(`Restored ${restored}, ${failed} failed (retry later or restore manually from the recycle bin)`, 'error')
     else toast(`Restored all ${restored} video(s)`, 'success')

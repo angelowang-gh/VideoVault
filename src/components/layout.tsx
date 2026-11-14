@@ -122,11 +122,14 @@ export function Sidebar({ nav }: { nav?: SidebarNav }) {
     if (b === 'unknown') return -1
     return Number(b) - Number(a)
   })
-  const hasActiveFilters = filters.selectedTagIds.length > 0 ||
+  // Everything that narrows the list counts, including the three the panel used
+  // to forget: a search-only or codec-only view did not offer "clear filters".
+  const hasActiveFilters = filters.searchQuery.trim() !== '' ||
+    filters.selectedTagIds.length > 0 ||
     filters.selectedPath || filters.year || filters.duplicateYear || filters.watchFilter || filters.resolution || filters.orientation ||
     filters.rating !== null || filters.duration || filters.country ||
     filters.scene || filters.person || filters.faceClusterId ||
-    filters.collectionId || filters.seriesKey
+    filters.collectionId || filters.seriesKey || filters.codec || filters.favorite !== null
 
   return (
     <>

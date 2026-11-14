@@ -10,8 +10,21 @@ const RESOLUTIONS: Resolution[] = ['4K', '2K', '1080p', '720p', '480p', 'other']
 const ORIENTATIONS: Orientation[] = ['landscape', 'portrait', 'square']
 const DURATIONS: DurationCategory[] = ['<1min', '1-5min', '5-10min', '10-30min', '30-60min', '>60min']
 const WATCH_FILTERS: WatchFilter[] = ['continue', 'recent']
+const SORT_FIELDS: SortField[] = ['default', 'duration', 'size', 'date', 'rating']
 
-export function filtersToSearchParams(filters: Filters): URLSearchParams {
+// View-only state (how the same result is ordered and laid out). Kept apart from
+// Filters because it never changes which videos match — only the order and the
+// presentation — but it still belongs in the URL so a refresh or a copied link
+// reproduces what the user was looking at.
+export interface ViewStateParams {
+  sortField?: SortField
+  sortDirection?: 'asc' | 'desc'
+  viewMode?: string
+  groupByMonth?: boolean
+  shuffleSeed?: number | null
+}
+
+export function filtersToSearchParams(filters: Filters, view?: ViewStateParams): URLSearchParams {
   const params = new URLSearchParams()
   if (filters.searchQuery) params.set('searchQuery', filters.searchQuery)
   if (filters.selectedTagIds.length > 0) params.set('selectedTagIds', filters.selectedTagIds.join(','))
@@ -37,7 +50,30 @@ export function filtersToSearchParams(filters: Filters): URLSearchParams {
   if (filters.duration) params.set('duration', filters.duration)
   if (filters.rating !== null) params.set('rating', String(filters.rating))
   if (filters.favorite !== null) params.set('favorite', filters.favorite ? '1' : '0')
+  if (view) {
+    if (view.shuffleSeed != null) params.set('shuffle', String(view.shuffleSeed >>> 0))
+    else if (view.sortField && view.sortField !== 'default') {
+      params.set('sort', view.sortField)
+      if (view.sortDirection) params.set('dir', view.sortDirection)
+    }
+    if (view.viewMode === 'list') params.set('view', 'list')
+    if (view.groupByMonth === false) params.set('group', 'off')
+  }
   return params
+}
+
+export function searchParamsToViewState(params: URLSearchParams): ViewStateParams {
+  const sort = params.get('sort')
+  const dir = params.get('dir')
+  const shuffle = params.get('shuffle')
+  const seed = shuffle !== null && /^\d+$/.test(shuffle) ? Number(shuffle) : null
+  return {
+    sortField: sort && SORT_FIELDS.includes(sort as SortField) ? (sort as SortField) : undefined,
+    sortDirection: dir === 'asc' ? 'asc' : dir === 'desc' ? 'desc' : undefined,
+    viewMode: params.get('view') === 'list' ? 'list' : undefined,
+    groupByMonth: params.get('group') === 'off' ? false : undefined,
+    shuffleSeed: seed,
+  }
 }
 
 export function searchParamsToFilters(params: URLSearchParams): Partial<Filters> {

@@ -154,6 +154,18 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
   }
 
   const playAll = (collection: Collection) => {
+    // Open the tab synchronously: a window.open() after an await is no longer
+    // tied to a user gesture, so most browsers block it outright.
+    const tab = window.open('', '_blank')
+    const startPlayback = (videoId: string) => {
+      const url = `/video/${videoId}?collection=${collection.id}`
+      if (tab) {
+        tab.opener = null
+        tab.location.href = url
+      } else {
+        window.open(url, '_blank', 'noopener')
+      }
+    }
     void (async () => {
       // The first LOADED item is not necessarily the head of the collection:
       // the grid window may have already scrolled past it. Prefer the expanded
@@ -166,15 +178,17 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
           const page = await api.getVideos({ limit: 1, query: { collectionId: collection.id } })
           first = page.videos[0]
         } catch (err) {
+          tab?.close()
           toast(`Could not load the collection: ${(err as Error).message}`, 'error')
           return
         }
       }
       if (!first) {
+        tab?.close()
         toast('This collection has no playable videos', 'info')
         return
       }
-      window.open(`/video/${first.id}?collection=${collection.id}`, '_blank', 'noopener')
+      startPlayback(first.id)
     })()
   }
 
