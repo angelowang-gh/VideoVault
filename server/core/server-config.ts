@@ -16,3 +16,18 @@ export const BIND_LOOPBACK = process.env.VIDEOVAULT_BIND === 'loopback'
 // access control itself and must not forward arbitrary client headers.
 export const TRUST_PROXY = process.env.VIDEOVAULT_TRUST_PROXY === '1'
   || process.env.VIDEOVAULT_TRUST_PROXY === 'true'
+
+// How many proxy hops in front of the app are trusted. "true" (unlimited) is
+// what makes a forged header dangerous: Express then takes the LEFTMOST
+// X-Forwarded-For entry as req.ip, and the common nginx preset
+// ($proxy_add_x_forwarded_for) APPENDS the real peer instead of overwriting —
+// so a client that sends "X-Forwarded-For: 127.0.0.1" ends up looking like the
+// host machine and walks through every local-only gate (access password
+// included). Counting from the right instead means only the entry the proxy
+// itself wrote is believed. Operators with a longer chain set
+// VIDEOVAULT_TRUST_PROXY_HOPS; anything unparsable falls back to a single hop.
+export const TRUST_PROXY_HOPS: number = (() => {
+  const raw = process.env.VIDEOVAULT_TRUST_PROXY_HOPS
+  const parsed = raw === undefined ? NaN : Number(raw)
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 10 ? parsed : 1
+})()

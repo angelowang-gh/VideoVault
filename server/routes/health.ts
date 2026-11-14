@@ -4,6 +4,8 @@ import express from 'express'
 import ffmpegPath from 'ffmpeg-static'
 import { app } from '../app'
 import { DATA_DIR } from '../core/paths'
+import { hasPassword, requestAuthenticated } from '../core/auth'
+import { isLocalControlRequest } from '../core/access'
 import { getDatabaseHealth, getBackupHealth, getLastDiskFullAt, loadData } from '../core/data'
 import { scanPathsHealth } from '../core/scan'
 import { getFacePipelineStatus } from '../core/face-pipeline'
@@ -40,7 +42,16 @@ async function checkFfmpegVersion(): Promise<FfmpegVersionCheck> {
 // a working ffmpeg, the face models, disk headroom and folder reachability —
 // instead of only "the process answers", which the scan-health route already
 // covered.
-app.get('/api/health', async (_req, res) => {
+app.get('/api/health', async (req, res) => {
+  // The auth gate lets /api/health through so a monitor can see the process is
+  // alive without credentials. The full report is not free — a BEGIN
+  // IMMEDIATE, a statfs, a directory census and possibly an ffmpeg spawn per
+  // call — so an unauthenticated caller only gets the liveness bit.
+  if (hasPassword() && !isLocalControlRequest(req) && !requestAuthenticated(req)) {
+    res.setHeader('Cache-Control', 'no-store')
+    res.json({ success: true, data: { status: 'alive', uptimeSeconds: Math.round(process.uptime()) } })
+    return
+  }
   const database = getDatabaseHealth()
   const paths = scanPathsHealth(loadData().scanPaths)
   const offlinePaths = paths.filter(entry => entry.status !== 'online')

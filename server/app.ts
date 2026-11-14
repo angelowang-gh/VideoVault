@@ -3,14 +3,18 @@ import compression from 'compression'
 import { isLocalControlRequest, hostAllowed, allowedHostsSummary, linkableAllowedHosts } from './core/access'
 import { authGate } from './core/auth'
 import { logInfo } from './core/logger'
-import { TRUST_PROXY } from './core/server-config'
+import { TRUST_PROXY, TRUST_PROXY_HOPS } from './core/server-config'
 
 const app = express()
 const PORT = 3001
 
 // Forwarded headers are ignored unless the deployment declared a reverse
 // proxy (VIDEOVAULT_TRUST_PROXY=1) — see server-config for the trust model.
-if (TRUST_PROXY) app.set('trust proxy', true)
+// The hop count is deliberate: `true` believes the leftmost X-Forwarded-For
+// entry, which any client can forge because the usual proxy preset appends
+// rather than overwrites. Counting hops from the socket means only the entry
+// the proxy itself wrote is decided on.
+if (TRUST_PROXY) app.set('trust proxy', TRUST_PROXY_HOPS)
 
 // Host gate, ahead of auth: every request must name this machine. The SPA
 // always does (it is served from here; the dev proxy uses localhost), as does

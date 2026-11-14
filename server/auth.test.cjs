@@ -362,3 +362,29 @@ test('failed logins from one address are throttled', async t => {
   const recovered = await login(f.server, 'hunter2', LAN_CLIENT)
   assert.equal(recovered.response.status, 200, 'a reset window accepts the right password again')
 })
+
+test('an unauthenticated LAN caller gets liveness only from /api/health', async t => {
+  const f = await fixture(t)
+  await enablePassword(f.server, 'trust-no-one')
+  // The gate whitelists /api/health so a monitor can see the process is alive.
+  // The full body costs a BEGIN IMMEDIATE, a statfs, a directory census and
+  // possibly an ffmpeg spawn — not something an anonymous caller may trigger in
+  // a loop.
+  const lite = await f.server.request('GET', '/api/health', { remoteAddress: LAN_CLIENT })
+  assert.equal(lite.status, 200, lite.text)
+  assert.equal(lite.body.data.status, 'alive')
+  assert.equal(lite.body.data.database, undefined, 'the expensive detail must not be built for an unauthenticated caller')
+  assert.equal(lite.body.data.ffmpeg, undefined)
+
+  // A signed-in LAN client and the host still get the full report.
+  const session = await login(f.server, 'trust-no-one', LAN_CLIENT)
+  const signedIn = await f.server.request('GET', '/api/health', {
+    remoteAddress: LAN_CLIENT,
+    headers: { Cookie: session.cookie },
+  })
+  assert.equal(signedIn.status === 200 || signedIn.status === 503, true, signedIn.text)
+  assert.notEqual(signedIn.body.data.database, undefined, 'an authenticated caller gets the real report')
+
+  const host = await f.server.request('GET', '/api/health')
+  assert.notEqual(host.body.data.database, undefined, 'the host always gets the real report')
+})

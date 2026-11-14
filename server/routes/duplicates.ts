@@ -474,6 +474,10 @@ function enqueueDuplicateFiles(run: DuplicateRun) {
   startDuplicateWorker()
 }
 
+// A new generation inherits the client's previous intent and starts its
+// buckets here: the first GET after a library change is what re-schedules the
+// inherited scope, so the polling client sees the run progress without an
+// extra write request.
 function scheduleDuplicateSnapshot(snapshot: DuplicateSnapshot): DuplicateRun {
   if (!duplicateRun || duplicateRun.snapshot.signature !== snapshot.signature) {
     cancelDuplicateRun()

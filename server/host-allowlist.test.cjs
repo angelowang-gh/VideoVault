@@ -233,6 +233,31 @@ test('X-Forwarded-For stays forgeable-proof unless VIDEOVAULT_TRUST_PROXY=1', as
   assert.equal(proxiedLocal.status, 200, 'a proxy that vouches for a loopback client passes the local gate')
 })
 
+test('a prepended X-Forwarded-For entry cannot impersonate the host through a trusted proxy', async t => {
+  const trusting = await fixture(t, { VIDEOVAULT_TRUST_PROXY: '1' })
+  // The nginx preset most deployments copy is $proxy_add_x_forwarded_for,
+  // which APPENDS the real peer. With `trust proxy = true` Express believes the
+  // LEFTMOST entry, i.e. whatever the client typed, so this request looked
+  // like the host machine. Counting hops from the socket believes only the
+  // entry the proxy itself wrote (the rightmost one).
+  const forged = await trusting.server.request('POST', '/api/scan-paths', {
+    body: { path: trusting.root },
+    remoteAddress: '192.168.1.50',
+    headers: { 'X-Forwarded-For': '127.0.0.1, 192.0.2.9' },
+  })
+  assert.equal(forged.status, 403, 'the leftmost entry is client-controlled and must be ignored')
+
+  // The same forgery must not satisfy the access password either: the gate
+  // decides on the resolved IP, and here it is the real external peer.
+  const secured = await fixture(t, { VIDEOVAULT_TRUST_PROXY: '1', VIDEOVAULT_PASSWORD: 'trust-no-one' })
+  const spoofed = await secured.server.request('POST', '/api/scan-paths', {
+    body: { path: secured.root },
+    remoteAddress: '192.168.1.50',
+    headers: { 'X-Forwarded-For': '127.0.0.1, 192.0.2.9' },
+  })
+  assert.equal(spoofed.status, 401, 'a forged header must not grant the host bypass')
+})
+
 test('session cookies gain the Secure flag when the request arrived over TLS', async t => {
   // Password on, trust proxy on, X-Forwarded-Proto: https — the login sets
   // Secure. The same login without the TLS signal must stay untagged (the

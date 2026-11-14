@@ -1735,8 +1735,27 @@ app.get('/api/videos/convert-queue', (req, res) => {
 // Encoder capabilities + current convert tuning. The probe really encodes
 // three frames per candidate, so the result reflects working hardware, not
 // just a compiled-in encoder name.
+//
+// ?refresh=1 forces that whole probe again. The in-flight dedup bounded the
+// concurrency but not the repetition, so a loop of GETs could keep the GPU busy
+// indefinitely: the forced path is host-only and rate-limited.
+const ENCODER_REFRESH_COOLDOWN_MS = 30_000
+let encoderRefreshAt = 0
+
 app.get('/api/videos/convert-settings', async (req, res) => {
-  const available = await probeEncoders(req.query.refresh === '1')
+  const refresh = req.query.refresh === '1'
+  if (refresh) {
+    if (!isLocalControlRequest(req)) {
+      res.status(403).json({ success: false, error: 'Re-probing encoders is only available to local clients' })
+      return
+    }
+    if (Date.now() - encoderRefreshAt < ENCODER_REFRESH_COOLDOWN_MS) {
+      res.status(429).json({ success: false, error: 'Encoder probing was refreshed moments ago — try again shortly' })
+      return
+    }
+    encoderRefreshAt = Date.now()
+  }
+  const available = await probeEncoders(refresh)
   const data = loadData()
   const encoder = data.convertEncoder ?? 'auto'
   res.json({
