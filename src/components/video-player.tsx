@@ -19,7 +19,19 @@ import { usePlaybackShortcuts } from './player/use-playback-shortcuts'
 import { PlayerHeader } from './player/player-header'
 import { PlaylistSidebar, PlaylistStrip } from './player/playlist-sidebar'
 import { MetaEditor } from './player/meta-editor'
-import type { VideoFile } from '@/lib/types'
+import type { VideoFile, ConvertSettings } from '@/lib/types'
+
+// True when the server has no usable hardware encoder, so a live transcode runs
+// on libx264. Mirrors the fallback rule the settings page shows: an explicit
+// hardware pick that probed unavailable also ends up on software.
+function usesSoftwareEncoder(settings: ConvertSettings | null): boolean {
+  if (!settings) return false
+  if (settings.encoder === 'libx264') return true
+  const hardware = settings.encoders.filter(entry => entry.id !== 'libx264')
+  if (settings.encoder === 'auto') return hardware.every(entry => entry.available !== true)
+  const chosen = hardware.find(entry => entry.id === settings.encoder)
+  return chosen ? chosen.available === false : false
+}
 
 const AUTO_NEXT_SECONDS = 10
 
@@ -166,6 +178,22 @@ export function VideoPlayerPage() {
   // The browser cannot decode every container/codec the library indexes (HEVC,
   // AVI, WMV...); when the <video> element errors out, offer the OS player.
   const [decodeFailed, setDecodeFailed] = useState(false)
+  // Only fetched once a transcode is actually running: the badge is about the
+  // encoder that a live transcode will use, not about the library in general.
+  const [convertSettings, setConvertSettings] = useState<ConvertSettings | null>(null)
+  // The state alone is not enough: the fallback panel also remounts the element
+  // (the key includes the mode), and that fresh element would error again and
+  // start a remux that is guaranteed to fail the same way. The ref is checked
+  // synchronously at the top of onError.
+  const decodeFailedRef = useRef(false)
+  const markDecodeFailed = useCallback(() => {
+    decodeFailedRef.current = true
+    setDecodeFailed(true)
+  }, [])
+  const clearDecodeFailed = useCallback(() => {
+    decodeFailedRef.current = false
+    setDecodeFailed(false)
+  }, [])
   const [decodeRetry, setDecodeRetry] = useState(0)
   // First error: one automatic retry through the server's lossless MP4 remux
   // (FLV/MKV/AVI wrappers whose streams the browser actually understands).
@@ -177,7 +205,7 @@ export function VideoPlayerPage() {
   // quality tier, live status (whose polling keeps the server transcode alive)
   // and hls.js attachment. Every fatal path drops back to the decode-failure
   // panel via onUnplayable.
-  const { hlsMode, hlsStatus, lastError: hlsLastError, quality: hlsQuality, start: startHls, stop: stopHls, setQuality: setHlsQuality } = useHlsPlayback(videoId, videoRef, () => setDecodeFailed(true))
+  const { hlsMode, hlsStatus, lastError: hlsLastError, quality: hlsQuality, start: startHls, stop: stopHls, setQuality: setHlsQuality } = useHlsPlayback(videoId, videoRef, markDecodeFailed)
   // Chromecast sender: the Cast button only appears in Chrome (the only
   // browser with the Cast SDK), and pushes the direct /video-stream URL to
   // the Default Media Receiver with a LAN-reachable absolute address.
@@ -217,12 +245,23 @@ export function VideoPlayerPage() {
     if (!hlsMode) startHls()
   }
   useEffect(() => {
-    setDecodeFailed(false)
+    clearDecodeFailed()
     setDecodeRetry(0)
     setUseRemux(false)
     setRemuxing(false)
     setRemuxStatus(null)
-  }, [videoId])
+  }, [videoId, clearDecodeFailed])
+
+  useEffect(() => {
+    if (!hlsMode) return
+    let cancelled = false
+    void api.getConvertSettings()
+      .then(settings => { if (!cancelled) setConvertSettings(settings) })
+      // Advisory only: a failed settings fetch must never block playback.
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [hlsMode])
+  const softwareTranscode = useMemo(() => usesSoftwareEncoder(convertSettings), [convertSettings])
 
   // Resolve a video that the paginated store has not loaded (direct link,
   // refresh, bookmark). The edit hooks below mutate the player-local copy via
@@ -313,6 +352,9 @@ export function VideoPlayerPage() {
     if (!upNext) return
     setCountdown(AUTO_NEXT_SECONDS)
     const timer = setInterval(() => {
+      // A countdown that keeps ticking in a hidden tab jumps to the next video
+      // without anyone watching. It resumes when the tab comes back.
+      if (typeof document !== 'undefined' && document.hidden) return
       setCountdown(c => (c <= 1 ? (clearInterval(timer), 0) : c - 1))
     }, 1000)
     return () => clearInterval(timer)
@@ -618,15 +660,19 @@ export function VideoPlayerPage() {
             onMouseLeave={clearHoverPreview}
             onPointerDown={clearHoverPreview}
             onError={() => {
+              // A failure already escalated to the fallback panel: the remount
+              // re-tries the same undecodable stream, so accepting this error
+              // would fire a remux request that cannot succeed either.
+              if (decodeFailedRef.current) return
               // In HLS mode the element is fed by hls.js, whose own error
               // events handle failures — this only fires for the Safari
               // native-HLS path.
-              if (hlsMode) { stopHls(); setDecodeFailed(true); return }
+              if (hlsMode) { stopHls(); markDecodeFailed(); return }
               if (!useRemux) { setUseRemux(true); setRemuxing(true) }
-              else { setRemuxing(false); setDecodeFailed(true) }
+              else { setRemuxing(false); markDecodeFailed() }
             }}
             onLoadedMetadata={e => {
-              setDecodeFailed(false)
+              clearDecodeFailed()
               setRemuxing(false)
               const v = e.currentTarget
               // Coming back from a transcode tier to the original file.
@@ -729,7 +775,7 @@ export function VideoPlayerPage() {
             </button>
             <ChapterMenu times={chapterTimes} onSeek={seekToTime} />
             <SpeedMenu rate={playbackRate} onRate={changePlaybackRate} />
-            <QualityMenu value={hlsMode ? hlsQuality : 'source'} onPick={handleQualityPick} />
+            <QualityMenu value={hlsMode ? hlsQuality : 'source'} onPick={handleQualityPick} software={softwareTranscode} />
             {castAvailable && (
               <button
                 onClick={() => (casting ? castStop() : castRequestConnect())}
@@ -775,8 +821,8 @@ export function VideoPlayerPage() {
                 ? 'This file is marked corrupt in the library — ffmpeg cannot decode it, so no player or transcode can show it. Replace or remove the source file.'
                 : null)}
               isLocal={isLocalClient}
-              onTranscode={() => { setDecodeFailed(false); startHls() }}
-              onRetry={() => { setDecodeRetry(n => n + 1); setUseRemux(false); setDecodeFailed(false) }}
+              onTranscode={() => { clearDecodeFailed(); startHls() }}
+              onRetry={() => { setDecodeRetry(n => n + 1); setUseRemux(false); clearDecodeFailed() }}
               onReveal={() => void revealFolder()}
             />
           )}

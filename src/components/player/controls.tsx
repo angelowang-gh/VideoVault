@@ -137,9 +137,13 @@ const QUALITY_OPTIONS: Array<{ value: HlsQuality; label: string }> = [
 // Picks between the original file and the manual live-transcode tiers. Choosing
 // a tier starts (or retargets) the server-side transcode at that resolution;
 // the server caches every tier separately.
-export function QualityMenu({ value, onPick }: {
+export function QualityMenu({ value, onPick, software = false }: {
   value: QualityChoice
   onPick: (choice: QualityChoice) => void
+  // The server fell back to libx264 (no usable hardware encoder). The settings
+  // page knew this but the player did not, so a slow, CPU-hungry transcode
+  // looked like a mystery.
+  software?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const itemCls = (active: boolean) =>
@@ -158,6 +162,12 @@ export function QualityMenu({ value, onPick }: {
       >
         <Layers className="h-4 w-4" />
         {value === 'source' ? '' : value}
+        {value !== 'source' && software && (
+          <span
+            title="Transcoding with the software encoder (libx264): slower and heavier on the CPU"
+            className="rounded bg-[hsl(var(--warning,38_92%_50%)]/15 px-1 text-[10px] font-medium text-[hsl(var(--warning,38_92%_50%))]"
+          >CPU</span>
+        )}
       </button>
       {open && (
         <>
