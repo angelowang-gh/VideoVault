@@ -35,6 +35,7 @@ function generateVideoId(filePath) {
 function makeFakeSpawn(behavior) {
   return (cmd, args) => {
     assert.equal(cmd, 'powershell.exe', 'deletion must go through PowerShell')
+    if (behavior.scripts) behavior.scripts.push(String(args[3]))
     const child = new (projectRequire('events').EventEmitter)()
     child.stderr = { on: () => {} }
     process.nextTick(() => {
@@ -258,6 +259,21 @@ test('deleting a video recycles the file and purges every trace of it', async t 
   assert.equal(fs.existsSync(path.join(f.dataDir, 'shots', f.id)), false)
   const snapshotAfter = f.snapshot()
   assert.equal(snapshotAfter[f.id], undefined, 'a later same-size file must not adopt the deleted identity')
+})
+
+test('the PowerShell delete script escapes apostrophes in file names', async t => {
+  const f = await fixture(t, { videoName: "O'Brien clip.mp4" })
+  const scripts = []
+  f.behavior.scripts = scripts
+  f.behavior.deleteFiles = true
+  await f.api('GET', '/api/videos')
+  await f.api('POST', '/api/videos/batch-delete', { videoIds: [f.id] })
+  assert.ok(scripts.length > 0, 'the delete route must reach PowerShell')
+  // Inside a PowerShell single-quoted string the only escape is a doubled
+  // quote; a path with one apostrophe must appear as two.
+  const script = scripts.find(value => value.includes("O''Brien clip.mp4"))
+  assert.ok(script, `expected a doubled quote in: ${scripts.join('\n---\n')}`)
+  assert.ok(!/O'Brien clip\.mp4'/.test(script), 'an unescaped quote would break out of the string')
 })
 
 test('a recycle-bin miss keeps the video and its metadata untouched', async t => {
