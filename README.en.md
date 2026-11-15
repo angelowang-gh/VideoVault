@@ -17,7 +17,7 @@ VideoVault is a local-first video library manager that runs in the browser. Poin
 
 ## Requirements
 
-- Node.js 22 or 24 LTS (20 minimum; 18 is not supported).
+- Node.js 22 or 24 LTS (22 minimum: `better-sqlite3` 13 requires it; 20 and 18 are not supported).
 - Windows is the primary target (Explorer reveal, recycle bin).
 - `ffmpeg-static` supplies the FFmpeg binary; hardware encoders are probed at runtime.
 - Face models are loaded by `onnxruntime-node` on the server.
@@ -49,7 +49,11 @@ Open <http://localhost:3001>. Override the port with `PORT`.
 
 ## Data
 
-Everything lives under `data/` beside the project: `videovault.db` (SQLite, WAL) plus `thumbnails/`, `shots/`, `faces/`, `remuxed/`, `hls/`, and rotating `.bak-*` database backups. Back up that directory to keep the library.
+Everything lives under `data/` beside the project: `videovault.db` (SQLite, WAL mode) with its `-wal` and `-shm` companions, `models/` (the ONNX face models), `subtitles/`, the derived caches (`thumbnails/`, `shots/`, `faces/`, `remuxed/`, `hls/`), rotating `.bak-*` database backups with `<name>.manifest.json`, and `job-journal.json` for interrupted background work.
+
+The automatic backup contains only the database plus the cache manifest and job journal. Thumbnails, shots, faces, remuxed files, HLS and subtitles are rebuildable caches; **`models/` is not** — it is a ~191 MB download an offline machine cannot fetch again, so keep a copy of it.
+
+For a full disaster recovery, stop the server first (or make sure nothing is writing), then copy the whole `data/` directory. Copying `videovault.db` alone while the server runs is unsafe: committed rows may still live in `-wal`, and the three database files are not an atomic snapshot.
 
 ## Development
 
