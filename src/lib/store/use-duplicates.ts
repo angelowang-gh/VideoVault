@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, ApiError, isLocalClient } from '../api'
+import { api, ApiError } from '../api'
 import type { VideoFile, VideoDuplicatesResult } from '../types'
 
 export interface DuplicatesEngineInput {
@@ -157,11 +157,11 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
       const stale = () => disposed || controller.signal.aborted || revision !== libraryRevision.current || requestRevision !== duplicateRequestRevision.current
       let delay = 3000
       try {
-        // Indexing and per-file re-validation are host-only side effects; a LAN
-        // client only ever observes the run the host already scheduled.
-        const data = isLocalClient
-          ? await api.refreshVideoDuplicates(controller.signal)
-          : await api.getVideoDuplicates(controller.signal)
+        // Indexing and per-file re-validation are explicit POSTs (never GET
+        // side effects), and every client that can use this page drives them:
+        // with the refresh restricted to the host, a LAN client's submits all
+        // 403'd and the page sat there doing nothing at all.
+        const data = await api.refreshVideoDuplicates(controller.signal)
         if (stale()) return
         if (snapshot?.generation !== data.generation) {
           needsScope = true

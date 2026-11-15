@@ -293,6 +293,9 @@ function createApi(videos, clock, holdGets, tags) {
     updateVideoMeta: (id, patch) => request('updateVideoMeta', { id, patch }, null, null,
       () => ({ ...videos.find(item => item.id === id).meta, ...patch })),
     getVideoDuplicates: signal => request('get', {}, signal, { hold: backend.holdGets }, () => backend.snapshot),
+    // The store polls through the explicit same-origin refresh POST; the fixture
+    // treats that poll as read-like, never as a serialized batch POST.
+    refreshVideoDuplicates: signal => request('refresh', {}, signal, { hold: backend.holdGets }, () => backend.snapshot),
     checkVideoDuplicates: (input, signal) => request('check', input, signal, backend.checkPlans.shift(),
       () => ({ generation: backend.snapshot.generation })),
     setVideoDuplicatesScope: (input, signal) => request('scope', input, signal, backend.scopePlans.shift(),
@@ -309,7 +312,7 @@ function createApi(videos, clock, holdGets, tags) {
   })
   backend.releaseGets = () => {
     backend.holdGets = false
-    for (const call of backend.calls) if (call.kind === 'get' && !call.settled) call.resolve(backend.snapshot)
+    for (const call of backend.calls) if (['get', 'refresh'].includes(call.kind) && !call.settled) call.resolve(backend.snapshot)
   }
   return backend
 }
@@ -407,7 +410,7 @@ for (const phase of ['initial GET', 'post-batch GET']) {
       unregister()
       remaining = ids.slice(1)
     }
-    assert.ok(f.backend.calls.some(call => call.kind === 'get' && !call.settled && !call.signal.aborted), 'A state GET must actually be held')
+    assert.ok(f.backend.calls.some(call => ['get', 'refresh'].includes(call.kind) && !call.settled && !call.signal.aborted), 'A state poll must actually be held')
     for (const id of remaining) f.preview(id)
     const before = f.checks.length
     await f.advance(42000)
@@ -483,11 +486,11 @@ test('filter ID-set changes discard seen-only history, seed live IDs, and ignore
   f.app.setFilter('searchQuery', 'keep')
   await f.flush()
   assert.equal(old.signal.aborted, true, 'Changing the selection must invalidate the old batch')
-  const postsBefore = f.backend.calls.filter(call => call.kind !== 'get' && call.kind !== 'getVideos').length
+  const postsBefore = f.backend.calls.filter(call => !['get', 'refresh', 'getVideos'].includes(call.kind)).length
   await f.advance(1000)
   // The searchQuery change now legitimately fires a debounced getVideos query
   // fetch; the lock under test is on the duplicates POST, so those are exempt.
-  assert.equal(f.backend.calls.filter(call => call.kind !== 'get' && call.kind !== 'getVideos').length, postsBefore,
+  assert.equal(f.backend.calls.filter(call => !['get', 'refresh', 'getVideos'].includes(call.kind)).length, postsBefore,
     'An aborted but unsettled POST must retain the lock')
   old.resolve({ generation: 'obsolete-response' })
   await f.flush()
@@ -857,7 +860,7 @@ test('switching or clearing only duplicateYear never changes scan scope, resets 
   assert.equal(f.checks.length, 2)
   const held = f.checks[1]
   const scan = clone(f.app.duplicateScan)
-  const posts = f.backend.calls.filter(call => call.kind !== 'get').length
+  const posts = f.backend.calls.filter(call => !['get', 'refresh'].includes(call.kind)).length
   const scopeCount = f.scopes.length
 
   for (const { year, ids, clear } of [
@@ -881,7 +884,7 @@ test('switching or clearing only duplicateYear never changes scan scope, resets 
     assert.deepEqual(clone(f.app.yearDuplicateCounts), { 2023: 2, 2024: 1 })
     assert.equal(f.app.duplicateScopeCount, 4)
     await f.advance(1000)
-    assert.equal(f.backend.calls.filter(call => call.kind !== 'get').length, posts, 'No POST is caused by result filtering')
+    assert.equal(f.backend.calls.filter(call => !['get', 'refresh'].includes(call.kind)).length, posts, 'No POST is caused by result filtering')
   }
 
   held.resolve()

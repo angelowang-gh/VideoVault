@@ -1204,33 +1204,49 @@ test('check before any duplicate index returns 409 and never creates cold app da
   assert.ok(fs.existsSync(path.join(f.root, 'data', 'videovault.db')), 'the startup database exists')
 })
 
-test('GET only reports the run; indexing and validation live behind the host-only refresh', async t => {
+test('GET only reports the run; indexing lives behind an explicit same-origin refresh', async t => {
   const f = await fixture(t, scopedFiles)
   await f.readOnly(async () => {
     const idle = await f.api('GET', duplicateRoute)
     assertDuplicateShape(idle)
-    assert.equal(idle.generation, '')
+    assert.match(idle.generation, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+      'an idle read hands out a bootstrap token instead of an empty generation')
     assert.equal(f.io.metadata.some(entry => /^readdir/.test(entry.method)), false,
       'a read must not walk the scan paths')
     assertNoMediaIO(f.io)
-    for (const options of [
-      { headers: { Origin: 'https://attacker.example' } },
-      { remoteAddress: '192.0.2.15', headers: { Origin: f.origin } },
-    ]) {
-      const response = await f.request('POST', duplicateRefreshRoute, {}, options)
-      assert.equal(response.status, 403)
-      assert.equal(response.body.success, false)
-    }
+    const rejected = await f.request('POST', duplicateRefreshRoute, {}, { headers: { Origin: 'https://attacker.example' } })
+    assert.equal(rejected.status, 403)
+    assert.equal(rejected.body.success, false)
     assert.equal(f.io.metadata.some(entry => /^readdir/.test(entry.method)), false,
       'a rejected refresh must not index the library')
-    const indexed = await f.snapshot()
+    // A same-origin LAN client drives the same explicit POST: host-only scanning
+    // was what left every non-host device with a dead page.
+    const refreshed = await f.request('POST', duplicateRefreshRoute, {},
+      { remoteAddress: '192.0.2.15', headers: { Origin: f.origin } })
+    assert.equal(refreshed.status, 200, refreshed.text)
+    const indexed = refreshed.body.data
     assertIdleVisible(indexed, 7)
-    assert.deepEqual(await f.api('GET', duplicateRoute), indexed, 'a read answers the run the host scheduled')
+    assert.deepEqual(await f.api('GET', duplicateRoute), indexed, 'a read answers the run the client scheduled')
     assertNoMediaIO(f.io)
   })
 })
 
-test('check rejects invalid bodies, stale generations, remote clients, media types and oversized input without IO', async t => {
+test('an idle read hands out a token that lets a LAN client bootstrap the first run', async t => {
+  const f = await fixture(t, scopedFiles)
+  const idle = await f.api('GET', duplicateRoute)
+  assert.equal(idle.libraryTotal, 0)
+  assertNoMediaIO(f.io)
+  const response = await f.request('POST', duplicateCheckRoute,
+    { generation: idle.generation, videoIds: ['v_unknown'] },
+    { remoteAddress: '192.0.2.15', headers: { Origin: f.origin } })
+  assert.equal(response.status, 200, response.text)
+  assert.equal(response.body.data.generation, idle.generation, 'the bootstrap keeps the submitted token')
+  const indexed = await f.api('GET', duplicateRoute)
+  assertIdleVisible(indexed, 7)
+  assert.equal(indexed.generation, idle.generation)
+})
+
+test('check rejects invalid bodies, stale generations, cross-origin clients, media types and oversized input without IO', async t => {
   const f = await fixture(t, scopedFiles)
   await f.readOnly(async () => {
     const indexed = await f.snapshot()
@@ -1272,9 +1288,15 @@ test('check rejects invalid bodies, stale generations, remote clients, media typ
       'null', 'not a URL', `${f.origin}/`, 'file://localhost']) {
       await reject(403, valid, { headers: { Origin: origin } })
     }
+    // Same-origin LAN clients may drive checks: the page is a normal feature on
+    // every device, and refusing them here is what deadlocked the whole flow.
     for (const remoteAddress of ['192.0.2.15', '::ffff:192.0.2.15', '2001:db8::15']) {
-      await reject(403, valid, { remoteAddress, headers: { Origin: f.origin, Host: 'localhost',
-        'X-Forwarded-For': '127.0.0.1', 'X-Real-IP': '127.0.0.1' } })
+      const response = await f.request('POST', duplicateCheckRoute, { generation, videoIds: ['v_unknown'] },
+        { remoteAddress, headers: { Origin: f.origin,
+          'X-Forwarded-For': '127.0.0.1', 'X-Real-IP': '127.0.0.1' } })
+      assert.equal(response.status, 200, `same-origin LAN check from ${remoteAddress}: ${response.text}`)
+      assert.deepEqual(await f.snapshot(), indexed)
+      assertNoMediaIO(f.io)
     }
     for (const contentType of ['text/plain', 'application/x-www-form-urlencoded', '']) {
       await reject(415, valid, { headers: { 'Content-Type': contentType } })
@@ -2001,9 +2023,15 @@ test('scope strictly validates IDs, fields, JSON and local guards without mutati
       'null', 'not a URL', `${f.origin}/`, 'file://localhost']) {
       await reject(403, { ...valid, resume: true }, { headers: { Origin: origin } })
     }
+    // Same-origin LAN clients may set this very scope; only cross-origin or
+    // host-mismatched requests are refused (covered by the loops above).
     for (const remoteAddress of ['192.0.2.15', '::ffff:192.0.2.15', '2001:db8::15']) {
-      await reject(403, { ...valid, resume: true }, { remoteAddress, headers: { Origin: f.origin,
-        Host: 'localhost', 'X-Forwarded-For': '127.0.0.1', 'X-Real-IP': '127.0.0.1' } })
+      const response = await f.request('POST', duplicateScopeRoute, valid,
+        { remoteAddress, headers: { Origin: f.origin,
+          'X-Forwarded-For': '127.0.0.1', 'X-Real-IP': '127.0.0.1' } })
+      assert.equal(response.status, 200, `same-origin LAN scope from ${remoteAddress}: ${JSON.stringify(response.body).slice(0, 300)}`)
+      assert.deepEqual(await f.snapshot(), expected, 'an unchanged scope cannot replace intent or resume')
+      assertNoMediaIO(f.io)
     }
     for (const contentType of ['text/plain', 'application/x-www-form-urlencoded', '']) {
       await reject(415, { ...valid, resume: true }, { headers: { 'Content-Type': contentType } })
@@ -2598,12 +2626,6 @@ test('unauthorized and invalid state requests cannot pause or resume a worker', 
           'null', 'not a URL', `${f.origin}/`, 'file://localhost']) {
           await reject(403, { paused: !paused }, { headers: { Origin: origin } })
         }
-        for (const remoteAddress of ['192.0.2.15', '::ffff:192.0.2.15', '2001:db8::15']) {
-          await reject(403, { paused: !paused }, {
-            remoteAddress, headers: { Origin: f.origin, Host: 'localhost',
-              'X-Forwarded-For': '127.0.0.1', 'X-Real-IP': '127.0.0.1' },
-          })
-        }
         for (const contentType of ['text/plain', 'application/x-www-form-urlencoded', '']) {
           await reject(415, { paused: !paused }, { headers: { 'Content-Type': contentType } })
         }
@@ -2615,6 +2637,16 @@ test('unauthorized and invalid state requests cannot pause or resume a worker', 
           // Parser errors may be Express HTML; only the HTTP status and unchanged
           // worker state are contractual, not a route-level JSON error envelope.
           await reject(400, undefined, { rawBody })
+        }
+        // Same-origin LAN clients are the normal operators on a phone; a Host
+        // that does not match the Origin is what gets refused above.
+        for (const remoteAddress of ['192.0.2.15', '::ffff:192.0.2.15', '2001:db8::15']) {
+          const options = { remoteAddress, headers: { Origin: f.origin,
+            'X-Forwarded-For': '127.0.0.1', 'X-Real-IP': '127.0.0.1' } }
+          await f.setPaused(!paused, options)
+          assert.equal((await f.fullSnapshot()).paused, !paused, `same-origin LAN control from ${remoteAddress}`)
+          await f.setPaused(paused, options)
+          assert.deepEqual(await f.fullSnapshot(), expected, 'restoring the pause leaves the state unchanged')
         }
       }
       assert.deepEqual(f.launches, [], 'scan controls never launch Explorer or another process')

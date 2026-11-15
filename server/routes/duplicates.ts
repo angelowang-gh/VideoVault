@@ -6,7 +6,7 @@ import { v4 as uuidv4 } from 'uuid'
 import { loadData, execSql, selectSql, getSettingValue, persistSettingScalar } from '../core/data'
 import { VIDEO_EXTENSIONS } from '../core/paths'
 import { generateVideoId } from '../core/scan'
-import { isLocalControlRequest } from '../core/access'
+import { isTrustedWriteRequest } from '../core/access'
 import { compareStableIds } from './people'
 
 // --- Read-only duplicate detection ---
@@ -40,10 +40,14 @@ export interface DuplicateRun {
   deferred: Set<string>
   total: number
   done: boolean
-  // Last host-only validation pass. Read-only polls report only this cache, so
-  // observing the run can never restart hashing or stat the library; a group
-  // view is stale whenever run.groups was republished after it.
-  validatedSource?: DuplicateFile[][]
+  // Semantic counters for "the worker published groups the validation pass has
+  // not seen yet". Comparing array references made `running` true forever once
+  // the worker rebuilt run.groups, pinning polls at 3s and the banner at
+  // "scanning" even after hashing finished.
+  publishedVersion: number
+  validatedVersion: number
+  // Last validation pass. Read-only polls report only this cache, so observing
+  // the run can never restart hashing or stat the library.
   validatedGroups?: string[][]
   stream?: fs.ReadStream
   resume?: () => void
@@ -124,6 +128,10 @@ function primePersistedHashes(): void {
 primePersistedHashes()
 let duplicatePathsKey = ''
 let duplicatePathVersion = 0
+// Generation handed to a client while no run exists. It carries no snapshot and
+// costs no I/O, but lets an explicit check/scope bootstrap the first run;
+// before this, only the host-only refresh could ever create one.
+let duplicatePendingGeneration = uuidv4()
 let duplicateRun: DuplicateRun | null = null
 let duplicateWorker: Promise<void> | null = null
 let duplicateSnapshotJob: { version: number; promise: Promise<DuplicateSnapshot> } | null = null
@@ -153,6 +161,9 @@ function cancelDuplicateRun() {
   duplicateRun?.stream?.destroy(new DuplicateRunCancelled())
   duplicateRun?.resume?.()
   duplicateRun = null
+  // The cancelled generation can never be resumed; hand out a fresh bootstrap
+  // token so the next explicit check/scope is not answered with 409 forever.
+  duplicatePendingGeneration = uuidv4()
 }
 
 function syncDuplicatePaths(scanPaths: string[]) {
@@ -473,6 +484,7 @@ async function detectDuplicates(run: DuplicateRun): Promise<void> {
             members.push(file)
             confirmed.set(key, members)
             run.processed.add(file.path)
+            run.publishedVersion++
             run.groups = [...confirmed.values()]
               .map(members => members.filter(member => !run.failed.has(member.path)))
               .filter(members => members.length > 1)
@@ -534,8 +546,9 @@ function enqueueDuplicateFiles(run: DuplicateRun) {
 }
 
 // A new generation inherits the client's previous intent and starts its
-// buckets here. Only the host-only refresh route calls this: a read must not
-// restart hashing as a side effect of being polled.
+// buckets here. Called by the refresh route and by the first explicit
+// check/scope of a client that only read the pending token; a read never
+// restarts hashing as a side effect of being polled.
 function scheduleDuplicateSnapshot(snapshot: DuplicateSnapshot): DuplicateRun {
   if (!duplicateRun || duplicateRun.snapshot.signature !== snapshot.signature) {
     cancelDuplicateRun()
@@ -553,12 +566,30 @@ function scheduleDuplicateSnapshot(snapshot: DuplicateSnapshot): DuplicateRun {
     duplicateRun = {
       snapshot, generation: uuidv4(), bySize, scheduledSizes: new Set(), pendingSizes: new Set(),
       confirmed: new Map(), groups: [], processed: new Set(), failed: new Set(), deferred: new Set(), total: 0, done: true,
+      publishedVersion: 0, validatedVersion: 0,
     }
-    duplicateRun.validatedSource = duplicateRun.groups
     duplicateRun.validatedGroups = []
     enqueueDuplicateFiles(duplicateRun)
   }
   return duplicateRun
+}
+
+// An explicit check/scope carrying the pending token builds the snapshot here.
+// LAN clients have no host page to schedule a run, and a GET must stay a pure
+// memory read, so only a user action pays for the library walk.
+async function duplicateRunForGeneration(generation: string): Promise<DuplicateRun | null> {
+  if (duplicateRun) return duplicateRun.generation === generation ? duplicateRun : null
+  if (generation !== duplicatePendingGeneration) return null
+  const version = duplicatePathVersion
+  const snapshot = await getDuplicateSnapshot(loadData(true).scanPaths)
+  // The library changed while indexing: make the client refetch instead of
+  // enqueueing ids from a snapshot that no longer exists.
+  if (version !== duplicatePathVersion) return null
+  const run = scheduleDuplicateSnapshot(snapshot)
+  // Keep the token the client submitted, so its follow-up checks (and the
+  // generation equality the SPA asserts) stay valid instead of racing a new id.
+  run.generation = generation
+  return run
 }
 // --- Routes ---
 
@@ -571,7 +602,7 @@ function emptyDuplicateState() {
 }
 
 // Everything here comes from memory: the run's counters and the id groups the
-// last host-only validation pass admitted. A poll therefore cannot rebuild the
+// last validation pass admitted. A poll therefore cannot rebuild the
 // snapshot, reschedule hashing, or stat a single file.
 function duplicateStateForRun(run: DuplicateRun) {
   const failedIds = new Set(run.snapshot.files.filter(file => run.failed.has(file.path)).map(file => file.id))
@@ -582,8 +613,8 @@ function duplicateStateForRun(run: DuplicateRun) {
     groups: validated.map(group => group.filter(id => !failedIds.has(id))).filter(group => group.length > 1)
       .sort((a, b) => compareStableIds(a[0], b[0])),
     // A republished group view has not been validated yet: keep reporting the
-    // run as active so the host keeps refreshing instead of settling on stale ids.
-    running: (!run.done || run.validatedSource !== run.groups) && !duplicatePaused,
+    // run as active so the client keeps refreshing instead of settling on stale ids.
+    running: (!run.done || run.validatedVersion < run.publishedVersion) && !duplicatePaused,
     paused: duplicatePaused,
     processed: run.processed.size,
     total: run.total,
@@ -599,16 +630,22 @@ function duplicateStateForRun(run: DuplicateRun) {
 app.get('/api/video-duplicates', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store')
   const run = duplicateRun
-  res.json({ success: true, data: run ? duplicateStateForRun(run) : emptyDuplicateState() })
+  // With no run, hand out a bootstrap token instead of an empty generation: the
+  // SPA refuses to submit at all on '', which deadlocked LAN clients into never
+  // creating the run that would have filled it in.
+  res.json({
+    success: true,
+    data: run ? duplicateStateForRun(run) : { ...emptyDuplicateState(), generation: duplicatePendingGeneration },
+  })
 })
 
 // The one place that indexes the library, schedules hashing and re-validates
-// published groups. Host-only like check/scope/state: those all argue the host
-// owns scan control, but this work used to ride on the unguarded GET.
+// published groups. A same-origin write, never a read: this work used to ride on
+// the unguarded GET, and host-only broke every LAN client.
 app.post('/api/video-duplicates/refresh', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Scan control is only available to local clients' })
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Duplicate scanning is only available to the host machine or same-origin clients' })
     return
   }
   try {
@@ -622,6 +659,7 @@ app.post('/api/video-duplicates/refresh', async (req, res) => {
     }
     const run = scheduleDuplicateSnapshot(snapshot)
     const publishedGroups = run.groups
+    const publishedVersion = run.publishedVersion
     const groups: string[][] = []
     for (const group of publishedGroups) {
       const ids: string[] = []
@@ -641,17 +679,17 @@ app.post('/api/video-duplicates/refresh', async (req, res) => {
       res.json({ success: true, data: emptyDuplicateState() })
       return
     }
-    run.validatedSource = publishedGroups
+    run.validatedVersion = publishedVersion
     run.validatedGroups = groups
     res.json({ success: true, data: duplicateStateForRun(run) })
   } catch {
     res.status(500).json({ success: false, error: 'Video duplicates could not be read' })
   }
 })
-app.post('/api/video-duplicates/check', (req, res) => {
+app.post('/api/video-duplicates/check', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Scan control is only available to local clients' })
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Duplicate checks are only available to the host machine or same-origin clients' })
     return
   }
   if (!req.is('application/json')) {
@@ -667,8 +705,14 @@ app.post('/api/video-duplicates/check', (req, res) => {
     return
   }
   syncDuplicatePaths(loadData(true).scanPaths)
-  let run = duplicateRun
-  if (!run || run.generation !== body.generation) {
+  let run: DuplicateRun | null
+  try {
+    run = await duplicateRunForGeneration(body.generation)
+  } catch {
+    res.status(500).json({ success: false, error: 'Video duplicates could not be indexed' })
+    return
+  }
+  if (!run) {
     res.status(409).json({ success: false, error: 'The video index changed; refresh before requesting checks' })
     return
   }
@@ -689,10 +733,10 @@ app.post('/api/video-duplicates/check', (req, res) => {
   res.json({ success: true, data: { generation: run.generation } })
 })
 
-app.post('/api/video-duplicates/scope', (req, res) => {
+app.post('/api/video-duplicates/scope', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Scan control is only available to local clients' })
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Duplicate checks are only available to the host machine or same-origin clients' })
     return
   }
   if (!req.is('application/json')) {
@@ -709,8 +753,14 @@ app.post('/api/video-duplicates/scope', (req, res) => {
     return
   }
   syncDuplicatePaths(loadData(true).scanPaths)
-  let run = duplicateRun
-  if (!run || run.generation !== body.generation) {
+  let run: DuplicateRun | null
+  try {
+    run = await duplicateRunForGeneration(body.generation)
+  } catch {
+    res.status(500).json({ success: false, error: 'Video duplicates could not be indexed' })
+    return
+  }
+  if (!run) {
     res.status(409).json({ success: false, error: 'The video index changed; refresh before setting the check scope' })
     return
   }
@@ -734,8 +784,8 @@ app.post('/api/video-duplicates/scope', (req, res) => {
 
 app.post('/api/video-duplicates/state', (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Scan control is only available to local clients' })
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Duplicate checks are only available to the host machine or same-origin clients' })
     return
   }
   if (!req.is('application/json')) {
