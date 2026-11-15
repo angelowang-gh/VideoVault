@@ -30,13 +30,24 @@ function ensureTimer(): void {
   if (timer !== null) return
   timer = setInterval(() => {
     if (typeof document !== 'undefined' && document.hidden) return
-    for (const [videoId, subscribers] of listeners) {
+    for (const [videoId] of listeners) {
       api.getRemuxProgress(videoId).then(progress => {
+        // The last subscriber may have left while the request was in flight;
+        // caching that answer would hand the next subscriber a stale snapshot.
+        const subscribers = listeners.get(videoId)
+        if (!subscribers) return
         latest.set(videoId, progress)
         for (const listener of subscribers) listener(progress)
       }).catch(() => { /* retry on the next tick */ })
     }
   }, 1000)
+}
+
+// A fresh conversion must not inherit the previous run's settled snapshot.
+// Clearing on the last unsubscribe covers the normal case; this covers a second
+// subscriber (another view of the same video) that kept the entry alive.
+export function resetRemuxProgress(videoId: string): void {
+  latest.delete(videoId)
 }
 
 export function subscribeRemuxProgress(videoId: string, listener: Listener): () => void {
@@ -50,7 +61,13 @@ export function subscribeRemuxProgress(videoId: string, listener: Listener): () 
     const current = listeners.get(videoId)
     if (!current) return
     current.delete(listener)
-    if (current.size === 0) listeners.delete(videoId)
+    if (current.size === 0) {
+      listeners.delete(videoId)
+      // A finished run must not be replayed to the next subscriber: a card that
+      // starts a second conversion would read the old {running:false} at once,
+      // flip out of "converting" and announce a copy that has only just begun.
+      latest.delete(videoId)
+    }
     stopWhenIdle()
   }
 }

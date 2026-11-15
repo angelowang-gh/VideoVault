@@ -12,7 +12,7 @@ import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
 import { api, getThumbnailUrl, isLocalClient } from '@/lib/api'
 import { useVideoDevice } from '@/lib/device'
-import { subscribeRemuxProgress } from '@/lib/remux-progress'
+import { resetRemuxProgress, subscribeRemuxProgress } from '@/lib/remux-progress'
 import { ShotsModal } from './shots-modal'
 import { AddToCollectionButton } from './add-to-collection'
 
@@ -530,6 +530,10 @@ function LegacyCodecBadge({ video, variant }: { video: VideoFile; variant: 'card
     if (!ok) return
     try {
       await api.convertVideo(video.id)
+      // Drop any settled snapshot from an earlier run before subscribing, or a
+      // concurrent subscriber's cached {running:false} would settle this card
+      // instantly and announce a conversion that has only just started.
+      resetRemuxProgress(video.id)
       setConverting(true)
     } catch (err) {
       toast(`Conversion failed: ${(err as Error).message}`, 'error')
