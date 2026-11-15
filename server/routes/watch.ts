@@ -27,19 +27,23 @@ const lastReportSeq = new Map<string, number>()
 const LAST_REPORT_SEQ_LIMIT = 4096
 
 function noteReportSeq(videoId: string, session: string, seq: number): boolean {
+  const last = lastReportSeq.get(`${videoId}\u0000${session}`)
+  return last === undefined || seq > last
+}
+
+function storeReportSeq(videoId: string, session: string, seq: number): void {
   const key = `${videoId}\u0000${session}`
-  const last = lastReportSeq.get(key)
-  if (last !== undefined) return seq > last
-  // Insertion order is a fine eviction proxy here: sessions are short-lived.
+  // Map.set on an existing key keeps its original insertion position, so
+  // without delete+set the "oldest key" below is the oldest-inserted session —
+  // exactly the long-lived, still-reporting one. Evicting it forgets the seq
+  // and lets a delayed old report rewind progress, the very failure this guard
+  // exists to prevent.
+  lastReportSeq.delete(key)
   if (lastReportSeq.size >= LAST_REPORT_SEQ_LIMIT) {
     const oldest = lastReportSeq.keys().next().value
     if (oldest !== undefined) lastReportSeq.delete(oldest)
   }
-  return true
-}
-
-function storeReportSeq(videoId: string, session: string, seq: number): void {
-  lastReportSeq.set(`${videoId}\u0000${session}`, seq)
+  lastReportSeq.set(key, seq)
 }
 
 app.put('/api/videos/:id/progress', (req, res) => {
