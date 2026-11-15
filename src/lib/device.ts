@@ -56,7 +56,12 @@ const codecQueued = new Set<string>()
 function requestCodecProbe(videoId: string) {
   if (!isLocalClient || codecQueued.has(videoId)) return
   codecQueued.add(videoId)
-  api.getVideoDevice(videoId).catch(() => {}).finally(() => codecQueued.delete(videoId))
+  api.getVideoDevice(videoId)
+    // Opportunistic: the probe also records the codec, and a failure here is
+    // harmless. Log it once per video instead of swallowing it, so a missing
+    // or broken ffmpeg is visible rather than an unexplained empty badge.
+    .catch(err => { console.warn(`[device] codec probe failed for ${videoId}:`, err) })
+    .finally(() => codecQueued.delete(videoId))
 }
 
 export function useVideoDevice(video: VideoFile): string | null {

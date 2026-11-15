@@ -407,7 +407,7 @@ app.post('/api/videos/batch-meta', (req, res) => {
       persistVideoMeta(videoId)
     }
   })
-  res.json({ success: true })
+  res.json({ success: true, data: { updated: accepted.size } })
 })
 
 // Batch tag assignment for the multi-select tooling: union into or replace each video's tags.
