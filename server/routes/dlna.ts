@@ -1,5 +1,4 @@
 import dgram from 'dgram'
-import fs from 'fs'
 import http from 'http'
 import net from 'net'
 import os from 'os'
@@ -151,10 +150,12 @@ function scanPathForKey(key: string): string | null {
 // from the older positional scheme. Those TVs would otherwise get 710 for
 // every cached container until power-cycled.
 function legacyIndexScanPath(index: number): string | null {
-  const scanPaths = loadData().scanPaths.filter(scanPath => {
-    try { return fs.statSync(scanPath).isDirectory() } catch { return false }
-  })
-  return scanPaths[index] ?? null
+  const scanPaths = loadData().scanPaths
+  // Positional ids must keep mapping to the same root, so the configured order
+  // is preserved; only availability comes from the shared health cache instead
+  // of a synchronous stat of every root on each cached-id Browse.
+  const available = availableScanPaths(scanPaths)
+  return scanPaths.filter(scanPath => available.has(scanPath))[index] ?? null
 }
 
 function resolveScanPathKey(key: string): string | null {
