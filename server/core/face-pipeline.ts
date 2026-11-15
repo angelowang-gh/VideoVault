@@ -319,8 +319,20 @@ async function captureFaceFrame(videoPath: string, seekPos: number, outPath: str
 async function extractFaceFrames(video: VideoInfo): Promise<string[] | null> {
   try {
     let duration = video.meta.duration
-    if (!duration || !Number.isFinite(duration) || duration <= 0) {
-      duration = (await probeVideoInfoCached(video.id, video.path, 'background')).duration
+    const needDuration = !duration || !Number.isFinite(duration) || duration <= 0
+    // A container with a duration but no video stream (audio-only .mp4, AMR
+    // recordings dropped in the library) is readable yet has nothing to grab:
+    // every `-frames:v 1` capture would fail with "Output file does not
+    // contain any stream", once per sample point. Checking for a video stream
+    // here costs one cached probe and keeps the decoder quiet.
+    const hasKnownVideoStream = typeof video.meta.width === 'number' || typeof video.meta.codec === 'string'
+    if (needDuration || !hasKnownVideoStream) {
+      const info = await probeVideoInfoCached(video.id, video.path, 'background')
+      if (info.duration && !info.codec && typeof info.width !== 'number') {
+        recordDecodeFailure(video.id)
+        return null
+      }
+      if (needDuration) duration = info.duration
     }
     if (!duration || !Number.isFinite(duration) || duration <= 0) {
       recordDecodeFailure(video.id)
