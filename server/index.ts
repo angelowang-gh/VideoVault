@@ -299,7 +299,10 @@ function releaseInstanceLock(): void {
 // writers, remembered for the post-listen sweep.
 const staleHlsDirs = cleanupStaleHlsDirs()
 // Bring the derived caches back under the configured capacity before serving.
-try { enforceDerivedCacheLimit() } catch (err) { console.error('[cache-evict]', err) }
+// The orphan sweep is skipped: it probes every scan root with a synchronous
+// stat/readdir, so one unreachable NAS share would hang boot before the first
+// request. The deferred pass below finishes it once the server is listening.
+try { enforceDerivedCacheLimit({ skipOrphans: true }) } catch (err) { console.error('[cache-evict]', err) }
 // The face pipeline is server-owned: it keeps draining (and pauses only when
 // explicitly asked) regardless of any browser tab.
 startFacePipeline()
@@ -450,6 +453,12 @@ const onListening = () => {
     process.exit(1)
   }
   markProductionListening()
+  // Finish the cache pass the boot skipped. By now the server is serving and
+  // the watchers have warmed the health cache, so a slow share costs one
+  // background stall instead of a dead startup.
+  setTimeout(() => {
+    try { enforceDerivedCacheLimit() } catch (err) { console.error('[cache-evict]', err) }
+  }, 15_000).unref()
   // A force-killed run leaves its queues in an in-memory void. Three
   // subsystems keep a small journal for exactly this moment; the rest
   // recover on their own and deliberately have none: HLS/remux progress is

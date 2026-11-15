@@ -10,7 +10,7 @@ import { defaultMeta, loadData, persistVideoMeta, persistSettingScalar, resetCac
 import { DATA_DIR, REMUX_DIR, HLS_DIR, SHOTS_DIR, THUMB_DIR, FACES_DIR, ensureDataDir, getThumbPath, getCoverPath, getRemuxPath, getHlsTierDir, toExternalPath } from '../core/paths'
 import {
   lookupVideoRaw, findVideo, moveVideoFile, noteLibraryStructureChanged, hlsHook,
-  isScanComplete, scanPathsHealthCached,
+  scanPathsHealthCached,
 } from '../core/scan'
 import {
   streamFile, parseRangeHeader, THUMB_WIDTH, runFfmpeg, runFfmpegCollect, captureProbeMeta, probeVideoInfoCached,
@@ -490,13 +490,15 @@ function enforceCacheLimitQuietly(): void {
 // Removes caches whose owning record no longer exists: auto thumbnails for
 // videos that left the library and face crops for deleted faces. The library
 // snapshot is the keep-list (it already carries entries for temporarily
-// offline scan paths, and prunes removed scan paths), while user-chosen
-// covers (.cover.jpg) and recently deleted videos are never touched so a
-// recycle-bin restore keeps working. Guarded by scan completeness: an offline
-// drive must never look like "every video disappeared" and wipe the cache.
+// offline scan paths and for subfolders the last walk could not read, while
+// pruning removed scan paths), and user-chosen covers (.cover.jpg) and
+// recently deleted videos are never touched so a recycle-bin restore keeps
+// working. Only root reachability gates the pass: a locked subfolder must not
+// look like "every video disappeared", but it is carried forward upstream, so
+// waiting for a perfect walk would just suspend cleanup forever.
 function evictOrphanCaches(data: AppData): { freedBytes: number; evicted: string[] } {
   const health = scanPathsHealthCached(data.scanPaths)
-  if (!isScanComplete(health)) return { freedBytes: 0, evicted: [] }
+  if (!health.every(entry => entry.status === 'online')) return { freedBytes: 0, evicted: [] }
   const snapshot = readLibrarySnapshotRows()
   // A fresh database (or one whose snapshot was just cleared) is not evidence
   // that every cached file is an orphan.
@@ -539,7 +541,11 @@ function evictOrphanCaches(data: AppData): { freedBytes: number; evicted: string
 // hunted for bytes. User-chosen covers (.cover.jpg) are never touched, and
 // entries for videos with a running live transcode or in-flight generation
 // are skipped. 0 on a tier disables that tier's limit.
-export function enforceDerivedCacheLimit(): CacheEvictionResult {
+// `skipOrphans` exists for the boot pass: the orphan sweep probes every scan
+// root, and that probe is synchronous, so a dead network share would stall
+// startup for the whole connect timeout. Once the server is listening the same
+// sweep runs in the background against the warmed health cache.
+export function enforceDerivedCacheLimit(options: { skipOrphans?: boolean } = {}): CacheEvictionResult {
   const data = loadData()
   const protectedVideos = new Set([...hlsJobs.values()].map(job => job.videoId))
   const isBusy = (videoId: string): boolean => protectedVideos.has(videoId)
@@ -612,7 +618,7 @@ export function enforceDerivedCacheLimit(): CacheEvictionResult {
   const shots = evictTier(shotCandidates, data.shotsCacheLimitBytes ?? 0)
   // Orphans are removed regardless of the byte limits: they belong to records
   // that no longer exist, so keeping them only grows the cache forever.
-  const orphans = evictOrphanCaches(data)
+  const orphans = options.skipOrphans ? { freedBytes: 0, evicted: [] as string[] } : evictOrphanCaches(data)
   const freedBytes = transcode.freedBytes + shots.freedBytes + orphans.freedBytes
   if (freedBytes > 0) resetCacheStatsMemo()
   return { freedBytes, evicted: [...transcode.evicted, ...shots.evicted, ...orphans.evicted] }

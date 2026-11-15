@@ -15,6 +15,7 @@ import {
   scanDirectoryRaw, scanDirectory, scheduleScanRevalidate, isProductionListening,
   purgeVideoData, moveVideoFile, hlsHook,
   classifyDuration, findVideo, generateVideoId, scanPathsHealth, scanPathsHealthCached, isScanComplete,
+  scanUnreadableDirPaths,
   seedScanPathDefaults, applyScanPathDefaults, lookupVideoRaw,
 } from '../core/scan'
 import type { RawVideoEntry, ScanPathHealth } from '../core/scan'
@@ -397,7 +398,8 @@ function projectRawVideo(entry: RawVideoEntry, data: AppData): VideoInfo {
   }
 }
 
-function buildLibraryRowsMemo(data: AppData, health: ScanPathHealth[], scanComplete: boolean): LibraryRowsMemo {  const all: RawVideoEntry[] = []
+function buildLibraryRowsMemo(data: AppData, health: ScanPathHealth[]): LibraryRowsMemo {
+  const all: RawVideoEntry[] = []
   for (const { path: scanPath, status } of health) {
     if (status !== 'online') continue
     // New videos pick up the folder's default country/scene/year/rating (and
@@ -413,13 +415,19 @@ function buildLibraryRowsMemo(data: AppData, health: ScanPathHealth[], scanCompl
     return true
   })
 
-  // While a folder is offline, its videos must neither be migrated away by a
-  // false match nor dropped from the snapshot — the reconcile knows to carry
-  // those entries forward.
-  const offlinePaths = scanComplete
-    ? undefined
-    : health.filter(entry => entry.status !== 'online').map(entry => path.resolve(entry.path))
-  const { migrations, rejections } = reconcileLibrary(data, rows, offlinePaths)
+  // A folder that is offline — or a subfolder the walk could not enumerate —
+  // makes the row set partial: its videos must neither be migrated away by a
+  // false match nor dropped from the snapshot, or their thumbnails, shots and
+  // face crops would read as orphans. Locked subfolders are carried forward
+  // exactly like an offline root, which is what lets orphan cleanup keep
+  // running instead of waiting for a never-arriving perfect scan.
+  const offlinePaths = [
+    ...health.filter(entry => entry.status !== 'online').map(entry => path.resolve(entry.path)),
+    ...health.flatMap(entry => entry.status === 'online'
+      ? scanUnreadableDirPaths(entry.path).map(dir => path.resolve(dir))
+      : []),
+  ]
+  const { migrations, rejections } = reconcileLibrary(data, rows, offlinePaths.length > 0 ? offlinePaths : undefined)
 
   // The id tiebreak keeps the order total, so a cursor can never straddle a
   // lastModified tie differently between two requests.
@@ -820,7 +828,6 @@ app.get('/api/videos', (req, res) => {
   // walk below: a "pure read" there would strand externally renamed files on
   // their old ids until the next restart, and it costs nothing but a schedule.
   const health = scanPathsHealthCached(data.scanPaths)
-  const scanComplete = isScanComplete(health)
   const keyOf = () => JSON.stringify([
     getScanFreshnessStamp(data.scanPaths),
     health.map(entry => [entry.path, entry.status]),
@@ -828,7 +835,7 @@ app.get('/api/videos', (req, res) => {
   ])
   let memo = libraryRowsMemo
   if (!memo || memo.sourceData !== data || memo.key !== keyOf()) {
-    memo = buildLibraryRowsMemo(data, health, scanComplete)
+    memo = buildLibraryRowsMemo(data, health)
     // Cold fills change the generation, so retain the post-build stamp.
     memo.key = keyOf()
     libraryRowsMemo = memo

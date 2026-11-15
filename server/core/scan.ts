@@ -660,6 +660,13 @@ function scanPathsHealth(scanPaths: string[]): ScanPathHealth[] {
   }))
 }
 
+// The directories under a scan root that the last walk could not enumerate.
+// Anything that reads an absence as a deletion (snapshot pruning, move
+// detection, orphan cleanup) must carry these subtrees forward instead.
+export function scanUnreadableDirPaths(scanPath: string): string[] {
+  return [...(scanUnreadableDirs.get(scanPath) ?? [])]
+}
+
 // The per-call verdict costs statSync + readdirSync on every scan root.
 // Pointed at a slow or unplugged network drive, one call can block the event
 // loop for the whole connect timeout — and the video-list endpoint used to
