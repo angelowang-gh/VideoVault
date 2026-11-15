@@ -12,6 +12,7 @@ import { Button } from './ui/button'
 import { getTagColorStyle } from './tag-badge'
 import { ShortcutsDialog } from './shortcuts-dialog'
 import { cn } from '@/lib/utils'
+import { isLocalClient } from '@/lib/api'
 
 // --- Sidebar navigation state (desktop collapse + mobile drawer) ---
 
@@ -673,6 +674,10 @@ function DuplicateControls() {
   } = useApp()
 
   if (!scanPaths.length) return null
+  // Duplicate checking is host-only on the server (it walks the whole library
+  // and drives ffmpeg); hide the control bar rather than render buttons whose
+  // requests are refused.
+  if (!isLocalClient) return null
 
   const progress = `${duplicateScan?.processed ?? 0}/${duplicateScan?.total ?? 0}`
   const prefixMb = duplicateScan?.prefixMb ?? 0

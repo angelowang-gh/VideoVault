@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { useApp } from '@/lib/store'
-import { api } from '@/lib/api'
+import { api, isLocalClient } from '@/lib/api'
 import { formatFileSize, formatDuration } from '@/lib/utils'
 import type { VideoFile, PlayStats, WatchHistoryEntry } from '@/lib/types'
 import { History, Trash2, X, Loader2, BarChart3 } from 'lucide-react'
@@ -71,6 +71,11 @@ export function HistoryPage() {
       await clearWatchHistory()
       refreshStats()
       refreshHistory()
+    } catch (err) {
+      // Both clear endpoints are host-only, so a LAN client gets a 403. Without
+      // this catch that became an unhandled rejection and the click did nothing
+      // visible at all.
+      toast(err instanceof Error ? `Couldn't clear history: ${err.message}` : "Couldn't clear history", 'error')
     } finally {
       setBusy(false)
     }
@@ -118,25 +123,29 @@ export function HistoryPage() {
           <span className="text-xs text-muted-foreground">{entries.length} entries</span>
         </div>
         <div className="flex items-center gap-2">
-          <Button
-            variant="ghost"
-            size="sm"
-            disabled={statsBusy || !stats || stats.totals.plays === 0}
-            title="Reset the statistics log and keep every video's progress"
-            onClick={() => void handleClearStats()}
-          >
-            {statsBusy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <BarChart3 className="mr-1 h-3.5 w-3.5" />}
-            Clear stats only
-          </Button>
-          <Button
-            variant={entries.length > 0 ? 'outline' : 'ghost'}
-            size="sm"
-            disabled={busy || entries.length === 0}
-            onClick={handleClear}
-          >
-            {busy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1 h-3.5 w-3.5" />}
-            Clear history
-          </Button>
+          {isLocalClient && (
+            <>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={statsBusy || !stats || stats.totals.plays === 0}
+                title="Reset the statistics log and keep every video's progress"
+                onClick={() => void handleClearStats()}
+              >
+                {statsBusy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <BarChart3 className="mr-1 h-3.5 w-3.5" />}
+                Clear stats only
+              </Button>
+              <Button
+                variant={entries.length > 0 ? 'outline' : 'ghost'}
+                size="sm"
+                disabled={busy || entries.length === 0}
+                onClick={handleClear}
+              >
+                {busy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1 h-3.5 w-3.5" />}
+                Clear history
+              </Button>
+            </>
+          )}
         </div>
       </div>
 

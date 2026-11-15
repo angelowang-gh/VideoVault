@@ -270,6 +270,58 @@ test('batch-meta refuses an unbounded or partially invalid payload', async t => 
     'a rejected batch must not leave its earlier entries applied')
 })
 
+test('the host reaching itself through its own LAN address keeps host-only capability', async t => {
+  // A machine that opens http://192.168.x.x:3001 itself is still the host: the
+  // peer address belongs to one of its own interfaces. That used to count as
+  // remote, and because the server publishes the same verdict via
+  // /api/library-version, both the guards and the UI treated the host as a LAN
+  // visitor — duplicate write controls, shots generation, trash restore and
+  // import/export all disappeared.
+  const ownAddress = Object.values(os.networkInterfaces())
+    .flat()
+    .filter(Boolean)
+    .find(address => !address.internal && (address.family === 'IPv4' || address.family === 4))
+  if (!ownAddress) {
+    t.skip('no non-internal IPv4 interface on this machine')
+    return
+  }
+  const f = await fixture(t)
+  const origin = `http://${ownAddress.address}:${f.server.port}`
+  const selfViaLan = await f.server.request('GET', '/api/library-version', {
+    remoteAddress: ownAddress.address,
+    headers: { Origin: origin },
+  })
+  assert.equal(selfViaLan.status, 200, selfViaLan.text)
+  assert.equal(selfViaLan.body.data.local, true, 'the downlinked verdict must say local')
+
+  const backups = await f.server.request('GET', '/api/library/db-backups', {
+    remoteAddress: ownAddress.address,
+    headers: { Origin: origin },
+  })
+  assert.equal(backups.status, 200, backups.text)
+
+  // A real LAN device still counts as remote, even when it claims the host's
+  // own address as its Origin.
+  const remote = await f.server.request('GET', '/api/library-version', {
+    remoteAddress: LAN_CLIENT,
+    headers: { Origin: origin },
+  })
+  assert.equal(remote.body.data.local, false)
+  const remoteBackups = await f.server.request('GET', '/api/library/db-backups', {
+    remoteAddress: LAN_CLIENT,
+    headers: { Origin: origin },
+  })
+  assert.equal(remoteBackups.status, 403, remoteBackups.text)
+
+  // Being the host is not enough: a foreign page running on the host must not
+  // pass the Origin leg.
+  const forged = await f.server.request('GET', '/api/library/db-backups', {
+    remoteAddress: ownAddress.address,
+    headers: { Origin: 'http://evil.example' },
+  })
+  assert.equal(forged.status, 403, forged.text)
+})
+
 test('file-touching routes stay restricted to the host machine', async t => {
   const f = await fixture(t)
   const response = await f.server.request('POST', '/api/videos/batch-delete', {

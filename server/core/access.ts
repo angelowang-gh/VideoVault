@@ -5,6 +5,30 @@ import os from 'os'
 import { URL } from 'url'
 import { TRUST_PROXY } from './server-config'
 
+// True when the peer address belongs to one of this machine's own network
+// interfaces. A host that browses its own LAN URL (http://192.168.1.20:3001)
+// is still the host: the connection originates from this machine, not from
+// another device. Without this check the request counted as remote, and since
+// the server hands the same verdict to the client, both sides agreed that the
+// host was a LAN visitor and every host-only control disappeared.
+function isOwnInterfaceAddress(address: string): boolean {
+  let candidate = address
+  // A link-local IPv6 peer may carry a zone (`fe80::1%eth0`); the zone is not
+  // part of the address.
+  const zone = candidate.indexOf('%')
+  if (zone !== -1) candidate = candidate.slice(0, zone)
+  if (candidate.startsWith('::ffff:')) candidate = candidate.slice(7)
+  if (net.isIP(candidate) === 0) return false
+  try {
+    for (const addresses of Object.values(os.networkInterfaces())) {
+      for (const entry of addresses ?? []) {
+        if (entry && entry.address === candidate) return true
+      }
+    }
+  } catch { /* a machine without interfaces still has loopback */ }
+  return false
+}
+
 function isLocalControlRequest(req: express.Request): boolean {
   // req.ip honors X-Forwarded-For only when the deployment opted in via
   // VIDEOVAULT_TRUST_PROXY (see server-config); the default reads the socket
@@ -14,13 +38,20 @@ function isLocalControlRequest(req: express.Request): boolean {
   // opens for its clients — a proxy deployment must authenticate its clients
   // itself, or bind the server away from the proxy's reach.
   const address = TRUST_PROXY ? (req.ip || '') : (req.socket.remoteAddress || '')
-  if (address !== '::1' && !/^(?:::ffff:)?127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(address)) return false
+  const loopback = address === '::1'
+    || /^(?:::ffff:)?127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(address)
+  if (!loopback && !isOwnInterfaceAddress(address)) return false
   const origin = req.get('Origin')
   if (origin === undefined) return true
   try {
     const url = new URL(origin)
+    // Being the host is not enough on its own: a foreign page running in a
+    // browser on the host could otherwise drive these routes. The origin must
+    // be one of this deployment's own names/addresses — the same set the host
+    // gate trusts — so `http://192.168.1.20:3001` is accepted while
+    // `http://evil.example` is not.
     return ['http:', 'https:'].includes(url.protocol)
-      && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+      && hostAllowed(url.hostname)
       && url.origin === origin
   } catch {
     return false

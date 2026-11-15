@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api } from '@/lib/api'
+import { api, isLocalClient } from '@/lib/api'
 import { usePoll } from '@/lib/use-poll'
 import { Trash2, Image, RefreshCw, Loader2, DatabaseBackup, Undo2 } from 'lucide-react'
 import { Button } from '../ui/button'
@@ -123,7 +123,7 @@ export function CacheSection() {
           ))}
         </div>
       )}
-      {stats && (
+      {isLocalClient && stats && (
         <div className="mb-3 rounded-lg border border-border p-3">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs text-muted-foreground">Transcode cache limit (HLS runs + remuxed twins — least-recently-used goes first)</span>
@@ -172,10 +172,12 @@ export function CacheSection() {
         </div>
       )}
       <div className="flex flex-wrap items-center gap-3">
-        <Button variant="outline" size="sm" disabled={!!progress?.running || starting} onClick={() => void start()}>
-          <RefreshCw className="mr-1 h-3.5 w-3.5" />
-          Rebuild missing thumbnails &amp; shots
-        </Button>
+        {isLocalClient && (
+          <Button variant="outline" size="sm" disabled={!!progress?.running || starting} onClick={() => void start()}>
+            <RefreshCw className="mr-1 h-3.5 w-3.5" />
+            Rebuild missing thumbnails &amp; shots
+          </Button>
+        )}
         {progress?.running && (
           <span className="text-xs tabular-nums text-muted-foreground">
             {progress.done}/{progress.total} videos ({pct}%){progress.failed > 0 ? ` · ${progress.failed} failed` : ''}
@@ -190,7 +192,9 @@ export function CacheSection() {
           <span className="text-xs text-muted-foreground">Last rebuild finished</span>
         ) : null}
       </div>
-      <DatabaseBackupsPanel />
+      {/* Backup list/restore is host-only on the server: a LAN client would
+          only get a 403 for both, so the whole panel stays host-side. */}
+      {isLocalClient && <DatabaseBackupsPanel />}
     </section>
   )
 }

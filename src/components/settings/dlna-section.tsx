@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api } from '@/lib/api'
+import { api, isLocalClient } from '@/lib/api'
 import { Tv } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { toast } from '../ui/toast'
@@ -45,23 +45,31 @@ export function DlnaSection() {
             Smart TVs and media boxes can browse and play without installing anything. Playback from a TV does not write watch progress or history — the DLNA protocol carries no feedback. Takes effect immediately.
           </p>
         </div>
-        <button
-          role="switch"
-          aria-checked={!!enabled}
-          disabled={busy || enabled === null}
-          onClick={() => void toggle()}
-          className={cn(
-            'relative h-6 w-11 shrink-0 rounded-full transition-smooth disabled:opacity-50',
-            enabled ? 'bg-primary' : 'bg-surface-hover border border-border',
-          )}
-        >
-          <span
+        {isLocalClient ? (
+          <button
+            role="switch"
+            aria-checked={!!enabled}
+            disabled={busy || enabled === null}
+            onClick={() => void toggle()}
             className={cn(
-              'absolute top-1 h-4 w-4 rounded-full bg-white shadow transition-smooth',
-              enabled ? 'left-6' : 'left-1',
+              'relative h-6 w-11 shrink-0 rounded-full transition-smooth disabled:opacity-50',
+              enabled ? 'bg-primary' : 'bg-surface-hover border border-border',
             )}
-          />
-        </button>
+          >
+            <span
+              className={cn(
+                'absolute top-1 h-4 w-4 rounded-full bg-white shadow transition-smooth',
+                enabled ? 'left-6' : 'left-1',
+              )}
+            />
+          </button>
+        ) : (
+          // The switch is host-only on the server; a LAN client sees the state
+          // read-only instead of a control that answers 403.
+          <span className="shrink-0 text-xs text-muted-foreground">
+            {enabled === null ? '…' : enabled ? 'On' : 'Off'} · change on the host
+          </span>
+        )}
       </div>
     </section>
   )

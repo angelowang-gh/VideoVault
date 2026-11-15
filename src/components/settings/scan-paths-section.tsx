@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { FolderPlus, FolderOpen, SlidersHorizontal, Trash2, Loader2, Wand2 } from 'lucide-react'
-import { api } from '@/lib/api'
+import { api, isLocalClient } from '@/lib/api'
 import { Button } from '../ui/button'
 import { FolderPicker } from '../folder-picker'
 import { toast } from '../ui/toast'
@@ -254,32 +254,36 @@ export function ScanPathsSection({
         Add folders containing video files. All subdirectories will be scanned.
       </p>
 
-      {/* Add new path */}
-      <div className="flex gap-2 mb-4">
-        <input
-          type="text"
-          placeholder="Enter folder path, e.g. D:\Videos"
-          value={newPath}
-          onChange={e => setNewPath(e.target.value)}
-          onKeyDown={e => e.key === 'Enter' && handleAdd()}
-          className="flex-1 h-9 rounded-lg border border-border bg-surface px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary transition-smooth"
-        />
-        <Button onClick={() => setPicking(true)} disabled={isAdding} variant="outline" size="sm" title="Browse for a folder">
-          <FolderOpen className="h-4 w-4 mr-1" />
-          Browse…
-        </Button>
-        <Button onClick={handleAdd} disabled={isAdding || !newPath.trim()} size="sm">
-          <FolderPlus className="h-4 w-4 mr-1" />
-          Add
-        </Button>
-      </div>
-      <FolderPicker
-        open={picking}
-        title="Choose a video folder"
-        onClose={() => setPicking(false)}
-        onPick={folder => { setNewPath(folder); setPicking(false) }}
-      />
-
+      {/* Add new path (host-only: the server refuses scan-path writes from LAN
+          clients, so the input would only produce a 403) */}
+      {isLocalClient && (
+        <>
+          <div className="flex gap-2 mb-4">
+            <input
+              type="text"
+              placeholder="Enter folder path, e.g. D:\Videos"
+              value={newPath}
+              onChange={e => setNewPath(e.target.value)}
+              onKeyDown={e => e.key === 'Enter' && handleAdd()}
+              className="flex-1 h-9 rounded-lg border border-border bg-surface px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary transition-smooth"
+            />
+            <Button onClick={() => setPicking(true)} disabled={isAdding} variant="outline" size="sm" title="Browse for a folder">
+              <FolderOpen className="h-4 w-4 mr-1" />
+              Browse…
+            </Button>
+            <Button onClick={handleAdd} disabled={isAdding || !newPath.trim()} size="sm">
+              <FolderPlus className="h-4 w-4 mr-1" />
+              Add
+            </Button>
+          </div>
+          <FolderPicker
+            open={picking}
+            title="Choose a video folder"
+            onClose={() => setPicking(false)}
+            onPick={folder => { setNewPath(folder); setPicking(false) }}
+          />
+        </>
+      )}
       {/* Path list */}
       <div className="space-y-2">
         {scanPaths.map(p => {
@@ -306,19 +310,23 @@ export function ScanPathsSection({
                 )}
               </div>
               <div className="ml-2 flex shrink-0 items-center gap-1">
-                <button
-                  onClick={() => setEditing(p)}
-                  title={hasDefaults ? `Default metadata: ${Object.entries(defaults).map(([key, value]) => `${key} ${value}`).join(', ')}` : 'Set default metadata for new videos in this folder'}
-                  className={`rounded-md p-1.5 transition-smooth ${hasDefaults ? 'text-primary hover:bg-primary/10' : 'text-muted-foreground hover:bg-surface-foreground/5 hover:text-foreground'}`}
-                >
-                  <SlidersHorizontal className="h-4 w-4" />
-                </button>
-                <button
-                  onClick={() => { onRemove(p); toast('Folder removed', 'info') }}
-                  className="rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth"
-                >
-                  <Trash2 className="h-4 w-4" />
-                </button>
+                {isLocalClient && (
+                  <>
+                    <button
+                      onClick={() => setEditing(p)}
+                      title={hasDefaults ? `Default metadata: ${Object.entries(defaults).map(([key, value]) => `${key} ${value}`).join(', ')}` : 'Set default metadata for new videos in this folder'}
+                      className={`rounded-md p-1.5 transition-smooth ${hasDefaults ? 'text-primary hover:bg-primary/10' : 'text-muted-foreground hover:bg-surface-foreground/5 hover:text-foreground'}`}
+                    >
+                      <SlidersHorizontal className="h-4 w-4" />
+                    </button>
+                    <button
+                      onClick={() => { onRemove(p); toast('Folder removed', 'info') }}
+                      className="rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           )
@@ -332,7 +340,7 @@ export function ScanPathsSection({
         )}
       </div>
 
-      {editing && (
+      {isLocalClient && editing && (
         <DefaultsDialog
           scanPath={editing}
           countries={countries}
