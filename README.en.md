@@ -1,36 +1,68 @@
-# app
+# VideoVault
 
-#### Description
-app
+VideoVault is a local-first video library manager that runs in the browser. Point it at folders on your machine or a mounted NAS; it indexes the videos, generates thumbnails and scene chapters, and lets you browse, search, tag, rate and play them — including formats the browser cannot decode on its own.
 
-#### Software Architecture
-Software architecture description
+## Features
 
-#### Installation
+- **Multi-folder scanning** with incremental refresh, move detection (size + filename similarity) and an orphan report for records whose files are gone.
+- **Thumbnails and chapters**: FFmpeg thumbnails, instant random preview shots, then background scene-detection chapters (up to 36 per video, 1280 px wide). Each cut is a real chapter; continuous shots keep the random set.
+- **Playback**: resume positions, watch history and stats, next-episode autoplay for `S01E02`-style series, playlists, shuffle over the whole filtered scope.
+- **Unsupported codecs**: on-the-fly HLS transcode (first segment plays immediately, cached for later), plus a lossless MP4 remux for FLV/MKV/AVI containers.
+- **Web-copy transcode**: one-click H.264/AAC copy next to the source, with a serial background queue, hardware encoder detection and per-job progress.
+- **Faces**: server-side detection and clustering, manual merge review, filename/subtitle name suggestions. It never infers a real identity from a face.
+- **Organisation**: tags, ratings, country/scene/person facets, collections, batch edits, duplicate detection (size groups + full SHA-256) over the current filter.
+- **Trash**: files move to the OS recycle bin, and the app keeps a restorable record including tags, rating, progress and playlists.
+- **Persistence**: SQLite (WAL) with verified rotating backups, integrity checks, and recovery when a restore is interrupted.
+- **Access control**: optional password for network clients; destructive and host-local actions stay disabled off the host machine.
 
-1.  xxxx
-2.  xxxx
-3.  xxxx
+## Requirements
 
-#### Instructions
+- Node.js 22 or 24 LTS (20 minimum; 18 is not supported).
+- Windows is the primary target (Explorer reveal, recycle bin).
+- `ffmpeg-static` supplies the FFmpeg binary; hardware encoders are probed at runtime.
+- Face models are loaded by `onnxruntime-node` on the server.
 
-1.  xxxx
-2.  xxxx
-3.  xxxx
+## Quick start
 
-#### Contribution
+```bash
+npm install
+npm run dev      # Vite on :5173, API on :3001 with a dev proxy
+```
 
-1.  Fork the repository
-2.  Create Feat_xxx branch
-3.  Commit your code
-4.  Create Pull Request
+Open <http://localhost:5173>.
 
+Production:
 
-#### Gitee Feature
+```bash
+npm start        # same as: npm run build && tsx server/index.ts
+```
 
-1.  You can use Readme\_XXX.md to support different languages, such as Readme\_en.md, Readme\_zh.md
-2.  Gitee blog [blog.gitee.com](https://blog.gitee.com)
-3.  Explore open source project [https://gitee.com/explore](https://gitee.com/explore)
-4.  The most valuable open source project [GVP](https://gitee.com/gvp)
-5.  The manual of Gitee [https://gitee.com/help](https://gitee.com/help)
-6.  The most popular members  [https://gitee.com/gitee-stars/](https://gitee.com/gitee-stars/)
+Open <http://localhost:3001>. Override the port with `PORT`.
+
+> Do not deploy a copied `dist/` from an older build: `public/sw.js`, the icons and other non-hashed assets are only synced into `dist/` at build time. To reuse an existing build deliberately, run `npx tsx server/index.ts`.
+
+## LAN access
+
+- The server listens on every interface; other devices use `http://<host-ip>:3001`.
+- Set an access password in Settings to require sign-in from the network.
+- Host-only actions (delete, screenshot generation, transcoding, backup restore, …) answer 403 elsewhere.
+
+## Data
+
+Everything lives under `data/` beside the project: `videovault.db` (SQLite, WAL) plus `thumbnails/`, `shots/`, `faces/`, `remuxed/`, `hls/`, and rotating `.bak-*` database backups. Back up that directory to keep the library.
+
+## Development
+
+```bash
+npm run typecheck
+npm run lint
+npm run test:unit
+npm run test:integration
+npm run build
+```
+
+Frontend: React 18, React Router 7, Vite 6, Tailwind CSS 3. Backend: Express 4, better-sqlite3, FFmpeg, onnxruntime-node.
+
+## Notes
+
+See [README.md](README.md) for the full Chinese feature documentation.
