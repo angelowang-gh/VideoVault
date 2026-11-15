@@ -28,6 +28,20 @@ export const FACE_MERGE_EXCLUSIONS_KEY = 'faceMergeExclusions'
 // Auto-generated names look like "Person 4313"; anything else was chosen by
 // the user and anchors the cluster: it may absorb others but never dissolves
 // into a different named cluster.
+
+// Default album name for a newly created cluster. Using the cluster count
+// (`Person ${count + 1}`) reused numbers after a merge or delete, so a new
+// person could inherit the default name of an album that still existed under
+// that number. The highest existing number + 1 keeps default names unique for
+// the lifetime of the library.
+export function nextPersonName(clusters: Record<string, { name: string }>): string {
+  let highest = 0
+  for (const cluster of Object.values(clusters)) {
+    const match = /^Person (\d+)$/.exec(cluster.name)
+    if (match) highest = Math.max(highest, Number(match[1]))
+  }
+  return `Person ${highest + 1}`
+}
 export function isUserNamedCluster(name: string): boolean {
   return !/^Person \d+$/.test(name)
 }

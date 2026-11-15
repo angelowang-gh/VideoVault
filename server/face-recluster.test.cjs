@@ -137,3 +137,13 @@ test('auto-generated names are detected, real names anchor', async () => {
     assert.equal(hooks.isUserNamedCluster('UrsulaMoor'), true)
   })
 })
+
+test('default names never reuse a number freed by a merge or delete', async () => {
+  await withTempData(e => {
+    const hooks = e.__test.reclusterTest
+    // The count is 2 after these deletions, but "Person 12" is still in use.
+    assert.equal(hooks.nextPersonName({ a: { name: 'Person 1' }, b: { name: 'Person 12' } }), 'Person 13')
+    assert.equal(hooks.nextPersonName({}), 'Person 1')
+    assert.equal(hooks.nextPersonName({ a: { name: 'UrsulaMoor' } }), 'Person 1')
+  })
+})

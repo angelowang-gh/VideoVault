@@ -13,7 +13,7 @@ import {
   FACE_THRESHOLD_MIN, FACE_THRESHOLD_MAX, FACE_THREADS_MIN, FACE_THREADS_MAX,
 } from '../core/face-settings'
 import { FACE_ENGINE_ID, FACE_MERGE_SUGGESTION_SIMILARITY, cosineSimilarity, ensureFaceModels, hasFaceModels, isValidFaceDescriptorForEngine } from '../core/face-engine'
-import { FACE_MERGE_EXCLUSIONS_KEY, isReclusterInFlight, runRecluster } from '../core/face-recluster'
+import { FACE_MERGE_EXCLUSIONS_KEY, isReclusterInFlight, runRecluster, nextPersonName } from '../core/face-recluster'
 import { getFaceVersion, noteFacesChanged } from '../core/library-version'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { prepareFaceMerge, listFaceMergeHistory, undoFaceMerge } from '../core/face-merge-history'
@@ -778,7 +778,7 @@ app.post('/api/faces/batch', (req, res) => {
       // Create a new person group
       const faceId = uuidv4()
       const clusterId = uuidv4()
-      const name = `Person ${Object.keys(data.faceClusters).length + 1}`
+      const name = nextPersonName(data.faceClusters)
       data.faceClusters[clusterId] = { id: clusterId, name, centroid: [...descriptor], faceIds: [faceId], createdAt: Date.now(), engine: LEGACY_FACE_ENGINE }
       data.faces[faceId] = { id: faceId, videoId, clusterId, descriptor, createdAt: Date.now(), engine: LEGACY_FACE_ENGINE }
       existingClusterIds.add(clusterId)
@@ -872,7 +872,7 @@ app.post('/api/videos/:videoId/face-assign', (req, res) => {
 
     if (!target) {
       const newClusterId = uuidv4()
-      const name = `Person ${Object.keys(data.faceClusters).length + 1}`
+      const name = nextPersonName(data.faceClusters)
       target = { id: newClusterId, name, centroid: [...descriptor], faceIds: [], createdAt: Date.now(), engine: LEGACY_FACE_ENGINE }
       data.faceClusters[newClusterId] = target
     }
@@ -1578,7 +1578,7 @@ app.post('/api/faces/move', (req, res) => {
   } else {
     const name = typeof newClusterName === 'string' && newClusterName.trim()
       ? newClusterName.trim()
-      : `Person ${Object.keys(data.faceClusters).length + 1}`
+      : nextPersonName(data.faceClusters)
     target = { id: uuidv4(), name, centroid: [], faceIds: [], createdAt: Date.now(), engine }
     data.faceClusters[target.id] = target
   }

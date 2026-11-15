@@ -5,7 +5,7 @@ import os from 'os'
 import path from 'path'
 import express from 'express'
 import { app, PORT } from '../app'
-import { loadData, readLibrarySnapshotRows } from '../core/data'
+import { loadData, readLibrarySnapshotRows, getSettingValue, persistSettingScalar } from '../core/data'
 import { hasPassword } from '../core/auth'
 import { getLibraryVersion, lookupVideoRaw, scanPathsHealthCached } from '../core/scan'
 import { v4 as uuidv4 } from 'uuid'
@@ -489,7 +489,13 @@ app.get('/dlna/connection-manager.xml', (_req, res) => res.type('xml').send(CONN
 // A plain sum of the three counters collides (0+1+0 == 1+0+0), which would
 // swallow the very first meta-only change, so the id is a monotonic counter
 // advanced whenever the observed version tuple differs.
-let dlnaSystemUpdateId = 1
+// A counter that restarted at 1 on every process start looked "older" to a
+// renderer that had already cached the previous value: UPnP clients ignore a
+// SystemUpdateID that does not advance, so the first library edits after a
+// restart never reached the TV. The last published value is persisted and every
+// increment advances past it.
+const DLNA_SYSTEM_UPDATE_SETTING = 'dlnaSystemUpdateId'
+let dlnaSystemUpdateId = Math.max(1, Math.floor(Number(getSettingValue<number>(DLNA_SYSTEM_UPDATE_SETTING, 1)) || 1))
 let seenLibraryVersion = { structureVersion: 0, metaVersion: 0, collectionsVersion: 0 }
 
 function systemUpdateId(): number {
@@ -499,6 +505,7 @@ function systemUpdateId(): number {
     || version.collectionsVersion !== seenLibraryVersion.collectionsVersion) {
     seenLibraryVersion = version
     dlnaSystemUpdateId++
+    try { persistSettingScalar(DLNA_SYSTEM_UPDATE_SETTING, dlnaSystemUpdateId) } catch { /* the next change retries */ }
   }
   return dlnaSystemUpdateId
 }
