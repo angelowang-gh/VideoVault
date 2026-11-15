@@ -533,6 +533,27 @@ export function purgeScanSnapshotsExcept(scanPaths: string[]): void {
 let lastBackupAt = 0
 let lastBackupVerifiedAt = 0
 
+// A database file may only replace the live one after it has been proven to
+// open and pass quick_check. Anything less can publish a truncated copy that
+// looks perfectly installed to an existsSync check.
+function verifyDatabaseFile(filePath: string, options: { discardSidecars?: boolean } = {}): void {
+  const { discardSidecars = true } = options
+  const probe = new Database(filePath, { readonly: true })
+  try {
+    const check = probe.pragma('quick_check', { simple: true })
+    if (check !== 'ok') throw new Error(`integrity check failed: ${String(check)}`)
+  } finally {
+    probe.close()
+    // A read-only connection cannot unlink its -wal/-shm sidecars on close;
+    // a verified staging file must stay exactly one self-contained file. The
+    // live database is the exception: its -wal may still hold committed rows.
+    if (discardSidecars) {
+      try { fs.unlinkSync(`${filePath}-wal`) } catch { /* not created */ }
+      try { fs.unlinkSync(`${filePath}-shm`) } catch { /* not created */ }
+    }
+  }
+}
+
 function backupDatabaseHandle(handle: Database.Database): string | null {
   if (!fs.existsSync(DB_FILE)) return null
   ensureDataDir()
@@ -555,25 +576,10 @@ function backupDatabaseHandle(handle: Database.Database): string | null {
     fs.copyFileSync(DB_FILE, stagedPath)
     const fd = fs.openSync(stagedPath, 'r+')
     try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
-    try {
-      // The copy carries no -wal sidecar of its own (the checkpoint above
-      // emptied it), so the read-only probe opens the file exactly as a
-      // future restore would.
-      const probe = new Database(stagedPath, { readonly: true })
-      try {
-        const check = probe.pragma('quick_check', { simple: true })
-        if (check !== 'ok') throw new Error(`backup copy failed its integrity check: ${String(check)}`)
-      } finally {
-        probe.close()
-      }
-    } finally {
-      // The probe leaves empty -wal/-shm sidecars behind: a read-only
-      // connection cannot unlink them at close. A backup must publish as
-      // exactly one self-contained file, on the success and failure paths
-      // alike.
-      try { fs.unlinkSync(`${stagedPath}-wal`) } catch { /* not created */ }
-      try { fs.unlinkSync(`${stagedPath}-shm`) } catch { /* not created */ }
-    }
+    // The copy carries no -wal sidecar of its own (the checkpoint above
+    // emptied it), so the probe opens the file exactly as a future restore
+    // would.
+    verifyDatabaseFile(stagedPath)
     fs.renameSync(stagedPath, backupPath)
     lastBackupAt = Date.now()
     lastBackupVerifiedAt = lastBackupAt
@@ -615,6 +621,7 @@ function getBackupHealth(): { lastBackupAt: number; lastBackupVerifiedAt: number
 const BACKUP_ARTIFACT_SWEEPS: Array<[RegExp, number]> = [
   [/^videovault\.db\.bak-.*\.tmp/, 24 * 60 * 60 * 1000],
   [/\.staged-restore$/, 24 * 60 * 60 * 1000],
+  [/^videovault\.db(?:-wal|-shm)?\.installing-\d{4}-/, 24 * 60 * 60 * 1000],
   [/^videovault\.db(?:-wal|-shm)?\.pre-restore-\d{4}-/, 7 * 24 * 60 * 60 * 1000],
   [/^videovault\.db(?:-wal|-shm)?\.corrupt-\d{4}-/, 14 * 24 * 60 * 60 * 1000],
 ]
@@ -626,7 +633,6 @@ const BACKUP_ARTIFACT_SWEEPS: Array<[RegExp, number]> = [
 // database, looking exactly like total data loss. This runs BEFORE the artifact
 // sweep so a fresh aside is never mistaken for old clutter.
 function recoverInterruptedDatabaseRestore(): string | null {
-  if (fs.existsSync(DB_FILE)) return null
   let entries: fs.Dirent[] = []
   try {
     entries = fs.readdirSync(DATA_DIR, { withFileTypes: true })
@@ -660,6 +666,31 @@ function recoverInterruptedDatabaseRestore(): string | null {
     }
   }
 
+  // A healthy database beside leftover asides is the normal post-restore state,
+  // so only a restore's own artifacts are worth a second look.
+  if (fs.existsSync(DB_FILE)) {
+    if (groups.size === 0 && !newestStaged) return null
+    // Older builds copied the staged bytes straight onto DB_FILE, so a kill
+    // mid-copy left a truncated file that existsSync reports as a finished
+    // install while the complete bytes sit in the aside. Verify before trusting
+    // it; the rejected file is kept as .corrupt-* rather than deleted.
+    try {
+      verifyDatabaseFile(DB_FILE, { discardSidecars: false })
+      return null
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      // A lock held by another process is not corruption; leave the file for
+      // openAndLoadDatabase to judge instead of replacing it with an old aside.
+      if (/busy|locked/i.test(message)) return null
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+      for (const suffix of ['', '-wal', '-shm'] as const) {
+        try { fs.renameSync(DB_FILE + suffix, `${DB_FILE}${suffix}.corrupt-${stamp}`) } catch { /* absent */ }
+      }
+      console.error(`[data] the live database failed its integrity check — kept as .corrupt-${stamp},`
+        + ' recovering from the restore artifacts:', message)
+    }
+  }
+
   // The newest aside group is the interrupted restore's previous state.
   const newestGroup = [...groups.entries()]
     .filter(([, files]) => files.some(file => file.suffix === ''))
@@ -680,12 +711,13 @@ function recoverInterruptedDatabaseRestore(): string | null {
   }
 
   // No aside: the restore died after removing the live files but before (or
-  // while) copying the staged bytes. The staged copy is the same bytes the
-  // restore was about to install.
+  // while) installing the staged bytes. The staged copy is the same bytes the
+  // restore was about to publish, so verify it and rename it into place.
   if (newestStaged) {
+    const stagedFull = path.join(DATA_DIR, newestStaged.name)
     try {
-      fs.copyFileSync(path.join(DATA_DIR, newestStaged.name), DB_FILE)
-      fs.rmSync(path.join(DATA_DIR, newestStaged.name), { force: true })
+      verifyDatabaseFile(stagedFull)
+      fs.renameSync(stagedFull, DB_FILE)
       console.error(`[data] a database restore was interrupted — completed it from ${newestStaged.name}`)
       return newestStaged.name
     } catch (err) {
@@ -1901,16 +1933,29 @@ export function restoreDatabaseBackup(name?: string): DatabaseRestoreResult {
       movedAside.push([suffix, archived])
     } catch { /* not present */ }
   }
-  fs.copyFileSync(stagedPath, DB_FILE)
-  fs.rmSync(stagedPath, { force: true })
+  const installingPath = `${DB_FILE}.installing-${stamp}`
   try {
+    // Publish atomically: copy to a temporary name, fsync, verify, then rename
+    // over the live path. Copying straight onto DB_FILE means a kill mid-write
+    // leaves a truncated file that later looks installed while the complete
+    // bytes sit in the aside; after a rename the path holds either the previous
+    // file or the verified one, never a partial copy.
+    fs.copyFileSync(stagedPath, installingPath)
+    const fd = fs.openSync(installingPath, 'r+')
+    try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+    verifyDatabaseFile(installingPath)
+    fs.renameSync(installingPath, DB_FILE)
+    fs.rmSync(stagedPath, { force: true })
     openAndLoadDatabase()
   } catch (err) {
     // The chosen backup cannot be opened by this build (typically a schema
     // version from a newer release). Leaving the live database in that state
     // would demand manual file surgery, so the previous files are put back
     // automatically and the caller reports why.
-    closeDatabase()
+    try { closeDatabase() } catch { /* already closed */ }
+    for (const leftover of [installingPath, `${installingPath}-wal`, `${installingPath}-shm`, stagedPath]) {
+      try { fs.rmSync(leftover, { force: true }) } catch { /* absent */ }
+    }
     for (const suffix of ['', '-wal', '-shm'] as const) {
       try { fs.rmSync(DB_FILE + suffix, { force: true }) } catch { /* absent */ }
     }
