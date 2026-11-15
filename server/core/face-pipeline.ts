@@ -8,7 +8,7 @@ import {
   getFaceEngine, getFaceModelStatus, hasFaceModels, faceInferenceThreads, setFaceInferenceThreads,
   type EngineDetection, type FaceEngine,
 } from './face-engine'
-import { reclusterAndPersist, isUserNamedCluster, getReclusterStatus } from './face-recluster'
+import { reclusterAndPersist, isUserNamedCluster, getReclusterStatus, nextPersonName } from './face-recluster'
 import {
   faceAnchorJoinSimilarity, faceJoinSimilarity, faceReclusterSimilarity, faceThresholds,
   faceThreadsSetting, persistFaceThreshold, persistFaceThreads, FACE_THREADS_MAX,
@@ -212,7 +212,7 @@ function analyzeFrames(data: AppData, videoId: string, faces: AnalyzableFace[]):
       const clusterId = uuidv4()
       const cluster: FaceCluster = {
         id: clusterId,
-        name: `Person ${Object.keys(data.faceClusters).length + 1}`,
+        name: nextPersonName(data.faceClusters),
         centroid: [...face.descriptor],
         faceIds: [faceId],
         createdAt: Date.now(),
@@ -367,6 +367,21 @@ let processing = false
 let currentVideoId: string | null = null
 let lastError: string | null = null
 const priorityQueue: string[] = []
+// Membership alongside the array: `includes()` made enqueueing a whole-library
+// reanalysis quadratic in the library size.
+const priorityQueued = new Set<string>()
+
+function enqueuePriority(videoId: string): void {
+  if (priorityQueued.has(videoId)) return
+  priorityQueued.add(videoId)
+  priorityQueue.push(videoId)
+}
+
+function shiftPriority(): string | null {
+  const next = priorityQueue.shift() ?? null
+  if (next !== null) priorityQueued.delete(next)
+  return next
+}
 
 // Detection-time auto-join only merges a new face into a centroid at >= 0.4;
 // borderline fragments of one person keep founding separate clusters. A cheap
@@ -406,6 +421,7 @@ export function __setFaceEngineForTests(provider: (() => FaceEngine | null) | nu
 
 export function __resetFaceQueueForTests(): void {
   priorityQueue.length = 0
+  priorityQueued.clear()
   processing = false
   currentVideoId = null
   lastError = null
@@ -606,7 +622,7 @@ async function tickOnce(): Promise<void> {
   // Download button calls ensureFaceModels() explicitly; until then the queue
   // simply holds.
   if (!hasFaceModels()) return
-  let nextId = priorityQueue.shift() ?? null
+  let nextId = shiftPriority()
   if (!nextId) nextId = pending[0] ?? null
   if (!nextId) return
   const video = findVideo(loadData(), nextId)
@@ -645,7 +661,7 @@ export function reanalyzeFaces(videoIds?: string[]): number {
     const { removedFaceIds, affectedClusterIds } = removeFacesOfVideo(data, videoId)
     delete data.faceProcessed[videoId]
     persistFaces(removedFaceIds, affectedClusterIds, [videoId])
-    if (!priorityQueue.includes(videoId)) priorityQueue.push(videoId)
+    enqueuePriority(videoId)
   }
   void tick()
   return targets.length
@@ -702,7 +718,7 @@ export function resumeInterruptedFaceJob(): number {
   // Already processed means the crash landed after the verdict was saved;
   // re-running would repeat that video's ffmpeg pass for nothing.
   if (!videoId || !findVideo(data, videoId) || data.faceProcessed[videoId]) return 0
-  if (!priorityQueue.includes(videoId)) priorityQueue.push(videoId)
+  enqueuePriority(videoId)
   console.log('[face-pipeline] resuming the video interrupted by the last shutdown:', videoId)
   void tick()
   return 1

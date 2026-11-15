@@ -10,6 +10,7 @@ import { getFacePipelineStatus } from '../core/face-pipeline'
 import { getMetaBackfillStatus } from '../core/meta-backfill'
 import { hasFaceModels } from '../core/face-engine'
 import { activeFfmpegCount, decodeFailureCount, isFfmpegQueueFull, runFfmpegCapture } from '../core/media'
+import { getTranscodeRuntimeStats } from './stream'
 
 // ffmpeg-static only promises a path; a broken install (deleted binary,
 // quarantined by antivirus) would still report "available". Actually running
@@ -66,6 +67,7 @@ app.get('/api/health', async (req, res) => {
   const paths = scanPathsHealth(loadData().scanPaths)
   const offlinePaths = paths.filter(entry => entry.status !== 'online')
   const ffmpegVersion = await checkFfmpegVersion()
+  const memory = process.memoryUsage()
   let disk: { freeBytes: number; totalBytes: number } | null = null
   try {
     const stats = fs.statfsSync(DATA_DIR)
@@ -91,6 +93,16 @@ app.get('/api/health', async (req, res) => {
     decodeFailures: decodeFailureCount(),
     faceModels: { ready: hasFaceModels() },
     scanPaths: { complete: offlinePaths.length === 0, total: paths.length, unreachable: offlinePaths.length },
+    // Long-run leak signals: resident memory plus the sizes of the caches that
+    // were historically unbounded. A monitor can alert on monotonic growth
+    // instead of waiting for the process to die.
+    memory: {
+      rssBytes: memory.rss,
+      heapUsedBytes: memory.heapUsed,
+      heapTotalBytes: memory.heapTotal,
+      externalBytes: memory.external,
+    },
+    transcode: getTranscodeRuntimeStats(),
     queues: { faces: getFacePipelineStatus(), metadata: getMetaBackfillStatus() },
   }
   res.setHeader('Cache-Control', 'no-store')

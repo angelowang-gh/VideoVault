@@ -62,3 +62,17 @@ export function getCollectionsVersion(): number { return collectionsVersion }
 let faceVersion = 0
 export function noteFacesChanged(): void { faceVersion++ }
 export function getFaceVersion(): number { return faceVersion }
+
+// A database restore replaces the library behind the clients' back. Resetting
+// every counter makes the next delta request see `since` ahead of the current
+// version and answer reset:true — exactly the full reload a restored library
+// needs. Without this the in-memory log from before the restore keeps being
+// replayed, patching rows that no longer exist in the restored database.
+export function resetLibraryVersions(): void {
+  metaVersion = 0
+  metaChangeLog.length = 0
+  metaChangeLogFloor = 0
+  facetVersion = 0
+  collectionsVersion = 0
+  faceVersion = 0
+}

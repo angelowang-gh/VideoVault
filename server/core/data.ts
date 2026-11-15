@@ -3,9 +3,10 @@ import path from 'path'
 import Database from 'better-sqlite3'
 import type { AppData, PlayStats, ScanPathDefault, SuppressedFace, VideoInfo, VideoMeta, WatchState } from './types'
 import { v4 as uuidv4 } from 'uuid'
-import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, ensureDataDir } from './paths'
+import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, SUBTITLE_DIR, MODELS_DIR, ensureDataDir } from './paths'
 import { FACE_ENGINE_ID } from './face-engine'
-import { noteVideoMetaChanged, noteFacetsChanged, noteFacesChanged, noteCollectionsChanged } from './library-version'
+import { journalFilePath } from './job-journal'
+import { noteVideoMetaChanged, noteFacetsChanged, noteFacesChanged, noteCollectionsChanged, resetLibraryVersions } from './library-version'
 
 
 function applyDataMigrations(data: AppData): AppData {
@@ -231,10 +232,11 @@ function openDatabase(): Database.Database {
 // being silently reinterpreted. Each entry upgrades the version by one; index
 // i upgrades from i to i + 1. New schema changes append an entry and bump
 // SCHEMA_VERSION — never edit a migration that has already shipped.
-const SCHEMA_VERSION = 2
+const SCHEMA_VERSION = 3
 const SCHEMA_MIGRATIONS: Array<(database: Database.Database) => void> = [
   migrateFaceProcessedEngine,
   addCollectionItemsForeignKey,
+  addMissingColumns,
 ]
 
 // A file written by a newer build is a downgrade, not a corrupt database:
@@ -285,6 +287,60 @@ function migrateDatabase(database: Database.Database): void {
       database.pragma(`user_version = ${from + 1}`)
     })
     step()
+  }
+}
+
+// CREATE TABLE IF NOT EXISTS in DB_SCHEMA only creates missing tables; it never
+// adds a column to a table that already exists. Every schema change that only
+// introduced a column was therefore silently skipped on upgraded databases
+// while working on fresh ones. This migration derives the declared shape from
+// DB_SCHEMA itself, so future column additions are covered without another
+// hand-written migration.
+function parsedSchemaColumns(): Array<{ table: string; columns: Array<{ name: string; definition: string }> }> {
+  const tables: Array<{ table: string; columns: Array<{ name: string; definition: string }> }> = []
+  const tableRe = /CREATE TABLE IF NOT EXISTS (\w+) \(([\s\S]*?)\n\);/g
+  let match: RegExpExecArray | null
+  while ((match = tableRe.exec(DB_SCHEMA)) !== null) {
+    // Comment lines inside a CREATE body must not swallow the column that
+    // follows them when the body is split on commas.
+    const body = match[2].replace(/^\s*--.*$/gm, '')
+    const parts: string[] = []
+    let depth = 0
+    let start = 0
+    for (let i = 0; i < body.length; i++) {
+      const ch = body[i]
+      if (ch === '(') depth++
+      else if (ch === ')') depth--
+      else if (ch === ',' && depth === 0) { parts.push(body.slice(start, i)); start = i + 1 }
+    }
+    parts.push(body.slice(start))
+    const columns: Array<{ name: string; definition: string }> = []
+    for (const part of parts) {
+      const definition = part.trim()
+      // Table-level constraints are not columns.
+      if (!definition || /^(PRIMARY|FOREIGN|UNIQUE|CHECK|CONSTRAINT)\b/i.test(definition)) continue
+      const column = /^(\w+)\s+([\s\S]+)$/.exec(definition)
+      if (column) columns.push({ name: column[1], definition })
+    }
+    tables.push({ table: match[1], columns })
+  }
+  return tables
+}
+
+function addMissingColumns(database: Database.Database): void {
+  for (const { table, columns } of parsedSchemaColumns()) {
+    const existing = new Set(
+      (database.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(column => column.name),
+    )
+    for (const column of columns) {
+      if (existing.has(column.name)) continue
+      // The declared definition is reused verbatim, so the upgraded table and a
+      // freshly created one agree on type, default and nullability. A NOT NULL
+      // column without a default cannot be added to a populated table; failing
+      // loudly is the point — silently skipping it is what this fixes.
+      database.exec(`ALTER TABLE ${table} ADD COLUMN ${column.definition}`)
+      console.log(`[data] added missing column ${table}.${column.name}`)
+    }
   }
 }
 
@@ -596,12 +652,86 @@ function backupDatabaseHandle(handle: Database.Database): string | null {
     // A missing manifest must not fail the backup itself.
     console.error('[backup] manifest write failed:', err)
   }
+  copyJobJournalSidecar(backupPath)
   pruneDbBackups()
   return backupPath
 }
 
+// Interrupted-job state lives outside the database, so a disaster recovery that
+// only restores the .db loses "this copy was half-finished" and the startup
+// resume has nothing to replay. The sidecar travels with the snapshot; a
+// backup taken while no job was running simply removes a stale sidecar.
+function copyJobJournalSidecar(backupPath: string): void {
+  const sidecar = `${backupPath}.job-journal.json`
+  try {
+    if (fs.existsSync(journalFilePath())) fs.copyFileSync(journalFilePath(), sidecar)
+    else fs.rmSync(sidecar, { force: true })
+  } catch (err) {
+    console.error('[backup] job journal sidecar write failed:', err)
+  }
+}
+
+function restoreJobJournalSidecar(backupPath: string): void {
+  const sidecar = `${backupPath}.job-journal.json`
+  try {
+    if (fs.existsSync(sidecar)) fs.copyFileSync(sidecar, journalFilePath())
+    // A backup without a journal means nothing was interrupted at snapshot
+    // time; the live journal now describes work against the replaced library.
+    else fs.rmSync(journalFilePath(), { force: true })
+  } catch (err) {
+    console.error('[data] job journal could not be restored:', err)
+  }
+}
+
 function backupDatabaseFile(): string | null {
   return backupDatabaseHandle(db)
+}
+
+// The automatic snapshot runs on a schedule nobody asked for, so it must not
+// occupy the event loop while it copies a multi-hundred-megabyte database.
+// Same sequence and safety invariants as the synchronous version, but the copy,
+// fsync and publish are asynchronous. The checkpoint stays synchronous (the
+// periodic PASSIVE checkpoint keeps its WAL small), and quick_check reads only
+// the staged file — tens of milliseconds on a home-size database instead of the
+// whole pipeline stalling a user request.
+let autoBackupInFlight = false
+async function backupDatabaseFileAsync(): Promise<string | null> {
+  if (autoBackupInFlight) return null
+  if (!fs.existsSync(DB_FILE)) return null
+  autoBackupInFlight = true
+  try {
+    ensureDataDir()
+    db.pragma('wal_checkpoint(TRUNCATE)')
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+    let backupPath = `${DB_FILE}.bak-${stamp}`
+    if (fs.existsSync(backupPath)) backupPath += `-${String(Date.now() % 1000).padStart(3, '0')}`
+    const stagedPath = `${backupPath}.tmp-${process.pid}-${Date.now().toString(36)}`
+    try {
+      await fs.promises.copyFile(DB_FILE, stagedPath)
+      const handle = await fs.promises.open(stagedPath, 'r+')
+      try { await handle.sync() } finally { await handle.close() }
+      verifyDatabaseFile(stagedPath)
+      await fs.promises.rename(stagedPath, backupPath)
+      lastBackupAt = Date.now()
+      lastBackupVerifiedAt = lastBackupAt
+    } catch (err) {
+      console.error('[backup] backup aborted, existing backups untouched:',
+        err instanceof Error ? err.message : err)
+      try { await fs.promises.unlink(stagedPath) } catch { /* best effort */ }
+      return null
+    }
+    try {
+      const manifest = { createdAt: Date.now(), caches: collectCacheStats() }
+      await fs.promises.writeFile(`${backupPath}.manifest.json`, JSON.stringify(manifest, null, 2))
+    } catch (err) {
+      console.error('[backup] manifest write failed:', err)
+    }
+    copyJobJournalSidecar(backupPath)
+    pruneDbBackups()
+    return backupPath
+  } finally {
+    autoBackupInFlight = false
+  }
 }
 
 // Observability for "is my insurance current": the times are wall-clock
@@ -778,6 +908,7 @@ function pruneDbBackups(): void {
     }
     try { fs.unlinkSync(path.join(DATA_DIR, name)) } catch { /* already gone */ }
     try { fs.unlinkSync(path.join(DATA_DIR, `${name}.manifest.json`)) } catch { /* already gone */ }
+    try { fs.unlinkSync(path.join(DATA_DIR, `${name}.job-journal.json`)) } catch { /* already gone */ }
   }
 }
 
@@ -785,11 +916,12 @@ function pruneDbBackups(): void {
 // cheap throttled check, the work never blocks the triggering request. Two
 // reasons the old arrangement was wrong: only a handful of metadata writers
 // called it, so a library that was mostly *watched* (progress reports every
-// few seconds) could grow its WAL for days between snapshots; and the
-// checkpoint + synchronous copy ran inside whichever request tripped the gate,
-// stalling the event loop for hundreds of milliseconds.
+// few seconds) could grow its WAL for days between snapshots; and the whole
+// checkpoint + copy pipeline ran synchronously inside whichever request
+// tripped the gate, stalling the event loop for hundreds of milliseconds.
 let backupScheduled = false
 
+let pendingAutoBackup: Promise<string | null> | null = null
 function maybeAutoBackupDatabase(): void {
   if (backupScheduled) return
   if (Date.now() - lastBackupCheckAt < DB_BACKUP_CHECK_INTERVAL_MS) return
@@ -801,12 +933,12 @@ function maybeAutoBackupDatabase(): void {
     lastBackupCheckAt = Date.now()
     const backups = listDbBackups()
     if (backups.length && Date.now() - backupStampMs(backups[backups.length - 1]) < DB_BACKUP_INTERVAL_MS) return
-    try {
-      backupDatabaseFile()
-    } catch (err) {
-      // A failed snapshot must never affect the persist that asked for it.
+    // Asynchronous from here on: the checkpoint/copy/fsync/quick_check pipeline
+    // used to block the request that happened to trip this gate.
+    pendingAutoBackup = backupDatabaseFileAsync()
+    void pendingAutoBackup.catch(err => {
       console.error('[data] auto-backup failed:', err)
-    }
+    })
   })
 }
 
@@ -820,6 +952,11 @@ function startWalCheckpointTimer(): void {
   if (walCheckpointTimer) return
   walCheckpointTimer = setInterval(() => {
     try { db.pragma('wal_checkpoint(PASSIVE)') } catch { /* closed or busy — next tick retries */ }
+    // Retention used to run only when a playback report arrived, so a library
+    // that stopped being watched grew play_events forever — and every stats
+    // query with it. The prune is gated to once a day internally, so calling it
+    // here costs one indexed DELETE at most.
+    prunePlayEvents()
   }, WAL_CHECKPOINT_INTERVAL_MS)
   // Housekeeping must never hold the process (or a test run) open.
   const timer = walCheckpointTimer as unknown as { unref?: () => void }
@@ -918,13 +1055,16 @@ export function getLastDiskFullAt(): number | null { return lastDiskFullAt }
 // IMMEDIATE takes the write lock, ROLLBACK releases it. A read-only or
 // exhausted volume fails here, which is exactly what a health check should
 // report.
-export function getDatabaseHealth(): { writable: boolean; error?: string } {
+export function getDatabaseHealth(): { writable: boolean; error?: string; dbBytes: number; walBytes: number } {
+  const sizes = { dbBytes: 0, walBytes: 0 }
+  try { sizes.dbBytes = fs.statSync(DB_FILE).size } catch { /* missing database is reported by writable */ }
+  try { sizes.walBytes = fs.statSync(`${DB_FILE}-wal`).size } catch { /* no WAL yet */ }
   try {
     db.exec('BEGIN IMMEDIATE')
     db.exec('ROLLBACK')
-    return { writable: true }
+    return { writable: true, ...sizes }
   } catch (err) {
-    return { writable: false, error: err instanceof Error ? err.message : String(err) }
+    return { writable: false, error: err instanceof Error ? err.message : String(err), ...sizes }
   }
 }
 // --- Persist helpers ---
@@ -1214,17 +1354,21 @@ function getPlayStats(days: number): PlayStats {
   const todayTotals = windowTotals(todayStart)
   const weekTotals = windowTotals(weekStart)
   const monthTotals = windowTotals(monthStart)
+  // The "all" figures are bounded by the retention window anyway; adding the
+  // range predicate lets SQLite use play_events_started_at_idx instead of
+  // scanning the whole table (which is what made stats slow down over months).
+  const retentionStart = now.getTime() - PLAY_EVENT_RETENTION_DAYS * 86400000
   const allTotals = db.prepare(
-    'SELECT COALESCE(SUM(seconds_watched), 0) AS seconds, COUNT(*) AS plays FROM play_events'
-  ).get() as { seconds: number; plays: number }
+    'SELECT COALESCE(SUM(seconds_watched), 0) AS seconds, COUNT(*) AS plays FROM play_events WHERE started_at >= ?'
+  ).get(retentionStart) as { seconds: number; plays: number }
   const today = todayTotals.seconds
   const week = weekTotals.seconds
   const month = monthTotals.seconds
   const all = allTotals.seconds
   const plays = allTotals.plays
   const top = (db.prepare(
-    'SELECT video_id, SUM(seconds_watched) AS seconds, COUNT(*) AS plays FROM play_events GROUP BY video_id ORDER BY seconds DESC LIMIT 5'
-  ).all() as Array<{ video_id: string; seconds: number; plays: number }>)
+    'SELECT video_id, SUM(seconds_watched) AS seconds, COUNT(*) AS plays FROM play_events WHERE started_at >= ? GROUP BY video_id ORDER BY seconds DESC LIMIT 5'
+  ).all(retentionStart) as Array<{ video_id: string; seconds: number; plays: number }>)
     .map(row => ({ videoId: row.video_id, seconds: row.seconds, plays: row.plays }))
   return { daily, totals: { today, week, month, all, plays }, top }
 }
@@ -2023,6 +2167,10 @@ function restoreDatabaseBackupSync(name?: string): DatabaseRestoreResult {
     fs.renameSync(installingPath, DB_FILE)
     fs.rmSync(stagedPath, { force: true })
     openAndLoadDatabase()
+    // The restored library is not the one the clients were paging through:
+    // make every subsequent delta ask answer "reset" so clients reload.
+    resetLibraryVersions()
+    restoreJobJournalSidecar(sourcePath)
   } catch (err) {
     // The chosen backup cannot be opened by this build (typically a schema
     // version from a newer release). Leaving the live database in that state
@@ -2313,9 +2461,10 @@ export function collectCacheStats(): Record<string, { files: number; bytes: numb
       }
     } catch { /* no dir yet */ }
   }
-  // Shots live one directory per video; HLS one directory per video.
+  // Shots live one directory per video; HLS one directory per video; subtitles
+  // one directory per video as well.
   for (const [name, dir] of [
-    ['shots', SHOTS_DIR], ['hls', HLS_DIR],
+    ['shots', SHOTS_DIR], ['hls', HLS_DIR], ['subtitles', SUBTITLE_DIR],
   ] as Array<[string, string]>) {
     stats[name] = { files: 0, bytes: 0 }
     try {
@@ -2332,6 +2481,22 @@ export function collectCacheStats(): Record<string, { files: number; bytes: numb
       }
     } catch { /* no dir yet */ }
   }
+  // Models are not a rebuildable cache: they are the ~191 MB ONNX download an
+  // offline machine cannot fetch again. They are counted here so the restore
+  // manifest reports them missing instead of silently implying that a cache
+  // rebuild is enough. The packs are nested one level deep.
+  stats.models = { files: 0, bytes: 0 }
+  const walkModels = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const target = path.join(dir, entry.name)
+      if (entry.isDirectory()) { walkModels(target); continue }
+      try {
+        const stat = fs.statSync(target)
+        if (stat.isFile()) { stats.models.files++; stats.models.bytes += stat.size }
+      } catch { /* vanished mid-walk */ }
+    }
+  }
+  try { walkModels(MODELS_DIR) } catch { /* no models dir (first run / never downloaded) */ }
   cacheStatsMemo = { stats, at: Date.now() }
   return stats
 }
@@ -2346,6 +2511,19 @@ export function collectCacheStatsFresh(): Record<string, { files: number; bytes:
 }
 export function resetBackupCheckGate(): void { lastBackupCheckAt = 0 }
 
+// Tests and shutdown sequences need to observe the asynchronous snapshot the
+// gate just launched; production callers never wait for it.
+export async function waitForPendingAutoBackup(): Promise<void> {
+  // The gate launches its snapshot from a setImmediate callback, so a caller
+  // that has just observed the write may still arrive before that callback.
+  await new Promise<void>(resolve => setImmediate(resolve))
+  while (pendingAutoBackup) {
+    const current = pendingAutoBackup
+    await current.then(() => undefined, () => undefined)
+    if (pendingAutoBackup === current) { pendingAutoBackup = null; return }
+  }
+}
+
 // Callers that just changed the derived caches (eviction, rebuilds) reset the
 // memo so the next census reflects reality immediately.
 export function resetCacheStatsMemo(): void { cacheStatsMemo = null }
@@ -2359,4 +2537,6 @@ export {
   readLegacySnapshot, renameMigratedFile, loadData, stashDeletedVideo, persistDeletedRecord,
   deleteDeletedRow, deleteSnapshotRow, scrubVideoFromBackups, defaultMeta, DB_FILE, DATA_DIR,
   recordPlayEvent, persistWatchProgress, getPlayStats, getBackupHealth, stopWalCheckpointTimer,
+  // waitForPendingAutoBackup is exported inline above (duplicate export here
+  // would break the bundle build).
 }

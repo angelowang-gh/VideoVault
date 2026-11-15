@@ -31,7 +31,7 @@ const Database = projectRequire('better-sqlite3')
 const compiledServer = require('./server-bundle.cjs')
 const sourcePath = path.join(__dirname, 'index.ts')
 
-const CURRENT_SCHEMA_VERSION = 2
+const CURRENT_SCHEMA_VERSION = 3
 
 function makeTempRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-schema-'))
@@ -173,6 +173,7 @@ test('an older database is upgraded once: version advances, orphans drop, the FK
     CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL, position INTEGER NOT NULL);
     CREATE TABLE collection_items (collection_id TEXT NOT NULL, video_id TEXT NOT NULL, position INTEGER NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY (collection_id, video_id));
     CREATE TABLE face_processed (video_id TEXT PRIMARY KEY);
+    CREATE TABLE play_events (id INTEGER PRIMARY KEY AUTOINCREMENT, video_id TEXT NOT NULL, started_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL, last_position REAL NOT NULL);
     INSERT INTO settings (key, value) VALUES ('initialized', '1');
     INSERT INTO collections VALUES ('c_keep', 'Keep', 1, 0);
     INSERT INTO collection_items VALUES ('c_keep', 'v_1', 0, 1);
@@ -196,6 +197,12 @@ test('an older database is upgraded once: version advances, orphans drop, the FK
   assert.equal(foreignKeys.length, 1)
   assert.equal(foreignKeys[0].table, 'collections')
   assert.equal(foreignKeys[0].on_delete, 'CASCADE')
+
+  // CREATE TABLE IF NOT EXISTS alone would leave this table at its legacy shape
+  // forever; migration 3 derives the declared columns and fills them in.
+  const playEventColumns = state.select('PRAGMA table_info(play_events)').map(column => column.name)
+  assert.ok(playEventColumns.includes('seconds_watched'),
+    'a column added to an already existing table must be added on upgrade')
 
   // Opening the same file again must not re-run anything.
   const versionBefore = (await server.get('/api/videos')).status
@@ -317,7 +324,7 @@ test('a failing migration rolls back together with its version bump', async t =>
   }
   const aside = new Database(path.join(probeRoot, 'probe.db'))
   try {
-    assert.equal(aside.pragma('user_version', { simple: true }), CURRENT_SCHEMA_VERSION - 1,
+    assert.equal(aside.pragma('user_version', { simple: true }), 1,
       'migration 1 (and only migration 1) must have committed with its version bump')
     assert.deepEqual(aside.prepare('SELECT video_id, engine FROM face_processed').all(),
       [{ video_id: 'v_legacy', engine: 'faceapi' }],

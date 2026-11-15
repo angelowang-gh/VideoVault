@@ -527,6 +527,9 @@ test('the first persist after the backup interval snapshots the database', async
   f.server.state.resetBackupCheckGate()
 
   await f.api('POST', '/api/tags', { name: 'Marker' })
+  // The snapshot itself is asynchronous now (it must not block the request
+  // that tripped the gate), so wait for the pass it launched.
+  await f.server.state.waitForPendingAutoBackup()
 
   const backups = backupFiles(f.dataDir)
   assert.equal(backups.length, 2, 'the aged-out backup and the fresh snapshot remain')

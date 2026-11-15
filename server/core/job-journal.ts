@@ -55,6 +55,10 @@ function kindOf(key: string): string {
 }
 
 // Records (or replaces) one subsystem's current work. Call at job boundaries.
+export function journalFilePath(): string {
+  return JOURNAL_FILE
+}
+
 export function journalJob(kind: string, data: unknown, batchId?: string): void {
   const journal = readJournal()
   journal[entryKey(kind, batchId)] = { at: Date.now(), data }

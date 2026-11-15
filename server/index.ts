@@ -8,6 +8,7 @@ import {
   readLibrarySnapshotRows, execSql, selectSql, reloadData, resetBackupCheckGate, seedState,
   listDatabaseBackupsDetailed, restoreDatabaseBackup, stopWalCheckpointTimer,
   registerBackgroundWriters, DB_FILE, DATA_DIR, collectCacheStats, resetCacheStatsMemo,
+  waitForPendingAutoBackup,
 } from './core/data'
 import { syncLibraryWatchers, closeLibraryWatchers, markProductionListening, verifyCopiedFile } from './core/scan'
 import { HLS_DIR } from './core/paths'
@@ -23,8 +24,8 @@ import { BIND_LOOPBACK } from './core/server-config'
 import { startFacePipeline, stopFacePipeline, drainFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, configureFacePipeline, isWithinNightWindow, getNightWindow, reanalyzeFaces, isAcceptableFaceDetection, resumeInterruptedFaceJob } from './core/face-pipeline'
 import { startMetaBackfill, stopMetaBackfill, drainMetaBackfill, getMetaBackfillStatus, __drainMetaBackfillForTests, __resetMetaBackfillForTests } from './core/meta-backfill'
 import { facePoseMetrics, alignedSharpness } from './core/face-engine'
-import { isUserNamedCluster, planClusterMerges } from './core/face-recluster'
-import { logError } from './core/logger'
+import { isUserNamedCluster, planClusterMerges, nextPersonName } from './core/face-recluster'
+import { logError, logInfo, installLogFile } from './core/logger'
 
 // Route modules register their handlers on import; the order mirrors the
 // original single-file registration order.
@@ -45,6 +46,12 @@ import './routes/backup'
 import './routes/dlna'
 import './routes/auth'
 import './routes/health'
+
+// The packaged app is normally launched without a terminal, so stdout-only
+// logs vanish exactly when an overnight failure needs them. File logging is
+// installed only once the process actually owns the port (see onListening):
+// the test harness stubs listen and asserts that loading the server writes
+// nothing but the database, and a log file would violate that contract.
 
 // --- API error envelope ---
 // Registered after every route, so a handler that throws lands here instead of
@@ -298,11 +305,10 @@ function releaseInstanceLock(): void {
 // The wiped stale directories are also the fingerprint of orphaned ffmpeg
 // writers, remembered for the post-listen sweep.
 const staleHlsDirs = cleanupStaleHlsDirs()
-// Bring the derived caches back under the configured capacity before serving.
-// The orphan sweep is skipped: it probes every scan root with a synchronous
-// stat/readdir, so one unreachable NAS share would hang boot before the first
-// request. The deferred pass below finishes it once the server is listening.
-try { enforceDerivedCacheLimit({ skipOrphans: true }) } catch (err) { console.error('[cache-evict]', err) }
+// Bring the derived caches back under the configured capacity once the server
+// actually owns the port (see onListening). Running it at module load meant the
+// asynchronous walk could still be touching directories while a test (or a
+// just-started server) was serving requests.
 // A database restore swaps the handle under the background writers: stop them
 // and let the in-flight chunk settle first, then resume. They persist through
 // data.ts, which cannot import them without a cycle — so the pair is wired in
@@ -383,6 +389,16 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) {
 }
 
 async function shutdown(): Promise<void> {
+  // Per-phase timing answers "where did the shutdown get stuck?" — the drain
+  // used to log only its start and end, so a wedged queue was indistinguishable
+  // from a slow HTTP drain.
+  const shutdownStartedAt = Date.now()
+  let phaseStartedAt = shutdownStartedAt
+  const phaseDone = (name: string): void => {
+    const now = Date.now()
+    logInfo(`[shutdown] ${name} finished in ${now - phaseStartedAt}ms`)
+    phaseStartedAt = now
+  }
   // 1. Stop accepting new connections and give in-flight requests a bounded
   // window; keep-alive sockets would hold server.close() open forever, so the
   // deadline drops whatever is still open.
@@ -391,6 +407,7 @@ async function shutdown(): Promise<void> {
     const timer = setTimeout(() => { httpServer.closeAllConnections(); resolve() }, SHUTDOWN_DRAIN_MS)
     timer.unref?.()
   })
+  phaseDone('http drain')
   // 2. Stop the tickers and background queues FIRST, then let whatever is in
   //    flight settle while the database is still open: an in-flight face
   //    analysis or probe writes its verdict and meta through real handles
@@ -409,6 +426,7 @@ async function shutdown(): Promise<void> {
     drainFacePipeline(QUEUE_DRAIN_MS),
     drainMetaBackfill(QUEUE_DRAIN_MS),
   ])
+  phaseDone('background queue drain')
   // 3. Now kill the remaining ffmpeg children (live HLS transcode first —
   //    its job is marked abandoned so the close handler cannot relaunch —
   //    then every other ffmpeg job) and wait (bounded) for their close
@@ -416,12 +434,16 @@ async function shutdown(): Promise<void> {
   killAllHlsTranscodes()
   terminateAllFfmpeg()
   await drainFfmpeg(FFMPEG_DRAIN_MS)
+  phaseDone('ffmpeg drain')
   // 4. Flush and discovery.
   flushHashWrites()
   closeLibraryWatchers()
   stopDlna()
+  phaseDone('flush and discovery')
   // 5. Database: final WAL checkpoint and handle release.
   closeDatabase()
+  phaseDone('database close')
+  logInfo(`[shutdown] complete in ${Date.now() - shutdownStartedAt}ms`)
   // 6. The 'exit' hook above re-runs the idempotent kills on the way out.
   process.exit(0)
 }
@@ -468,11 +490,21 @@ const onListening = () => {
     process.exit(1)
   }
   markProductionListening()
+  // Now that this process owns the data directory, mirror every console line
+  // into rotated files under data/logs/. Must come after the lock/ownership
+  // check so a refused second instance never writes logs into a live install.
+  installLogFile()
+  // Bound the transcode caches without the orphan sweep (which probes every
+  // scan root): the deferred pass below completes it once health checks warm.
+  void enforceDerivedCacheLimit({ skipOrphans: true }).catch(err => console.error('[cache-evict]', err))
   // Finish the cache pass the boot skipped. By now the server is serving and
   // the watchers have warmed the health cache, so a slow share costs one
   // background stall instead of a dead startup.
   setTimeout(() => {
-    try { enforceDerivedCacheLimit() } catch (err) { console.error('[cache-evict]', err) }
+    // Asynchronous walk: once this used to block the whole event loop for the
+    // duration of a full cache scan, freezing every request already being
+    // served (video streams included) 15s after startup.
+    void enforceDerivedCacheLimit().catch(err => console.error('[cache-evict]', err))
   }, 15_000).unref()
   // A force-killed run leaves its queues in an in-memory void. Three
   // subsystems keep a small journal for exactly this moment; the rest
@@ -550,8 +582,10 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     // Read escape hatch for tests that must verify persisted rows (hash cache).
     select: selectSql,
     reload: reloadData,
-    // Simulates time passing so a persist re-evaluates the daily backup gate.
+    // Simulates time passing so a persist re-evaluates the daily backup gate,
+    // then waits for the asynchronous snapshot it launches.
     resetBackupCheckGate,
+    waitForPendingAutoBackup,
     // Test seeding: replaces every table and the in-memory state in one
     // transaction, like an import. Values JSON cannot represent (Infinity)
     // are normalized exactly like a real restart would.
@@ -560,7 +594,7 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     // and drive the analysis data layer directly (no ffmpeg / no onnx).
     setFaceEngine: __setFaceEngineForTests,
     // Pure average-linkage re-cluster planner: no data layer, no ffmpeg, no onnx.
-    reclusterTest: { planClusterMerges, isUserNamedCluster },
+    reclusterTest: { planClusterMerges, isUserNamedCluster, nextPersonName },
     faceTest: {
       resetQueue: __resetFaceQueueForTests,
       analyze: (videoId: string, faces: Parameters<typeof analyzeFrames>[2]) => analyzeFrames(getState(), videoId, faces),

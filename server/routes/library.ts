@@ -2156,7 +2156,7 @@ app.put('/api/library/cache-limit', (req, res) => {
 })
 
 // Runs one LRU eviction pass right now and reports what it freed.
-app.post('/api/library/cache-evict', (req, res) => {
+app.post('/api/library/cache-evict', async (req, res) => {
   if (!isLocalControlRequest(req)) {
     res.status(403).json({ success: false, error: 'Cache eviction is only available to local clients' })
     return
@@ -2165,7 +2165,7 @@ app.post('/api/library/cache-evict', (req, res) => {
     res.status(415).json({ success: false, error: 'A JSON request is required' })
     return
   }
-  res.json({ success: true, data: enforceDerivedCacheLimit() })
+  res.json({ success: true, data: await enforceDerivedCacheLimit() })
 })
 
 // --- Background metadata backfill (duration/resolution/codec coverage) ---

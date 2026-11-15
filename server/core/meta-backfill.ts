@@ -15,9 +15,11 @@ import { scanDirectoryRaw, isProductionListening } from './scan'
 const TICK_MS = 15_000
 const CHUNK = 4
 // A source ffmpeg can read but never reports all three facts from (e.g. no
-// usable resolution line) must not be re-probed forever: after this many
-// attempts it stays "known incomplete" for the rest of the process.
+// usable resolution line) must not be re-probed on every tick, but a permanent
+// per-process blacklist also meant a transient failure never healed. After the
+// limit the video is parked for RETRY_MS, then given another chance.
 const MAX_ATTEMPTS = 3
+const ATTEMPT_RETRY_MS = 6 * 60 * 60 * 1000
 
 export interface MetaBackfillStatus {
   running: boolean
@@ -39,7 +41,7 @@ let processedThisRun = 0
 let startedAt = 0
 let finishedAt: number | null = null
 let lastError: string | null = null
-const attempts = new Map<string, number>()
+const attempts = new Map<string, { count: number; lastAt: number }>()
 
 function isPaused(): boolean {
   return getSettingValue<boolean>('metaBackfillPaused', false)
@@ -61,12 +63,18 @@ function metaIncomplete(id: string): boolean {
 function computePending(includeSaturated: boolean): Array<{ id: string; path: string }> {
   const data = loadData()
   const pending: Array<{ id: string; path: string }> = []
+  const now = Date.now()
   for (const scanPath of data.scanPaths) {
     for (const entry of scanDirectoryRaw(scanPath)) {
-      if (!metaIncomplete(entry.id)) continue
+      if (!metaIncomplete(entry.id)) {
+        // Complete videos need no attempt bookkeeping any more.
+        attempts.delete(entry.id)
+        continue
+      }
       if (!includeSaturated) {
         if (isDecodeFailureCached(entry.id)) continue
-        if ((attempts.get(entry.id) ?? 0) >= MAX_ATTEMPTS) continue
+        const tried = attempts.get(entry.id)
+        if (tried && tried.count >= MAX_ATTEMPTS && now - tried.lastAt < ATTEMPT_RETRY_MS) continue
       }
       pending.push({ id: entry.id, path: entry.path })
     }
@@ -84,7 +92,11 @@ async function drainOnce(): Promise<void> {
     if (pending.length === 0) return
     const chunk = pending.slice(0, CHUNK)
     await Promise.all(chunk.map(entry => {
-      attempts.set(entry.id, (attempts.get(entry.id) ?? 0) + 1)
+      const tried = attempts.get(entry.id)
+      // A parked video that came back after ATTEMPT_RETRY_MS gets a fresh
+      // window instead of immediately re-saturating on its stale count.
+      const count = tried && Date.now() - tried.lastAt < ATTEMPT_RETRY_MS ? tried.count + 1 : 1
+      attempts.set(entry.id, { count, lastAt: Date.now() })
       // Background priority: the probes hold at most half the ffmpeg pool,
       // so a first browse right after startup never queues behind them.
       return captureProbeMeta(entry.id, entry.path, 'background')

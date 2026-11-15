@@ -266,6 +266,9 @@ export function listAudioTracks(info: ProbeInfo): AudioTrackInfo[] {
 // every time (they can appear without a library rescan), the embedded streams
 // come from a short-lived cache.
 const TRACK_CACHE_TTL_MS = 60_000
+// Expired entries are only noticed when the same video is asked for again, so
+// one entry per video ever played would otherwise stay resident forever.
+const TRACK_CACHE_MAX_ENTRIES = 256
 const trackCache = new Map<string, { at: number; embedded: SubtitleTrack[]; audio: AudioTrackInfo[] }>()
 const trackJobs = new Map<string, Promise<PlaybackTracks>>()
 
@@ -307,6 +310,7 @@ export function listPlaybackTracks(videoId: string, videoPath: string): Promise<
     const embedded = listEmbeddedSubtitles(info)
     const audio = listAudioTracks(info)
     trackCache.set(videoId, { at: Date.now(), embedded, audio })
+    pruneTrackCache()
     return composeTracks(sidecars, embedded, audio)
   })()
   trackJobs.set(videoId, job)
@@ -316,6 +320,20 @@ export function listPlaybackTracks(videoId: string, videoPath: string): Promise<
 
 export function resetPlaybackTrackCache(): void {
   trackCache.clear()
+}
+
+function pruneTrackCache(now = Date.now()): void {
+  if (trackCache.size <= TRACK_CACHE_MAX_ENTRIES) return
+  for (const [key, entry] of trackCache) {
+    if (now - entry.at >= TRACK_CACHE_TTL_MS) trackCache.delete(key)
+  }
+  // Still over the cap means the entries are all fresh (a full-library pass);
+  // drop the oldest insertions, which Map iteration yields first.
+  while (trackCache.size > TRACK_CACHE_MAX_ENTRIES) {
+    const oldest = trackCache.keys().next().value
+    if (oldest === undefined) break
+    trackCache.delete(oldest)
+  }
 }
 
 // --- WebVTT conversion ---

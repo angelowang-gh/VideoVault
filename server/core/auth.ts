@@ -88,13 +88,21 @@ export function setPassword(password: string): void {
 // leaving bearer tokens on disk) ---
 const sessions = new Map<string, number>()
 
+const SESSION_MAX_COUNT = 500
 export function createSession(): string {
   const token = crypto.randomBytes(32).toString('hex')
   sessions.set(token, Date.now() + SESSION_TTL_MS)
-  if (sessions.size > 500) {
+  if (sessions.size > SESSION_MAX_COUNT) {
     const now = Date.now()
-    for (const [token, expiresAt] of sessions) {
-      if (expiresAt <= now) sessions.delete(token)
+    for (const [existing, expiresAt] of sessions) {
+      if (expiresAt <= now) sessions.delete(existing)
+    }
+    // 500 was a soft cap: a LAN full of devices with long-lived sessions could
+    // grow the map without bound. The oldest tokens go first.
+    while (sessions.size > SESSION_MAX_COUNT) {
+      const oldest = sessions.keys().next().value
+      if (oldest === undefined) break
+      sessions.delete(oldest)
     }
   }
   return token
@@ -155,11 +163,18 @@ export function destroyRequestSession(req: express.Request): void {
 // pointless on a home LAN without growing unbounded ---
 const LOGIN_WINDOW_MS = 15 * 60 * 1000
 const LOGIN_MAX_FAILURES = 8
+// A failed attempt from an address that never tries again used to leave its
+// window entry behind forever. The cap is far above any real LAN's device count.
+const LOGIN_FAILURES_MAX_ENTRIES = 1000
 const loginFailures = new Map<string, { count: number; windowStart: number }>()
 
 function loginBlocked(remote: string): boolean {
   const entry = loginFailures.get(remote)
-  if (!entry || Date.now() - entry.windowStart > LOGIN_WINDOW_MS) return false
+  if (!entry) return false
+  if (Date.now() - entry.windowStart > LOGIN_WINDOW_MS) {
+    loginFailures.delete(remote)
+    return false
+  }
   return entry.count >= LOGIN_MAX_FAILURES
 }
 
@@ -170,6 +185,18 @@ function recordLoginFailure(remote: string): void {
     loginFailures.set(remote, { count: 1, windowStart: now })
   } else {
     entry.count += 1
+  }
+  if (loginFailures.size > LOGIN_FAILURES_MAX_ENTRIES) pruneLoginFailures(now)
+}
+
+function pruneLoginFailures(now = Date.now()): void {
+  for (const [remote, entry] of loginFailures) {
+    if (now - entry.windowStart > LOGIN_WINDOW_MS) loginFailures.delete(remote)
+  }
+  while (loginFailures.size > LOGIN_FAILURES_MAX_ENTRIES) {
+    const oldest = loginFailures.keys().next().value
+    if (oldest === undefined) break
+    loginFailures.delete(oldest)
   }
 }
 

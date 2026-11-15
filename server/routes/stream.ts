@@ -10,7 +10,6 @@ import { defaultMeta, loadData, persistVideoMeta, persistSettingScalar, resetCac
 import { DATA_DIR, REMUX_DIR, HLS_DIR, SHOTS_DIR, THUMB_DIR, FACES_DIR, ensureDataDir, getThumbPath, getCoverPath, getRemuxPath, getHlsTierDir, toExternalPath } from '../core/paths'
 import {
   lookupVideoRaw, findVideo, moveVideoFile, noteLibraryStructureChanged, hlsHook,
-  scanPathsHealthCached,
 } from '../core/scan'
 import {
   streamFile, parseRangeHeader, THUMB_WIDTH, runFfmpeg, runFfmpegCollect, captureProbeMeta, probeVideoInfoCached,
@@ -343,6 +342,18 @@ const LEGACY_VIDEO_CODECS = new Set([
 // `done`/`error` mark how a finished job ended.
 const remuxProgress = new Map<string, { percent: number; speed: number | null; running: boolean; done?: boolean; error?: string }>()
 
+// A terminal progress entry only needs to survive long enough for the last
+// poll to see it. Leaving every finished job in the map for the rest of the
+// process run made both progress maps grow with the number of videos ever
+// transcoded. The timer deletes only its own entry, so a re-run for the same
+// video is never erased by the previous run's expiry.
+const PROGRESS_TERMINAL_TTL_MS = 15 * 60 * 1000
+function setTerminalProgress<T>(map: Map<string, T>, key: string, entry: T, ttlMs = PROGRESS_TERMINAL_TTL_MS): void {
+  map.set(key, entry)
+  const timer = setTimeout(() => { if (map.get(key) === entry) map.delete(key) }, ttlMs)
+  timer.unref?.()
+}
+
 const remuxJobs = new Map<string, Promise<boolean>>()
 
 // Exported for the spawn-failure leak regression tests (ffmpeg-pool.test.cjs).
@@ -425,7 +436,7 @@ export function remuxToMp4(videoId: string, videoPath: string, durationSeconds: 
             spawnAttempt()
             return
           }
-          remuxProgress.set(videoId, {
+          setTerminalProgress(remuxProgress, videoId, {
             percent: 100, speed: null, running: false,
             ...(code === 0 ? { done: true } : { error: `ffmpeg exited with code ${code}` }),
           })
@@ -484,7 +495,7 @@ export interface CacheEvictionResult { freedBytes: number; evicted: string[] }
 
 // A failed eviction pass must never break the write that triggered it.
 function enforceCacheLimitQuietly(): void {
-  try { enforceDerivedCacheLimit() } catch (err) { console.error('[cache-evict]', err) }
+  void enforceDerivedCacheLimit().catch(err => console.error('[cache-evict]', err))
 }
 
 // Removes caches whose owning record no longer exists: auto thumbnails for
@@ -493,42 +504,62 @@ function enforceCacheLimitQuietly(): void {
 // offline scan paths and for subfolders the last walk could not read, while
 // pruning removed scan paths), and user-chosen covers (.cover.jpg) and
 // recently deleted videos are never touched so a recycle-bin restore keeps
-// working. Only root reachability gates the pass: a locked subfolder must not
-// look like "every video disappeared", but it is carried forward upstream, so
-// waiting for a perfect walk would just suspend cleanup forever.
-function evictOrphanCaches(data: AppData): { freedBytes: number; evicted: string[] } {
-  const health = scanPathsHealthCached(data.scanPaths)
-  if (!health.every(entry => entry.status === 'online')) return { freedBytes: 0, evicted: [] }
+// working. Only root reachability gates the pass (a locked subfolder must not
+// look like "every video disappeared"): the probe is asynchronous, so a dead
+// network share cannot stall the event loop while this pass runs after startup.
+async function scanRootsReachable(scanPaths: string[]): Promise<boolean> {
+  for (const scanPath of scanPaths) {
+    try {
+      const stat = await fs.promises.stat(scanPath)
+      if (!stat.isDirectory()) return false
+      const handle = await fs.promises.opendir(scanPath)
+      await handle.close()
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
+async function evictOrphanCaches(data: AppData): Promise<{ freedBytes: number; evicted: string[] }> {
+  if (!(await scanRootsReachable(data.scanPaths))) return { freedBytes: 0, evicted: [] }
   const snapshot = readLibrarySnapshotRows()
   // A fresh database (or one whose snapshot was just cleared) is not evidence
   // that every cached file is an orphan.
   if (Object.keys(snapshot).length === 0) return { freedBytes: 0, evicted: [] }
+  return evictOrphanCachesNow(data, snapshot)
+}
+
+async function evictOrphanCachesNow(
+  data: AppData,
+  snapshot: Record<string, unknown>,
+): Promise<{ freedBytes: number; evicted: string[] }> {
   const keepVideos = new Set(Object.keys(snapshot))
   for (const record of getRecentlyDeleted()) keepVideos.add(record.videoId)
   const freed: string[] = []
   let freedBytes = 0
-  const removeFile = (filePath: string): void => {
+  const removeFile = async (filePath: string): Promise<void> => {
     try {
-      const stat = fs.statSync(filePath)
-      fs.rmSync(filePath, { force: true })
+      const stat = await fs.promises.stat(filePath)
+      await fs.promises.rm(filePath, { force: true })
       freedBytes += stat.size
       freed.push(path.basename(filePath))
     } catch { /* vanished or locked — retried next pass */ }
   }
   try {
-    for (const name of fs.readdirSync(THUMB_DIR)) {
+    for (const name of await fs.promises.readdir(THUMB_DIR)) {
       // Only the automatic `<id>.jpg`; `<id>.cover.jpg` is a user choice.
       const match = /^(v_[a-z0-9]{1,16})\.jpg$/.exec(name)
       if (!match || keepVideos.has(match[1])) continue
-      removeFile(path.join(THUMB_DIR, name))
+      await removeFile(path.join(THUMB_DIR, name))
     }
   } catch { /* no thumbnails dir yet */ }
   const keepFaces = new Set(Object.keys(data.faces))
   try {
-    for (const name of fs.readdirSync(FACES_DIR)) {
+    for (const name of await fs.promises.readdir(FACES_DIR)) {
       if (!name.endsWith('.jpg')) continue
       if (keepFaces.has(name.slice(0, -'.jpg'.length))) continue
-      removeFile(path.join(FACES_DIR, name))
+      await removeFile(path.join(FACES_DIR, name))
     }
   } catch { /* no faces dir yet */ }
   return { freedBytes, evicted: freed }
@@ -542,55 +573,86 @@ function evictOrphanCaches(data: AppData): { freedBytes: number; evicted: string
 // entries for videos with a running live transcode or in-flight generation
 // are skipped. 0 on a tier disables that tier's limit.
 // `skipOrphans` exists for the boot pass: the orphan sweep probes every scan
-// root, and that probe is synchronous, so a dead network share would stall
-// startup for the whole connect timeout. Once the server is listening the same
-// sweep runs in the background against the warmed health cache.
-export function enforceDerivedCacheLimit(options: { skipOrphans?: boolean } = {}): CacheEvictionResult {
+// root, and even asynchronously it can wait out a dead network share's connect
+// timeout before any cleanup happens. Once the server is listening the same
+// sweep runs in the background.
+// The walk is asynchronous on purpose: it used to run synchronously after
+// every completed transcode, so a large cache meant a multi-second event-loop
+// stall that froze unrelated requests (video streams included).
+export function enforceDerivedCacheLimit(options: { skipOrphans?: boolean } = {}): Promise<CacheEvictionResult> {
+  // Coalesce overlapping triggers (every finished transcode asks): run one
+  // pass at a time and let every caller observe its result.
+  if (cacheLimitPass) return cacheLimitPass
+  cacheLimitPass = runCacheLimitPass(options).finally(() => { cacheLimitPass = null })
+  return cacheLimitPass
+}
+let cacheLimitPass: Promise<CacheEvictionResult> | null = null
+
+// /api/health needs a cheap view of the resident progress maps: a size that
+// keeps climbing across a long run is the earliest sign of a leak, and it was
+// previously invisible from outside the process.
+export function getTranscodeRuntimeStats(): {
+  hlsProgress: number
+  remuxProgress: number
+  activeHlsJobs: number
+  activeRemuxJobs: number
+} {
+  let activeRemuxJobs = 0
+  for (const entry of remuxProgress.values()) if (entry.running) activeRemuxJobs += 1
+  return {
+    hlsProgress: hlsProgress.size,
+    remuxProgress: remuxProgress.size,
+    activeHlsJobs: hlsJobs.size,
+    activeRemuxJobs,
+  }
+}
+
+async function runCacheLimitPass(options: { skipOrphans?: boolean }): Promise<CacheEvictionResult> {
   const data = loadData()
   const protectedVideos = new Set([...hlsJobs.values()].map(job => job.videoId))
   const isBusy = (videoId: string): boolean => protectedVideos.has(videoId)
     || shotJobs.has(videoId)
 
-  const dirSize = (dir: string): number => {
+  const dirSize = async (dir: string): Promise<number> => {
     let bytes = 0
-    const walk = (d: string) => {
-      for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+    const walk = async (d: string): Promise<void> => {
+      for (const entry of await fs.promises.readdir(d, { withFileTypes: true })) {
         const p = path.join(d, entry.name)
-        if (entry.isDirectory()) walk(p)
-        else { try { bytes += fs.statSync(p).size } catch { /* vanished mid-walk */ } }
+        if (entry.isDirectory()) await walk(p)
+        else { try { bytes += (await fs.promises.stat(p)).size } catch { /* vanished mid-walk */ } }
       }
     }
-    walk(dir)
+    try { await walk(dir) } catch { /* vanished mid-walk */ }
     return bytes
   }
   interface Candidate { path: string; bytes: number; mtime: number; videoId: string; hls: boolean }
   const transcodeCandidates: Candidate[] = []
   try {
-    for (const entry of fs.readdirSync(HLS_DIR, { withFileTypes: true })) {
+    for (const entry of await fs.promises.readdir(HLS_DIR, { withFileTypes: true })) {
       const tier = entry.isDirectory() ? hlsDirTier(entry.name) : null
       if (!tier) continue
       const dir = path.join(HLS_DIR, entry.name)
-      transcodeCandidates.push({ path: dir, bytes: dirSize(dir), mtime: fs.statSync(dir).mtimeMs, videoId: tier.videoId, hls: true })
+      transcodeCandidates.push({ path: dir, bytes: await dirSize(dir), mtime: (await fs.promises.stat(dir)).mtimeMs, videoId: tier.videoId, hls: true })
     }
   } catch { /* no hls dir yet */ }
   try {
-    for (const entry of fs.readdirSync(REMUX_DIR, { withFileTypes: true })) {
+    for (const entry of await fs.promises.readdir(REMUX_DIR, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith('.mp4')) continue
       const p = path.join(REMUX_DIR, entry.name)
-      const stat = fs.statSync(p)
+      const stat = await fs.promises.stat(p)
       transcodeCandidates.push({ path: p, bytes: stat.size, mtime: stat.mtimeMs, videoId: entry.name.replace(/\.mp4$/, ''), hls: false })
     }
   } catch { /* no remux dir yet */ }
   const shotCandidates: Candidate[] = []
   try {
-    for (const entry of fs.readdirSync(SHOTS_DIR, { withFileTypes: true })) {
+    for (const entry of await fs.promises.readdir(SHOTS_DIR, { withFileTypes: true })) {
       if (!entry.isDirectory() || !/^v_[a-z0-9]{1,16}$/.test(entry.name)) continue
       const dir = path.join(SHOTS_DIR, entry.name)
-      shotCandidates.push({ path: dir, bytes: dirSize(dir), mtime: fs.statSync(dir).mtimeMs, videoId: entry.name, hls: false })
+      shotCandidates.push({ path: dir, bytes: await dirSize(dir), mtime: (await fs.promises.stat(dir)).mtimeMs, videoId: entry.name, hls: false })
     }
   } catch { /* no shots dir yet */ }
 
-  const evictTier = (candidates: Candidate[], limit: number): { freedBytes: number; evicted: string[] } => {
+  const evictTier = async (candidates: Candidate[], limit: number): Promise<{ freedBytes: number; evicted: string[] }> => {
     const evicted: string[] = []
     let freedBytes = 0
     if (!(limit > 0)) return { freedBytes, evicted }
@@ -600,7 +662,7 @@ export function enforceDerivedCacheLimit(options: { skipOrphans?: boolean } = {}
       if (total <= limit) break
       if (isBusy(candidate.videoId)) continue
       try {
-        fs.rmSync(candidate.path, { recursive: true, force: true })
+        await fs.promises.rm(candidate.path, { recursive: true, force: true })
       } catch { /* in use or gone — leave it for the next pass */ continue }
       total -= candidate.bytes
       freedBytes += candidate.bytes
@@ -614,11 +676,11 @@ export function enforceDerivedCacheLimit(options: { skipOrphans?: boolean } = {}
     return { freedBytes, evicted }
   }
 
-  const transcode = evictTier(transcodeCandidates, data.cacheLimitBytes ?? 0)
-  const shots = evictTier(shotCandidates, data.shotsCacheLimitBytes ?? 0)
+  const transcode = await evictTier(transcodeCandidates, data.cacheLimitBytes ?? 0)
+  const shots = await evictTier(shotCandidates, data.shotsCacheLimitBytes ?? 0)
   // Orphans are removed regardless of the byte limits: they belong to records
   // that no longer exist, so keeping them only grows the cache forever.
-  const orphans = options.skipOrphans ? { freedBytes: 0, evicted: [] as string[] } : evictOrphanCaches(data)
+  const orphans = options.skipOrphans ? { freedBytes: 0, evicted: [] as string[] } : await evictOrphanCaches(data)
   const freedBytes = transcode.freedBytes + shots.freedBytes + orphans.freedBytes
   if (freedBytes > 0) resetCacheStatsMemo()
   return { freedBytes, evicted: [...transcode.evicted, ...shots.evicted, ...orphans.evicted] }
@@ -747,14 +809,17 @@ function settleHlsJob(job: HlsJob, ok: boolean, error?: string): void {
   if (hlsJobs.get(key) === job) hlsJobs.delete(key)
   const degradedFlag = job.softwareFallback ? { degraded: true } : {}
   if (ok && hlsManifestCompleted(job.videoId, job.quality, job.audio)) {
-    hlsProgress.set(key, { percent: 100, speed: null, running: false, done: true, ...degradedFlag })
+    // A successful run is self-describing (the manifest carries ENDLIST), so
+    // the progress entry may expire; the poll falls back to the manifest.
+    setTerminalProgress(hlsProgress, key, { percent: 100, speed: null, running: false, done: true, ...degradedFlag })
     hlsFailureCooldowns.delete(key)
     enforceCacheLimitQuietly()
   } else {
     removeUnfinishedHlsDir(job.videoId, job.quality, job.audio)
-    hlsProgress.set(key, { percent: 0, speed: null, running: false, error: error ?? 'Transcoding failed', ...degradedFlag })
+    setTerminalProgress(hlsProgress, key, { percent: 0, speed: null, running: false, error: error ?? 'Transcoding failed', ...degradedFlag })
     if (!job.abortReason) {
-      hlsFailureCooldowns.set(key, { at: Date.now(), error: error ?? 'Transcoding failed' })
+      const failure = { at: Date.now(), error: error ?? 'Transcoding failed' }
+      setTerminalProgress(hlsFailureCooldowns, key, failure, HLS_FAILURE_COOLDOWN_MS)
     }
   }
 }
@@ -1718,7 +1783,7 @@ function pumpConvertQueue(): void {
       } else {
         try { if (fs.existsSync(item.tmpPath)) fs.unlinkSync(item.tmpPath) } catch { /* best effort */ }
         const reason = status?.error ?? 'Conversion failed'
-        if (!status?.error) remuxProgress.set(item.videoId, { percent: 0, speed: null, running: false, error: reason })
+        if (!status?.error) setTerminalProgress(remuxProgress, item.videoId, { percent: 0, speed: null, running: false, error: reason })
         const existing = convertFailures.find(entry => entry.videoId === item.videoId)
         if (existing) { existing.reason = reason; existing.at = Date.now() }
         else convertFailures.push({ videoId: item.videoId, name: item.name, reason, at: Date.now() })
@@ -1736,7 +1801,7 @@ function pumpConvertQueue(): void {
       // An unexpected throw (unreadable source, a full disk, a rename race) must
       // still be recorded and, above all, must not escape the finally below.
       const reason = (err as Error).message
-      try { remuxProgress.set(item.videoId, { percent: 0, speed: null, running: false, error: reason }) } catch { /* best effort */ }
+      try { setTerminalProgress(remuxProgress, item.videoId, { percent: 0, speed: null, running: false, error: reason }) } catch { /* best effort */ }
       try { if (fs.existsSync(item.tmpPath)) fs.unlinkSync(item.tmpPath) } catch { /* best effort */ }
       const existing = convertFailures.find(entry => entry.videoId === item.videoId)
       if (existing) { existing.reason = reason; existing.at = Date.now() }
@@ -1854,7 +1919,7 @@ export function runTranscode(videoId: string, srcPath: string, outPath: string, 
       }
       if (!ffmpegPath) {
         releaseFfmpegSlot()
-        remuxProgress.set(videoId, { percent: 0, speed: null, running: false, error: 'ffmpeg is unavailable' })
+        setTerminalProgress(remuxProgress, videoId, { percent: 0, speed: null, running: false, error: 'ffmpeg is unavailable' })
         finish()
         return
       }
@@ -1907,7 +1972,7 @@ export function runTranscode(videoId: string, srcPath: string, outPath: string, 
         // the retry's slot — a permanent leak of one of the four.
         if (finished) return
         if (code === 0) {
-          remuxProgress.set(videoId, { percent: 100, speed: null, running: false, done: true })
+          setTerminalProgress(remuxProgress, videoId, { percent: 100, speed: null, running: false, done: true })
           finish()
           return
         }
@@ -1925,7 +1990,7 @@ export function runTranscode(videoId: string, srcPath: string, outPath: string, 
         }
         const tail = stderrTail.split('\n').filter(Boolean).slice(-3).join(' | ')
         const hwNote = hwFailureTail ? `Hardware encoder also failed earlier (${hwFailureTail}); software fallback did not recover. ` : ''
-        remuxProgress.set(videoId, {
+        setTerminalProgress(remuxProgress, videoId, {
           percent: 100, speed: null, running: false,
           error: `${hwNote}ffmpeg exited with code ${code}${tail ? `: ${tail}` : ''}`,
         })
@@ -1933,7 +1998,7 @@ export function runTranscode(videoId: string, srcPath: string, outPath: string, 
       })
       proc.on('error', err => {
         console.error('[ffmpeg spawn error]', err.message)
-        remuxProgress.set(videoId, { percent: 0, speed: null, running: false, error: err.message })
+        setTerminalProgress(remuxProgress, videoId, { percent: 0, speed: null, running: false, error: err.message })
         finish()
       })
     }
