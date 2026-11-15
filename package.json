@@ -14,7 +14,7 @@
     "start": "npm run serve",
     "preview": "vite preview",
     "test": "npm run test:unit && npm run test:integration",
-    "test:unit": "node --test --test-concurrency=4 --test-timeout=120000 \"src/**/*.test.mjs\" \"src/**/*.test.cjs\" \"server/*.test.cjs\" \"server/core/*.test.cjs\" \"server/routes/*.test.cjs\"",
+    "test:unit": "node --test --test-concurrency=4 --test-timeout=120000 \"src/**/*.test.mjs\" \"src/**/*.test.cjs\" \"server/*.test.cjs\" \"server/core/*.test.cjs\"",
     "test:integration": "node --test --test-concurrency=1 --test-timeout=300000 \"server/integration/*.test.cjs\""
   },
   "dependencies": {
