@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { deferWhileHidden } from '@/lib/use-poll'
 import { useModalA11y } from '@/lib/use-modal-a11y'
 import { createPortal } from 'react-dom'
-import { api, isLocalClient } from '@/lib/api'
+import { api, ApiError, isLocalClient } from '@/lib/api'
 import { useApp } from '@/lib/store'
 import { cn, formatDuration } from '@/lib/utils'
 import type { VideoFile, VideoShot, FaceCatalogEntry } from '@/lib/types'
@@ -57,7 +57,17 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     setError(null)
     api.getVideoShots(video.id)
       .then(data => { if (!cancelled) { setShots(data.shots); setVersion(data.version); setMode(data.mode ?? 'random') } })
-      .catch(err => { if (!cancelled) setError((err as Error).message) })
+      .catch(err => {
+        if (cancelled) return
+        // Screenshots are generated on the host machine only, so a LAN device
+        // can never rebuild a missing or old-format cache. Say where to do it
+        // instead of offering a "Try again" that is guaranteed to fail.
+        if (err instanceof ApiError && err.code === 'shots-host-generation' && !isLocalClient) {
+          setError('Screenshots have not been generated on the host machine yet — open this video there to create them.')
+          return
+        }
+        setError((err as Error).message)
+      })
     return () => { cancelled = true }
   }, [video.id])
 

@@ -2149,7 +2149,14 @@ app.get('/api/videos/:videoId/shots', (req, res) => {
   // on the machine serving it.
   const cached = readCachedShots(videoId)
   if (!cached) {
-    res.status(404).json({ success: false, error: 'Screenshots have not been generated yet' })
+    // A missing or old-format cache cannot be rebuilt here and generation is
+    // host-only, so the code lets a LAN client say "generate on the host"
+    // instead of showing a dead preview with no way out.
+    res.status(404).json({
+      success: false,
+      code: 'shots-host-generation',
+      error: 'Screenshots have not been generated on the host machine yet',
+    })
     return
   }
   res.json({ success: true, data: shotsResponse(videoId, cached) })
