@@ -222,6 +222,35 @@ test('a moved and renamed file keeps tags, rating, watch progress and caches', a
 
 })
 
+test('an offline folder elsewhere does not disable move detection for the rest of the library', async t => {
+  const f = await fixture(t, { a: 'clip01.mp4' })
+  const redTagId = await seedUserData(f, f.ids.a)
+
+  // A second, independent scan path that is about to go offline (an unplugged
+  // drive, or a locked subdirectory, both of which end up in offlinePaths).
+  const archive = path.join(f.root, 'archive')
+  fs.mkdirSync(archive)
+  fs.writeFileSync(path.join(archive, 'kept.mp4'), FILE_BYTES)
+  await f.api('POST', '/api/scan-paths', { path: archive })
+  await f.api('GET', '/api/videos')
+  fs.rmSync(archive, { recursive: true, force: true })
+
+  const target = path.join(f.library, 'clip01-renamed.mp4')
+  fs.renameSync(path.join(f.library, 'clip01.mp4'), target)
+  const newId = generateVideoId(target)
+
+  const catalog = await f.api('GET', '/api/videos')
+  assert.deepEqual(catalog.migrations, [{ videoId: newId, oldId: f.ids.a, name: 'clip01-renamed.mp4' }],
+    'the rename happened in a readable folder, so it must still migrate')
+  const moved = catalog.videos.find(v => v.id === newId)
+  assert.ok(moved, 'the renamed file must be listed')
+  assert.deepEqual(moved.tagIds, [redTagId])
+  assert.equal(moved.meta.rating, 4)
+  // The offline folder's own row is carried forward rather than dropped.
+  assert.ok(f.server.state.getSnapshot()[generateVideoId(path.join(archive, 'kept.mp4'))],
+    'the offline folder keeps its snapshot row')
+})
+
 test('a same-size file in an existing folder never inherits a vanished file\'s data', async t => {
   const f = await fixture(t, { a: 'movies/clip01.mp4', b: 'backup/keep.mp4' })
   const redTagId = await seedUserData(f, f.ids.a)

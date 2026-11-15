@@ -1846,22 +1846,31 @@ function migrateVideoData(data: AppData, oldId: string, newId: string) {
 // confident matches migrate: equal size is required and the file name must agree,
 // because duplicate files of the same size exist legitimately.
 // `offlinePaths` marks a scan that could not see whole folders (drive offline,
-// directory unreadable): move detection is skipped — the whole offline folder
-// would pose as "disappeared" and a same-size newcomer could steal its
-// identity — and snapshot entries under those paths are carried forward so
-// detection still works once the folder returns.
+// directory unreadable): snapshot entries under those paths are excluded from
+// pairing — the whole offline folder would pose as "disappeared" and a
+// same-size newcomer could steal its identity — and are carried forward so
+// detection still works once the folder returns. Readable folders keep full
+// move detection while others are missing.
 function reconcileLibrary(data: AppData, current: RawVideoEntry[], offlinePaths?: string[]): { migrations: VideoMigrationReport[]; rejections: MigrationRejectionReport[] } {
   const snapshot = loadLibrarySnapshot()
   const currentIds = new Set(current.map(v => v.id))
-  const disappeared = Object.keys(snapshot).filter(id => !currentIds.has(id))
-  const added = current.filter(v => !snapshot[v.id])
+  // A partial scan is partial only under the paths it could not read: their
+  // snapshot entries must not pair with newcomers (a same-size file elsewhere
+  // could steal an identity that is merely unreadable right now), but the rest
+  // of the library is as trustworthy as ever. Gating the whole pass on
+  // `offlinePaths.length` let one locked subdirectory disable rename/move
+  // detection for every folder until it became readable again.
+  const offlinePrefixes = (offlinePaths ?? []).map(p => (p.endsWith(path.sep) ? p : p + path.sep))
+  const isOffline = (filePath: string) => offlinePrefixes.some(prefix => filePath.startsWith(prefix))
+  const disappeared = Object.keys(snapshot).filter(id => !currentIds.has(id) && !isOffline(snapshot[id].path))
+  const added = current.filter(v => !snapshot[v.id] && !isOffline(v.path))
   const migrations: VideoMigrationReport[] = []
   // Refusals are capped: a mirror-shaped library can contain thousands of
   // same-size pairs, and this array travels in every refresh response.
   const REJECTION_REPORT_MAX = 100
   const rejections: MigrationRejectionReport[] = []
 
-  if (!offlinePaths?.length && disappeared.length && added.length) {
+  if (disappeared.length && added.length) {
     const norm = (s: string) => s.trim().toLowerCase()
     const directoryOf = (filePath: string) => {
       const dir = path.dirname(filePath)
@@ -1986,11 +1995,10 @@ function reconcileLibrary(data: AppData, current: RawVideoEntry[], offlinePaths?
   for (const video of current) {
     nextSnapshot[video.id] = { path: video.path, name: video.name, size: video.size }
   }
-  if (offlinePaths?.length) {
-    const prefixes = offlinePaths.map(p => (p.endsWith(path.sep) ? p : p + path.sep))
+  if (offlinePrefixes.length) {
     for (const [id, entry] of Object.entries(snapshot)) {
       if (nextSnapshot[id]) continue
-      if (prefixes.some(prefix => entry.path.startsWith(prefix))) nextSnapshot[id] = entry
+      if (offlinePrefixes.some(prefix => entry.path.startsWith(prefix))) nextSnapshot[id] = entry
     }
   }
   if (JSON.stringify(nextSnapshot) !== JSON.stringify(snapshot)) {
