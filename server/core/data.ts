@@ -748,11 +748,15 @@ function cleanupStaleBackupArtifacts(): void {
 }
 
 function backupStampMs(name: string): number {
-  const stamp = name.slice('videovault.db.bak-'.length)
-  const [y, mo, d, h, mi, s] = stamp.split('-').map(Number)
-  // The stamp is UTC but parses as local time; the few hours of skew do not
-  // matter to a 24h cadence or a 7-day retention tier.
-  return new Date(y, mo - 1, d, h, mi, s).getTime()
+  const match = /^videovault\.db\.bak-(\d{4})-(\d{2})-(\d{2})-(\d{2})-(\d{2})-(\d{2})/.exec(name)
+  if (!match) return 0
+  const [, y, mo, d, h, mi, s] = match.map(Number)
+  // The stamp is written with toISOString(), i.e. UTC. Parsing its fields as
+  // local time shifted every timestamp by the machine's offset (8 hours in
+  // UTC+8): the settings list showed the wrong creation time and the 7-day
+  // retention tier aged a backup up to a day early. Date.UTC is offset-blind.
+  // A same-second backup carries a millisecond suffix, which is ignored here.
+  return Date.UTC(y, mo - 1, d, h, mi, s)
 }
 
 // Retention: the newest DB_BACKUP_KEEP dailies always stay, plus the newest
@@ -892,10 +896,15 @@ function guardedPersist(write: () => void): void {
     if (code === 'ENOSPC' || code === 'SQLITE_FULL') {
       lastDiskFullAt = Date.now()
       console.error(`${new Date().toISOString()} [data] disk full — the database write was rejected:`, err)
+    } else if (databaseSwapInProgress) {
+      // Reloading from the half-swapped handle would overwrite the state the
+      // restore just installed. The write belongs to a background writer that
+      // is already being suspended; the caller logs and retries later.
+      console.error('[data] persist failed while the database was being restored:', err)
     } else {
       console.error('[data] persist failed — re-syncing in-memory state from the database:', err)
+      resyncMemoryFromDb()
     }
-    resyncMemoryFromDb()
     throw err
   }
 }
@@ -1733,7 +1742,7 @@ function initializePersistence(): void {
     // safety copy and the cache diff below apply here too.
     if (seededFresh && listDbBackups().length > 0) {
       console.error('[data] the database file was missing but backups exist — restoring the newest backup')
-      restoreDatabaseBackup()
+      restoreDatabaseBackupSync()
     }
   } catch (firstErr) {
     // A database written by a newer build is not recoverable by this one: the
@@ -1906,6 +1915,9 @@ export function listDatabaseBackupsDetailed(): DatabaseBackupEntry[] {
           createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : entry.createdAtMs,
           caches: raw.caches,
         }
+        // The manifest was written at backup time from the same clock the UI
+        // renders in, so it wins over the (second-resolution) file name.
+        if (typeof raw.createdAt === 'number') entry.createdAtMs = raw.createdAt
       }
     } catch { /* manifests are optional; the database copy is what matters */ }
     return entry
@@ -1931,13 +1943,33 @@ export interface DatabaseRestoreResult {
   missingTiers: string[]
 }
 
+// True from the moment a restore suspends the background writers until the new
+// handle is open again. Persist failures in that window must not resync the
+// in-memory state from a database that is mid-swap.
+let databaseSwapInProgress = false
+
+// Background writers (face pipeline, metadata backfill) run their own tickers
+// and persist through this module. A restore closes and reopens the handle
+// under them: an analysis or probe landing mid-swap writes to a closed handle.
+// data.ts cannot import those modules (they import it), so index.ts registers
+// their stop/drain/resume pair here at startup. Null in a test harness that
+// never starts them, which makes the restore fully synchronous.
+export interface BackgroundWriters {
+  suspend: () => Promise<void>
+  resume: () => void
+}
+let backgroundWriters: BackgroundWriters | null = null
+export function registerBackgroundWriters(writers: BackgroundWriters | null): void {
+  backgroundWriters = writers
+}
+
 // Restores a database backup (newest when unnamed) into the live server:
 // snapshots the current state first so a wrong choice stays recoverable,
 // swaps the files, reloads the in-memory state, then compares the backup's
 // manifest census against the surviving caches. Close/reopen mirrors the
 // boot-time recovery; Windows refuses to rename open files, so the handle
 // must go first.
-export function restoreDatabaseBackup(name?: string): DatabaseRestoreResult {
+function restoreDatabaseBackupSync(name?: string): DatabaseRestoreResult {
   const backups = listDbBackups()
   const target = name ?? backups[backups.length - 1]
   if (!target) throw new Error('No database backup exists to restore from')
@@ -2053,6 +2085,20 @@ export function restoreDatabaseBackup(name?: string): DatabaseRestoreResult {
   return { restoredFrom: target, safetyBackup: safetyBackup ? path.basename(safetyBackup) : null, counts, cacheDiff, missingTiers }
 }
 
+// Public restore: stop the background writers and let their in-flight work
+// settle before the handle is swapped, then resume them whatever the outcome.
+export async function restoreDatabaseBackup(name?: string): Promise<DatabaseRestoreResult> {
+  if (!backgroundWriters) return restoreDatabaseBackupSync(name)
+  await backgroundWriters.suspend()
+  databaseSwapInProgress = true
+  try {
+    return restoreDatabaseBackupSync(name)
+  } finally {
+    databaseSwapInProgress = false
+    backgroundWriters.resume()
+  }
+}
+
 initializePersistence()
 
 // The shared in-memory state: reads return it directly, mutations apply to it
@@ -2150,31 +2196,42 @@ function scrubVideoFromBackups(videoIds: string[]): number {
   if (!videoIds.length) return 0
   let scrubbed = 0
   for (const name of listDbBackups()) {
+    let backupDb: Database.Database | null = null
     try {
-      const backupDb = new Database(path.join(DATA_DIR, name))
+      backupDb = new Database(path.join(DATA_DIR, name))
       // better-sqlite3 only expands a bound array for an `IN (?)` placeholder; a
       // bare `= ?` throws RangeError on more than one value. Build one explicit
       // placeholder per id so a multi-video permanent delete really lands in
       // every backup instead of being swallowed by the catch below.
       const byId = [...new Set(videoIds)]
       const placeholders = byId.map(() => '?').join(', ')
+      // Older backups predate later tables (play_events, face_suppressed...).
+      // A DELETE against a missing table throws, which rolled the whole
+      // transaction back: the video then stayed in every such backup while the
+      // UI claimed it was unrecoverable. Scrub only the tables this file has.
+      const hasTable = backupDb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
       // Bind the transaction to a local before running it, like persistTags():
       // calling backupDb.transaction(fn)(...) as one expression leaves the body
       // with no reachable bindings for the placeholders under the test
       // harness, and the deletes would silently never run.
       const scrubBackup = backupDb.transaction(() => {
-        if (backupDb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'face_merge_history'").get()) {
-          deleteVideoMergeHistory(backupDb, byId)
+        if (hasTable.get('face_merge_history')) {
+          deleteVideoMergeHistory(backupDb!, byId)
         }
         for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'face_suppressed', 'library_snapshot', 'play_events', 'faces', 'collection_items']) {
-          backupDb.prepare(`DELETE FROM ${table} WHERE video_id IN (${placeholders})`).run(...byId)
+          if (!hasTable.get(table)) continue
+          backupDb!.prepare(`DELETE FROM ${table} WHERE video_id IN (${placeholders})`).run(...byId)
         }
       })
       scrubBackup()
-      backupDb.close()
       scrubbed++
     } catch (err) {
       console.error('[backup scrub]', name, err instanceof Error ? err.message : err)
+    } finally {
+      // Windows refuses to rename or delete a file whose handle is still open;
+      // a leaked handle here would also wedge pruneDbBackups and let data/
+      // grow without bound.
+      try { backupDb?.close() } catch { /* already closed */ }
     }
   }
   return scrubbed

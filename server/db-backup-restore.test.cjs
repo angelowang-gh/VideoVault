@@ -205,6 +205,26 @@ test('restore pays out: list, restore with cache diff, and a safety backup', asy
   await f.api('POST', '/api/library/db-backups/restore', { name: 'videovault.db.bak-nope' }, 404)
 })
 
+test('backup timestamps are read as UTC, and a manifest wins over the file name', async t => {
+  const f = await fixture(t)
+  // The stamp is written with toISOString(), i.e. UTC. Parsing it as local time
+  // reported a wrong creation time (8 hours off in UTC+8) and aged the 7-day
+  // retention tier early.
+  const plain = 'videovault.db.bak-2021-06-07-08-09-10'
+  fs.copyFileSync(f.DB_FILE, path.join(f.dataDir, plain))
+  const withManifest = 'videovault.db.bak-2022-01-02-03-04-05'
+  fs.copyFileSync(f.DB_FILE, path.join(f.dataDir, withManifest))
+  fs.writeFileSync(path.join(f.dataDir, `${withManifest}.manifest.json`),
+    JSON.stringify({ createdAt: 1234567890, caches: {} }))
+
+  const list = await f.api('GET', '/api/library/db-backups')
+  const byName = new Map(list.backups.map(entry => [entry.name, entry]))
+  assert.equal(byName.get(plain).createdAtMs, Date.UTC(2021, 5, 7, 8, 9, 10),
+    'the name carries a UTC timestamp and must be reported as such')
+  assert.equal(byName.get(withManifest).createdAtMs, 1234567890,
+    'the manifest createdAt is authoritative when present')
+})
+
 test('a deleted database file restores from the newest backup at boot', async t => {
   const f = await fixture(t)
   const tag = await f.api('POST', '/api/tags', { name: 'survivor', color: 'blue' })

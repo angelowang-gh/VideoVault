@@ -227,6 +227,49 @@ test('P0-1: purging several videos clears every row from every backup', async t 
     'an untouched video must keep its backup rows')
 })
 
+test('a permanent delete scrubs backups that predate later tables, without leaking the handle', async t => {
+  const f = await fixture(t, { count: 2 })
+  const doomed = f.ids[0]
+  const keeper = f.ids[1]
+  for (const id of [doomed, keeper]) {
+    await f.api('PUT', `/api/videos/${id}/meta`, { rating: 4, country: '', scene: '', person: '' })
+  }
+  assert.ok(f.state.backupDatabaseFile(), 'a backup should have been written')
+  const [backupName] = backupFiles(f.dataDir)
+  const backupPath = path.join(f.dataDir, backupName)
+
+  // Reshape the backup into what an older build wrote: play_events and
+  // face_suppressed did not exist yet. A DELETE against a missing table used to
+  // throw, roll the transaction back and leave the video in the backup while the
+  // UI announced it was gone for good.
+  const oldDb = new Database(backupPath)
+  try {
+    oldDb.pragma('journal_mode = DELETE')
+    oldDb.exec('DROP TABLE IF EXISTS play_events')
+    oldDb.exec('DROP TABLE IF EXISTS face_suppressed')
+  } finally {
+    oldDb.close()
+  }
+
+  fs.rmSync(path.join(f.library, `clip-${f.ids.indexOf(doomed)}.mp4`), { force: true })
+  f.state.exec('DELETE FROM library_snapshot WHERE video_id = ?', doomed)
+  const preview = await f.api('POST', '/api/library/orphans/cleanup/preview', { ids: [doomed] })
+  const cleaned = await f.api('POST', '/api/library/orphans/cleanup', { ids: [doomed], previewToken: preview.data.previewToken })
+  assert.equal(cleaned.data.backupsScrubbed, 1, `the old-shaped backup must still be scrubbed: ${JSON.stringify(cleaned.data)}`)
+
+  const check = new Database(backupPath, { readonly: true })
+  try {
+    assert.equal(check.prepare('SELECT COUNT(*) AS n FROM video_meta WHERE video_id = ?').get(doomed).n, 0,
+      'the purged video must be gone from the backup')
+    assert.equal(check.prepare('SELECT COUNT(*) AS n FROM video_meta WHERE video_id = ?').get(keeper).n, 1,
+      'an untouched video must keep its backup row')
+  } finally {
+    check.close()
+  }
+  // Windows refuses this if scrubVideoFromBackups leaked its handle.
+  fs.renameSync(backupPath, `${backupPath}.renamed`)
+})
+
 test('P0-2/P0-4: the ffmpeg pool stays whole across every way a job can end', async t => {
   const f = await fixture(t, { count: 2 })
 

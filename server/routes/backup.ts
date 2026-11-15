@@ -460,7 +460,7 @@ app.get('/api/library/db-backups', (req, res) => {
   res.json({ success: true, data: { backups: listDatabaseBackupsDetailed() } })
 })
 
-app.post('/api/library/db-backups/restore', (req, res) => {
+app.post('/api/library/db-backups/restore', async (req, res) => {
   if (!isLocalControlRequest(req)) {
     res.status(403).json({ success: false, error: 'Backup restore is only available to local clients' })
     return
@@ -475,7 +475,9 @@ app.post('/api/library/db-backups/restore', (req, res) => {
     return
   }
   try {
-    const result = restoreDatabaseBackup(body.name)
+    // Awaited: the restore stops the background writers and lets their
+    // in-flight work settle before swapping the handle.
+    const result = await restoreDatabaseBackup(body.name)
     // The restored database may carry a different folder list: re-sync the
     // watchers against what is now loaded.
     syncLibraryWatchers(loadData().scanPaths)

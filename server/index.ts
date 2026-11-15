@@ -7,7 +7,7 @@ import {
   loadData, backupDatabaseFile, listDbBackups, closeDatabase, getState,
   readLibrarySnapshotRows, execSql, selectSql, reloadData, resetBackupCheckGate, seedState,
   listDatabaseBackupsDetailed, restoreDatabaseBackup, stopWalCheckpointTimer,
-  DB_FILE, DATA_DIR, collectCacheStats, resetCacheStatsMemo,
+  registerBackgroundWriters, DB_FILE, DATA_DIR, collectCacheStats, resetCacheStatsMemo,
 } from './core/data'
 import { syncLibraryWatchers, closeLibraryWatchers, markProductionListening, verifyCopiedFile } from './core/scan'
 import { HLS_DIR } from './core/paths'
@@ -303,6 +303,21 @@ const staleHlsDirs = cleanupStaleHlsDirs()
 // stat/readdir, so one unreachable NAS share would hang boot before the first
 // request. The deferred pass below finishes it once the server is listening.
 try { enforceDerivedCacheLimit({ skipOrphans: true }) } catch (err) { console.error('[cache-evict]', err) }
+// A database restore swaps the handle under the background writers: stop them
+// and let the in-flight chunk settle first, then resume. They persist through
+// data.ts, which cannot import them without a cycle — so the pair is wired in
+// here, where both sides are already loaded.
+registerBackgroundWriters({
+  suspend: async () => {
+    stopFacePipeline()
+    stopMetaBackfill()
+    await Promise.all([drainFacePipeline(QUEUE_DRAIN_MS), drainMetaBackfill(QUEUE_DRAIN_MS)])
+  },
+  resume: () => {
+    startFacePipeline()
+    startMetaBackfill()
+  },
+})
 // The face pipeline is server-owned: it keeps draining (and pauses only when
 // explicitly asked) regardless of any browser tab.
 startFacePipeline()
