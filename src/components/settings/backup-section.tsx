@@ -33,7 +33,21 @@ export function BackupSection() {
       const result = await api.importAppData(file)
       await Promise.all([refreshVideos(), refreshTags(), refreshCountries(), refreshScenes(), refreshPersons(), refreshFaces()])
       const counts = result.counts
-      toast(`Imported ${counts.tags} tags · ${counts.videos} video metadata entries · ${counts.faces} faces · ${counts.watchRecords} watch records${result.backup ? ` (previous data backed up as ${result.backup})` : ''}`, 'success')
+      const restored = `${counts.tags} tags · ${counts.videos} video metadata entries · ${counts.faces} faces · ${counts.watchRecords} watch records${result.backup ? ` (previous data backed up as ${result.backup})` : ''}`
+      if (result.dropped.total > 0) {
+        // The server accepted what it could and rejected the rest; reporting a
+        // plain success here is exactly the silent loss this import must avoid.
+        const sections = Object.entries(result.dropped.bySection)
+          .sort((a, b) => b[1] - a[1])
+          .map(([section, n]) => `${n} ${section}`)
+          .join(', ')
+        const sample = result.dropped.details[0]
+        toast(`Imported with ${result.dropped.total} row(s) dropped (${sections})${sample ? ` — e.g. ${sample.section} "${sample.key}": ${sample.reason}` : ''}. Check the backup file before relying on it.`, 'error')
+        if (result.warning) toast(result.warning, 'error')
+        return
+      }
+      toast(`Imported ${restored}`, 'success')
+      if (result.warning) toast(result.warning, 'error')
     } catch (err) {
       toast(`Import failed: ${(err as Error).message}`, 'error')
     } finally {

@@ -3,10 +3,20 @@ import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, Vi
 const BASE = '/api'
 
 export class ApiError extends Error {
-  constructor(message: string, public readonly status: number) {
+  constructor(message: string, public readonly status: number, public readonly code?: string) {
     super(message)
     this.name = 'ApiError'
   }
+}
+
+// Full import report. The server rejects individual malformed rows instead of
+// failing the whole restore, so the UI must surface what did not make it.
+export interface AppDataImportResult {
+  counts: { tags: number; videos: number; faces: number; watchRecords: number }
+  datasets: Record<string, number> | null
+  backup: string | null
+  dropped: { total: number; bySection: Record<string, number>; details: Array<{ section: string; key: string; reason: string }> }
+  warning: string | null
 }
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
@@ -26,7 +36,7 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   if (res.status === 403 && /only available to local clients/i.test(message)) {
     throw new ApiError('This action is only available on the host machine', res.status)
   }
-  if (!res.ok || !json.success) throw new ApiError(message, res.status)
+  if (!res.ok || !json.success) throw new ApiError(message, res.status, json.code)
   return json.data as T
 }
 
@@ -279,14 +289,14 @@ export const api = {
   },
 
   // Client-side JSON sanity only; the server validates the structure before replacing.
-  importAppData: async (file: File): Promise<{ counts: { tags: number; videos: number; faces: number; watchRecords: number }; backup: string | null }> => {
+  importAppData: async (file: File): Promise<AppDataImportResult> => {
     let payload: unknown
     try {
       payload = JSON.parse(await file.text())
     } catch {
       throw new ApiError('The file is not valid JSON', 400)
     }
-    return request<{ counts: { tags: number; videos: number; faces: number; watchRecords: number }; backup: string | null }>('/app-data/import', {
+    return request<AppDataImportResult>('/app-data/import', {
       method: 'POST',
       body: JSON.stringify(payload),
     })

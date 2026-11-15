@@ -667,6 +667,9 @@ export interface ApiResponse<T> {
   success: boolean
   data?: T
   error?: string
+  // Machine-readable reason for failures the UI must handle differently, e.g.
+  // screenshots that only the host machine can regenerate.
+  code?: string
 }
 
 export function classifyResolution(w: number, h: number): Resolution {
