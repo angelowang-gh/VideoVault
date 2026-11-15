@@ -12,7 +12,7 @@ import { RatioMenu, SpeedMenu, ChapterMenu, QualityMenu, SubtitleMenu, AudioMenu
 import type { FitMode, RatioOption, QualityChoice } from './player/controls'
 import { pickRecommendations, ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, RecommendationsOverlay } from './player/overlays'
 import { useHlsPlayback } from './player/use-hls'
-import { usePoll } from '@/lib/use-poll'
+import { subscribeRemuxProgress } from '@/lib/remux-progress'
 import { useChromecast } from './player/use-chromecast'
 import { useTimelinePreview } from './player/use-timeline-preview'
 import { usePlaybackShortcuts } from './player/use-playback-shortcuts'
@@ -341,15 +341,19 @@ export function VideoPlayerPage() {
     return () => { cancelled = true }
   }, [id, videos])
 
-  // Live feedback while the server converts the container.
-  useEffect(() => { if (!remuxing || !video) setRemuxStatus(null) }, [remuxing, videoId])
-  const pollRemux = () => {
-    if (!video) return
-    api.getRemuxProgress(video.id)
-      .then(p => setRemuxStatus({ percent: p.percent, speed: p.speed }))
-      .catch(() => {})
-  }
-  usePoll(pollRemux, 1000, { enabled: remuxing && !!video })
+  // Live feedback while the server converts the container. Subscribing to the
+  // shared progress multiplexer keeps this page on the same single timer and
+  // request stream as the converting cards; a page-local 1s poll would be a
+  // second implementation of the same protocol, free to drift from the first.
+  useEffect(() => {
+    if (!remuxing || !videoId) {
+      setRemuxStatus(null)
+      return
+    }
+    return subscribeRemuxProgress(videoId, progress => {
+      setRemuxStatus({ percent: progress.percent, speed: progress.speed })
+    })
+  }, [remuxing, videoId])
 
   const revealFolder = async () => {
     if (!video || !isLocalClient) return
