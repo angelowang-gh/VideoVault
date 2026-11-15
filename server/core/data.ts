@@ -69,6 +69,10 @@ const DB_BACKUP_CHECK_INTERVAL_MS = 10 * 60 * 1000
 let db: Database.Database
 let data: AppData
 let lastBackupCheckAt = 0
+// Declared up here, not next to collectCacheStats: the pre-migration backup
+// runs during module evaluation (openDatabase → migrateDatabase), and a `let`
+// further down the file is still in its temporal dead zone at that point.
+let cacheStatsMemo: { stats: Record<string, { files: number; bytes: number }>; at: number } | null = null
 
 const DB_SCHEMA = `
 CREATE TABLE IF NOT EXISTS settings (
@@ -2443,7 +2447,6 @@ export function getSettingValue<T>(key: string, fallback: T): T {
 // memoized briefly. Backups read a census at most a few seconds stale, which
 // is fine for an informational manifest.
 const CACHE_STATS_TTL_MS = 5000
-let cacheStatsMemo: { stats: Record<string, { files: number; bytes: number }>; at: number } | null = null
 
 export function collectCacheStats(): Record<string, { files: number; bytes: number }> {
   if (cacheStatsMemo && Date.now() - cacheStatsMemo.at < CACHE_STATS_TTL_MS) return cacheStatsMemo.stats
