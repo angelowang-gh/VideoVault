@@ -1,7 +1,7 @@
 import path from 'path'
 import type { AppData } from '../core/types'
 import { app } from '../app'
-import { loadData, persistAllData, replaceState, backupDatabaseFile, DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_SHOTS_CACHE_LIMIT_BYTES, listDatabaseBackupsDetailed, restoreDatabaseBackup, readSupplementalExport, defaultMeta } from '../core/data'
+import { loadData, persistAllData, replaceState, backupDatabaseFile, DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_SHOTS_CACHE_LIMIT_BYTES, listDatabaseBackupsDetailed, restoreDatabaseBackup, readSupplementalExport, readEngineSettings, ENGINE_SETTING_KEYS, defaultMeta } from '../core/data'
 import type { SupplementalExport, DeletedVideoRecord } from '../core/data'
 import { DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS } from '../core/paths'
 import { isLocalControlRequest } from '../core/access'
@@ -11,6 +11,17 @@ import { syncLibraryWatchers } from '../core/scan'
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value)
+
+// Only keys this build actually reads may be written by an import; anything else
+// in the payload is ignored instead of landing as an arbitrary settings row.
+function readImportedEngineSettings(raw: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(raw)) return undefined
+  const settings: Record<string, unknown> = {}
+  for (const key of ENGINE_SETTING_KEYS) {
+    if (raw[key] !== undefined) settings[key] = raw[key]
+  }
+  return Object.keys(settings).length > 0 ? settings : undefined
+}
 
 const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
 const isStringArray = (value: unknown): value is string[] => Array.isArray(value) && value.every(entry => typeof entry === 'string')
@@ -225,7 +236,7 @@ function normalizeImportedWatchState(raw: Record<string, unknown>, dropped: Drop
   return watchState
 }
 
-function validateImportedAppData(raw: unknown): { data: AppData; supplement?: Partial<SupplementalExport>; dropped: ImportDropReport } | { error: string } {
+function validateImportedAppData(raw: unknown): { data: AppData; supplement?: Partial<SupplementalExport>; engineSettings?: Record<string, unknown>; dropped: ImportDropReport } | { error: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { error: 'The import must be a JSON object' }
   }
@@ -345,7 +356,12 @@ function validateImportedAppData(raw: unknown): { data: AppData; supplement?: Pa
   }
   const normalized = normalizeSupplement(value.datasets)
   if ('error' in normalized) return normalized
-  return { data, supplement: normalized.supplement, dropped: dropped.report() }
+  return {
+    data,
+    supplement: normalized.supplement,
+    engineSettings: readImportedEngineSettings(value.engineSettings),
+    dropped: dropped.report(),
+  }
 }
 
 app.get('/api/app-data/export', (req, res) => {
@@ -354,9 +370,10 @@ app.get('/api/app-data/export', (req, res) => {
     return
   }
   const data = loadData(true)
-  // formatVersion marks payloads that carry the supplemental tables; older
-  // exports import fine and simply leave those tables untouched.
-  const payload = { formatVersion: 2, ...data, datasets: readSupplementalExport() }
+  // formatVersion 3 adds engineSettings: engine/queue state that lives in the
+  // settings table but not in the AppData shape. Older exports still import and
+  // leave the local engine configuration untouched.
+  const payload = { formatVersion: 3, ...data, datasets: readSupplementalExport(), engineSettings: readEngineSettings() }
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
   res.setHeader('Content-Type', 'application/json; charset=utf-8')
   res.setHeader('Content-Disposition', `attachment; filename="app-data-${stamp}.json"`)
@@ -386,7 +403,7 @@ app.post('/api/app-data/import', (req, res) => {
   const backupPath = backupDatabaseFile()
   const backupName = backupPath ? path.basename(backupPath) : null
   try {
-    persistAllData(result.data, result.supplement)
+    persistAllData(result.data, result.supplement, undefined, result.engineSettings)
     replaceState(result.data)
   } catch (err) {
     console.error('[import] failed:', err)

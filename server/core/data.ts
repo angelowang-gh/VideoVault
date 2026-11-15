@@ -1507,6 +1507,38 @@ export function readSupplementalExport(): SupplementalExport {
   }
 }
 
+// Settings whose value comes from the AppData shape itself. An import replaces
+// exactly these.
+const APP_DATA_SETTING_KEYS = [
+  'scanPaths', 'countries', 'scenes', 'persons', 'scanPathDefaults',
+  'convertEncoder', 'convertQuality', 'cacheLimitBytes', 'shotsCacheLimitBytes', 'dlnaEnabled',
+] as const
+
+// Engine and queue configuration that shares the settings table with the ten
+// keys above but is not part of the AppData shape. Deleting it on import used to
+// unpause the face pipeline, reset clustering thresholds and the duplicate
+// prefix, clear the merge exclusion list, and drop the rating-provenance marker
+// so the next boot re-ran that migration over the freshly imported rows. These
+// keys are preserved unless the payload explicitly carries them.
+export const ENGINE_SETTING_KEYS = [
+  'faceEnginePaused', 'faceEngineNightOnly', 'faceEngineNightStart', 'faceEngineNightEnd',
+  'faceJoinSimilarity', 'faceAnchorJoinSimilarity', 'faceReclusterSimilarity', 'faceThreads',
+  'metaBackfillPaused', 'duplicatesPrefixMb', 'faceMergeExclusions', 'ratingProvenanceMigrated',
+] as const
+
+// The engine settings currently stored, for the export payload. Missing keys are
+// omitted so an import can tell "not configured" from "configured as default".
+export function readEngineSettings(): Record<string, unknown> {
+  const placeholders = ENGINE_SETTING_KEYS.map(() => '?').join(', ')
+  const rows = db.prepare(`SELECT key, value FROM settings WHERE key IN (${placeholders})`)
+    .all(...ENGINE_SETTING_KEYS) as Array<{ key: string; value: string }>
+  const settings: Record<string, unknown> = {}
+  for (const row of rows) {
+    try { settings[row.key] = JSON.parse(row.value) } catch { /* a malformed row stays local */ }
+  }
+  return settings
+}
+
 // Replace every table from an AppData-shaped object (import + legacy JSON
 // migration). Runs in one transaction so an interrupted import leaves the
 // previous state untouched. Tables covered only by `supplement` are left
@@ -1516,14 +1548,19 @@ export function readSupplementalExport(): SupplementalExport {
 // in the payload. Imports come from this build (current engine), while the
 // one-time legacy JSON migration carries browser face-api verdicts — writing
 // those as the current engine would make the server pipeline skip them forever.
-function persistAllData(next: AppData, supplement?: Partial<SupplementalExport>, faceEngine: string = FACE_ENGINE_ID): void {
+function persistAllData(next: AppData, supplement?: Partial<SupplementalExport>, faceEngine: string = FACE_ENGINE_ID, engineSettings?: Record<string, unknown>): void {
   const write = db.transaction(() => {
     // library_snapshot stays untouched unless the payload carries it: the
     // snapshot tracks the last on-disk scan and is independent of imported
     // metadata, exactly like the legacy import never rewrote it.
-    for (const table of ['settings', 'tags', 'video_tags', 'video_meta', 'face_processed', 'faces', 'face_clusters', 'face_suppressed', 'watch_state', 'collections', 'collection_items']) {
+    for (const table of ['tags', 'video_tags', 'video_meta', 'face_processed', 'faces', 'face_clusters', 'face_suppressed', 'watch_state', 'collections', 'collection_items']) {
       db.prepare(`DELETE FROM ${table}`).run()
     }
+    // Only the AppData-owned settings are replaced. Wiping the whole table also
+    // discarded engine/queue state and the one-time migration markers that an
+    // import has no replacement value for.
+    db.prepare(`DELETE FROM settings WHERE key IN (${APP_DATA_SETTING_KEYS.map(() => '?').join(', ')})`)
+      .run(...APP_DATA_SETTING_KEYS)
     if (supplement?.faceMergeHistory) db.prepare('DELETE FROM face_merge_history').run()
     if (supplement?.playEvents) db.prepare('DELETE FROM play_events').run()
     if (supplement?.recentlyDeleted) db.prepare('DELETE FROM recently_deleted').run()
@@ -1540,6 +1577,13 @@ function persistAllData(next: AppData, supplement?: Partial<SupplementalExport>,
     insertSetting.run('cacheLimitBytes', JSON.stringify(next.cacheLimitBytes ?? DEFAULT_CACHE_LIMIT_BYTES))
     insertSetting.run('shotsCacheLimitBytes', JSON.stringify(next.shotsCacheLimitBytes ?? DEFAULT_SHOTS_CACHE_LIMIT_BYTES))
     insertSetting.run('dlnaEnabled', JSON.stringify(next.dlnaEnabled ?? true))
+    // Engine/queue settings travel with the export. When the payload predates
+    // them nothing is written and the local values survive untouched.
+    const upsertSetting = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+    for (const key of ENGINE_SETTING_KEYS) {
+      const value = engineSettings?.[key]
+      if (value !== undefined) upsertSetting.run(key, JSON.stringify(value))
+    }
     const insertTag = db.prepare('INSERT INTO tags (id, name, color) VALUES (?, ?, ?)')
     for (const tag of next.tags) insertTag.run(tag.id, tag.name, tag.color)
     const insertVideoTag = db.prepare('INSERT INTO video_tags (video_id, tags) VALUES (?, ?)')

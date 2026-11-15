@@ -625,3 +625,48 @@ test('exported app data imports back to the identical state', async t => {
   const after = await f.exportData()
   assert.deepEqual(after, before, 'a full round trip must preserve every section')
 })
+
+test('import preserves engine settings it does not carry and exports them for other machines', async t => {
+  const source = await fixture(t)
+  source.server.state.exec(`INSERT OR REPLACE INTO settings (key, value) VALUES
+    ('faceEnginePaused', 'true'),
+    ('faceEngineNightOnly', 'false'),
+    ('faceJoinSimilarity', '0.82'),
+    ('faceThreads', '3'),
+    ('metaBackfillPaused', 'true'),
+    ('duplicatesPrefixMb', '4'),
+    ('faceMergeExclusions', '["alice"]'),
+    ('ratingProvenanceMigrated', '{"reset":3}')`)
+
+  const payload = await source.exportData()
+  assert.equal(payload.formatVersion, 3)
+  assert.deepEqual(payload.engineSettings, {
+    faceEnginePaused: true,
+    faceEngineNightOnly: false,
+    faceJoinSimilarity: 0.82,
+    faceThreads: 3,
+    metaBackfillPaused: true,
+    duplicatesPrefixMb: 4,
+    faceMergeExclusions: ['alice'],
+    ratingProvenanceMigrated: { reset: 3 },
+  })
+
+  // A payload from an older build carries no engineSettings. The local
+  // configuration must survive: wiping the table used to unpause the face
+  // pipeline, reset the clustering thresholds and drop the migration marker.
+  const target = await fixture(t)
+  target.server.state.exec(`INSERT OR REPLACE INTO settings (key, value) VALUES
+    ('faceEnginePaused', 'true'), ('faceMergeExclusions', '["bob"]')`)
+  await target.api('POST', '/api/app-data/import', minimalPayload())
+  const kept = await target.exportData()
+  assert.equal(kept.engineSettings.faceEnginePaused, true)
+  assert.deepEqual(kept.engineSettings.faceMergeExclusions, ['bob'])
+
+  // A v3 export restores the engine configuration on another database, and only
+  // keys this build knows are written.
+  const hostile = { ...payload, engineSettings: { ...payload.engineSettings, attackerKey: 'x' } }
+  await target.api('POST', '/api/app-data/import', hostile)
+  assert.deepEqual((await target.exportData()).engineSettings, payload.engineSettings)
+  assert.equal(target.server.state.select("SELECT key FROM settings WHERE key = 'attackerKey'").length, 0,
+    'unknown settings keys in a payload are ignored')
+})

@@ -388,6 +388,11 @@ test('the one-time migration resets legacy unmarked 3-stars and keeps marked val
     watchState: {}, collections: [],
   })
 
+  // A pre-split database never carried the marker. seedState replaces the data
+  // like an import, and an import now preserves engine settings (including this
+  // marker), so drop it explicitly to model that legacy shape.
+  f.state.exec("DELETE FROM settings WHERE key = 'ratingProvenanceMigrated'")
+
   // `current` always tracks the live server so a failed assertion still
   // closes the last open database before the teardown removes the temp dir.
   let current = f
