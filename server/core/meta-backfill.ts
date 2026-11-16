@@ -42,6 +42,13 @@ let startedAt = 0
 let finishedAt: number | null = null
 let lastError: string | null = null
 const attempts = new Map<string, { count: number; lastAt: number }>()
+// Cursor queue: derived once when a drain starts, not after every CHUNK. The
+// old loop re-walked every scan path for each group of 4 videos, which made a
+// five-figure library pay a full recursive scan N/4 times (quadratic). Status
+// reads this snapshot instead of re-deriving it on every poll.
+let pendingQueue: Array<{ id: string; path: string }> = []
+let queueSnapshot = { pending: 0, undecodable: 0 }
+let queueSnapshotReady = false
 
 function isPaused(): boolean {
   return getSettingValue<boolean>('metaBackfillPaused', false)
@@ -58,11 +65,13 @@ function metaIncomplete(id: string): boolean {
     || typeof meta?.codec !== 'string'
 }
 
-// includeSaturated=false (the queue) excludes everything this process cannot
-// fill: decode-failed sources and attempts-exhausted ones.
-function computePending(includeSaturated: boolean): Array<{ id: string; path: string }> {
+// One full walk derives both the work queue and the uncountable set in a single
+// pass: files this process cannot fill (decode-failed, attempts exhausted) are
+// counted as undecodable but kept out of the queue.
+function computeQueue(): { queue: Array<{ id: string; path: string }>; undecodable: number } {
   const data = loadData()
-  const pending: Array<{ id: string; path: string }> = []
+  const queue: Array<{ id: string; path: string }> = []
+  let undecodable = 0
   const now = Date.now()
   for (const scanPath of data.scanPaths) {
     for (const entry of scanDirectoryRaw(scanPath)) {
@@ -71,26 +80,34 @@ function computePending(includeSaturated: boolean): Array<{ id: string; path: st
         attempts.delete(entry.id)
         continue
       }
-      if (!includeSaturated) {
-        if (isDecodeFailureCached(entry.id)) continue
-        const tried = attempts.get(entry.id)
-        if (tried && tried.count >= MAX_ATTEMPTS && now - tried.lastAt < ATTEMPT_RETRY_MS) continue
+      const tried = attempts.get(entry.id)
+      if (isDecodeFailureCached(entry.id)
+        || (tried && tried.count >= MAX_ATTEMPTS && now - tried.lastAt < ATTEMPT_RETRY_MS)) {
+        undecodable++
+        continue
       }
-      pending.push({ id: entry.id, path: entry.path })
+      queue.push({ id: entry.id, path: entry.path })
     }
   }
-  return pending
+  return { queue, undecodable }
 }
 
-// One drain pass: probe CHUNK pending videos, then re-decide. Recomputing the
-// pending list between chunks keeps the queue honest about files added or
-// removed mid-drain, and a decode failure recorded by a chunk immediately
-// retires its video instead of looping on it.
+function refreshQueue(): void {
+  const { queue, undecodable } = computeQueue()
+  pendingQueue = queue
+  queueSnapshot = { pending: queue.length, undecodable }
+  queueSnapshotReady = true
+}
+
+// One drain pass: pop CHUNK ids off the cursor and probe them. The queue was
+// derived once at the start (or when exhausted), so probing N videos costs one
+// walk instead of N/4. A refresh at the end folds newly decode-failed files
+// into the status snapshot for the next poll.
 async function drainOnce(): Promise<void> {
   for (let guard = 0; guard < 100_000; guard++) {
-    const pending = computePending(false)
-    if (pending.length === 0) return
-    const chunk = pending.slice(0, CHUNK)
+    if (pendingQueue.length === 0) refreshQueue()
+    if (pendingQueue.length === 0) return
+    const chunk = pendingQueue.splice(0, CHUNK)
     await Promise.all(chunk.map(entry => {
       const tried = attempts.get(entry.id)
       // A parked video that came back after ATTEMPT_RETRY_MS gets a fresh
@@ -102,8 +119,13 @@ async function drainOnce(): Promise<void> {
       return captureProbeMeta(entry.id, entry.path, 'background')
     }))
     processedThisRun += chunk.length
-    if (isPaused() || process.env.VIDEOVAULT_META_BACKFILL === '0') return
+    queueSnapshot.pending = pendingQueue.length
+    if (isPaused() || process.env.VIDEOVAULT_META_BACKFILL === '0') {
+      refreshQueue()
+      return
+    }
   }
+  refreshQueue()
 }
 
 // Same rule as the face pipeline: the tick is the whole background loop, so a
@@ -125,7 +147,8 @@ async function tickOnce(): Promise<void> {
   // Same gate as the face pipeline: the VM test harness stubs app.listen, and
   // an idle-looking runner must not start walking folders or forking ffmpeg.
   if (!isProductionListening()) return
-  if (computePending(false).length === 0) {
+  refreshQueue()
+  if (queueSnapshot.pending === 0) {
     if (startedAt) finishedAt = Date.now()
     return
   }
@@ -178,13 +201,14 @@ export function drainMetaBackfill(deadlineMs: number): Promise<void> {
 }
 
 export function getMetaBackfillStatus(): MetaBackfillStatus {
-  const queue = computePending(false)
-  const missing = computePending(true)
+  // Read the tick snapshot: status polling must not walk every scan path. The
+  // first read seeds it once (the test harness never runs a production tick).
+  if (!queueSnapshotReady) refreshQueue()
   return {
     running: draining,
     paused: isPaused(),
-    pending: queue.length,
-    undecodable: Math.max(0, missing.length - queue.length),
+    pending: queueSnapshot.pending,
+    undecodable: queueSnapshot.undecodable,
     processed: processedThisRun,
     startedAt,
     finishedAt,
@@ -205,4 +229,7 @@ export function __resetMetaBackfillForTests(): void {
   finishedAt = null
   lastError = null
   attempts.clear()
+  pendingQueue = []
+  queueSnapshot = { pending: 0, undecodable: 0 }
+  queueSnapshotReady = false
 }

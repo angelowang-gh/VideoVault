@@ -157,6 +157,13 @@ function queueWaiter(run: () => void, background: boolean): boolean {
   return true
 }
 
+// Domain jobs that drive their own ffmpeg children (remux, HLS) must not use
+// the uncapped `deferFfmpegLaunch`: one endpoint with a retry loop could grow
+// the waiter list without bound. Returns false when the queue is full.
+export function tryDeferFfmpegLaunch(launch: () => void, priority: FfmpegPriority = 'foreground'): boolean {
+  return queueWaiter(launch, priority === 'background')
+}
+
 // Run a pooled ffmpeg process and collect stderr for parsing (scene
 // detection, probing). The pool bounds concurrency with thumbnail generation.
 function runFfmpegCollect(args: string[], timeoutMs = 60000, priority: FfmpegPriority = 'foreground'): Promise<string> {

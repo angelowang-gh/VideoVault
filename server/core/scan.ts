@@ -213,25 +213,30 @@ const scanUnreadableDirs = new Map<string, Set<string>>()
 let scanSnapshotsAllowed = true
 
 // Signature of the whole tree below a scan path: one readdir per directory plus
-// a stat per directory, but no per-file stats, so it stays far cheaper than the
-// full scan it guards. Directory mtimes change whenever a direct child is
-// created, deleted or renamed, so every add, delete and move anywhere below the
-// scan path is caught immediately. The signature stays a plain string: it is
-// only ever compared, never digested.
+// a stat per entry. Directory mtimes catch adds/deletes/renames; file size and
+// mtime catch in-place replacement or re-encoding under the same name (the old
+// name-only signature never noticed, leaving a stale cached entry and a stale
+// snapshot size that broke move pairing). Kept a plain string: only compared,
+// never digested.
 function computeRootSignature(dirPath: string): string | null {
   try {
     let signature = ''
     const visit = (dir: string, prefix: string) => {
       const items = fs.readdirSync(dir, { withFileTypes: true })
       for (const item of items) {
+        const full = path.join(dir, item.name)
+        let mtimeMs = 0
+        let size = 0
+        try {
+          const stat = fs.statSync(full)
+          size = stat.size
+          mtimeMs = stat.mtimeMs
+        } catch { /* unreadable or vanished: the name still distinguishes it */ }
         if (item.isDirectory()) {
-          const sub = path.join(dir, item.name)
-          let mtimeMs = 0
-          try { mtimeMs = fs.statSync(sub).mtimeMs } catch { /* unreadable: the name still distinguishes it */ }
           signature += `${prefix}${item.name}|d|${mtimeMs}\n`
-          visit(sub, `${prefix}${item.name}/`)
+          visit(full, `${prefix}${item.name}/`)
         } else {
-          signature += `${prefix}${item.name}|${item.isFile() ? 'f' : 'o'}\n`
+          signature += `${prefix}${item.name}|${item.isFile() ? 'f' : 'o'}|${size}|${mtimeMs}\n`
         }
       }
     }
@@ -246,21 +251,26 @@ function computeRootSignature(dirPath: string): string | null {
 // tree, so signatures computed on the cold (synchronous) path stay comparable
 // with the ones the background revalidation produces. Running off the request
 // thread is the whole point: the sync version blocks the event loop for as
-// long as the tree has directories.
+// long as the tree has entries.
 async function computeRootSignatureAsync(dirPath: string): Promise<string | null> {
   try {
     let signature = ''
     const visit = async (dir: string, prefix: string): Promise<void> => {
       const items = await fsp.readdir(dir, { withFileTypes: true })
       for (const item of items) {
+        const full = path.join(dir, item.name)
+        let mtimeMs = 0
+        let size = 0
+        try {
+          const stat = await fsp.stat(full)
+          size = stat.size
+          mtimeMs = stat.mtimeMs
+        } catch { /* unreadable or vanished: the name still distinguishes it */ }
         if (item.isDirectory()) {
-          const sub = path.join(dir, item.name)
-          let mtimeMs = 0
-          try { mtimeMs = (await fsp.stat(sub)).mtimeMs } catch { /* unreadable: the name still distinguishes it */ }
           signature += `${prefix}${item.name}|d|${mtimeMs}\n`
-          await visit(sub, `${prefix}${item.name}/`)
+          await visit(full, `${prefix}${item.name}/`)
         } else {
-          signature += `${prefix}${item.name}|${item.isFile() ? 'f' : 'o'}\n`
+          signature += `${prefix}${item.name}|${item.isFile() ? 'f' : 'o'}|${size}|${mtimeMs}\n`
         }
       }
     }
@@ -317,6 +327,10 @@ async function scanDirectoryRawAsync(dirPath: string): Promise<RawVideoEntry[]> 
 // at most one start per interval, so a burst of requests costs one walk.
 const scanRevalidateInFlight = new Map<string, Promise<void>>()
 const scanRevalidateStartedAt = new Map<string, number>()
+// A watcher `change` is an in-place edit (overwrite, re-encode) that can leave
+// directory mtimes untouched; consume this flag to force one rewalk even if
+// the signature happens to compare equal (coarse mtime resolution).
+const forceScanRevalidate = new Set<string>()
 const SCAN_REVALIDATE_MIN_INTERVAL_MS = 2000
 
 function scheduleScanRevalidate(dirPath: string): void {
@@ -328,6 +342,7 @@ function scheduleScanRevalidate(dirPath: string): void {
   const now = Date.now()
   if (now - (scanRevalidateStartedAt.get(dirPath) ?? 0) < SCAN_REVALIDATE_MIN_INTERVAL_MS) return
   scanRevalidateStartedAt.set(dirPath, now)
+  const force = forceScanRevalidate.delete(dirPath)
   const work = (async () => {
     const signature = await computeRootSignatureAsync(dirPath)
     if (scanCache.get(dirPath) !== cached) return
@@ -336,7 +351,7 @@ function scheduleScanRevalidate(dirPath: string): void {
       structureVersion++
       return
     }
-    if (cached && cached.rootSignature === signature) return
+    if (!force && cached && cached.rootSignature === signature) return
     const entries = await scanDirectoryRawAsync(dirPath)
     const afterSignature = await computeRootSignatureAsync(dirPath)
     // Never overwrite a newer scan or accept a tree that changed mid-walk.
@@ -454,6 +469,7 @@ function invalidateScanCache(dirPath?: string): void {
     scanCache.clear()
     scanUnreadableDirs.clear()
     scanCacheInvalidatedPaths.clear()
+    forceScanRevalidate.clear()
     scanSnapshotsAllowed = false
   }
   scanCacheGeneration++
@@ -587,7 +603,14 @@ function syncLibraryWatchers(scanPaths: string[]): void {
   })
   const relevant = new Set(['add', 'change', 'unlink', 'addDir', 'unlinkDir'])
   watcher.on('all', (event: string, changedPath: string) => {
-    if (relevant.has(event)) noteLibraryStructureChanged(changedPath)
+    if (!relevant.has(event)) return
+    // An in-place change may keep both the name and the directory mtime; mark
+    // its root so the revalidation rewalks instead of trusting the signature.
+    if (event === 'change') {
+      const root = scanPathForChange(changedPath)
+      if (root) forceScanRevalidate.add(root)
+    }
+    noteLibraryStructureChanged(changedPath)
   })
   watcher.on('error', (err: unknown) => console.error('[watch]', err instanceof Error ? err.message : err))
   libraryWatcher = watcher

@@ -2388,52 +2388,107 @@ function deleteSnapshotRow(videoId: string): void {
 }
 
 // A permanent delete must not survive in the daily backups either: open each
-// backup and drop every row referencing the video. Best-effort — a backup that
-// cannot be opened is skipped and logged. Returns how many backups were
-// scrubbed.
+// backup and drop every row referencing the video. One backup at a time — the
+// caller yields to the event loop between files so a large history never blocks
+// video streaming for seconds. Best-effort: a backup that cannot be opened is
+// skipped and logged.
+function scrubOneBackup(name: string, byId: string[]): boolean {
+  let backupDb: Database.Database | null = null
+  try {
+    backupDb = new Database(path.join(DATA_DIR, name))
+    // better-sqlite3 only expands a bound array for an `IN (?)` placeholder; a
+    // bare `= ?` throws RangeError on more than one value. Build one explicit
+    // placeholder per id so a multi-video permanent delete really lands in
+    // every backup instead of being swallowed by the catch below.
+    const placeholders = byId.map(() => '?').join(', ')
+    // Older backups predate later tables (play_events, face_suppressed...).
+    // A DELETE against a missing table throws, which rolled the whole
+    // transaction back: the video then stayed in every such backup while the
+    // UI claimed it was unrecoverable. Scrub only the tables this file has.
+    const hasTable = backupDb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+    // Bind the transaction to a local before running it, like persistTags():
+    // calling backupDb.transaction(fn)(...) as one expression leaves the body
+    // with no reachable bindings for the placeholders under the test
+    // harness, and the deletes would silently never run.
+    const scrubBackup = backupDb.transaction(() => {
+      if (hasTable.get('face_merge_history')) {
+        deleteVideoMergeHistory(backupDb!, byId)
+      }
+      for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'face_suppressed', 'library_snapshot', 'play_events', 'faces', 'collection_items']) {
+        if (!hasTable.get(table)) continue
+        backupDb!.prepare(`DELETE FROM ${table} WHERE video_id IN (${placeholders})`).run(...byId)
+      }
+    })
+    scrubBackup()
+    return true
+  } catch (err) {
+    console.error('[backup scrub]', name, err instanceof Error ? err.message : err)
+    return false
+  } finally {
+    // Windows refuses to rename or delete a file whose handle is still open;
+    // a leaked handle here would also wedge pruneDbBackups and let data/
+    // grow without bound.
+    try { backupDb?.close() } catch { /* already closed */ }
+  }
+}
+
 function scrubVideoFromBackups(videoIds: string[]): number {
   if (!videoIds.length) return 0
+  const byId = [...new Set(videoIds)]
   let scrubbed = 0
-  for (const name of listDbBackups()) {
-    let backupDb: Database.Database | null = null
-    try {
-      backupDb = new Database(path.join(DATA_DIR, name))
-      // better-sqlite3 only expands a bound array for an `IN (?)` placeholder; a
-      // bare `= ?` throws RangeError on more than one value. Build one explicit
-      // placeholder per id so a multi-video permanent delete really lands in
-      // every backup instead of being swallowed by the catch below.
-      const byId = [...new Set(videoIds)]
-      const placeholders = byId.map(() => '?').join(', ')
-      // Older backups predate later tables (play_events, face_suppressed...).
-      // A DELETE against a missing table throws, which rolled the whole
-      // transaction back: the video then stayed in every such backup while the
-      // UI claimed it was unrecoverable. Scrub only the tables this file has.
-      const hasTable = backupDb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
-      // Bind the transaction to a local before running it, like persistTags():
-      // calling backupDb.transaction(fn)(...) as one expression leaves the body
-      // with no reachable bindings for the placeholders under the test
-      // harness, and the deletes would silently never run.
-      const scrubBackup = backupDb.transaction(() => {
-        if (hasTable.get('face_merge_history')) {
-          deleteVideoMergeHistory(backupDb!, byId)
-        }
-        for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'face_suppressed', 'library_snapshot', 'play_events', 'faces', 'collection_items']) {
-          if (!hasTable.get(table)) continue
-          backupDb!.prepare(`DELETE FROM ${table} WHERE video_id IN (${placeholders})`).run(...byId)
-        }
-      })
-      scrubBackup()
-      scrubbed++
-    } catch (err) {
-      console.error('[backup scrub]', name, err instanceof Error ? err.message : err)
-    } finally {
-      // Windows refuses to rename or delete a file whose handle is still open;
-      // a leaked handle here would also wedge pruneDbBackups and let data/
-      // grow without bound.
-      try { backupDb?.close() } catch { /* already closed */ }
-    }
-  }
+  for (const name of listDbBackups()) if (scrubOneBackup(name, byId)) scrubbed++
   return scrubbed
+}
+
+// Serial background scrub: the destructive request only enqueues the ids and
+// reports how many backups will be touched, while the worker walks them one at
+// a time on setImmediate so streaming requests interleave instead of stalling.
+let backgroundScrubEnabled = false
+export function enableBackgroundBackupScrub(): void { backgroundScrubEnabled = true }
+const pendingScrubs: string[][] = []
+let scrubPumpRunning = false
+let scrubStatus = { running: false, queued: 0, scrubbed: 0, lastError: null as string | null }
+export function getBackupScrubStatus(): { running: boolean; queued: number; scrubbed: number; lastError: string | null } {
+  return { ...scrubStatus }
+}
+
+function pumpBackupScrub(): void {
+  if (scrubPumpRunning || pendingScrubs.length === 0) return
+  scrubPumpRunning = true
+  scrubStatus.running = true
+  void (async () => {
+    while (pendingScrubs.length) {
+      const ids = pendingScrubs.shift()!
+      scrubStatus.queued = pendingScrubs.length
+      const byId = [...new Set(ids)]
+      try {
+        for (const name of listDbBackups()) {
+          // One backup per tick: a several-hundred-MB history must not hold the
+          // event loop for the whole batch.
+          await new Promise<void>(resolve => setImmediate(resolve))
+          if (scrubOneBackup(name, byId)) scrubStatus.scrubbed++
+        }
+      } catch (err) {
+        scrubStatus.lastError = err instanceof Error ? err.message : String(err)
+      }
+    }
+  })().finally(() => {
+    scrubPumpRunning = false
+    scrubStatus.running = false
+  })
+}
+
+// Returns the number of backups that will be scrubbed. The VM test harness
+// never enables the background worker, so tests keep the synchronous,
+// immediately-verifiable behavior; the real listener queues instead.
+function queueBackupScrub(videoIds: string[]): number {
+  if (!videoIds.length) return 0
+  if (!backgroundScrubEnabled) return scrubVideoFromBackups(videoIds)
+  const count = listDbBackups().length
+  pendingScrubs.push([...videoIds])
+  scrubStatus.queued = pendingScrubs.length
+  pumpBackupScrub()
+  return count
 }
 
 
@@ -2585,7 +2640,7 @@ export {
   persistSuppressedFaces,
   persistVideoMigration, persistVideoPurge, persistAllData, listLegacyBackups, readLegacyAppData,
   readLegacySnapshot, renameMigratedFile, loadData, stashDeletedVideo, persistDeletedRecord,
-  deleteDeletedRow, deleteSnapshotRow, scrubVideoFromBackups, defaultMeta, DB_FILE, DATA_DIR,
+  deleteDeletedRow, deleteSnapshotRow, scrubVideoFromBackups, queueBackupScrub, defaultMeta, DB_FILE, DATA_DIR,
   recordPlayEvent, persistWatchProgress, getPlayStats, getBackupHealth, stopWalCheckpointTimer,
   // waitForPendingAutoBackup is exported inline above (duplicate export here
   // would break the bundle build).

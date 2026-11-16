@@ -14,7 +14,7 @@ import {
 import {
   streamFile, parseRangeHeader, THUMB_WIDTH, runFfmpeg, runFfmpegCollect, captureProbeMeta, probeVideoInfoCached,
   isDecodeFailureCached, recordDecodeFailure, clearDecodeFailure, isFfmpegCancelled, isFfmpegQueueFull, waitProbeJobsIdle,
-  acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, trackFfmpegProcess,
+  acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, tryDeferFfmpegLaunch, trackFfmpegProcess,
   type FfmpegPriority,
 } from '../core/media'
 import { clientKey, isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
@@ -97,9 +97,23 @@ app.get('/video-stream/:videoId', async (req, res) => {
         return
       }
       const duration = loadData().videoMeta[videoId]?.duration
-      const ok = await remuxToMp4(videoId, resolved.path, duration)
+      // A full-file remux can run for minutes. If the browser navigates away,
+      // stop its ffmpeg child instead of transcoding to completion for nobody.
+      let clientGone = res.destroyed
+      const releaseWaiter = trackRemuxWaiter(videoId, res)
+      res.on('close', () => {
+        if (!res.writableEnded) clientGone = true
+        releaseWaiter(clientGone)
+      })
+      let ok = false
+      try {
+        ok = await remuxToMp4(videoId, resolved.path, duration)
+      } finally {
+        releaseWaiter(clientGone)
+      }
+      if (clientGone) return
       if (!ok) {
-        res.status(409).json({ success: false, error: 'The streams in this file cannot be remuxed into a browser-compatible container' })
+        res.status(409).json({ success: false, error: 'The streams in this file cannot be remuxed into a browser-compatible container or the transcode queue is full' })
         return
       }
       servePath = remuxedPath
@@ -371,11 +385,47 @@ function setTerminalProgress<T>(map: Map<string, T>, key: string, entry: T, ttlM
 }
 
 const remuxJobs = new Map<string, Promise<boolean>>()
+// Live children by video so a client disconnect can kill only its own remux.
+const remuxProcs = new Map<string, ReturnType<typeof spawn>>()
+// Remuxes are full-file copies: cap them independently of the short-lived pool
+// jobs so a burst of ?remux=1 requests cannot monopolize every ffmpeg slot.
+const REMUX_MAX_ACTIVE = 2
+let remuxActive = 0
+// Responses awaiting one remux job (several viewers can share it). The job is
+// only cancelled once the last of them disconnects.
+const remuxWaiters = new Map<string, Set<express.Response>>()
+
+export function cancelRemux(videoId: string): void {
+  const proc = remuxProcs.get(videoId)
+  if (proc) {
+    try { proc.kill() } catch { /* already gone */ }
+  }
+}
+
+function trackRemuxWaiter(videoId: string, res: express.Response): (disconnected: boolean) => void {
+  let waiters = remuxWaiters.get(videoId)
+  if (!waiters) { waiters = new Set(); remuxWaiters.set(videoId, waiters) }
+  waiters.add(res)
+  let released = false
+  return (disconnected: boolean) => {
+    if (released) return
+    released = true
+    waiters!.delete(res)
+    if (waiters!.size === 0) {
+      remuxWaiters.delete(videoId)
+      // Only a genuine disconnect cancels; a successful caller finishing its
+      // range request must not kill the shared remux for a still-active viewer.
+      if (disconnected) cancelRemux(videoId)
+    }
+  }
+}
 
 // Exported for the spawn-failure leak regression tests (ffmpeg-pool.test.cjs).
 export function remuxToMp4(videoId: string, videoPath: string, durationSeconds: number | undefined): Promise<boolean> {
   const pending = remuxJobs.get(videoId)
   if (pending) return pending
+  if (remuxActive >= REMUX_MAX_ACTIVE) return Promise.resolve(false)
+  remuxActive++
   const job = (async () => {
     const outPath = getRemuxPath(videoId)
     if (fs.existsSync(outPath) && fs.statSync(outPath).size > 0) return true
@@ -392,6 +442,8 @@ export function remuxToMp4(videoId: string, videoPath: string, durationSeconds: 
         if (settled) return
         settled = true
         releaseFfmpegSlot()
+        remuxProcs.delete(videoId)
+        remuxActive--
         resolve(ok)
       }
       // Runs one ffmpeg attempt. The caller already holds a pool slot, and the
@@ -420,6 +472,7 @@ export function remuxToMp4(videoId: string, videoPath: string, durationSeconds: 
           '-i', toExternalPath(videoPath), ...streamArgs, '-movflags', '+faststart', '-f', 'mp4', toExternalPath(tmpPath),
         ], { windowsHide: true })
         trackFfmpegProcess(proc)
+        remuxProcs.set(videoId, proc)
         proc.stdout?.on('data', (d: Buffer) => {
           buffer += d.toString()
           const lines = buffer.split('\n')
@@ -467,7 +520,12 @@ export function remuxToMp4(videoId: string, videoPath: string, durationSeconds: 
       }
       const launch = () => {
         if (!acquireFfmpegSlot()) {
-          deferFfmpegLaunch(launch)
+          // The old uncapped defer let a burst of remuxes grow the wait list
+          // without bound and starve every other ffmpeg user.
+          if (!tryDeferFfmpegLaunch(launch)) {
+            setTerminalProgress(remuxProgress, videoId, { percent: 0, speed: null, running: false, error: 'transcode queue is full' })
+            finish(false)
+          }
           return
         }
         spawnAttempt()
@@ -1120,20 +1178,21 @@ async function requestHlsManifest(res: express.Response, videoId: string, qualit
     return
   }
   ensureFreshHlsState(videoId, quality, audio)
+  const key = hlsJobKey(videoId, quality, audio)
   // A recent genuine failure (ffmpeg died on the source) blocks immediate
   // restarts — the retry would burn a transcode slot to fail the same way.
-  const cooled = activeHlsFailureCooldown(hlsJobKey(videoId, quality, audio))
-  if (cooled && !hlsJobs.has(hlsJobKey(videoId, quality, audio))) {
+  const cooled = activeHlsFailureCooldown(key)
+  if (cooled && !hlsJobs.has(key)) {
     res.status(503).json({
       success: false,
       error: `Live transcoding of this video failed recently (${cooled.error}). Retry is paused for a few minutes — the source file may be corrupt or unreadable.`,
     })
     return
   }
-  // Concurrency cap: abandon stale jobs to make room, otherwise refuse. The
-  // client surfaces the refusal through the decode-failure panel with a
-  // working retry once a slot frees up.
-  if (hlsJobs.size >= HLS_MAX_CONCURRENT) {
+  // Concurrency cap: a viewer joining an EXISTING job must never be refused —
+  // startHlsTranscode reuses the same key, so there is no extra transcode. Only
+  // a genuinely new key competes for the fixed slot budget.
+  if (!hlsJobs.has(key) && hlsJobs.size >= HLS_MAX_CONCURRENT) {
     const idle = [...hlsJobs.values()]
       .filter(job => Date.now() - job.lastActivity > HLS_EVICT_IDLE_MS)
       .sort((a, b) => a.lastActivity - b.lastActivity)

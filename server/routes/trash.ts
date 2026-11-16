@@ -4,7 +4,7 @@ import { spawn } from 'child_process'
 import type { AppData } from '../core/types'
 import { app } from '../app'
 import type { DeletedVideoRecord } from '../core/data'
-import { loadData, getRecentlyDeleted, setRecentlyDeleted, deleteDeletedRow, scrubVideoFromBackups, persistCollections, persistVideoMeta, persistVideoTags, persistWatch, reloadData, withDbTransaction } from '../core/data'
+import { loadData, getRecentlyDeleted, setRecentlyDeleted, deleteDeletedRow, queueBackupScrub, persistCollections, persistVideoMeta, persistVideoTags, persistWatch, reloadData, withDbTransaction } from '../core/data'
 import { purgeVideoData, invalidateScanCache } from '../core/scan'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
 import { isLocalControlRequest } from '../core/access'
@@ -327,10 +327,12 @@ app.post('/api/trash/:videoId/purge', async (req, res) => {  if (!isLocalControl
     // the purge. The daily backups get scrubbed as well, so "archaeology" in
     // videovault.db.bak-* finds nothing.
     purgeVideoData(loadData(), videoId)
-    const backupsScrubbed = scrubVideoFromBackups([videoId])
+    // The backup scrub is serialized in the background; the response reports
+    // how many backup files were queued, not a synchronous rewrite of them.
+    const backupsScrubbed = queueBackupScrub([videoId])
     setRecentlyDeleted(getRecentlyDeleted().filter(entry => entry.videoId !== videoId))
     deleteDeletedRow(videoId)
-    res.json({ success: true, data: { purged, backupsScrubbed } })
+    res.json({ success: true, data: { purged, backupsScrubbed, scrubQueued: true } })
   } catch (err) {
     res.status(500).json({ success: false, error: `Purge failed: ${(err as Error).message}` })
   }

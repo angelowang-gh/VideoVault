@@ -2,7 +2,7 @@ import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import express from 'express'
-import { isLocalControlRequest } from './access'
+import { clientKey, isLocalControlRequest } from './access'
 import { DATA_DIR } from './paths'
 
 // --- Access password (opt-in LAN protection) ---
@@ -231,9 +231,11 @@ function sanitizeNext(url: string | undefined): string | null {
   return url
 }
 
+// Bucket by the same clientKey every other limiter uses. Behind a reverse
+// proxy every socket is the proxy address — a raw-remote bucket let one bad
+// client lock out the whole household for 15 minutes.
 export function loginRateLimited(req: express.Request, res: express.Response): boolean {
-  const remote = req.socket.remoteAddress || 'unknown'
-  if (loginBlocked(remote)) {
+  if (loginBlocked(clientKey(req))) {
     res.status(429).json({ success: false, error: 'Too many failed attempts — try again later' })
     return true
   }
@@ -241,11 +243,11 @@ export function loginRateLimited(req: express.Request, res: express.Response): b
 }
 
 export function noteLoginFailure(req: express.Request): void {
-  recordLoginFailure(req.socket.remoteAddress || 'unknown')
+  recordLoginFailure(clientKey(req))
 }
 
 export function noteLoginSuccess(req: express.Request): void {
-  loginFailures.delete(req.socket.remoteAddress || 'unknown')
+  loginFailures.delete(clientKey(req))
 }
 
 // Test hooks: each fixture compiles a fresh module, but one fixture may run

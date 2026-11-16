@@ -1,11 +1,34 @@
 import express from 'express'
 import compression from 'compression'
-import { isLocalControlRequest, hostAllowed, linkableAllowedHosts } from './core/access'
+import { isLocalControlRequest, hostAllowed } from './core/access'
 import { authGate } from './core/auth'
 import { logInfo } from './core/logger'
 import { TRUST_PROXY, TRUST_PROXY_HOPS } from './core/server-config'
 
 const app = express()
+// Do not advertise the runtime. The rest of the response headers are set once,
+// ahead of every route (including the host gate) so blocked pages are covered
+// too. The CSP leaves the SPA's Vite assets and its blob/data media working.
+app.disable('x-powered-by')
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('X-Frame-Options', 'DENY')
+  res.setHeader('Referrer-Policy', 'no-referrer')
+  res.setHeader('Content-Security-Policy', [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "media-src 'self' blob:",
+    "font-src 'self' data:",
+    "connect-src 'self'",
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "frame-ancestors 'none'",
+  ].join('; '))
+  next()
+})
 // The EADDRINUSE message has always told operators to set PORT, but nothing
 // ever read it. A plain integer wins; anything unparsable keeps the default so
 // a stray PORT= from the environment cannot break startup.
@@ -36,11 +59,12 @@ if (TRUST_PROXY) app.set('trust proxy', TRUST_PROXY_HOPS)
 // resolving an attacker-chosen domain at this machine's IP does not — DNS
 // rebinding cannot even probe the API surface, let alone a local-only gate.
 //
-// A blocked DOCUMENT navigation gets a self-contained HTML page that names the
-// requested Host, lists the accepted ones and points at a working URL: the
-// usual cause is the machine's network changing after the whitelist was
-// computed (new Wi-Fi, VPN), and a wall of JSON 403 used to lock the operator
-// out of even the login page. API and stream clients keep the JSON answer.
+// A blocked DOCUMENT navigation gets a small self-contained page with a fixed
+// localhost entry so the operator can reach the settings page. It deliberately
+// does NOT echo the requested Host or enumerate this machine's interfaces and
+// hostname: in a DNS-rebinding attack the page is same-origin with the
+// attacker's domain, and inline script could read any address listed here.
+// API and stream clients keep the JSON answer.
 const escapeHtml = (value: string) => value
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 
@@ -55,22 +79,20 @@ function portSuffixOf(hostHeader: string): string {
   return /^\d+$/.test(rawPort) ? `:${rawPort}` : ''
 }
 
-function hostBlockedPage(requested: string, suggestedUrls: string[]): string {
+function hostBlockedPage(requested: string, portSuffix: string): string {
+  // Echoing the caller's own Host is harmless — it already knows it. What must
+  // never appear here is THIS machine's interface list or hostname: the page is
+  // same-origin with the attacker's domain under DNS rebinding, so any script
+  // could read them. Those details stay on the local-only settings page.
+  const entry = escapeHtml(`http://localhost${portSuffix}`)
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>VideoVault — wrong address</title></head>
 <body style="font-family: system-ui, sans-serif; background: #101418; color: #e6e6e6; max-width: 640px; margin: 10vh auto; padding: 0 24px;">
 <h1 style="font-size: 20px;">This address does not reach this VideoVault server</h1>
-<p style="line-height: 1.6;">The browser asked for <code style="color:#f87171">${escapeHtml(requested ?? '(no Host header)')}</code>,
-which is not a name of the machine running this server. That pattern is usually
-DNS rebinding, or a network change the server has not seen — try one of these instead:</p>
-<ul style="line-height: 1.8;">${suggestedUrls.map(url =>
-    // `url` is built from this machine's own identity (interfaces, hostname,
-    // operator config), never from the request, so raw interpolation is safe;
-    // IPv6 entries keep their brackets.
-    `<li><a style="color:#7dd3fc" href="${escapeHtml(url)}">${escapeHtml(url)}</a></li>`,
-  ).join('')}</ul>
-<p style="color:#9ca3af; font-size: 13px;">A different domain can be allowed permanently by starting the server with
-VIDEOVAULT_ALLOWED_HOSTS (comma-separated, <code>*.suffix</code> covers subdomains).</p>
+<p style="line-height: 1.6;">The browser asked for <code style="color:#f87171">${escapeHtml(requested || '(no Host header)')}</code>,
+which is not one of this server's addresses. If you are on the same machine, open
+<a style="color:#7dd3fc" href="${entry}">${entry}</a>. The full list of LAN addresses is only shown on
+the settings page from the host machine.</p>
 </body></html>`
 }
 
@@ -80,13 +102,9 @@ app.use((req, res, next) => {
   const wantsHtml = req.method === 'GET' && String(req.headers.accept ?? '').includes('text/html')
     && !req.path.startsWith('/api') && !req.path.startsWith('/video-stream')
   if (wantsHtml) {
-    // Only concrete hostnames link anywhere — a `*.suffix` policy entry is not
-    // a URL. Scheme and port mirror the blocked request: behind a TLS reverse
-    // proxy (VIDEOVAULT_TRUST_PROXY=1) req.protocol resolves the forwarded
-    // https, and the port is the one this browser just used.
-    const portSuffix = portSuffixOf(host ?? '')
-    const suggestedUrls = linkableAllowedHosts().map(name => `${req.protocol}://${name}${portSuffix}`)
-    res.status(403).type('html').send(hostBlockedPage(host ?? '', suggestedUrls))
+    // No machine identifiers are listed — only the caller's own Host and a
+    // fixed localhost entry with the port this browser actually used.
+    res.status(403).type('html').send(hostBlockedPage(host ?? '', portSuffixOf(host ?? '')))
     return
   }
   res.status(403).json({ success: false, error: 'Request Host is not this server' })

@@ -3,9 +3,10 @@ import ffmpegPath from 'ffmpeg-static'
 import { app } from '../app'
 import { DATA_DIR } from '../core/paths'
 import { hasPassword, requestAuthenticated } from '../core/auth'
-import { isLocalControlRequest } from '../core/access'
+import { clientKey, isLocalControlRequest } from '../core/access'
+import { createRateLimiter } from '../core/rate-limit'
 import { getDatabaseHealth, getBackupHealth, getLastDiskFullAt, loadData } from '../core/data'
-import { scanPathsHealth } from '../core/scan'
+import { scanPathsHealthCached } from '../core/scan'
 import { getFacePipelineStatus } from '../core/face-pipeline'
 import { getMetaBackfillStatus } from '../core/meta-backfill'
 import { hasFaceModels } from '../core/face-engine'
@@ -19,6 +20,12 @@ import { getTranscodeRuntimeStats } from './stream'
 type FfmpegVersionCheck = { outcome: 'ok' | 'failed' | 'timeout' | 'busy'; checkedAt: number }
 let ffmpegVersionCache: FfmpegVersionCheck | null = null
 const FFMPEG_VERSION_CACHE_MS = 60 * 1000
+
+// The full report does a database write probe, a statfs, queue snapshots and a
+// (cached) folder census. A monitor polls every few seconds; a script could
+// otherwise hammer it and starve the ffmpeg pool. Rate-limit per client with
+// the same bucketing model as every other protected GET route.
+const healthLimiter = createRateLimiter({ capacity: 30, refillPerSecond: 2 })
 
 async function checkFfmpegVersion(): Promise<FfmpegVersionCheck> {
   if (ffmpegVersionCache && Date.now() - ffmpegVersionCache.checkedAt < FFMPEG_VERSION_CACHE_MS) {
@@ -63,8 +70,15 @@ app.get('/api/health', async (req, res) => {
     res.json({ success: true, data: { status: 'alive', uptimeSeconds: Math.round(process.uptime()) } })
     return
   }
+  if (!healthLimiter.take(clientKey(req))) {
+    res.setHeader('Retry-After', '2')
+    res.status(429).json({ success: false, error: 'Health checks are coming too fast' })
+    return
+  }
   const database = getDatabaseHealth()
-  const paths = scanPathsHealth(loadData().scanPaths)
+  // The 2-second cached verdict avoids a synchronous stat/readdir on every
+  // poll — a dropped NAS would otherwise block until the connect timeout.
+  const paths = scanPathsHealthCached(loadData().scanPaths)
   const offlinePaths = paths.filter(entry => entry.status !== 'online')
   const ffmpegVersion = await checkFfmpegVersion()
   const memory = process.memoryUsage()

@@ -8,7 +8,7 @@ import {
   readLibrarySnapshotRows, execSql, selectSql, reloadData, resetBackupCheckGate, seedState,
   listDatabaseBackupsDetailed, restoreDatabaseBackup, stopWalCheckpointTimer,
   registerBackgroundWriters, DB_FILE, DATA_DIR, collectCacheStats, resetCacheStatsMemo,
-  waitForPendingAutoBackup,
+  waitForPendingAutoBackup, enableBackgroundBackupScrub,
 } from './core/data'
 import { syncLibraryWatchers, closeLibraryWatchers, markProductionListening, verifyCopiedFile } from './core/scan'
 import { HLS_DIR } from './core/paths'
@@ -490,6 +490,7 @@ const onListening = () => {
     process.exit(1)
   }
   markProductionListening()
+  enableBackgroundBackupScrub()
   // Now that this process owns the data directory, mirror every console line
   // into rotated files under data/logs/. Must come after the lock/ownership
   // check so a refused second instance never writes logs into a live install.

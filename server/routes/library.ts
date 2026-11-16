@@ -5,7 +5,7 @@ import { spawn } from 'child_process'
 import express from 'express'
 import { app } from '../app'
 import {
-  loadData, stashDeletedVideo, persistSetting, persistVideoMeta, deleteSnapshotRow, scrubVideoFromBackups,
+  loadData, stashDeletedVideo, persistSetting, persistVideoMeta, deleteSnapshotRow, queueBackupScrub,
   getRecentlyDeleted, readLibrarySnapshotRows, saveLibrarySnapshot,
   persistVideoMigration, defaultMeta, collectCacheStats, persistSettingScalar, withDbTransaction, purgeScanSnapshot,
   reloadData,
@@ -1671,9 +1671,11 @@ app.post('/api/library/orphans/cleanup', (req, res) => {
     })
     return
   }
-  const backupsScrubbed = cleaned.length > 0 ? scrubVideoFromBackups(cleaned) : 0
+  // Serialized in the background so a large backup history never stalls video
+  // streaming; the count is how many backup files were queued for scrubbing.
+  const backupsScrubbed = cleaned.length > 0 ? queueBackupScrub(cleaned) : 0
   if (cleaned.length > 0) noteLibraryStructureChanged()
-  res.json({ success: true, data: { cleaned: cleaned.length, backupsScrubbed } })
+  res.json({ success: true, data: { cleaned: cleaned.length, backupsScrubbed, scrubQueued: true } })
 })
 // --- Library snapshot: tracks the last scan so moves and renames can be detected ---
 
