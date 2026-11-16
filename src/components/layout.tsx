@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
-import { useApp } from '@/lib/store'
+import { useApp, type Filters } from '@/lib/store'
 import { RESOLUTION_OPTIONS, ORIENTATION_LABELS, DURATION_OPTIONS, DURATION_LABELS, type Orientation } from '@/lib/types'
 import {
   Search, Grid3X3, List, Settings, Film, FolderOpen, Plus, RefreshCw,
@@ -99,9 +99,9 @@ function StarRating({ value, size = 14 }: { value: number; size?: number }) {
 }
 
 // --- Sidebar ---
-export function Sidebar({ nav }: { nav?: SidebarNav }) {
+export function Sidebar({ nav, onNavigateToVideos }: { nav?: SidebarNav; onNavigateToVideos?: () => void }) {
   const {
-    filters, setFilter, clearFilters,
+    filters, setFilter: setFilterOnly, clearFilters: clearFiltersOnly,
     setShowSettings, scanPaths, faceClusters, tags, tagCounts,
     collections, collectionCounts, seriesNavGroups,
     resolutionCounts, orientationCounts, ratingCounts,
@@ -109,6 +109,38 @@ export function Sidebar({ nav }: { nav?: SidebarNav }) {
     continueCount, recentCount, codecCounts, favoriteCount, totalCount,
   } = useApp()
   const { mobileOpen, closeMobile } = nav ?? {}
+
+  // Every sidebar filter narrows the VIDEO grid. On other tabs the old code
+  // only called setFilter, so the drawer closed with no visible change (very
+  // confusing on mobile). Shadow the store setters so all of them switch back.
+  const setFilter = useCallback(<K extends keyof Filters>(key: K, value: Filters[K]) => {
+    setFilterOnly(key, value)
+    onNavigateToVideos?.()
+  }, [setFilterOnly, onNavigateToVideos])
+  const clearFilters = useCallback(() => {
+    clearFiltersOnly()
+    onNavigateToVideos?.()
+  }, [clearFiltersOnly, onNavigateToVideos])
+
+  // A mobile drawer translated off-screen is still in the tab order and the
+  // accessibility tree. `inert` removes both; it must NOT apply on desktop,
+  // where the sidebar stays visible when mobileOpen is false.
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches)
+  useEffect(() => {
+    const query = window.matchMedia('(max-width: 767px)')
+    const onChange = () => setIsMobile(query.matches)
+    query.addEventListener('change', onChange)
+    return () => query.removeEventListener('change', onChange)
+  }, [])
+  const sidebarRef = useRef<HTMLElement>(null)
+  const drawerHidden = !!nav && isMobile && !nav.mobileOpen
+  useEffect(() => {
+    const el = sidebarRef.current
+    if (!el) return
+    if (drawerHidden) el.setAttribute('inert', '')
+    else el.removeAttribute('inert')
+  }, [drawerHidden])
 
   // Esc dismisses the mobile drawer.
   useEffect(() => {
@@ -143,6 +175,8 @@ export function Sidebar({ nav }: { nav?: SidebarNav }) {
         />
       )}
       <aside
+        ref={sidebarRef}
+        aria-hidden={drawerHidden || undefined}
         className={cn(
           'flex h-full w-64 shrink-0 flex-col border-r border-border bg-sidebar',
           nav && 'fixed inset-y-0 left-0 z-50 transition-transform duration-200 ease-in-out md:static md:z-auto md:transition-[width] md:duration-200',

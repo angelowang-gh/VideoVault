@@ -6,6 +6,7 @@ import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { MetaSuggestDialog } from './meta-suggest-dialog'
+import { useNativeModal } from '@/lib/use-modal-a11y'
 import { isLegacyCodec } from '@/lib/types'
 import type { VideoFile, VideoClassification, VideoMeta } from '@/lib/types'
 
@@ -253,6 +254,7 @@ function BatchCollectionDialog({ count, videoIds, onClose, onDone }: {
 }) {
   const { collections, addToCollection, createCollection } = useApp()
   const { confirm, dialog } = useConfirm()
+  const dialogRef = useNativeModal()
   const [selectedId, setSelectedId] = useState('')
   const [newName, setNewName] = useState('')
   const [busy, setBusy] = useState(false)
@@ -295,7 +297,7 @@ function BatchCollectionDialog({ count, videoIds, onClose, onDone }: {
 
   return (
     <dialog
-      open
+      ref={dialogRef}
       aria-labelledby="batch-collection-title"
       onCancel={e => { e.preventDefault(); if (!busy) onClose() }}
       onClick={e => { if (e.target === e.currentTarget && !busy) onClose() }}
@@ -352,6 +354,7 @@ function BatchMoveDialog({ count, scanPaths, busy, onClose, onSubmit }: {
   onSubmit: (targetPath: string) => Promise<void>
 }) {
   const { confirm, dialog } = useConfirm()
+  const dialogRef = useNativeModal()
   const [target, setTarget] = useState('')
 
   const submit = async () => {
@@ -364,7 +367,7 @@ function BatchMoveDialog({ count, scanPaths, busy, onClose, onSubmit }: {
 
   return (
     <dialog
-      open
+      ref={dialogRef}
       aria-labelledby="batch-move-title"
       onCancel={e => { e.preventDefault(); if (!busy) onClose() }}
       onClick={e => { if (e.target === e.currentTarget && !busy) onClose() }}
@@ -438,6 +441,7 @@ function BatchTagsDialog({ count, tags, selectedVideos, busy, onClose, onSubmit 
   onSubmit: (mode: 'add' | 'replace', tagIds: string[]) => Promise<void>
 }) {
   const { confirm, dialog } = useConfirm()
+  const dialogRef = useNativeModal()
   const [selected, setSelected] = useState<string[]>([])
   const [mode, setMode] = useState<'add' | 'replace'>('add')
 
@@ -481,7 +485,7 @@ function BatchTagsDialog({ count, tags, selectedVideos, busy, onClose, onSubmit 
 
   return (
     <dialog
-      open
+      ref={dialogRef}
       aria-labelledby="batch-tags-title"
       onCancel={e => { e.preventDefault(); if (!busy) onClose() }}
       onClick={e => { if (e.target === e.currentTarget && !busy) onClose() }}

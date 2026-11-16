@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { api } from '@/lib/api'
+import { api, isLocalClient } from '@/lib/api'
 import { useApp } from '@/lib/store'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
@@ -95,6 +95,7 @@ export function FaceClusterManager({ cluster, onClose }: { cluster: FaceClusterI
     setBusy(true)
     try {
       let removed = 0
+      const failed: string[] = []
       for (const faceId of faceIds) {
         try {
           // Each removal is irreversible, so the server wants the scope it
@@ -102,12 +103,22 @@ export function FaceClusterManager({ cluster, onClose }: { cluster: FaceClusterI
           const impact = await api.getFaceDeleteImpact(faceId, true)
           await api.deleteFace(faceId, true, impact.previewToken)
           removed++
-        } catch { /* keep going; the row stays for a retry */ }
+        } catch (err) {
+          // Keep going so one bad row cannot block the rest, but never report
+          // a partial run as an unqualified success (LAN clients get 403 here).
+          failed.push(faceId)
+          console.error('[face] could not mark false positive:', faceId, err)
+        }
       }
       await refreshFaces()
       loadFaces()
-      setSelected(new Set())
-      toast(`${removed} face(s) removed and marked as false positives`, 'success')
+      // Keep only the failed rows selected so one click retries exactly them.
+      setSelected(new Set(failed))
+      if (failed.length > 0) {
+        toast(`${removed} face(s) removed, ${failed.length} failed — the failed rows are still selected for a retry`, 'error')
+      } else {
+        toast(`${removed} face(s) removed and marked as false positives`, 'success')
+      }
     } finally {
       setBusy(false)
     }
@@ -264,10 +275,14 @@ export function FaceClusterManager({ cluster, onClose }: { cluster: FaceClusterI
               Clear ({selected.size})
             </Button>
           )}
-          <Button variant="outline" size="sm" disabled={selected.size === 0 || busy} onClick={() => void markFalsePositive()}>
-            <UserMinus className="mr-1 h-3.5 w-3.5" />
-            Mark false positive{selected.size > 0 ? ` (${selected.size})` : ''}
-          </Button>
+          {/* The server gates this on host-level access; a LAN client would
+              only get 403 for every face, so do not offer the action at all. */}
+          {isLocalClient && (
+            <Button variant="outline" size="sm" disabled={selected.size === 0 || busy} onClick={() => void markFalsePositive()}>
+              <UserMinus className="mr-1 h-3.5 w-3.5" />
+              Mark false positive{selected.size > 0 ? ` (${selected.size})` : ''}
+            </Button>
+          )}
           <Button variant="ghost" size="sm" disabled={busy} onClick={loadFaces}>
             <RefreshCw className="mr-1 h-3.5 w-3.5" />
             Refresh

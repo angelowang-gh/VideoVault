@@ -3,6 +3,8 @@ import { FolderPlus, FolderOpen, SlidersHorizontal, Trash2, Loader2, Wand2 } fro
 import { api, isLocalClient } from '@/lib/api'
 import { Button } from '../ui/button'
 import { FolderPicker } from '../folder-picker'
+import { useConfirm } from '../ui/confirm'
+import { useNativeModal } from '@/lib/use-modal-a11y'
 import { toast } from '../ui/toast'
 import type { ScanPathHealth, ScanPathStatus, ScanPathDefault } from '@/lib/types'
 
@@ -51,6 +53,7 @@ function DefaultsDialog({
   onClose: () => void
   onChanged: (defaults: Record<string, ScanPathDefault | null>) => void
 }) {
+  const dialogRef = useNativeModal()
   const [draft, setDraft] = useState<DefaultsDraft>(initial)
   const [busy, setBusy] = useState<'save' | 'apply' | 'clear' | null>(null)
   const yearNum = Number(draft.year)
@@ -112,7 +115,7 @@ function DefaultsDialog({
 
   return (
     <dialog
-      open
+      ref={dialogRef}
       aria-labelledby="scan-path-defaults-title"
       onCancel={e => { e.preventDefault(); if (!busy) onClose() }}
       onClick={e => { if (e.target === e.currentTarget && !busy) onClose() }}
@@ -213,6 +216,23 @@ export function ScanPathsSection({
   const [health, setHealth] = useState<ScanPathHealth[]>([])
   const [defaultsMap, setDefaultsMap] = useState<Record<string, ScanPathDefault | null>>({})
   const [editing, setEditing] = useState<string | null>(null)
+  const { confirm, dialog } = useConfirm()
+
+  // Removal is destructive: confirm first, then wait for the server before
+  // claiming success (an unawaited rejection used to leave the list unchanged
+  // while the toast said "Folder removed").
+  const handleRemove = async (path: string) => {
+    const ok = await confirm(
+      `Remove "${path}" from the scan paths?\nVideos already in the library keep their metadata; only future scans stop covering this folder.`
+    )
+    if (!ok) return
+    try {
+      await onRemove(path)
+      toast('Folder removed', 'info')
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Failed to remove folder', 'error')
+    }
+  }
 
   // Reachability per folder, refetched whenever the folder list changes — an
   // unplugged external drive must be visible here, not just silently missing
@@ -320,7 +340,7 @@ export function ScanPathsSection({
                       <SlidersHorizontal className="h-4 w-4" />
                     </button>
                     <button
-                      onClick={() => { onRemove(p); toast('Folder removed', 'info') }}
+                      onClick={() => void handleRemove(p)}
                       className="rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth"
                     >
                       <Trash2 className="h-4 w-4" />
@@ -350,6 +370,7 @@ export function ScanPathsSection({
           onChanged={patch => setDefaultsMap(previous => ({ ...previous, ...patch }))}
         />
       )}
+      {dialog}
     </section>
   )
 }

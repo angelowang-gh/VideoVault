@@ -1,5 +1,5 @@
 import { useApp } from '@/lib/store'
-import { api, getSubtitleUrl, getVideoStreamUrl, isLocalClient } from '@/lib/api'
+import { api, ApiError, getSubtitleUrl, getVideoStreamUrl, isLocalClient } from '@/lib/api'
 import { formatDuration } from '@/lib/utils'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { Cast, Download, FolderOpen, Maximize } from 'lucide-react'
@@ -45,6 +45,12 @@ export function VideoPlayerPage() {
   // link (refresh, bookmark, history entry) can point at a video that is not
   // loaded yet — fetch its record by id instead of giving up on it.
   const [fetchedVideo, setFetchedVideo] = useState<VideoFile | null>(null)
+  // A deep link has three distinct outcomes: still loading, genuinely absent,
+  // and fetch failed. Collapsing them made the first paint flash "not found"
+  // and left transient network errors permanently stuck on that screen.
+  const [fetchState, setFetchState] = useState<'idle' | 'loading' | 'ready' | 'missing' | 'error'>('idle')
+  const [fetchError, setFetchError] = useState('')
+  const [fetchRetry, setFetchRetry] = useState(0)
   // One playback session per mounted player, with a monotonically increasing
   // seq on every report. The server uses it to drop a late report (tab wake,
   // buffered tunnel) that would otherwise drag progress backwards.
@@ -326,6 +332,8 @@ export function VideoPlayerPage() {
   useEffect(() => {
     setFetchedVideo(null)
     fetchedVideoIdRef.current = null
+    setFetchState('idle')
+    setFetchError('')
   }, [id])
 
   useEffect(() => {
@@ -335,11 +343,24 @@ export function VideoPlayerPage() {
     fetchedVideoIdRef.current = id
     const requestedId = id
     let cancelled = false
+    setFetchState('loading')
     api.getVideo(requestedId)
-      .then(v => { if (!cancelled && fetchedVideoIdRef.current === requestedId) setFetchedVideo(v) })
-      .catch(() => { /* unknown id keeps the "Video not found" state */ })
+      .then(v => {
+        if (cancelled || fetchedVideoIdRef.current !== requestedId) return
+        setFetchedVideo(v)
+        setFetchState('ready')
+      })
+      .catch((err: unknown) => {
+        if (cancelled || fetchedVideoIdRef.current !== requestedId) return
+        if (err instanceof ApiError && err.status === 404) {
+          setFetchState('missing')
+        } else {
+          setFetchState('error')
+          setFetchError(err instanceof Error ? err.message : 'Could not load this video')
+        }
+      })
     return () => { cancelled = true }
-  }, [id, videos])
+  }, [id, videos, fetchRetry])
 
   // Live feedback while the server converts the container. Subscribing to the
   // shared progress multiplexer keeps this page on the same single timer and
@@ -697,6 +718,41 @@ export function VideoPlayerPage() {
     )
   }
 
+  if (!video && (fetchState === 'idle' || fetchState === 'loading')) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-background">
+        <div className="text-center animate-fade-in">
+          <div className="mx-auto mb-4 h-10 w-10 rounded-full gradient-primary animate-pulse" />
+          <p className="text-sm text-muted-foreground">Loading...</p>
+        </div>
+      </div>
+    )
+  }
+
+  if (!video && fetchState === 'error') {
+    return (
+      <div className="flex h-screen items-center justify-center bg-background">
+        <div className="text-center animate-fade-in">
+          <p className="text-sm text-muted-foreground mb-2">Could not load this video</p>
+          <p className="text-xs text-muted-foreground/70 mb-4 break-words max-w-md">{fetchError}</p>
+          <div className="flex justify-center gap-2">
+            <Button variant="outline" size="sm" onClick={() => {
+              // The effect deduplicates by id; clear that marker so the retry
+              // actually re-issues getVideo instead of short-circuiting.
+              fetchedVideoIdRef.current = null
+              setFetchRetry(n => n + 1)
+            }}>
+              Retry
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => navigate('/')}>
+              Back
+            </Button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   if (!video) {
     return (
       <div className="flex h-screen items-center justify-center bg-background">
@@ -739,6 +795,10 @@ export function VideoPlayerPage() {
             onMouseMove={handleTimelineHover}
             onMouseLeave={clearHoverPreview}
             onPointerDown={clearHoverPreview}
+            // Replaying or scrubbing means the user is staying: drop the
+            // pending auto-advance instead of yanking them away 10s later.
+            onPlay={() => setUpNext(null)}
+            onSeeking={() => setUpNext(null)}
             onError={() => {
               // A failure already escalated to the fallback panel: the remount
               // re-tries the same undecodable stream, so accepting this error

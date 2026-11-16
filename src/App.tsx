@@ -74,7 +74,7 @@ function MainPage() {
     <div className="flex h-screen overflow-hidden bg-background">
       {/* Filter state lives in the URL: shareable, refreshable, restorable. */}
       <FilterUrlSync />
-      <Sidebar nav={nav} />
+      <Sidebar nav={nav} onNavigateToVideos={() => setTab('videos')} />
       <main className="flex flex-1 min-h-0 min-w-0 flex-col">
         <MainTabs tab={tab} onChange={setTab} showSettings={showSettings} onCloseSettings={closeSettings} trashCount={trashItems.length} />
         {/* A failed load used to only clear the spinner, so an unreachable

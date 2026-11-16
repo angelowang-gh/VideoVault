@@ -140,7 +140,19 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
     return (
       <div
         key={tag.id}
+        role="button"
+        tabIndex={0}
+        aria-label={`Filter videos by tag ${tag.name}`}
         onClick={() => onSelectTag(tag.id)}
+        onKeyDown={e => {
+          // The nested edit/delete buttons have their own handlers: let Enter
+          // and Space on them act there instead of also applying the filter.
+          if (e.target !== e.currentTarget) return
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            onSelectTag(tag.id)
+          }
+        }}
         style={getTagColorStyle(tag.color)}
         className={cn(
           "group inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-border px-2.5 py-1 text-sm font-medium transition-smooth hover:shadow-card-hover",

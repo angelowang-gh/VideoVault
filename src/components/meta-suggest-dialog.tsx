@@ -4,6 +4,7 @@ import { parseTitleInfo } from '@/lib/meta-suggest'
 import { Sparkles, Loader2 } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
+import { useNativeModal } from '@/lib/use-modal-a11y'
 import { toast } from './ui/toast'
 import type { VideoFile } from '@/lib/types'
 
@@ -16,6 +17,7 @@ export function MetaSuggestDialog({ videos, onClose }: {
 }) {
   const { batchUpdateMeta } = useApp()
   const { confirm, dialog } = useConfirm()
+  const dialogRef = useNativeModal()
   const [busy, setBusy] = useState(false)
 
   const initial = useMemo(() => {
@@ -68,7 +70,7 @@ export function MetaSuggestDialog({ videos, onClose }: {
 
   return (
     <dialog
-      open
+      ref={dialogRef}
       aria-labelledby="meta-suggest-title"
       onCancel={e => { e.preventDefault(); if (!busy) onClose() }}
       onClick={e => { if (e.target === e.currentTarget && !busy) onClose() }}

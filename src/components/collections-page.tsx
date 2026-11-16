@@ -41,9 +41,12 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
   // on edits made from this page; changes made elsewhere show up on the next
   // expand.
   const [expandedVideos, setExpandedVideos] = useState<Record<string, VideoFile[] | null>>({})
+  // A failed fetch must NOT be cached as an empty list: [] is truthy, so the
+  // expand effect would never retry and every item would read as "removed".
+  const [expandedErrors, setExpandedErrors] = useState<Record<string, string>>({})
   useEffect(() => {
     const id = expandedId
-    if (!id || expandedVideos[id]) return
+    if (!id || expandedVideos[id] || expandedErrors[id]) return
     let cancelled = false
     void (async () => {
       const list: VideoFile[] = []
@@ -54,14 +57,24 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
           list.push(...page.videos)
           cursor = page.nextCursor ?? undefined
         } while (cursor)
-        if (!cancelled) setExpandedVideos(prev => ({ ...prev, [id]: list }))
-      } catch {
-        if (!cancelled) setExpandedVideos(prev => ({ ...prev, [id]: [] }))
+        if (!cancelled) {
+          setExpandedVideos(prev => ({ ...prev, [id]: list }))
+          setExpandedErrors(prev => { const next = { ...prev }; delete next[id]; return next })
+        }
+      } catch (err) {
+        if (!cancelled) setExpandedErrors(prev => ({
+          ...prev,
+          [id]: err instanceof Error ? err.message : 'Failed to load collection',
+        }))
       }
     })()
     return () => { cancelled = true }
-  }, [expandedId, expandedVideos])
+  }, [expandedId, expandedVideos, expandedErrors])
+  const retryExpanded = (id: string) => {
+    setExpandedErrors(prev => { const next = { ...prev }; delete next[id]; return next })
+  }
   const invalidateExpanded = (id: string) => {
+    setExpandedErrors(prev => { const next = { ...prev }; delete next[id]; return next })
     setExpandedVideos(prev => {
       if (!(id in prev)) return prev
       const next = { ...prev }
@@ -291,6 +304,17 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
               <p className="py-3 text-center text-xs text-muted-foreground">
                 No videos yet. Use "Add to collection" on a video card or in batch selection.
               </p>
+            ) : expandedErrors[collection.id] ? (
+              <div className="flex flex-wrap items-center justify-center gap-2 py-3 text-center text-xs text-destructive">
+                <span>Could not load this collection: {expandedErrors[collection.id]}</span>
+                <button
+                  type="button"
+                  onClick={() => retryExpanded(collection.id)}
+                  className="rounded-md border border-border px-2 py-1 text-foreground hover:bg-surface-hover"
+                >
+                  Retry
+                </button>
+              </div>
             ) : (
               <ol className="space-y-1.5">
                 {collection.items.map((item, index) => {

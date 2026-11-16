@@ -8,6 +8,26 @@ import { useEffect, useRef } from 'react'
 
 const FOCUSABLE = 'button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'
 
+// For dialogs rendered only while open. The `open` attribute shows a NON-modal
+// dialog: focus escapes to the page, Escape is not owned by the browser, and
+// the backdrop does not block interaction. showModal() gives all three back.
+// These dialogs are mounted on open and unmounted on close, so there is no
+// external `open` flag to sync.
+export function useNativeModal<T extends HTMLDialogElement = HTMLDialogElement>() {
+  const ref = useRef<T>(null)
+  useEffect(() => {
+    const dialog = ref.current
+    if (!dialog) return
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    if (!dialog.open) dialog.showModal()
+    return () => {
+      if (dialog.open) dialog.close()
+      if (opener?.isConnected) opener.focus()
+    }
+  }, [])
+  return ref
+}
+
 export function useModalA11y<T extends HTMLElement = HTMLDivElement>(onClose: () => void, open = true) {
   const ref = useRef<T>(null)
   const onCloseRef = useRef(onClose)

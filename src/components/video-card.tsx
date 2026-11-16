@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useId } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
+import { Link } from 'react-router-dom'
 import { useApp } from '@/lib/store'
 import { formatFileSize, formatDuration } from '@/lib/utils'
 import type { VideoFile, VideoClassification, VideoMeta, VideoShot } from '@/lib/types'
@@ -30,6 +31,10 @@ function SeriesChip({ video }: { video: VideoFile }) {
 
 interface VideoCardProps {
   video: VideoFile
+  // Selection mode puts a checkbox overlay on the card. The card's own links
+  // must leave the tab order so Enter/Space select instead of opening the
+  // player behind the overlay.
+  nonInteractive?: boolean
 }
 
 // Thin progress line for a video left mid-way; hidden once finished.
@@ -590,7 +595,7 @@ function CorruptSourceBadge({ video, variant }: { video: VideoFile; variant: 'ca
   )
 }
 
-export function VideoCard({ video }: VideoCardProps) {
+export function VideoCard({ video, nonInteractive = false }: VideoCardProps) {
   const { tags, seriesInfoByVideoId } = useApp()
   const [showTagDialog, setShowTagDialog] = useState(false)
   const [showShots, setShowShots] = useState(false)
@@ -608,8 +613,9 @@ export function VideoCard({ video }: VideoCardProps) {
     <div className="group relative rounded-lg border border-border bg-card overflow-hidden shadow-card hover:shadow-card-hover transition-smooth animate-fade-in">
       {/* Thumbnail */}
       <div className="relative aspect-video">
-        <a
-          href={playerUrl}
+        <Link
+          to={playerUrl}
+          tabIndex={nonInteractive ? -1 : undefined}
           className="absolute inset-0 block bg-surface cursor-pointer overflow-hidden"
         >
           <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} className="group-hover:scale-105" />
@@ -672,7 +678,7 @@ export function VideoCard({ video }: VideoCardProps) {
               </span>
             )}
           </div>
-        </a>
+        </Link>
         <div className="absolute bottom-2 left-2 right-2 flex items-end gap-2 pointer-events-none">
           <DuplicateLinks video={video} className="min-w-0 w-fit pointer-events-auto" />
           {video.meta.durationCategory && (
@@ -687,13 +693,14 @@ export function VideoCard({ video }: VideoCardProps) {
       {/* Info */}
       <div className="p-2">
         <div className="flex items-start justify-between gap-1">
-          <a
-            href={playerUrl}
+          <Link
+            to={playerUrl}
+            tabIndex={nonInteractive ? -1 : undefined}
             className="block text-xs font-medium text-foreground line-clamp-1 cursor-pointer hover:text-primary transition-smooth"
             title={video.meta.title ? `${video.meta.title} (${video.name})` : video.name}
           >
             {video.meta.title?.trim() || video.name}
-          </a>
+          </Link>
           <div className="flex items-center gap-0.5">
             <AddToCollectionButton videoIds={[video.id]} />
             <button
@@ -778,7 +785,7 @@ export function VideoCard({ video }: VideoCardProps) {
   )
 }
 
-export function VideoListItem({ video }: VideoCardProps) {
+export function VideoListItem({ video, nonInteractive = false }: VideoCardProps) {
   const { tags, seriesInfoByVideoId } = useApp()
   const [showTagDialog, setShowTagDialog] = useState(false)
   const [showShots, setShowShots] = useState(false)
@@ -793,8 +800,9 @@ export function VideoListItem({ video }: VideoCardProps) {
   return (
     <div className="group flex items-center gap-4 rounded-xl border border-border bg-card p-3 hover:bg-surface-hover transition-smooth animate-fade-in">
       {/* Mini thumbnail */}
-      <a
-        href={playerUrl}
+      <Link
+        to={playerUrl}
+        tabIndex={nonInteractive ? -1 : undefined}
         className="relative block h-16 w-28 shrink-0 rounded-lg bg-surface overflow-hidden cursor-pointer"
       >
         <Thumbnail key={`${video.id}:${video.meta.cover?.version ?? 0}`} videoId={video.id} coverVersion={video.meta.cover?.version} />
@@ -831,16 +839,17 @@ export function VideoListItem({ video }: VideoCardProps) {
           </div>
         )}
         <WatchProgressBar video={video} />
-      </a>
+      </Link>
 
       {/* Info */}
       <div className="flex-1 min-w-0">
-        <a
-          href={playerUrl}
+        <Link
+          to={playerUrl}
+          tabIndex={nonInteractive ? -1 : undefined}
           className="text-sm font-medium text-foreground line-clamp-1 cursor-pointer hover:text-primary transition-smooth block"
         >
           {video.name}
-        </a>
+        </Link>
         <DuplicateLinks video={video} className="mt-1 w-fit max-w-full" />
         <div className="mt-1 flex items-center gap-3 text-xs text-muted-foreground">
           <span>{formatFileSize(video.size)}</span>

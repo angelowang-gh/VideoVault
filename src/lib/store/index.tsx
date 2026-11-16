@@ -710,8 +710,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const setViewMode = useCallback((mode: 'grid' | 'list') => { setState(s => ({ ...s, viewMode: mode })) }, [])
-  const setSortField = useCallback((field: SortField) => { setState(s => ({ ...s, sortField: field })) }, [])
-  const setSortDirection = useCallback((dir: SortDirection) => { setState(s => ({ ...s, sortDirection: dir })) }, [])
+  // Sort and shuffle are mutually exclusive orderings: filters-query.ts drops
+  // the sort params whenever a shuffle seed is present, so leaving both set
+  // would highlight a sort the server never applies (and lose it on refresh).
+  const setSortField = useCallback((field: SortField) => { setState(s => ({ ...s, sortField: field, shuffleSeed: null })) }, [])
+  const setSortDirection = useCallback((dir: SortDirection) => { setState(s => ({ ...s, sortDirection: dir, shuffleSeed: null })) }, [])
   const setGroupByMonth = useCallback((on: boolean) => { setState(s => ({ ...s, groupByMonth: on })) }, [])
   const setShowSettings = useCallback((show: boolean) => { setState(s => ({ ...s, showSettings: show })) }, [])
 
@@ -880,8 +883,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     seriesGroups: seriesIndex.groups.map(group => ({ key: group.key, name: group.name, count: group.episodes.length })),
   })
 
-  const setShuffleSeed = useCallback((seed: number | null) => setState(s => ({ ...s, shuffleSeed: seed })), [])
-  const reshuffle = useCallback(() => setState(s => ({ ...s, shuffleSeed: Date.now() })), [])
+  const setShuffleSeed = useCallback((seed: number | null) => setState(s => ({
+    ...s,
+    shuffleSeed: seed,
+    // Random order replaces the sort; clear the highlighted field too, or the
+    // UI would claim a sort that the query no longer sends.
+    ...(seed !== null ? { sortField: 'default' as SortField } : {}),
+  })), [])
+  const reshuffle = useCallback(() => setState(s => ({ ...s, shuffleSeed: Date.now(), sortField: 'default' as SortField })), [])
 
   return (
     <AppContext.Provider value={{

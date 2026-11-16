@@ -335,8 +335,8 @@ export function VideoGrid() {
 
   const renderVideo = (video: VideoFile) => {
     const card = viewMode === 'list'
-      ? <VideoListItem key={video.id} video={video} />
-      : <VideoCard key={video.id} video={video} />
+      ? <VideoListItem key={video.id} video={video} nonInteractive={selectionMode} />
+      : <VideoCard key={video.id} video={video} nonInteractive={selectionMode} />
     if (!selectionMode) return card
     const selected = selectedVideoIds.includes(video.id)
     return (
