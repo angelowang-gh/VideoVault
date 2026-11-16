@@ -151,6 +151,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // Shared cross-slice guards: an in-flight library refresh blocks duplicate
   // requests and face reloads, and bumps invalidate stale responses.
   const libraryRevision = useRef(0)
+  // Query generations are independent of library revisions: a search/filter
+  // change swaps the grid without touching the dataset, so paging responses
+  // must be invalidated by this epoch as well.
+  const queryRequestRevision = useRef(0)
   const faceRequestRevision = useRef(0)
   const refreshingLibrary = useRef(false)
 
@@ -284,11 +288,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const cursor = videosCursor.current
     if (!cursor) return
     const revision = libraryRevision.current
+    const queryRevision = queryRequestRevision.current
     const criteria = queryCriteriaRef.current
     const task = (async () => {
       try {
         const result = await api.getVideos({ cursor, limit: VIDEO_PAGE_SIZE, query: criteria ?? undefined })
-        if (revision !== libraryRevision.current) return
+        // A criteria change bumps queryRequestRevision immediately (below),
+        // before the debounced head fetch swaps the grid. Discard this page
+        // instead of appending it to the new query and overwriting its cursor.
+        if (revision !== libraryRevision.current || queryRevision !== queryRequestRevision.current) return
         videosCursor.current = result.nextCursor ?? null
         setState(s => {
           const seen = new Set(s.videos.map(v => v.id))
@@ -316,7 +324,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // Query-mode head fetch: replaces the grid with the query's first window.
   // Criteria changes are debounced 200ms upstream (search typing fires one
   // request per settled value, and the server's census memo absorbs repeats).
-  const queryRequestRevision = useRef(0)
   const fetchQueryHead = useCallback(async () => {
     const revision = libraryRevision.current
     const queryRevision = ++queryRequestRevision.current
@@ -388,6 +395,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // Debounced head fetch on criteria changes (200ms, matching the server's
   // census memo cadence and the search box's typing rhythm).
   const criteriaKey = queryCriteria ? JSON.stringify(queryCriteria) : ''
+  useEffect(() => {
+    // Invalidate in-flight paging the moment the query changes — including
+    // leaving query mode — rather than waiting for the debounced head fetch,
+    // so an old page cannot slip into the 200ms gap and write a stale cursor.
+    ++queryRequestRevision.current
+  }, [criteriaKey])
   useEffect(() => {
     if (!criteriaKey) return
     const timer = setTimeout(() => { void fetchQueryHead() }, 200)

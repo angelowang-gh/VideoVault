@@ -208,7 +208,7 @@ export function FaceEnginePanel({ className }: { className?: string }) {
               Download model
             </Button>
           )}
-          <Button variant="outline" size="sm" disabled={busy} onClick={() => void reanalyzeAll()}>
+          <Button variant="outline" size="sm" disabled={busy || status?.reanalysis?.running} onClick={() => void reanalyzeAll()}>
             <RefreshCw className={cn('mr-1 h-3.5 w-3.5', busy && 'animate-spin')} />
             Re-analyze all
           </Button>
@@ -299,6 +299,16 @@ export function FaceEnginePanel({ className }: { className?: string }) {
             <dt className="text-muted-foreground">Processed</dt>
             <dd className="font-medium text-foreground">{status.processedCount} video(s)</dd>
           </div>
+          {status.reanalysis && (
+            <div>
+              <dt className="text-muted-foreground">Re-analysis</dt>
+              <dd className="font-medium text-foreground">
+                {status.reanalysis.completed}/{status.reanalysis.total} video(s)
+                {status.reanalysis.failed > 0 ? ` · ${status.reanalysis.failed} failed` : ''}
+                {status.reanalysis.running ? ' · running' : ' · done'}
+              </dd>
+            </div>
+          )}
           <div>
             <dt className="text-muted-foreground">Suppressed false positives</dt>
             <dd className="font-medium text-foreground">{status.suppressedCount}</dd>

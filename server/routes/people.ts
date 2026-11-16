@@ -8,7 +8,7 @@ import { defaultMeta, getSettingValue, loadData, persistFaces, persistSetting, p
 import { FACES_DIR, getFaceThumbPath, saveFaceThumb } from '../core/paths'
 import { getActiveVideoIds, scanDirectory, findVideo } from '../core/scan'
 import { streamFile } from '../core/media'
-import { getFacePipelineStatus, configureFacePipeline, reanalyzeFaces } from '../core/face-pipeline'
+import { getFacePipelineStatus, configureFacePipeline, reanalyzeFaces, getReanalysisProgress } from '../core/face-pipeline'
 import {
   FACE_THRESHOLD_MIN, FACE_THRESHOLD_MAX, FACE_THREADS_MIN, FACE_THREADS_MAX,
 } from '../core/face-settings'
@@ -1446,6 +1446,12 @@ app.post('/api/faces/engine/reanalyze', (req, res) => {
     || (body.videoIds !== undefined && (!Array.isArray(body.videoIds)
       || body.videoIds.some((id: unknown) => typeof id !== 'string' || !/^v_[a-z0-9]+$/.test(String(id)))))) {
     res.status(400).json({ success: false, error: 'videoIds must be an array of video ids when present' })
+    return
+  }
+  // The reset + re-detection now run in the background queue; refuse an
+  // overlapping request so two jobs cannot mark/overwrite the same progress.
+  if (getReanalysisProgress()?.running) {
+    res.status(409).json({ success: false, error: 'A face reanalysis is already running' })
     return
   }
   const queued = reanalyzeFaces(body.videoIds as string[] | undefined)

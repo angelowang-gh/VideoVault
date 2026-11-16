@@ -395,6 +395,40 @@ function shiftPriority(): string | null {
   return next
 }
 
+// Whole-library reanalysis is a mark + enqueue operation: the HTTP request
+// never deletes faces itself. Each target keeps its old faces until its own
+// queue job runs, where the reset (remove faces, clear processed flag, persist)
+// happens immediately before re-detection. That keeps the request thread free
+// and confines a failure to one video instead of a half-reset library.
+export interface ReanalysisProgress {
+  running: boolean
+  total: number
+  completed: number
+  failed: number
+  startedAt: number | null
+  finishedAt: number | null
+  lastError: string | null
+}
+let reanalysisJob: ReanalysisProgress | null = null
+const reanalysisPending = new Set<string>()
+
+export function getReanalysisProgress(): ReanalysisProgress | null {
+  return reanalysisJob ? { ...reanalysisJob } : null
+}
+
+function finishReanalysisStep(ok: boolean, error?: string): void {
+  if (!reanalysisJob || reanalysisJob.completed + reanalysisJob.failed >= reanalysisJob.total) return
+  if (ok) reanalysisJob.completed++
+  else {
+    reanalysisJob.failed++
+    if (error) reanalysisJob.lastError = error
+  }
+  if (reanalysisJob.completed + reanalysisJob.failed >= reanalysisJob.total) {
+    reanalysisJob.running = false
+    reanalysisJob.finishedAt = Date.now()
+  }
+}
+
 // Detection-time auto-join only merges a new face into a centroid at >= 0.4;
 // borderline fragments of one person keep founding separate clusters. A cheap
 // average-linkage pass every RECLUSTER_EVERY_VIDEOS processed videos folds
@@ -514,6 +548,8 @@ export function getFacePipelineStatus() {
     // Manual re-clusters acknowledge immediately, so their outcome (including
     // a failure) is only visible here.
     recluster: getReclusterStatus(),
+    // Whole-library reanalysis runs as a queue job; poll this for its progress.
+    reanalysis: getReanalysisProgress(),
     pendingCount: queueSnapshot.pending + priorityQueue.length,
     processedCount: queueSnapshot.processed,
     suppressedCount: Object.keys(data.faceSuppressed).length,
@@ -638,7 +674,30 @@ async function tickOnce(): Promise<void> {
   if (!nextId) nextId = pending[0] ?? null
   if (!nextId) return
   const video = findVideo(loadData(), nextId)
-  if (!video) return
+  if (!video) {
+    if (reanalysisPending.delete(nextId)) finishReanalysisStep(false, 'video is no longer in the library')
+    return
+  }
+  // A reanalysis target keeps its old faces until its own job runs. Reset it
+  // here — per video on the background tick — rather than in the HTTP request:
+  // a whole-library request acknowledges instantly, and a failure touches only
+  // the video currently being processed.
+  const reanalyzing = reanalysisPending.has(nextId)
+  if (reanalyzing) {
+    try {
+      const resetData = loadData()
+      const { removedFaceIds, affectedClusterIds } = removeFacesOfVideo(resetData, nextId)
+      delete resetData.faceProcessed[nextId]
+      persistFaces(removedFaceIds, affectedClusterIds, [nextId])
+      reanalysisPending.delete(nextId)
+    } catch (err) {
+      // Do not re-detect on top of the old faces. Leave the processed flag
+      // intact so the failure is visible and no data is half-replaced.
+      reanalysisPending.delete(nextId)
+      finishReanalysisStep(false, err instanceof Error ? err.message : String(err))
+      return
+    }
+  }
   processing = true
   currentVideoId = nextId
   // Journal the in-flight video: a force-killed run otherwise leaves no trace
@@ -647,6 +706,7 @@ async function tickOnce(): Promise<void> {
   try {
     await processVideo(video)
     lastError = null
+    if (reanalyzing) finishReanalysisStep(true)
     if (++videosSinceRecluster >= RECLUSTER_EVERY_VIDEOS) {
       videosSinceRecluster = 0
       void runPeriodicRecluster()
@@ -654,6 +714,7 @@ async function tickOnce(): Promise<void> {
   } catch (err) {
     lastError = err instanceof Error ? err.message : String(err)
     console.error('[face-pipeline]', nextId, lastError)
+    if (reanalyzing) finishReanalysisStep(false, lastError)
   } finally {
     processing = false
     currentVideoId = null
@@ -661,18 +722,27 @@ async function tickOnce(): Promise<void> {
   }
 }
 
-// Re-run face analysis: without ids, the whole library. Existing analysis of
-// each target is replaced; suppressed false positives stay suppressed.
+// Re-run face analysis: without ids, the whole library. The request only marks
+// and enqueues targets — the per-video reset and re-detection run on the queue
+// tick, and progress is polled through getReanalysisProgress()/engine status.
 export function reanalyzeFaces(videoIds?: string[]): number {
   const data = loadData()
   const activeIds = getActiveVideoIds(data)
   const targets = videoIds
     ? videoIds.filter(id => activeIds.has(id))
     : [...activeIds]
+  const started = Date.now()
+  reanalysisJob = {
+    running: targets.length > 0,
+    total: targets.length,
+    completed: 0,
+    failed: 0,
+    startedAt: targets.length > 0 ? started : null,
+    finishedAt: targets.length === 0 ? started : null,
+    lastError: null,
+  }
   for (const videoId of targets) {
-    const { removedFaceIds, affectedClusterIds } = removeFacesOfVideo(data, videoId)
-    delete data.faceProcessed[videoId]
-    persistFaces(removedFaceIds, affectedClusterIds, [videoId])
+    reanalysisPending.add(videoId)
     enqueuePriority(videoId)
   }
   void tick()

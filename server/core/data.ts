@@ -1936,7 +1936,10 @@ function initializePersistence(): void {
 // Opens the database and loads the shared in-memory state. Returns true when
 // the database was freshly seeded (missing/uninitialized file): the caller
 // uses that signal to detect the wiped-database disaster and restore.
-function openAndLoadDatabase(): boolean {
+// `allowSeed = false` forbids creating an empty library on a rollback path —
+// seeding there would write `initialized` and stop the next boot from
+// auto-restoring the real backups.
+function openAndLoadDatabase(allowSeed = true): boolean {
   db = openDatabase()
   // Opening a corrupt file usually succeeds — the first read is what errors,
   // and random requests failing mid-session is far worse than paying one
@@ -1946,6 +1949,10 @@ function openAndLoadDatabase(): boolean {
   const hasInitialized = !!db.prepare("SELECT value FROM settings WHERE key = 'initialized'").get()
   let seededFresh = false
   if (!hasInitialized) {
+    if (!allowSeed) {
+      try { db.close() } catch { /* opening already failed */ }
+      throw new Error('refusing to seed an empty database while restoring a previous one')
+    }
     seededFresh = true
     const legacy = readLegacyAppData()
     if (legacy) {
@@ -2111,6 +2118,48 @@ export function registerBackgroundWriters(writers: BackgroundWriters | null): vo
   backgroundWriters = writers
 }
 
+// Put the pre-restore database files back after a failed swap. Only live
+// files whose suffix was actually archived are removed first: a file that
+// stayed in place (e.g. the main DB when only -wal could be renamed) must
+// never be deleted. The main file is then verified present and intact before
+// reopening with seeding disabled — an absent/uninitialized file must surface
+// as an error instead of a factory-fresh library that masks the real backups.
+// Returns a human-readable outcome for the API response.
+function rollbackDatabaseSwap(
+  movedAside: Array<['' | '-wal' | '-shm', string]>,
+  leftovers: string[] = [],
+): string {
+  try { closeDatabase() } catch { /* already closed */ }
+  for (const leftover of leftovers) {
+    try { fs.rmSync(leftover, { force: true }) } catch { /* absent */ }
+  }
+  // Delete ONLY files we successfully archived before renaming their snapshot
+  // back. The old code deleted every suffix unconditionally, so a failed main
+  // archive (EPERM/EBUSY from an antivirus) left the main DB deleted and the
+  // server running on a freshly seeded empty library.
+  for (const [suffix] of movedAside) {
+    try { fs.rmSync(DB_FILE + suffix, { force: true }) } catch { /* absent */ }
+  }
+  const renameFailures: string[] = []
+  for (const [suffix, archived] of movedAside) {
+    try { fs.renameSync(archived, DB_FILE + suffix) } catch (err) {
+      renameFailures.push(`${path.basename(archived)}: ${(err as Error).message}`)
+    }
+  }
+  if (!fs.existsSync(DB_FILE)) {
+    return renameFailures.length
+      ? `could not put back: ${renameFailures.join(', ')}; snapshots left at .pre-restore`
+      : 'the previous database file is missing; snapshots left at .pre-restore'
+  }
+  try {
+    verifyDatabaseFile(DB_FILE, { discardSidecars: false })
+    openAndLoadDatabase(false)
+    return 'the previous database was put back'
+  } catch (err) {
+    return `the previous database could not be reopened: ${(err as Error).message}; snapshots left at .pre-restore`
+  }
+}
+
 // Restores a database backup (newest when unnamed) into the live server:
 // snapshots the current state first so a wrong choice stays recoverable,
 // swaps the files, reloads the in-memory state, then compares the backup's
@@ -2150,12 +2199,27 @@ function restoreDatabaseBackupSync(name?: string): DatabaseRestoreResult {
   closeDatabase()
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
   const movedAside: Array<['' | '-wal' | '-shm', string]> = []
+  let archiveError: string | null = null
   for (const suffix of ['', '-wal', '-shm'] as const) {
-    const archived = `${DB_FILE}${suffix}.pre-restore-${stamp}`
+    const live = DB_FILE + suffix
+    if (!fs.existsSync(live)) continue // genuinely absent, nothing to archive
+    const archived = `${live}.pre-restore-${stamp}`
     try {
-      fs.renameSync(DB_FILE + suffix, archived)
+      fs.renameSync(live, archived)
       movedAside.push([suffix, archived])
-    } catch { /* not present */ }
+    } catch (err) {
+      // A sidecar vanishing between existsSync and rename is benign. Any other
+      // failure (EPERM/EBUSY — antivirus, indexer, a dropped handle) means a
+      // rollback cannot be guaranteed, so stop BEFORE installing anything and
+      // reopen the old database instead of proceeding into the destructive swap.
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue
+      archiveError = `cannot archive ${path.basename(live)}: ${(err as Error).message}`
+      break
+    }
+  }
+  if (archiveError) {
+    const note = rollbackDatabaseSwap(movedAside, [stagedPath])
+    throw new Error(`restore from ${target} aborted — ${archiveError}; ${note}`)
   }
   const installingPath = `${DB_FILE}.installing-${stamp}`
   try {
@@ -2177,28 +2241,11 @@ function restoreDatabaseBackupSync(name?: string): DatabaseRestoreResult {
     restoreJobJournalSidecar(sourcePath)
   } catch (err) {
     // The chosen backup cannot be opened by this build (typically a schema
-    // version from a newer release). Leaving the live database in that state
-    // would demand manual file surgery, so the previous files are put back
-    // automatically and the caller reports why.
-    try { closeDatabase() } catch { /* already closed */ }
-    for (const leftover of [installingPath, `${installingPath}-wal`, `${installingPath}-shm`, stagedPath]) {
-      try { fs.rmSync(leftover, { force: true }) } catch { /* absent */ }
-    }
-    for (const suffix of ['', '-wal', '-shm'] as const) {
-      try { fs.rmSync(DB_FILE + suffix, { force: true }) } catch { /* absent */ }
-    }
-    const restoredToPrevious = movedAside.length > 0
-    for (const [suffix, archived] of movedAside) {
-      try { fs.renameSync(archived, DB_FILE + suffix) } catch { /* best effort */ }
-    }
-    let reopened = false
-    if (restoredToPrevious) {
-      try { openAndLoadDatabase(); reopened = true } catch (reopenErr) {
-        console.error('[data] the previous database could not be reopened after a failed restore:', reopenErr)
-      }
-    }
-    throw new Error(`restore from ${target} failed: ${(err as Error).message}`
-      + (reopened ? ' — the previous database was put back' : ' — the previous files were left as .pre-restore snapshots'))
+    // version from a newer release). Put the previous files back and report
+    // the real outcome — the helper only deletes files it actually archived
+    // and never seeds an empty database on the way back.
+    const note = rollbackDatabaseSwap(movedAside, [installingPath, `${installingPath}-wal`, `${installingPath}-shm`, stagedPath])
+    throw new Error(`restore from ${target} failed: ${(err as Error).message} — ${note}`)
   }
   console.error(`[data] database restored from backup ${target}${safetyBackup ? ` (previous state saved as ${path.basename(safetyBackup)})` : ''}`)
 

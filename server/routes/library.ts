@@ -1565,6 +1565,26 @@ function cleanupScope(ids: string[]): { ids: string[]; targets: string[] } {
   }
 }
 
+// Both the preview and the destructive write must refuse an incomplete scan.
+// A subfolder the walk could not enumerate is invisible to listOnDiskVideoIds,
+// so its videos pose as orphans; isScanComplete checks the nested unreadable
+// dirs as well as the root status. Returns true after sending a 409.
+function refuseIncompleteScan(res: express.Response): boolean {
+  const health = scanPathsHealth(loadData().scanPaths)
+  if (isScanComplete(health)) return false
+  const listing = health
+    .filter(entry => entry.status !== 'online' || entry.unreadableDirs > 0)
+    .map(entry => entry.status !== 'online'
+      ? `${entry.path} (${entry.status})`
+      : `${entry.path} (${entry.unreadableDirs} unreadable subfolder${entry.unreadableDirs === 1 ? '' : 's'})`)
+    .join(', ')
+  res.status(409).json({
+    success: false,
+    error: `Scan is incomplete — not fully readable right now: ${listing}. Their videos would be misreported as orphans. Reconnect the folders (or remove them from the library) before cleaning.`,
+  })
+  return true
+}
+
 app.post('/api/library/orphans/cleanup/preview', (req, res) => {
   // Cleanup erases organization data and scrubs it from the daily backups —
   // the same destructive class as trash purge, so the same host-only rule
@@ -1583,6 +1603,7 @@ app.post('/api/library/orphans/cleanup/preview', (req, res) => {
     res.status(400).json({ success: false, error: 'A non-empty ids array of valid video ids is required' })
     return
   }
+  if (refuseIncompleteScan(res)) return
   const scope = cleanupScope(ids)
   const entries = listOrphanEntries().filter(entry => scope.targets.includes(entry.id))
   res.json({
@@ -1612,20 +1633,10 @@ app.post('/api/library/orphans/cleanup', (req, res) => {
     res.status(400).json({ success: false, error: 'A non-empty ids array of valid video ids is required' })
     return
   }
-  // An offline or unreadable folder makes everything under it pose as orphaned
-  // — a cleanup run in that state would erase real organization data (and
-  // scrub it from the backups). Refuse until every loaded folder reads again;
-  // removing the folder from the list is the explicit way out.
-  const health = scanPathsHealth(loadData().scanPaths)
-  const incomplete = health.filter(entry => entry.status !== 'online')
-  if (incomplete.length > 0) {
-    const listing = incomplete.map(entry => `${entry.path} (${entry.status})`).join(', ')
-    res.status(409).json({
-      success: false,
-      error: `Scan is incomplete — not readable right now: ${listing}. Their videos would be misreported as orphans. Reconnect the folders (or remove them from the library) before cleaning.`,
-    })
-    return
-  }
+  // Offline roots AND unreadable subfolders both make the on-disk listing
+  // partial. Cleanup in that state would erase real organization data (and
+  // scrub it from the backups); the shared gate uses isScanComplete for both.
+  if (refuseIncompleteScan(res)) return
   const scope = cleanupScope(ids)
   if (!verifyPreviewToken(ORPHAN_CLEANUP_SCOPE, scope, (req.body ?? {}).previewToken)) {
     res.status(409).json({
@@ -1637,11 +1648,28 @@ app.post('/api/library/orphans/cleanup', (req, res) => {
   const data = loadData(true)
   const onDisk = listOnDiskVideoIds()
   const cleaned: string[] = []
-  for (const id of ids) {
-    if (onDisk.has(id)) continue // a live video is never a cleanup target
-    purgeVideoData(data, id)
-    deleteSnapshotRow(id)
-    cleaned.push(id)
+  // One transaction for the whole batch: a failure part-way rolls back every
+  // purge so the database is never left half-cleaned.
+  try {
+    withDbTransaction(() => {
+      for (const id of ids) {
+        if (onDisk.has(id)) continue // a live video is never a cleanup target
+        purgeVideoData(data, id)
+        deleteSnapshotRow(id)
+        cleaned.push(id)
+      }
+    })
+  } catch (err) {
+    // purgeVideoData already mutated the in-memory state before the rollback;
+    // reload so a later persist cannot resurrect the half-purged state. Report
+    // the attempted ids instead of leaving the caller in a half-done state.
+    reloadData()
+    res.status(500).json({
+      success: false,
+      error: `Cleanup failed and was rolled back (${cleaned.length} record(s) attempted): ${err instanceof Error ? err.message : String(err)}`,
+      data: { cleaned, committed: false },
+    })
+    return
   }
   const backupsScrubbed = cleaned.length > 0 ? scrubVideoFromBackups(cleaned) : 0
   if (cleaned.length > 0) noteLibraryStructureChanged()

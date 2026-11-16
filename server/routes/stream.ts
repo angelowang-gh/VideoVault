@@ -253,6 +253,14 @@ app.get('/video-stream/:videoId/hls/index.m3u8', (req, res) => {
 app.get('/video-stream/:videoId/hls/:file', (req, res) => {
   const { videoId } = req.params
   const file = String(req.params.file)
+  // videoId is interpolated straight into a filesystem path below. Express
+  // decodes route params, so an encoded "../.." would escape HLS_DIR — and
+  // bumpCacheAccess() would even rewrite that foreign directory's mtime.
+  // Enforce the same id shape as every other endpoint before touching disk.
+  if (!/^v_[a-z0-9]{1,16}$/.test(videoId)) {
+    res.status(404).json({ success: false, error: 'Not found' })
+    return
+  }
   const quality = parseHlsQuality(req.query.q)
   const audio = parseHlsAudio(req.query.a)
   // Only run-token segment names are served; anything else (and any path
@@ -263,8 +271,16 @@ app.get('/video-stream/:videoId/hls/:file', (req, res) => {
   }
   touchHlsActivity(videoId, quality, audio)
   const tierDir = getHlsTierDir(videoId, quality, audio)
-  bumpCacheAccess(tierDir)
   const segPath = path.join(tierDir, file)
+  // Defense in depth: resolve the final path and refuse anything outside the
+  // HLS cache root before utimes/stat/read, even if a helper changes later.
+  const hlsRoot = path.resolve(HLS_DIR)
+  const resolved = path.resolve(segPath)
+  if (resolved !== hlsRoot && !resolved.startsWith(hlsRoot + path.sep)) {
+    res.status(404).json({ success: false, error: 'Not found' })
+    return
+  }
+  bumpCacheAccess(tierDir)
   let stat: fs.Stats
   try {
     stat = fs.statSync(segPath)

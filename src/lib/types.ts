@@ -517,6 +517,16 @@ export interface FaceEngineStatus {
   pendingCount: number
   processedCount: number
   suppressedCount: number
+  // Whole-library reanalysis job progress (null when no request was made).
+  reanalysis: {
+    running: boolean
+    total: number
+    completed: number
+    failed: number
+    startedAt: number | null
+    finishedAt: number | null
+    lastError: string | null
+  } | null
 }
 
 export interface FaceRecommendation {
