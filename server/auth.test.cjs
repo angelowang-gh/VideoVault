@@ -273,7 +273,9 @@ test('signing in with the right password grants a working session cookie', async
     headers: { Cookie: ok.cookie },
   })
   assert.equal(write.status, 200, write.text)
-  assert.equal(f.server.state.getState().videoMeta[f.id].rating, 5)
+  // Ratings are per profile: the session's member slice (the default member —
+  // the login flow sets no profile cookie) holds the written value.
+  assert.equal(f.server.state.getState().profileVideoMeta[`default:${f.id}`]?.rating, 5)
 
   // An authenticated /auth visit follows the sanitized next target.
   const bounce = await f.server.request('GET', `/auth?next=${encodeURIComponent('//evil.example')}`, {

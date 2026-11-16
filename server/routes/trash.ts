@@ -1,10 +1,10 @@
 import fs from 'fs'
 import path from 'path'
 import { spawn } from 'child_process'
-import type { AppData } from '../core/types'
+import type { AppData, ProfileVideoMeta } from '../core/types'
 import { app } from '../app'
 import type { DeletedVideoRecord } from '../core/data'
-import { loadData, getRecentlyDeleted, setRecentlyDeleted, deleteDeletedRow, queueBackupScrub, persistCollections, persistVideoMeta, persistVideoTags, persistWatch, reloadData, withDbTransaction } from '../core/data'
+import { loadData, getRecentlyDeleted, setRecentlyDeleted, deleteDeletedRow, queueBackupScrub, persistCollections, persistVideoMeta, persistVideoTags, persistWatch, reloadData, withDbTransaction, watchKey, DEFAULT_PROFILE_ID } from '../core/data'
 import { purgeVideoData, invalidateScanCache } from '../core/scan'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
 import { isLocalControlRequest } from '../core/access'
@@ -62,11 +62,41 @@ function purgeFromRecycleBin(originalPath: string): Promise<number> {
     })
   })
 }
-// Re-apply stashed metadata for a restored video (same path → same id).
+// Re-apply stashed metadata for a restored video (same path → same id). The
+// watch stash is per profile: every member's progress comes back, and a
+// profile deleted while the video sat in the trash is simply skipped (its
+// rows died with the profile).
 function reinstateDeletedVideo(data: AppData, record: DeletedVideoRecord): void {
   if (record.meta) data.videoMeta[record.videoId] = record.meta
   if (record.tagIds.length > 0) data.videoTags[record.videoId] = record.tagIds
-  if (record.watch) data.watchState[record.videoId] = record.watch
+  const stashed = [
+    ...record.watches,
+    // Legacy single-profile stash rows predate the split; they belong to the
+    // default member.
+    ...(record.watch && record.watches.length === 0
+      ? [{ profileId: DEFAULT_PROFILE_ID, ...record.watch }]
+      : []),
+  ]
+  for (const stashedWatch of stashed) {
+    if (!data.profiles.some(profile => profile.id === stashedWatch.profileId)) continue
+    data.watchState[watchKey(stashedWatch.profileId, record.videoId)] = {
+      position: stashedWatch.position,
+      duration: stashedWatch.duration,
+      watched: stashedWatch.watched,
+      lastPlayedAt: stashedWatch.lastPlayedAt,
+    }
+    persistWatch(stashedWatch.profileId, record.videoId)
+  }
+  // Rating/favorite overrides come back for the members that still exist; the
+  // rows of a profile deleted while the video sat in the trash are skipped.
+  for (const stashedMeta of record.profileMetas ?? []) {
+    if (!data.profiles.some(profile => profile.id === stashedMeta.profileId)) continue
+    const override: ProfileVideoMeta = {}
+    if (stashedMeta.rating !== undefined) override.rating = stashedMeta.rating
+    if (stashedMeta.favorite !== undefined) override.favorite = stashedMeta.favorite
+    if (Object.keys(override).length === 0) continue
+    data.profileVideoMeta[watchKey(stashedMeta.profileId, record.videoId)] = override
+  }
   for (const collectionId of record.collectionIds) {
     const collection = data.collections?.find(entry => entry.id === collectionId)
     if (collection && !collection.items.some(item => item.videoId === record.videoId)) {
@@ -75,7 +105,6 @@ function reinstateDeletedVideo(data: AppData, record: DeletedVideoRecord): void 
   }
   persistVideoMeta(record.videoId)
   persistVideoTags(record.videoId)
-  persistWatch(record.videoId)
   persistCollections()
 }
 

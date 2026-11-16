@@ -365,7 +365,7 @@ test('import drops malformed entry-level rows instead of aborting the restore', 
   assert.deepEqual(Object.keys(exported.faces), ['face_ok'])
   assert.deepEqual(Object.keys(exported.faceClusters), ['c_ok'])
   assert.deepEqual(Object.keys(exported.faceSuppressed), ['s_ok'])
-  assert.deepEqual(exported.watchState[f.id].position, 10)
+  assert.deepEqual(exported.watchState[`default:${f.id}`].position, 10)
   assert.equal(exported.watchState.broken, undefined)
   assert.equal(exported.videoMeta[f.id], undefined,
     'a row with a malformed rating is rejected, never silently coerced to 0')
@@ -421,7 +421,7 @@ test('import replaces live data, backs up the database, and survives a restart',
   const exported = await f.exportData()
   assert.deepEqual(exported.tags, [{ id: 't_new', name: 'New', color: 'red' }])
   assert.deepEqual(exported.videoMeta[f.id].rating, 4)
-  assert.deepEqual(exported.watchState[f.id].position, 10)
+  assert.deepEqual(exported.watchState[`default:${f.id}`].position, 10)
   assert.deepEqual(exported.countries, ['Japan', 'Other'])
 
   await f.restart()
@@ -642,7 +642,7 @@ test('import preserves engine settings it does not carry and exports them for ot
     ('ratingProvenanceMigrated', '{"reset":3}')`)
 
   const payload = await source.exportData()
-  assert.equal(payload.formatVersion, 3)
+  assert.equal(payload.formatVersion, 4)
   assert.deepEqual(payload.engineSettings, {
     faceEnginePaused: true,
     faceEngineNightOnly: false,

@@ -1,5 +1,5 @@
 import path from 'path'
-import type { AppData } from '../core/types'
+import type { AppData, Profile } from '../core/types'
 import { app } from '../app'
 import { loadData, persistAllData, replaceState, backupDatabaseFile, DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_SHOTS_CACHE_LIMIT_BYTES, listDatabaseBackupsDetailed, restoreDatabaseBackup, readSupplementalExport, readEngineSettings, ENGINE_SETTING_KEYS, defaultMeta } from '../core/data'
 import type { SupplementalExport, DeletedVideoRecord } from '../core/data'
@@ -64,6 +64,14 @@ function normalizeSupplement(raw: unknown): { supplement?: Partial<SupplementalE
     supplement.recentlyDeleted = raw.recentlyDeleted.flatMap(entry => {
       if (!isRecord(entry) || typeof entry.videoId !== 'string' || typeof entry.path !== 'string'
         || typeof entry.name !== 'string' || !isFiniteNumber(entry.size) || !isFiniteNumber(entry.deletedAt)) return []
+      // Per-profile watch stashes are arrays of rows with a profileId; the
+      // legacy single WatchState object still imports (it lands in the
+      // default profile at restore time).
+      const watches = Array.isArray(entry.watches)
+        ? entry.watches.filter((row: unknown): row is DeletedVideoRecord['watches'][number] =>
+          isRecord(row) && typeof row.profileId === 'string' && isFiniteNumber(row.position)
+          && isFiniteNumber(row.duration) && typeof row.watched === 'boolean' && isFiniteNumber(row.lastPlayedAt))
+        : []
       const record: DeletedVideoRecord = {
         videoId: entry.videoId,
         path: entry.path,
@@ -73,6 +81,11 @@ function normalizeSupplement(raw: unknown): { supplement?: Partial<SupplementalE
         meta: isRecord(entry.meta) ? (entry.meta as unknown as DeletedVideoRecord['meta']) : null,
         tagIds: isStringArray(entry.tagIds) ? entry.tagIds : [],
         watch: isRecord(entry.watch) ? (entry.watch as unknown as DeletedVideoRecord['watch']) : null,
+        watches,
+        profileMetas: Array.isArray(entry.profileMetas)
+          ? entry.profileMetas.filter((row: unknown): row is DeletedVideoRecord['profileMetas'][number] =>
+            isRecord(row) && typeof row.profileId === 'string')
+          : [],
         collectionIds: isStringArray(entry.collectionIds) ? entry.collectionIds : [],
       }
       return [record]
@@ -217,16 +230,90 @@ function normalizeImportedSuppressed(raw: Record<string, unknown>, dropped: Drop
   return suppressed
 }
 
-function normalizeImportedWatchState(raw: Record<string, unknown>, dropped: DroppedRows): AppData['watchState'] {
+// Household profiles: the list must exist (the default row is injected when
+// missing) and every id must keep the composite-key format safe — no ':' in a
+// profile id. PIN hashes never travel in exports; imported profiles start
+// PIN-less, which is a fact of the export format, not data loss.
+function normalizeImportedProfiles(raw: unknown, dropped: DroppedRows): Profile[] {
+  const profiles: Profile[] = []
+  // A payload without a profiles section predates the feature entirely: the
+  // default member must still exist or every per-profile row would drop.
+  if (!Array.isArray(raw)) {
+    return [{ id: 'default', name: '默认', pinHash: null, position: 0, createdAt: Date.now() }]
+  }
+  let position = 0
+  for (const [index, entry] of raw.entries()) {
+    if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.name !== 'string') {
+      dropped.add('profiles', `#${index}`, 'missing id/name')
+      continue
+    }
+    if (entry.id.includes(':') || entry.id.length > 64) {
+      dropped.add('profiles', entry.id, 'id contains ":" or is too long')
+      continue
+    }
+    profiles.push({
+      id: entry.id,
+      name: entry.name.slice(0, 40),
+      pinHash: null,
+      position: isFiniteNumber(entry.position) ? entry.position : position,
+      createdAt: isFiniteNumber(entry.createdAt) ? entry.createdAt : Date.now(),
+    })
+    position++
+  }
+  if (!profiles.some(profile => profile.id === 'default')) {
+    profiles.unshift({ id: 'default', name: '默认', pinHash: null, position: 0, createdAt: Date.now() })
+  }
+  return profiles
+}
+
+function normalizeImportedProfileMeta(raw: unknown, profileIds: Set<string>, dropped: DroppedRows): AppData['profileVideoMeta'] {
+  const profileMeta: AppData['profileVideoMeta'] = {}
+  if (!isRecord(raw)) return profileMeta
+  for (const [key, entry] of Object.entries(raw)) {
+    const sep = key.indexOf(':')
+    const profileId = sep > 0 ? key.slice(0, sep) : ''
+    const videoId = sep > 0 ? key.slice(sep + 1) : ''
+    if (!profileId || !videoId || !profileIds.has(profileId)) {
+      dropped.add('profileVideoMeta', key, 'unknown profile or malformed key')
+      continue
+    }
+    if (!isRecord(entry)
+      || (entry.rating !== undefined && (!isFiniteNumber(entry.rating) || entry.rating < 0 || entry.rating > 5))
+      || (entry.favorite !== undefined && typeof entry.favorite !== 'boolean')) {
+      dropped.add('profileVideoMeta', key, 'rating must be 0-5 and favorite a boolean')
+      continue
+    }
+    const override: AppData['profileVideoMeta'][string] = {}
+    if (entry.rating !== undefined) override.rating = entry.rating
+    if (entry.favorite !== undefined) override.favorite = entry.favorite
+    if (Object.keys(override).length > 0) profileMeta[key] = override
+  }
+  return profileMeta
+}
+
+function normalizeImportedWatchState(raw: Record<string, unknown>, profileIds: Set<string>, dropped: DroppedRows): AppData['watchState'] {
   const watchState: AppData['watchState'] = {}
-  for (const [videoId, entry] of Object.entries(raw)) {
+  for (const [key, entry] of Object.entries(raw)) {
+    // New exports key rows as `${profileId}:${videoId}`; a bare video id is a
+    // legacy row and lands in the default profile. Anything else is dropped.
+    let profileId = 'default'
+    let videoId = key
+    const sep = key.indexOf(':')
+    if (sep > 0) {
+      profileId = key.slice(0, sep)
+      videoId = key.slice(sep + 1)
+    }
+    if (!profileIds.has(profileId) || !videoId) {
+      dropped.add('watchState', key, 'unknown profile or malformed key')
+      continue
+    }
     if (!isRecord(entry) || !isFiniteNumber(entry.position) || entry.position < 0
       || !isFiniteNumber(entry.duration) || entry.duration < 0
       || typeof entry.watched !== 'boolean' || !isFiniteNumber(entry.lastPlayedAt)) {
-      dropped.add('watchState', videoId, 'position/duration/lastPlayedAt must be non-negative numbers and watched a boolean')
+      dropped.add('watchState', key, 'position/duration/lastPlayedAt must be non-negative numbers and watched a boolean')
       continue
     }
-    watchState[videoId] = {
+    watchState[`${profileId}:${videoId}`] = {
       position: entry.position,
       duration: entry.duration,
       watched: entry.watched,
@@ -293,6 +380,10 @@ function validateImportedAppData(raw: unknown): { data: AppData; supplement?: Pa
       cluster.faceIds = kept
     }
   }
+  // Profiles come first: every per-profile section validates its rows against
+  // the imported member list.
+  const profiles = normalizeImportedProfiles(value.profiles, dropped)
+  const profileIds = new Set(profiles.map(profile => profile.id))
   const data: AppData = {
     tags: (value.tags as Array<{ id: string; name: string; color?: string }>).map(t => ({
       id: t.id,
@@ -324,7 +415,9 @@ function validateImportedAppData(raw: unknown): { data: AppData; supplement?: Pa
     // Suppressed false-positive faces are optional like the rest of the face
     // sections; older backups predate them.
     faceSuppressed: isRecord(value.faceSuppressed) ? normalizeImportedSuppressed(value.faceSuppressed, dropped) : {},
-    watchState: isRecord(value.watchState) ? normalizeImportedWatchState(value.watchState, dropped) : {},
+    profiles,
+    profileVideoMeta: normalizeImportedProfileMeta(value.profileVideoMeta, profileIds, dropped),
+    watchState: isRecord(value.watchState) ? normalizeImportedWatchState(value.watchState, profileIds, dropped) : {},
     // Collections are optional on import; malformed entries are dropped, not fatal.
     collections: Array.isArray(value.collections)
       ? (value.collections as unknown[]).flatMap((entry, index) => {
@@ -371,9 +464,14 @@ app.get('/api/app-data/export', (req, res) => {
   }
   const data = loadData(true)
   // formatVersion 3 adds engineSettings: engine/queue state that lives in the
-  // settings table but not in the AppData shape. Older exports still import and
-  // leave the local engine configuration untouched.
-  const payload = { formatVersion: 3, ...data, datasets: readSupplementalExport(), engineSettings: readEngineSettings() }
+  // settings table but not in the AppData shape. formatVersion 4 adds the
+  // profile sections. Older exports still import and leave the local engine
+  // configuration untouched.
+  // PIN hashes are a local convenience lock, not library data: they never
+  // leave the machine, so an export carries profile names only. Imported
+  // profiles start PIN-less.
+  const profiles = (data.profiles ?? []).map(({ pinHash: _pinHash, ...profile }) => profile)
+  const payload = { formatVersion: 4, ...data, profiles, datasets: readSupplementalExport(), engineSettings: readEngineSettings() }
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
   res.setHeader('Content-Type', 'application/json; charset=utf-8')
   res.setHeader('Content-Disposition', `attachment; filename="app-data-${stamp}.json"`)

@@ -270,12 +270,15 @@ test('apply-defaults fills blanks only and never overwrites set values', async t
   // blank.mp4 gets everything; release.2018.mp4 was already seeded with its
   // filename year by the videos list (seeding runs first), so it only gains
   // country/scene/rating here; filled keeps country+year but gains scene+rating;
-  // rated keeps its 5 stars but gains country/scene/year.
+  // rated keeps its 5 stars but gains country/scene/year. Rating counts 4
+  // fills, not 3: rated.mp4's hand-set stars live in the profile layer now, so
+  // the shared base rating is blank and the template fills it (the effective
+  // rating below still shows the member's 5).
   assert.equal(result.updated, 4)
   assert.equal(result.fields.country, 3)
   assert.equal(result.fields.scene, 4)
   assert.equal(result.fields.year, 2)
-  assert.equal(result.fields.rating, 3)
+  assert.equal(result.fields.rating, 4)
 
   const videos = (await f.request('GET', '/api/videos')).body.data.videos
   const meta = Object.fromEntries(videos.map(v => [v.name, v.meta]))
@@ -336,16 +339,21 @@ test('every rating write path stamps its source; clearing removes the mark', asy
     updates: { [byName['three.mp4'].id]: { rating: 5 } },
   })
 
+  // Ratings are per profile: all three writes land in the requesting member's
+  // override rows (the default member here), not in the shared base meta.
   const data = JSON.parse(JSON.stringify(f.state.getState()))
-  assert.equal(data.videoMeta[byName['one.mp4'].id].ratingSource, 'user')
-  assert.equal(data.videoMeta[byName['two.mp4'].id].ratingSource, 'user')
-  assert.equal(data.videoMeta[byName['three.mp4'].id].ratingSource, 'user')
+  const overrideRating = (videoId) => data.profileVideoMeta[`default:${videoId}`]?.rating
+  assert.equal(overrideRating(byName['one.mp4'].id), 4)
+  assert.equal(overrideRating(byName['two.mp4'].id), 2)
+  assert.equal(overrideRating(byName['three.mp4'].id), 5)
 
-  // Clearing to 0 (clicking the active star) drops the mark: unrated has no
-  // source.
+  // Clearing to 0 (clicking the active star) stores an explicit 0 override:
+  // the effective rating reads back as unrated with no source mark, and it
+  // hides whatever folder default the base carries.
   const cleared = await api(f, 'PUT', `/api/videos/${byName['one.mp4'].id}/meta`, { rating: 0 })
   assert.equal(cleared.rating, 0)
   assert.equal(cleared.ratingSource, undefined)
+  assert.equal(f.state.getState().profileVideoMeta[`default:${byName['one.mp4'].id}`].rating, 0)
 })
 
 test('the one-time migration resets legacy unmarked 3-stars and keeps marked values', async t => {
@@ -409,7 +417,13 @@ test('the one-time migration resets legacy unmarked 3-stars and keeps marked val
     assert.equal(data.videoMeta[legacy].ratingSource, undefined)
     assert.equal(data.videoMeta[folder].rating, 3, 'a folder-marked 3-star keeps its value')
     assert.equal(data.videoMeta[folder].ratingSource, 'folder')
-    assert.equal(data.videoMeta[user].rating, 4, 'a user 4-star keeps its value')
+    // This fixture seeds into an already-v4 database (setState, like an
+    // import), so the schema-level split does not re-run: the hand-set rating
+    // keeps its base row and stays fully functional as the default member's
+    // rating. A real v3→v4 upgrade splits those rows — covered by the
+    // schema-migration test.
+    assert.equal(data.videoMeta[user].rating, 4, 'a hand-set rating keeps its value')
+    assert.equal(data.videoMeta[user].ratingSource, 'user')
 
     // The settings marker proves the migration will not run again.
     const marker = f2.state.select('SELECT value FROM settings WHERE key = ?', 'ratingProvenanceMigrated')

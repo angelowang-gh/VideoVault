@@ -2,10 +2,11 @@ import express from 'express'
 import { v4 as uuidv4 } from 'uuid'
 import type { AppData, Tag, VideoMeta } from '../core/types'
 import { app } from '../app'
-import { defaultMeta, loadData, persistSetting, persistTags, persistDeletedTag, persistVideoTags, persistVideoMeta, withDbTransaction } from '../core/data'
+import { defaultMeta, loadData, persistSetting, persistTags, persistDeletedTag, persistVideoTags, persistVideoMeta, persistProfileMeta, withDbTransaction, effectiveMeta, getProfileMeta, watchKey } from '../core/data'
 import { findVideo } from '../core/scan'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
+import { resolveProfileId } from '../core/profiles'
 
 // --- Shared write guards ---
 // Every route in this module mutates library state, so they all pass through
@@ -326,23 +327,42 @@ app.put('/api/videos/:id/classification', (req, res) => {
     }
     tagIds = next
   }
-  const merged = { ...(data.videoMeta[id] || defaultMeta), ...body.meta }
-  stampRatingSource(merged, body.meta as Partial<VideoMeta>)
+  const profileId = resolveProfileId(req)
+  const { base, profile, hasProfileFields } = splitProfilePatch(body.meta as Partial<VideoMeta>)
+  const merged = { ...(data.videoMeta[id] || defaultMeta), ...base }
   data.videoTags[id] = tagIds
   data.videoMeta[id] = merged
+  if (hasProfileFields) applyProfilePatch(data, profileId, id, profile)
   persistVideoTags(id)
   persistVideoMeta(id)
-  res.json({ success: true, data: { id, tagIds, meta: merged } })
+  res.json({ success: true, data: { id, tagIds, meta: effectiveMeta(merged, getProfileMeta(data, profileId, id)) } })
 })
 
 // --- Video meta (resolution, rating, country, scene) ---
-// A rating that arrives through an API write is by definition hand-set: stamp
-// the provenance so folder defaults and user ratings stay distinguishable.
-// Clearing to 0 clears the mark too (unrated has no source).
-function stampRatingSource(meta: VideoMeta, patch: Partial<VideoMeta>): void {
-  if (!('rating' in patch)) return
-  if (patch.rating && patch.rating > 0) meta.ratingSource = 'user'
-  else delete meta.ratingSource
+// Rating and favorite are the one part of meta that differs per household
+// member: a patch carrying them writes the requesting profile's override row
+// instead of the shared base, while every other writable field stays shared.
+// A rating of 0 in the profile layer means "cleared by this member" and hides
+// the folder's base rating on purpose.
+function splitProfilePatch(patch: Partial<VideoMeta>): {
+  base: Partial<VideoMeta>
+  profile: { rating?: number; favorite?: boolean }
+  hasProfileFields: boolean
+} {
+  const { rating, favorite, ...base } = patch
+  const profile: { rating?: number; favorite?: boolean } = {}
+  if (rating !== undefined) profile.rating = rating
+  if (favorite !== undefined) profile.favorite = favorite
+  return { base, profile, hasProfileFields: rating !== undefined || favorite !== undefined }
+}
+
+// Applies the per-profile half of a patch and returns the override row that
+// resulted (caller persists).
+function applyProfilePatch(data: AppData, profileId: string, videoId: string, profile: { rating?: number; favorite?: boolean }): void {
+  const key = watchKey(profileId, videoId)
+  const current = data.profileVideoMeta[key] ?? {}
+  data.profileVideoMeta[key] = { ...current, ...profile }
+  persistProfileMeta(profileId, videoId)
 }
 
 app.put('/api/videos/:id/meta', (req, res) => {
@@ -358,11 +378,14 @@ app.put('/api/videos/:id/meta', (req, res) => {
     return
   }
   const data = loadData()
-  const merged = { ...(data.videoMeta[id] || { ...defaultMeta }), ...patch }
-  stampRatingSource(merged, patch)
-  data.videoMeta[id] = merged
-  persistVideoMeta(id)
-  res.json({ success: true, data: data.videoMeta[id] })
+  const profileId = resolveProfileId(req)
+  const { base, profile, hasProfileFields } = splitProfilePatch(patch)
+  if (Object.keys(base).length > 0) {
+    data.videoMeta[id] = { ...(data.videoMeta[id] || { ...defaultMeta }), ...base }
+    persistVideoMeta(id)
+  }
+  if (hasProfileFields) applyProfilePatch(data, profileId, id, profile)
+  res.json({ success: true, data: effectiveMeta(data.videoMeta[id], getProfileMeta(data, profileId, id)) })
 })
 
 // Batch update meta (for auto-detected resolution/orientation). Bounded like
@@ -397,14 +420,17 @@ app.post('/api/videos/batch-meta', (req, res) => {
     accepted.set(videoId, patch)
   }
   const data = loadData()
+  const profileId = resolveProfileId(req)
   // One transaction for the whole batch: a failure part-way (disk error, crash)
   // must not leave a client reading a half-applied batch after a refresh.
   withDbTransaction(() => {
     for (const [videoId, patch] of accepted) {
-      const merged = { ...(data.videoMeta[videoId] || { ...defaultMeta }), ...patch }
-      stampRatingSource(merged, patch)
-      data.videoMeta[videoId] = merged
-      persistVideoMeta(videoId)
+      const { base, profile, hasProfileFields } = splitProfilePatch(patch)
+      if (Object.keys(base).length > 0) {
+        data.videoMeta[videoId] = { ...(data.videoMeta[videoId] || { ...defaultMeta }), ...base }
+        persistVideoMeta(videoId)
+      }
+      if (hasProfileFields) applyProfilePatch(data, profileId, videoId, profile)
     }
   })
   res.json({ success: true, data: { updated: accepted.size } })

@@ -11,6 +11,7 @@ import {
 import { Button } from './ui/button'
 import { getTagColorStyle } from './tag-badge'
 import { ShortcutsDialog } from './shortcuts-dialog'
+import { ProfileSwitcher } from './profile-switcher'
 import { cn } from '@/lib/utils'
 import { isLocalClient } from '@/lib/api'
 
@@ -990,6 +991,7 @@ export function TopBar({ nav }: { nav?: SidebarNav }) {
         <Button variant="outline" size="sm" onClick={() => setShowSettings(true)}>
           <Plus className="h-4 w-4 mr-1" /> Add Folder
         </Button>
+        <ProfileSwitcher />
       </div>
       <ShortcutsDialog open={showHelp} onClose={() => setShowHelp(false)} />
     </header>

@@ -254,7 +254,7 @@ test('the report flags offline folders and cleanup is refused', async t => {
   assert.equal(cleanup.status, 409, cleanup.text)
   const state = f.server.state.getState()
   assert.equal(state.videoMeta[orphanId].rating, 3, 'the orphan metadata is untouched')
-  assert.equal(state.watchState[orphanId].position, 10, 'the orphan watch state is untouched')
+  assert.equal(state.watchState[`default:${orphanId}`].position, 10, 'the orphan watch state is untouched')
 })
 
 test('an offline folder keeps its snapshot entries and migrations are skipped', async t => {

@@ -133,7 +133,12 @@ export interface AppData {
   faces: Record<string, FaceRecord>
   faceClusters: Record<string, FaceCluster>
   faceSuppressed: Record<string, SuppressedFace>
+  // Keyed by `${profileId}:${videoId}` — every household member keeps their
+  // own progress. The default profile's rows use the literal id 'default'.
   watchState: Record<string, WatchState>
+  profiles: Profile[]
+  // Keyed by `${profileId}:${videoId}` (see watchState).
+  profileVideoMeta: Record<string, ProfileVideoMeta>
   collections: Collection[]
 }
 
@@ -142,6 +147,29 @@ export interface WatchState {
   duration: number
   watched: boolean
   lastPlayedAt: number
+}
+
+// A lightweight household member: a display name plus an optional numeric PIN.
+// There is no account system — the chosen profile travels in a cookie and the
+// only protection a profile can have is the PIN asked for when switching to it.
+export interface Profile {
+  id: string
+  name: string
+  // scrypt(salt:hash) of the switch PIN, same format as the access password.
+  pinHash: string | null
+  position: number
+  createdAt: number
+}
+
+// The per-profile slice of video_meta: everything one household member sets
+// about a video that another member may set differently. The base VideoMeta
+// keeps the shared facts (probe results, folder defaults); these fields win
+// over the base whenever present.
+export interface ProfileVideoMeta {
+  // Explicit user rating; 0 means "cleared by this profile" and hides the
+  // folder's base rating, unlike an absent override.
+  rating?: number
+  favorite?: boolean
 }
 
 // One stored viewing session in the play_events table.

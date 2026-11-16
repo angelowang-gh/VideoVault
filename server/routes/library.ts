@@ -8,7 +8,9 @@ import {
   loadData, stashDeletedVideo, persistSetting, persistVideoMeta, deleteSnapshotRow, queueBackupScrub,
   getRecentlyDeleted, readLibrarySnapshotRows, saveLibrarySnapshot,
   persistVideoMigration, defaultMeta, collectCacheStats, persistSettingScalar, withDbTransaction, purgeScanSnapshot,
-  reloadData,
+  reloadData, resetCacheStatsMemo,
+  getWatchState, getProfileMeta, effectiveMeta, watchKey, parseWatchKey,
+  hasProfileRowsForVideo, DEFAULT_PROFILE_ID,
 } from '../core/data'
 import {
   getLibraryVersion, getScanFreshnessStamp, noteLibraryStructureChanged, syncLibraryWatchers, invalidateScanCache,
@@ -27,6 +29,7 @@ import { clearJob, journalJob, readJob } from '../core/job-journal'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
 import { isLocalControlRequest } from '../core/access'
 import { hasPassword } from '../core/auth'
+import { resolveProfileId } from '../core/profiles'
 import { parseSearchQuery } from '../../src/lib/search-query'
 import { parseSeriesInfo } from '../../src/lib/series'
 import { getPinyinKeys, warmPinyin } from '../../src/lib/pinyin'
@@ -65,14 +68,18 @@ app.get('/api/videos/meta-delta', (req, res) => {
     return
   }
   const data = loadData()
+  const profileId = resolveProfileId(req)
   const videos: Array<{ id: string; meta: VideoMeta; tagIds: string[] }> = []
   for (const videoId of delta.videoIds) {
     const meta = data.videoMeta[videoId]
     if (!meta) continue
+    // The requesting profile's rating/favorite overlay, same as /api/videos:
+    // the delta fires on any member's edit, but each client sees its own slice.
+    const effective = effectiveMeta(meta, getProfileMeta(data, profileId, videoId))
     // Same transient CORRUPT badge stamping as /api/videos.
     videos.push({
       id: videoId,
-      meta: isDecodeFailureCached(videoId) ? { ...meta, undecodable: true } : meta,
+      meta: isDecodeFailureCached(videoId) ? { ...effective, undecodable: true } : effective,
       // Tag membership travels with the entry: a tag edit in another tab
       // patches the card badges without a full library reload.
       tagIds: data.videoTags[videoId] ?? [],
@@ -167,7 +174,10 @@ function isWatchComplete(position: number, duration: number): boolean {
   return position / duration >= 0.95 || duration - position <= 5
 }
 
-function buildLibraryCounts(rows: RawVideoEntry[], data: AppData, scanPaths: string[], collections: Collection[]) {
+// The census is per profile: watched/continue/recent/favorite/rating counts
+// describe the requesting member's slice, while every shared fact (probe
+// results, tags, paths) is identical for all members.
+function buildLibraryCounts(rows: RawVideoEntry[], data: AppData, scanPaths: string[], collections: Collection[], profileId: string) {
   const resolutionCounts: Record<string, number> = {}
   const orientationCounts: Record<string, number> = {}
   const ratingCounts: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 }
@@ -193,7 +203,8 @@ function buildLibraryCounts(rows: RawVideoEntry[], data: AppData, scanPaths: str
 
   for (const entry of rows) {
     const meta = data.videoMeta[entry.id] || defaultMeta
-    const watch = data.watchState[entry.id] ?? null
+    const override = getProfileMeta(data, profileId, entry.id)
+    const watch = getWatchState(data, profileId, entry.id)
     totalBytes += entry.size
     if (meta.duration && meta.duration > 0) totalDuration += meta.duration
     else unknownDuration++
@@ -203,14 +214,14 @@ function buildLibraryCounts(rows: RawVideoEntry[], data: AppData, scanPaths: str
     monthCounts[month] = (monthCounts[month] || 0) + 1
     if (meta.resolution) { resolutionCounts[meta.resolution] = (resolutionCounts[meta.resolution] || 0) + 1; probedResolution++ }
     if (meta.orientation) orientationCounts[meta.orientation] = (orientationCounts[meta.orientation] || 0) + 1
-    ratingCounts[meta.rating] = (ratingCounts[meta.rating] || 0) + 1
+    ratingCounts[override?.rating ?? meta.rating] = (ratingCounts[override?.rating ?? meta.rating] || 0) + 1
     if (meta.durationCategory) durationCounts[meta.durationCategory] = (durationCounts[meta.durationCategory] || 0) + 1
     if (meta.country) countryCounts[meta.country] = (countryCounts[meta.country] || 0) + 1
     if (meta.scene) sceneCounts[meta.scene] = (sceneCounts[meta.scene] || 0) + 1
     if (meta.person) personCounts[meta.person] = (personCounts[meta.person] || 0) + 1
     for (const tagId of data.videoTags[entry.id] || []) tagCounts[tagId] = (tagCounts[tagId] || 0) + 1
     if (meta.codec) { codecCounts[meta.codec] = (codecCounts[meta.codec] || 0) + 1; probedCodec++ }
-    if (meta.favorite) favoriteCount++
+    if (override?.favorite ?? meta.favorite) favoriteCount++
     for (const scanPath of scanPaths) {
       if (entry.path.startsWith(scanPath)) {
         pathCounts[scanPath] = (pathCounts[scanPath] || 0) + 1
@@ -370,10 +381,12 @@ function findCursorIndex(
 // every request from the memo.
 let libraryCountsMemo: { key: string; counts: ReturnType<typeof buildLibraryCounts> } | null = null
 let libraryCountsComputations = 0
-function buildLibraryCountsCached(rows: RawVideoEntry[], data: AppData, rowsKey: string): ReturnType<typeof buildLibraryCounts> {
-  const key = `${rowsKey}:${getMetaVersion()}:${getFacetVersion()}`
+// The census describes one profile's slice, so the profile id rides in the
+// memo key: switching members recomputes once and then serves from the memo.
+function buildLibraryCountsCached(rows: RawVideoEntry[], data: AppData, rowsKey: string, profileId: string): ReturnType<typeof buildLibraryCounts> {
+  const key = `${rowsKey}:${getMetaVersion()}:${getFacetVersion()}:${profileId}`
   if (libraryCountsMemo?.key === key) return libraryCountsMemo.counts
-  const counts = buildLibraryCounts(rows, data, data.scanPaths, data.collections)
+  const counts = buildLibraryCounts(rows, data, data.scanPaths, data.collections, profileId)
   libraryCountsMemo = { key, counts }
   libraryCountsComputations++
   return counts
@@ -384,7 +397,9 @@ export function __countsComputationsForTests(): number {
   return libraryCountsComputations
 }
 
-function projectRawVideo(entry: RawVideoEntry, data: AppData): VideoInfo {
+// The wire shape of one video: the shared base meta with the requesting
+// profile's rating/favorite overlaid and that profile's watch row attached.
+function projectRawVideo(entry: RawVideoEntry, data: AppData, profileId: string): VideoInfo {
   return {
     id: entry.id,
     name: entry.name,
@@ -393,8 +408,8 @@ function projectRawVideo(entry: RawVideoEntry, data: AppData): VideoInfo {
     extension: entry.extension,
     lastModified: entry.lastModified,
     tagIds: data.videoTags[entry.id] || [],
-    meta: data.videoMeta[entry.id] || { ...defaultMeta },
-    watch: data.watchState[entry.id] ?? null,
+    meta: effectiveMeta(data.videoMeta[entry.id], getProfileMeta(data, profileId, entry.id)),
+    watch: getWatchState(data, profileId, entry.id),
   }
 }
 
@@ -475,6 +490,11 @@ interface VideoQuery {
   collectionOrder?: boolean
   seriesOrder?: boolean
   dir: 'asc' | 'desc'
+  // Not a client parameter: injected after parsing from the request's profile
+  // cookie. It rides in the query object so the order memo key (a JSON dump of
+  // the query) invalidates when a different member asks, because the rating,
+  // favorite and watch-filter predicates are per profile.
+  profileId?: string
 }
 
 const QUERY_RESOLUTIONS = ['4K', '2K', '1080p', '720p', '480p', 'other']
@@ -571,6 +591,7 @@ function parseVideoQuery(search: Record<string, unknown>): VideoQuery | null {
 // when the raw haystack missed — converting the whole library up front would
 // re-pay the client's old cold-start freeze on the server instead.
 function filterRowsForQuery(rows: RawVideoEntry[], data: AppData, query: VideoQuery, activeIds: Set<string>): RawVideoEntry[] {
+  const profileId = query.profileId ?? DEFAULT_PROFILE_ID
   const tagNamesById: Record<string, string> = {}
   for (const tag of data.tags) tagNamesById[tag.id] = tag.name
   const predicates = query.searchQuery !== undefined ? parseSearchQuery(query.searchQuery) : null
@@ -617,7 +638,8 @@ function filterRowsForQuery(rows: RawVideoEntry[], data: AppData, query: VideoQu
       }
       if (predicates.resolutions.length > 0 && !predicates.resolutions.includes(meta.resolution ?? '')) return false
       if (predicates.durations.length > 0 && !predicates.durations.includes(meta.durationCategory ?? '')) return false
-      if (predicates.ratings.length > 0 && !predicates.ratings.some(rating => ratingMatchesMeta(meta, rating))) return false
+      if (predicates.ratings.length > 0 && !predicates.ratings.some(rating =>
+        ratingMatchesValue(getProfileMeta(data, profileId, entry.id)?.rating ?? meta.rating, rating))) return false
       if (predicates.years.length > 0 && !predicates.years.includes(meta.year ?? -1)) return false
       if (predicates.countries.length > 0 && !predicates.countries.some(country => (meta.country || '').toLowerCase().includes(country))) return false
       if (predicates.scenes.length > 0 && !predicates.scenes.some(scene => (meta.scene || '').toLowerCase().includes(scene))) return false
@@ -636,18 +658,21 @@ function filterRowsForQuery(rows: RawVideoEntry[], data: AppData, query: VideoQu
     if (query.year !== undefined && yearKeyOf(entry.lastModified) !== String(query.year)) return false
     if (query.resolution !== undefined && meta.resolution !== query.resolution) return false
     if (query.orientation !== undefined && meta.orientation !== query.orientation) return false
-    if (query.rating !== undefined && meta.rating !== query.rating) return false
+    // Rating and favorite match the requesting profile's effective values, not
+    // the shared base: a member filters by their own stars and favorites.
+    const effectiveRating = getProfileMeta(data, profileId, entry.id)?.rating ?? meta.rating
+    if (query.rating !== undefined && effectiveRating !== query.rating) return false
     if (query.duration !== undefined && meta.durationCategory !== query.duration) return false
     if (query.country !== undefined && meta.country !== query.country) return false
     if (query.scene !== undefined && meta.scene !== query.scene) return false
     if (query.person !== undefined && meta.person !== query.person) return false
     if (query.codec !== undefined && meta.codec !== query.codec) return false
-    if (query.favorite !== undefined && !!meta.favorite !== query.favorite) return false
+    if (query.favorite !== undefined && !!(getProfileMeta(data, profileId, entry.id)?.favorite ?? meta.favorite) !== query.favorite) return false
     if (clusterVideoIds && !clusterVideoIds.has(entry.id)) return false
     if (collectionMembership && !collectionMembership.has(entry.id)) return false
     if (query.seriesKey !== undefined && parseSeriesInfo(entry.name, entry.path)?.key !== query.seriesKey) return false
     if (query.watchFilter !== undefined) {
-      const watch = data.watchState[entry.id] ?? null
+      const watch = getWatchState(data, profileId, entry.id)
       if (query.watchFilter === 'recent') {
         if (!watch) return false
       } else {
@@ -668,9 +693,9 @@ function entryTagNames(data: AppData, entry: RawVideoEntry, tagNamesById: Record
 }
 
 // ratingMatches works on VideoFile ({ meta: { rating } }); a tiny structural
-// twin keeps the server filter allocation-free per row.
-function ratingMatchesMeta(meta: VideoMeta, rating: ReturnType<typeof parseSearchQuery>['ratings'][number]): boolean {
-  const value = meta.rating
+// twin keeps the server filter allocation-free per row. The rating predicate
+// compares the profile-effective value, so the caller passes it in directly.
+function ratingMatchesValue(value: number, rating: ReturnType<typeof parseSearchQuery>['ratings'][number]): boolean {
   switch (rating.op) {
     case '>=': return value >= rating.exact
     case '<=': return value <= rating.exact
@@ -719,13 +744,15 @@ function orderRowsForQuery(filtered: RawVideoEntry[], data: AppData, query: Vide
   }
   if (query.sort) {
     const dir = query.dir === 'asc' ? 1 : -1
+    const profileId = query.profileId ?? DEFAULT_PROFILE_ID
     const rawKeyOf = (entry: RawVideoEntry): number => {
       const meta = data.videoMeta[entry.id] || defaultMeta
       switch (query.sort) {
         case 'duration': return meta.duration || 0
         case 'size': return entry.size
         case 'date': return entry.lastModified
-        case 'rating': return meta.rating
+        // Sorting by stars follows the requesting profile's effective rating.
+        case 'rating': return getProfileMeta(data, profileId, entry.id)?.rating ?? meta.rating
         default: return entry.lastModified
       }
     }
@@ -772,7 +799,7 @@ function orderRowsForQuery(filtered: RawVideoEntry[], data: AppData, query: Vide
   return { ordered: filtered, cursorKeyOf: entry => entry.lastModified, cursorDir: 'desc' }
 }
 
-function serveVideoQuery(res: express.Response, rows: RawVideoEntry[], data: AppData, query: VideoQuery, cursorParam: unknown, limit: number, migrations: LibraryRowsMemo['migrations'], rejections: LibraryRowsMemo['migrationRejections'], rowsKey: string) {
+function serveVideoQuery(res: express.Response, rows: RawVideoEntry[], data: AppData, query: VideoQuery, cursorParam: unknown, limit: number, migrations: LibraryRowsMemo['migrations'], rejections: LibraryRowsMemo['migrationRejections'], rowsKey: string, profileId: string) {
   const { ordered, cursorKeyOf, cursorDir } = getQueryOrder(rows, data, query, rowsKey)
 
   let startIndex = 0
@@ -800,9 +827,9 @@ function serveVideoQuery(res: express.Response, rows: RawVideoEntry[], data: App
   const last = pageRows[pageRows.length - 1]
   const nextCursor = last && startIndex + pageRows.length < ordered.length
     ? `${cursorKeyOf(last)}:${last.id}` : null
-  const page = pageRows.map(entry => projectRawVideo(entry, data))
+  const page = pageRows.map(entry => projectRawVideo(entry, data, profileId))
   stampDecodeFailuresForPage(page)
-  res.json({ success: true, data: { videos: page, nextCursor, total: ordered.length, counts: buildLibraryCountsCached(rows, data, rowsKey), migrations, migrationRejections: rejections } })
+  res.json({ success: true, data: { videos: page, nextCursor, total: ordered.length, counts: buildLibraryCountsCached(rows, data, rowsKey, profileId), migrations, migrationRejections: rejections } })
 }
 
 // The undecodable mark is derived from the in-memory decode-failure cache,
@@ -869,6 +896,10 @@ app.get('/api/videos', (req, res) => {
     limit = parsed
   }
 
+  // The requesting member's slice: watch rows, rating/favorite overrides and
+  // the census all follow the profile cookie.
+  const profileId = resolveProfileId(req)
+
   // Query mode: any filter/search/sort criterion routes through the server-side
   // filter+sort+keyset path; `total` is the filtered count, `counts` stays the
   // whole-library census. Evaluated before the legacy branches so a search
@@ -876,7 +907,8 @@ app.get('/api/videos', (req, res) => {
   try {
     const query = parseVideoQuery(req.query as Record<string, unknown>)
     if (query) {
-      serveVideoQuery(res, rows, data, query, cursorParam, limit, migrations, migrationRejections, memo.key)
+      query.profileId = profileId
+      serveVideoQuery(res, rows, data, query, cursorParam, limit, migrations, migrationRejections, memo.key, profileId)
       return
     }
   } catch (err) {
@@ -895,9 +927,9 @@ app.get('/api/videos', (req, res) => {
       res.status(400).json({ success: false, error: 'Unpaginated /api/videos is only served to the host machine — pass limit (and cursor)' })
       return
     }
-    const videos = rows.map(entry => projectRawVideo(entry, data))
+    const videos = rows.map(entry => projectRawVideo(entry, data, profileId))
     stampDecodeFailuresForPage(videos)
-    res.json({ success: true, data: { videos, total: rows.length, counts: buildLibraryCountsCached(rows, data, memo.key), migrations, migrationRejections } })
+    res.json({ success: true, data: { videos, total: rows.length, counts: buildLibraryCountsCached(rows, data, memo.key, profileId), migrations, migrationRejections } })
     return
   }
 
@@ -923,9 +955,9 @@ app.get('/api/videos', (req, res) => {
   const last = pageRows[pageRows.length - 1]
   const nextCursor = last && startIndex + pageRows.length < rows.length
     ? `${last.lastModified}:${last.id}` : null
-  const page = pageRows.map(entry => projectRawVideo(entry, data))
+  const page = pageRows.map(entry => projectRawVideo(entry, data, profileId))
   stampDecodeFailuresForPage(page)
-  res.json({ success: true, data: { videos: page, nextCursor, total: rows.length, counts: buildLibraryCountsCached(rows, data, memo.key), migrations, migrationRejections } })
+  res.json({ success: true, data: { videos: page, nextCursor, total: rows.length, counts: buildLibraryCountsCached(rows, data, memo.key, profileId), migrations, migrationRejections } })
 })
 
 // Batch lookup by id. The player's navigation chain — a collection's stored
@@ -942,13 +974,14 @@ app.get('/api/videos/ids', (req, res) => {
     return
   }
   const data = loadData()
+  const profileId = resolveProfileId(req)
   const videos: VideoInfo[] = []
   // The answer keeps the requested order — the caller asked for a chain, not
   // for a set.
   for (const id of ids) {
     const entry = lookupVideoRaw(id)
     if (!entry) continue
-    videos.push(projectRawVideo(entry, data))
+    videos.push(projectRawVideo(entry, data, profileId))
   }
   stampDecodeFailuresForPage(videos)
   res.json({ success: true, data: videos })
@@ -1258,7 +1291,16 @@ function listOrphanEntries(): Array<{ id: string; name: string; path: string | n
   }
   for (const id of Object.keys(data.videoMeta)) add(id, 'meta')
   for (const id of Object.keys(data.videoTags)) add(id, 'tags')
-  for (const id of Object.keys(data.watchState)) add(id, 'watch')
+  // Watch rows are keyed per profile — one video may appear once per member,
+  // so parse the composite key instead of treating it as a video id.
+  for (const key of Object.keys(data.watchState)) {
+    const parsed = parseWatchKey(key)
+    if (parsed) add(parsed.videoId, 'watch')
+  }
+  for (const key of Object.keys(data.profileVideoMeta)) {
+    const parsed = parseWatchKey(key)
+    if (parsed) add(parsed.videoId, 'meta')
+  }
   for (const id of Object.keys(data.faceProcessed)) add(id, 'faces')
   for (const face of Object.values(data.faces)) if (face) add(face.videoId, 'faces')
   try {
@@ -1303,7 +1345,7 @@ app.get('/api/videos/:videoId', (req, res) => {
     res.status(404).json({ success: false, error: 'Video not found' })
     return
   }
-  const video = projectRawVideo(entry, loadData())
+  const video = projectRawVideo(entry, loadData(), resolveProfileId(req))
   stampDecodeFailuresForPage([video])
   res.json({ success: true, data: video })
 })
@@ -1700,7 +1742,7 @@ type LibrarySnapshot = Record<string, LibrarySnapshotEntry>
 function hasResidualVideoData(data: AppData, videoId: string): boolean {
   return data.videoMeta[videoId] !== undefined
     || data.videoTags[videoId] !== undefined
-    || data.watchState[videoId] !== undefined
+    || hasProfileRowsForVideo(data, videoId)
     || data.faceProcessed[videoId] !== undefined
     || Object.keys(data.faceSuppressed ?? {}).some(id => data.faceSuppressed[id]?.videoId === videoId)
     || Object.values(data.faces).some(face => face?.videoId === videoId)
@@ -1816,9 +1858,19 @@ function migrateVideoData(data: AppData, oldId: string, newId: string) {
   const oldTags = data.videoTags[oldId]
   if (oldTags) data.videoTags[newId] = [...new Set([...(data.videoTags[newId] || []), ...oldTags])]
   delete data.videoTags[oldId]
-  const watch = data.watchState[oldId]
-  if (watch) data.watchState[newId] = watch
-  delete data.watchState[oldId]
+  // Every member's progress and rating/favorite overrides follow the video.
+  for (const key of Object.keys(data.watchState)) {
+    const parsed = parseWatchKey(key)
+    if (parsed?.videoId !== oldId) continue
+    data.watchState[watchKey(parsed.profileId, newId)] = data.watchState[key]
+    delete data.watchState[key]
+  }
+  for (const key of Object.keys(data.profileVideoMeta)) {
+    const parsed = parseWatchKey(key)
+    if (parsed?.videoId !== oldId) continue
+    data.profileVideoMeta[watchKey(parsed.profileId, newId)] = data.profileVideoMeta[key]
+    delete data.profileVideoMeta[key]
+  }
   if (data.faceProcessed[oldId]) data.faceProcessed[newId] = true
   delete data.faceProcessed[oldId]
   // Collection items keep their position; only the video identity moves.
@@ -2285,7 +2337,11 @@ async function runCacheRebuild(): Promise<void> {
     const all: VideoInfo[] = []
     for (const scanPath of data.scanPaths) {
       if (fs.existsSync(scanPath)) {
-        all.push(...scanDirectory(scanPath, data.videoTags, data.videoMeta, data.watchState))
+        all.push(...scanDirectory(scanPath, data.videoTags, data.videoMeta,
+          // The rebuild's VideoInfo projection only feeds thumbnail/shots
+          // generation; the shared default member's view is the right caller-
+          // agnostic answer here.
+          videoId => getWatchState(data, DEFAULT_PROFILE_ID, videoId)))
       }
     }
     cacheRebuild.total = all.length
@@ -2306,6 +2362,9 @@ async function runCacheRebuild(): Promise<void> {
     if (cacheRebuild) cacheRebuild.running = false
     if (cacheRebuild) cacheRebuild.finishedAt = Date.now()
     clearJob(CACHE_REBUILD_KIND)
+    // The rebuild deliberately changed the caches; the memoized census must
+    // not keep reporting the pre-rebuild numbers to the next stats poll.
+    resetCacheStatsMemo()
   }
 }
 

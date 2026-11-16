@@ -31,7 +31,7 @@ const Database = projectRequire('better-sqlite3')
 const compiledServer = require('./server-bundle.cjs')
 const sourcePath = path.join(__dirname, 'index.ts')
 
-const CURRENT_SCHEMA_VERSION = 3
+const CURRENT_SCHEMA_VERSION = 4
 
 function makeTempRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-schema-'))
@@ -334,4 +334,67 @@ test('a failing migration rolls back together with its version bump', async t =>
   } finally {
     aside.close()
   }
+})
+
+test('the profile migration rebuilds watch_state and splits user ratings', async t => {
+  const root = makeTempRoot()
+  let server
+  t.after(async () => {
+    try { await server?.stop() } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+
+  // The exact v3 shape: watch_state keyed by video alone, play_events without
+  // a profile column, and video_meta rows mixing folder ratings, hand-set
+  // ratings and favorites in one JSON blob.
+  fs.mkdirSync(path.join(root, 'data'), { recursive: true })
+  const old = new Database(path.join(root, 'data', 'videovault.db'))
+  old.pragma('journal_mode = WAL')
+  old.exec(`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL, position INTEGER NOT NULL);
+    CREATE TABLE collection_items (collection_id TEXT NOT NULL, video_id TEXT NOT NULL, position INTEGER NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY (collection_id, video_id));
+    CREATE TABLE face_processed (video_id TEXT NOT NULL, engine TEXT NOT NULL, PRIMARY KEY (video_id, engine));
+    CREATE TABLE video_meta (video_id TEXT PRIMARY KEY, meta TEXT NOT NULL);
+    CREATE TABLE watch_state (video_id TEXT PRIMARY KEY, position REAL NOT NULL, duration REAL NOT NULL, watched INTEGER NOT NULL, last_played_at INTEGER NOT NULL);
+    CREATE TABLE play_events (id INTEGER PRIMARY KEY AUTOINCREMENT, video_id TEXT NOT NULL, started_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL, last_position REAL NOT NULL, seconds_watched REAL NOT NULL DEFAULT 0);
+    INSERT INTO settings (key, value) VALUES ('initialized', '1');
+    INSERT INTO video_meta VALUES ('v_folder', '${JSON.stringify({ rating: 3, ratingSource: 'folder', country: 'Japan', scene: '', person: '' }).replace(/'/g, "''")}');
+    INSERT INTO video_meta VALUES ('v_user', '${JSON.stringify({ rating: 4, ratingSource: 'user', favorite: true, country: '', scene: '', person: '' }).replace(/'/g, "''")}');
+    INSERT INTO watch_state VALUES ('v_user', 50, 100, 0, 5);
+    INSERT INTO play_events (video_id, started_at, last_active_at, last_position, seconds_watched) VALUES ('v_user', 1, 2, 50, 30);
+  `)
+  old.close()
+
+  server = await startServer(root)
+  const state = server.state
+  assert.equal(scalar(state, 'PRAGMA user_version', 'user_version'), CURRENT_SCHEMA_VERSION)
+
+  // Watch rows move to the default member under the composite key shape.
+  const watchColumns = state.select('PRAGMA table_info(watch_state)').map(column => column.name)
+  assert.ok(watchColumns.includes('profile_id'), 'watch_state gains the profile column')
+  assert.deepEqual(state.select('SELECT profile_id, video_id, position FROM watch_state'),
+    [{ profile_id: 'default', video_id: 'v_user', position: 50 }])
+
+  // The default profile row exists exactly once.
+  assert.deepEqual(state.select('SELECT id FROM profiles'), [{ id: 'default' }])
+
+  // The hand-set rating and favorite moved into the member slice; the shared
+  // base keeps only the folder rating.
+  assert.deepEqual(state.select('SELECT profile_id, video_id, rating, favorite FROM profile_video_meta'),
+    [{ profile_id: 'default', video_id: 'v_user', rating: 4, favorite: 1 }])
+  const userMeta = JSON.parse(state.select("SELECT meta FROM video_meta WHERE video_id = 'v_user'")[0].meta)
+  assert.equal(userMeta.rating, 0, 'the base no longer carries a hand-set rating')
+  assert.equal(userMeta.ratingSource, undefined)
+  assert.equal(userMeta.favorite, undefined)
+  const folderMeta = JSON.parse(state.select("SELECT meta FROM video_meta WHERE video_id = 'v_folder'")[0].meta)
+  assert.equal(folderMeta.rating, 3, 'the folder rating stays in the shared base')
+  assert.equal(folderMeta.ratingSource, 'folder')
+
+  // The session log gained its profile column with the default backfill.
+  assert.deepEqual(state.select('SELECT DISTINCT profile_id FROM play_events'), [{ profile_id: 'default' }])
+
+  // A pre-migration insurance copy exists for a database that holds data.
+  assert.ok(fs.readdirSync(path.join(root, 'data')).some(name => /^videovault\.db\.bak-/.test(name)),
+    'a pre-migration backup must exist for the upgrade')
 })

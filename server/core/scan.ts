@@ -4,7 +4,7 @@ import path from 'path'
 import chokidar, { type FSWatcher } from 'chokidar'
 import type { AppData, ScanPathDefault, VideoInfo, VideoMeta, WatchState } from './types'
 import { VIDEO_EXTENSIONS, SHOTS_DIR, THUMB_DIR, getFaceThumbPath, getRemuxPath, getAllHlsDirs, getSubtitleDir } from './paths'
-import { defaultMeta, loadData, persistVideoPurge, persistScanSnapshot, loadScanSnapshot, persistVideoMetas } from './data'
+import { defaultMeta, loadData, persistVideoPurge, persistScanSnapshot, loadScanSnapshot, persistVideoMetas, purgeVideoProfileRows } from './data'
 import { getMetaVersion, getCollectionsVersion } from './library-version'
 
 // --- Helpers ---
@@ -626,11 +626,14 @@ function closeLibraryWatchers(): void {
   if (libraryChangeTimer) { clearTimeout(libraryChangeTimer); libraryChangeTimer = null }
   void closing?.close().catch(() => {})
 }
+// Watch rows are per profile, so callers pass a resolver for the slice they
+// need instead of a raw map (whose keys stopped being bare video ids when
+// household profiles arrived).
 function scanDirectory(
   dirPath: string,
   videoTags: Record<string, string[]>,
   videoMeta: Record<string, VideoMeta>,
-  watchState?: Record<string, WatchState>,
+  watchFor?: (videoId: string) => WatchState | null,
 ): VideoInfo[] {
   return scanDirectoryRaw(dirPath).map(entry => ({
     id: entry.id,
@@ -641,7 +644,7 @@ function scanDirectory(
     lastModified: entry.lastModified,
     tagIds: videoTags[entry.id] || [],
     meta: videoMeta[entry.id] || { ...defaultMeta },
-    watch: watchState?.[entry.id] ?? null,
+    watch: watchFor?.(entry.id) ?? null,
   }))
 }
 
@@ -729,7 +732,7 @@ function getActiveVideoIds(data: AppData): Set<string> {
 function purgeVideoData(data: AppData, videoId: string) {
   delete data.videoMeta[videoId]
   delete data.videoTags[videoId]
-  delete data.watchState[videoId]
+  purgeVideoProfileRows(data, videoId)
   delete data.faceProcessed[videoId]
   for (const collection of data.collections ?? []) {
     collection.items = collection.items.filter(item => item.videoId !== videoId)
@@ -851,7 +854,9 @@ function lookupVideoRaw(videoId: string): RawVideoEntry | null {
   return statEntry(getVideoRawIndex().get(videoId))
 }
 
-function findVideo(data: AppData, videoId: string): VideoInfo | null {
+// `profileId` scopes the projected watch row; callers that do not care about
+// progress get the default member, which is the shared household slice.
+function findVideo(data: AppData, videoId: string, profileId: string = 'default'): VideoInfo | null {
   const raw = lookupVideoRaw(videoId)
   if (!raw) return null
   return {
@@ -863,7 +868,7 @@ function findVideo(data: AppData, videoId: string): VideoInfo | null {
     lastModified: raw.lastModified,
     tagIds: data.videoTags[raw.id] || [],
     meta: data.videoMeta[raw.id] || { ...defaultMeta },
-    watch: data.watchState?.[raw.id] ?? null,
+    watch: data.watchState[`${profileId}:${raw.id}`] ?? null,
   }
 }
 

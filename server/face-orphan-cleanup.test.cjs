@@ -908,8 +908,11 @@ test('name-merge undo restores prior person labels and registry while retaining 
   assert.equal((await onlyHistory(api)).canUndo, true)
   await api('POST', `${HISTORY}/${record.id}/undo`, {})
   assert.deepEqual(json(f.state.getState()), expected)
-  assert.equal(expected.videoMeta[videoId].rating, 5)
-  assert.equal(expected.videoMeta[videoId].ratingSource, 'user')
+  // The later hand-set rating lives in the member's override row and survives
+  // the undo untouched; the folder-marked base rating it overlays never moves.
+  assert.equal(expected.profileVideoMeta[`default:${videoId}`]?.rating, 5)
+  assert.equal(expected.videoMeta[videoId].rating, 2)
+  assert.equal(expected.videoMeta[videoId].ratingSource, 'folder')
   assert.equal(expected.videoMeta[videoId].width, 1920)
   assert.equal(expected.videoMeta[otherId].person, 'Unrelated Person')
   assert.equal(expected.videoMeta.v_not_loaded.person, 'Historical Person')
@@ -927,9 +930,10 @@ for (const laterRating of [false, true]) {
     if (laterRating) await api('PUT', `/api/videos/${id}/meta`, { rating: 4 })
     await api('POST', `${HISTORY}/${record.id}/undo`, {})
     if (laterRating) {
-      assert.deepEqual(json(f.state.getState().videoMeta[id]), {
-        rating: 4, ratingSource: 'user', country: '', scene: '', person: '',
-      })
+      // The rating write goes to the member's override row; the shared base
+      // stays absent exactly as the undo left it.
+      assert.equal(f.state.getState().videoMeta[id], undefined)
+      assert.deepEqual(json(f.state.getState().profileVideoMeta[`default:${id}`]), { rating: 4 })
     } else {
       assert.equal(f.state.getState().videoMeta[id], undefined)
       assert.deepEqual(json(f.state.select('SELECT * FROM video_meta WHERE video_id = ?', id)), [])

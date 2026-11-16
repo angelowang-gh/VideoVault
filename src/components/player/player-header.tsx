@@ -5,6 +5,7 @@ import { ORIENTATION_LABELS, DURATION_LABELS } from '@/lib/types'
 import type { VideoFile } from '@/lib/types'
 import { Button } from '../ui/button'
 import { AddToCollectionButton } from '../add-to-collection'
+import { ProfileSwitcher } from '../profile-switcher'
 
 // Player header: back navigation, title, the collection/series context badge
 // and the file stats strip.
@@ -42,6 +43,7 @@ export function PlayerHeader({ video, contextName, collectionId }: {
           </span>
         )}
         <AddToCollectionButton videoIds={[video.id]} />
+        <ProfileSwitcher compact />
         <div className="flex min-w-0 max-w-[65%] items-center gap-3 overflow-x-auto whitespace-nowrap text-xs text-muted-foreground [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [&>span]:shrink-0">
           <span>{formatFileSize(video.size)}</span>
           <span>{video.extension.toUpperCase()}</span>

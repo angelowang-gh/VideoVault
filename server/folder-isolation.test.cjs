@@ -909,19 +909,46 @@ async function classificationFixture(t) {
   return f
 }
 
-// Mirrors the server's provenance stamping so expected metas stay exact: a
-// hand-set rating is marked 'user', clearing to 0 removes the mark.
-function withRatingSource(meta, patch) {
-  if (!('rating' in patch)) return meta
-  if (patch.rating > 0) meta.ratingSource = 'user'
-  else delete meta.ratingSource
+// Mirrors the server's per-profile classification write so expected state
+// stays exact: rating/favorite land in the default member's override rows,
+// everything else merges into the shared base meta. Returns the effective
+// view the API responds with.
+function applyClassification(expected, id, tagIds, patch) {
+  expected.videoTags[id] = tagIds
+  const { rating, favorite, ...base } = patch
+  expected.videoMeta[id] = {
+    ...(expected.videoMeta[id] ?? { rating: 0, country: '', scene: '', person: '' }),
+    ...base,
+  }
+  if (rating !== undefined || favorite !== undefined) {
+    expected.profileVideoMeta = expected.profileVideoMeta ?? {}
+    const key = `default:${id}`
+    const override = { ...(expected.profileVideoMeta[key] ?? {}) }
+    if (rating !== undefined) override.rating = rating
+    if (favorite !== undefined) override.favorite = favorite
+    expected.profileVideoMeta[key] = override
+  }
+  return effectiveOf(expected, id)
+}
+
+// Mirrors the server's effective view: the shared base with the requesting
+// member's rating/favorite overlaid (a 0 override hides the folder default).
+function effectiveOf(data, id) {
+  const meta = { ...data.videoMeta[id] }
+  delete meta.favorite
+  const override = data.profileVideoMeta?.[`default:${id}`]
+  if (override?.rating !== undefined) {
+    meta.rating = override.rating
+    if (override.rating > 0) meta.ratingSource = 'user'
+    else delete meta.ratingSource
+  }
+  if (override?.favorite !== undefined) meta.favorite = override.favorite
   return meta
 }
 
-function assertClassificationSaved(f, before, id, tagIds, meta, writesBefore) {
+function assertClassificationSaved(f, before, id, tagIds, patch, writesBefore) {
   const expected = JSON.parse(before.json)
-  expected.videoTags[id] = tagIds
-  expected.videoMeta[id] = meta
+  applyClassification(expected, id, tagIds, patch)
   assert.deepEqual(f.readData(), expected, 'faces, clusters, lists and unrelated video records must be preserved')
   assert.deepEqual(f.diskState().thumbnails, before.thumbnails)
 }
@@ -944,7 +971,7 @@ test('classification saves deduplicated tags and sparse metadata together and re
   const data = JSON.parse(before.json)
   const tagIds = [data.tags[2].id, data.tags[1].id]
   const patch = { resolution: '4K', rating: 5, scene: 'New custom scene' }
-  const meta = withRatingSource({ ...data.videoMeta[f.ids.current], ...patch }, patch)
+  const meta = applyClassification(JSON.parse(before.json), f.ids.current, tagIds, patch)
   const mediaBefore = Object.values(f.files).filter(file => fs.existsSync(file))
     .map(file => [file, fs.readFileSync(file)])
   const writesBefore = f.dataWrites().length
@@ -953,7 +980,7 @@ test('classification saves deduplicated tags and sparse metadata together and re
     tagIds: [tagIds[0], tagIds[1], tagIds[0]], meta: patch,
   })
   assert.deepEqual(result, { id: f.ids.current, tagIds, meta })
-  assertClassificationSaved(f, before, f.ids.current, tagIds, meta, writesBefore)
+  assertClassificationSaved(f, before, f.ids.current, tagIds, patch, writesBefore)
   for (const [file, bytes] of mediaBefore) assert.deepEqual(fs.readFileSync(file), bytes)
   const saved = f.diskState()
   await f.restart()
@@ -970,12 +997,12 @@ test('classification clears labels, rating and tags while retaining technical me
   const f = await classificationFixture(t)
   const before = f.diskState()
   const patch = { country: '', scene: '', person: '', rating: 0 }
-  const meta = withRatingSource({ ...JSON.parse(before.json).videoMeta[f.ids.current], ...patch }, patch)
+  const meta = applyClassification(JSON.parse(before.json), f.ids.current, [], patch)
   const writesBefore = f.dataWrites().length
   assert.deepEqual(await f.api('PUT', `/api/videos/${f.ids.current}/classification`, { tagIds: [], meta: patch }), {
     id: f.ids.current, tagIds: [], meta,
   })
-  assertClassificationSaved(f, before, f.ids.current, [], meta, writesBefore)
+  assertClassificationSaved(f, before, f.ids.current, [], patch, writesBefore)
   const saved = f.diskState()
   await f.restart()
   const { videos } = await f.api('GET', '/api/videos')
@@ -1010,7 +1037,7 @@ test('classification rejects invalid metadata before saving tags and rejects unk
   // A later successful tag-only edit must not pick up metadata from a rejected request.
   const writesBefore = f.dataWrites().length
   await f.api('PUT', `/api/videos/${f.ids.current}/classification`, { tagIds, meta: {} })
-  assertClassificationSaved(f, before, f.ids.current, tagIds, current.meta, writesBefore)
+  assertClassificationSaved(f, before, f.ids.current, tagIds, {}, writesBefore)
 })
 
 test('classification rejects malformed bodies, wrong field types, extra fields and prototype keys without writes', async t => {
@@ -1081,12 +1108,12 @@ test('classification accepts every documented enum and integer rating plus custo
       durationCategory: durations[rating], rating,
       country: 'Custom country', scene: 'Custom scene', person: 'Custom person',
     }
-    const meta = withRatingSource({ ...JSON.parse(before.json).videoMeta[f.ids.current], ...patch }, patch)
+    const meta = applyClassification(JSON.parse(before.json), f.ids.current, [], patch)
     const writesBefore = f.dataWrites().length
     assert.deepEqual(await f.api('PUT', `/api/videos/${f.ids.current}/classification`, { tagIds: [], meta: patch }), {
       id: f.ids.current, tagIds: [], meta,
     })
-    assertClassificationSaved(f, before, f.ids.current, [], meta, writesBefore)
+    assertClassificationSaved(f, before, f.ids.current, [], patch, writesBefore)
   }
   const before = f.diskState()
   assert.equal(JSON.parse(before.json).videoMeta[f.ids.incoming], undefined)
@@ -1095,7 +1122,7 @@ test('classification accepts every documented enum and integer rating plus custo
   assert.deepEqual(await f.api('PUT', `/api/videos/${f.ids.incoming}/classification`, { tagIds: [], meta: {} }), {
     id: f.ids.incoming, tagIds: [], meta,
   })
-  assertClassificationSaved(f, before, f.ids.incoming, [], meta, writesBefore)
+  assertClassificationSaved(f, before, f.ids.incoming, [], {}, writesBefore)
 })
 
 test('classification rejects unloaded, deleted, prefix-sibling and unknown videos while retaining historical records', async t => {
@@ -1140,14 +1167,14 @@ test('classification requires JSON and rejects foreign or malformed origins whil
   await rejectClassification(f, undefined, { status: 415 })
   for (const origin of ['http://localhost:5173', 'https://127.0.0.1:8080', 'http://[::1]:5173']) {
     const before = f.diskState()
-    const meta = withRatingSource({ ...JSON.parse(before.json).videoMeta[f.ids.current], ...body.meta }, body.meta)
+    const meta = applyClassification(JSON.parse(before.json), f.ids.current, body.tagIds, body.meta)
     const writesBefore = f.dataWrites().length
     const result = await f.request('PUT', `/api/videos/${f.ids.current}/classification`, body, {
       headers: { Origin: origin, 'Content-Type': 'application/json; charset=utf-8' },
     })
     assert.equal(result.status, 200, origin)
     assert.deepEqual(result.body, { success: true, data: { id: f.ids.current, tagIds: body.tagIds, meta } })
-    assertClassificationSaved(f, before, f.ids.current, body.tagIds, meta, writesBefore)
+    assertClassificationSaved(f, before, f.ids.current, body.tagIds, body.meta, writesBefore)
   }
 })
 

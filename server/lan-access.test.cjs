@@ -170,8 +170,10 @@ test('a LAN client can save tags and classification without an Origin header', a
     remoteAddress: LAN_CLIENT,
   })
   assert.equal(response.status, 200, response.text)
-  const meta = f.server.state.getState().videoMeta[f.id]
-  assert.equal(meta.rating, 4, 'the LAN write must reach the database')
+  const state = f.server.state.getState()
+  const meta = state.videoMeta[f.id]
+  // The rating lands in the member slice; the shared base keeps the country.
+  assert.equal(state.profileVideoMeta[`default:${f.id}`]?.rating, 4, 'the LAN write must reach the database')
   assert.equal(meta.country, 'Japan')
 })
 
@@ -248,9 +250,9 @@ test('the writable metadata whitelist rejects probed and unknown fields', async 
   // A legitimate user-owned patch still lands.
   const ok = await f.server.request('PUT', `/api/videos/${f.id}/meta`, { body: { rating: 4, synopsis: 'ok' } })
   assert.equal(ok.status, 200, ok.text)
-  const stored = f.server.state.getState().videoMeta[f.id]
-  assert.equal(stored.rating, 4)
-  assert.equal(stored.synopsis, 'ok')
+  const state = f.server.state.getState()
+  assert.equal(state.profileVideoMeta[`default:${f.id}`]?.rating, 4, 'the rating lands in the member slice')
+  assert.equal(state.videoMeta[f.id].synopsis, 'ok')
 })
 
 test('batch-meta refuses an unbounded or partially invalid payload', async t => {

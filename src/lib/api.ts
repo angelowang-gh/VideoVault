@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo } from './types'
 
 const BASE = '/api'
 
@@ -98,6 +98,17 @@ export const api = {
   getVideosByIds: (ids: string[]) =>
     request<VideoFile[]>(`/videos/ids?ids=${encodeURIComponent(ids.join(','))}`),
   getLibraryVersion: (signal?: AbortSignal) => request<{ structureVersion: number; metaVersion: number; collectionsVersion: number; local: boolean }>('/library-version', { signal }),
+
+  // --- Household profiles (watch progress / rating / favorite per member) ---
+  getProfiles: (signal?: AbortSignal) => request<{ profiles: ProfileInfo[]; current: string }>('/profiles', { signal }),
+  switchProfile: (id: string, pin?: string) =>
+    request<{ current: string; name: string }>('/profiles/switch', { method: 'POST', body: JSON.stringify({ id, pin }) }),
+  createProfile: (name: string) => request<ProfileInfo>('/profiles', { method: 'POST', body: JSON.stringify({ name }) }),
+  renameProfile: (id: string, name: string) => request<ProfileInfo>(`/profiles/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ name }) }),
+  deleteProfile: (id: string) => request<{ id: string }>(`/profiles/${encodeURIComponent(id)}`, { method: 'DELETE', body: '{}' }),
+  setProfilePin: (id: string, pin: string | null) =>
+    request<ProfileInfo>(`/profiles/${encodeURIComponent(id)}/pin`, { method: 'PUT', body: JSON.stringify({ pin }) }),
+
   getVideoMetaDelta: (since: number, signal?: AbortSignal) =>
     request<{ reset: boolean; metaVersion: number; videos: Array<{ id: string; meta: VideoMeta; tagIds: string[] }> }>(`/videos/meta-delta?since=${since}`, { signal }),
   getVideoDuplicates: (signal?: AbortSignal) => request<VideoDuplicatesResult>('/video-duplicates', { signal }),

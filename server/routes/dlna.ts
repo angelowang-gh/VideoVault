@@ -5,7 +5,7 @@ import os from 'os'
 import path from 'path'
 import express from 'express'
 import { app, PORT } from '../app'
-import { loadData, readLibrarySnapshotRows, getSettingValue, persistSettingScalar } from '../core/data'
+import { loadData, readLibrarySnapshotRows, getSettingValue, persistSettingScalar, getWatchState, getProfileMeta, DEFAULT_PROFILE_ID } from '../core/data'
 import { hasPassword } from '../core/auth'
 import { getLibraryVersion, lookupVideoRaw, scanPathsHealthCached } from '../core/scan'
 import { v4 as uuidv4 } from 'uuid'
@@ -296,7 +296,12 @@ function virtualVideoIds(key: Exclude<VirtualKey, 'collections'>, snapshotRows: 
   const rows = snapshotRows
   const ids: string[] = []
   for (const videoId of Object.keys(rows)) {
-    if (key === 'unwatched' ? !data.watchState[videoId]?.watched : data.videoMeta[videoId]?.favorite === true) {
+    // DLNA renderers cannot pick a household profile; they browse the shared
+    // default member's view.
+    const watched = getWatchState(data, DEFAULT_PROFILE_ID, videoId)?.watched === true
+    const favorite = getProfileMeta(data, DEFAULT_PROFILE_ID, videoId)?.favorite
+      ?? data.videoMeta[videoId]?.favorite === true
+    if (key === 'unwatched' ? !watched : favorite) {
       ids.push(videoId)
     }
   }

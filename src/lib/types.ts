@@ -749,3 +749,12 @@ export const SORT_OPTIONS: { value: SortField; label: string }[] = [
   { value: 'date', label: 'Date' },
   { value: 'rating', label: 'Rating' },
 ]
+
+// Household member: a display name plus whether switching into it requires a
+// PIN (the hash itself never leaves the server).
+export interface ProfileInfo {
+  id: string
+  name: string
+  hasPin: boolean
+  position: number
+}

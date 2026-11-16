@@ -1,13 +1,59 @@
 import fs from 'fs'
 import path from 'path'
 import Database from 'better-sqlite3'
-import type { AppData, PlayStats, ScanPathDefault, SuppressedFace, VideoInfo, VideoMeta, WatchState } from './types'
+import type { AppData, PlayStats, ProfileVideoMeta, ScanPathDefault, SuppressedFace, VideoInfo, VideoMeta, WatchState } from './types'
 import { v4 as uuidv4 } from 'uuid'
 import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, SUBTITLE_DIR, MODELS_DIR, ensureDataDir } from './paths'
 import { FACE_ENGINE_ID } from './face-engine'
 import { journalFilePath } from './job-journal'
 import { noteVideoMetaChanged, noteFacetsChanged, noteFacesChanged, noteCollectionsChanged, resetLibraryVersions } from './library-version'
 
+
+// The default profile id. It is a plain constant (never `p_…`) so it cannot
+// collide with a generated id and reads naturally in every debug view.
+export const DEFAULT_PROFILE_ID = 'default'
+
+// Composite key format for the per-profile records (watch state, profile
+// meta). Profile ids never contain ':' (generated ids are `p_` + hex, the
+// default is the literal above), so the first ':' is always the separator.
+export function watchKey(profileId: string, videoId: string): string {
+  return `${profileId}:${videoId}`
+}
+
+export function parseWatchKey(key: string): { profileId: string; videoId: string } | null {
+  const sep = key.indexOf(':')
+  if (sep <= 0) return null
+  const profileId = key.slice(0, sep)
+  const videoId = key.slice(sep + 1)
+  if (!profileId || !videoId) return null
+  return { profileId, videoId }
+}
+
+// Per-profile accessors. Every read that used to be `data.watchState[videoId]`
+// goes through these so the composite-key format stays an internal detail.
+export function getWatchState(data: AppData, profileId: string, videoId: string): WatchState | null {
+  return data.watchState[watchKey(profileId, videoId)] ?? null
+}
+
+export function getProfileMeta(data: AppData, profileId: string, videoId: string): ProfileVideoMeta | undefined {
+  return data.profileVideoMeta[watchKey(profileId, videoId)]
+}
+
+// The meta a client sees: the shared base (probe results, folder defaults)
+// with the requesting profile's rating/favorite overlaid. An override wins
+// even when it "clears" a value — rating 0 from the profile layer hides the
+// folder's base rating on purpose.
+export function effectiveMeta(base: VideoMeta | undefined, override: ProfileVideoMeta | undefined): VideoMeta {
+  const meta = { ...(base ?? defaultMeta) }
+  delete meta.favorite
+  if (override?.rating !== undefined) {
+    meta.rating = override.rating
+    if (override.rating > 0) meta.ratingSource = 'user'
+    else delete meta.ratingSource
+  }
+  if (override?.favorite !== undefined) meta.favorite = override.favorite
+  return meta
+}
 
 function applyDataMigrations(data: AppData): AppData {
   // Migrate old data
@@ -25,6 +71,23 @@ function applyDataMigrations(data: AppData): AppData {
   if (typeof data.cacheLimitBytes !== 'number') data.cacheLimitBytes = DEFAULT_CACHE_LIMIT_BYTES
   if (typeof data.shotsCacheLimitBytes !== 'number') data.shotsCacheLimitBytes = DEFAULT_SHOTS_CACHE_LIMIT_BYTES
   if (typeof data.dlnaEnabled !== 'boolean') data.dlnaEnabled = true
+  // Profiles arrived after the composite watch keys. A legacy JSON payload
+  // (or an old test seed) keys watch rows by the bare video id — those rows
+  // belong to the default profile, and that stays true no matter how the
+  // profile list itself arrived. Keys that already carry a profile prefix
+  // pass through untouched; the default profile row itself is injected only
+  // when the payload carries no profile list at all.
+  const hasProfileList = Array.isArray(data.profiles)
+  if (!hasProfileList) data.profiles = []
+  if (!data.profileVideoMeta) data.profileVideoMeta = {}
+  for (const [key, watch] of Object.entries(data.watchState)) {
+    if (parseWatchKey(key)) continue
+    data.watchState[watchKey(DEFAULT_PROFILE_ID, key)] = watch
+    delete data.watchState[key]
+  }
+  if (!hasProfileList) {
+    data.profiles = [{ id: DEFAULT_PROFILE_ID, name: '默认', pinHash: null, position: 0, createdAt: Date.now() }]
+  }
   return data
 }
 
@@ -126,15 +189,18 @@ CREATE TABLE IF NOT EXISTS face_merge_history (
 );
 CREATE INDEX IF NOT EXISTS face_merge_history_created_idx ON face_merge_history (created_at DESC);
 CREATE TABLE IF NOT EXISTS watch_state (
-  video_id TEXT PRIMARY KEY,
+  profile_id TEXT NOT NULL DEFAULT 'default',
+  video_id TEXT NOT NULL,
   position REAL NOT NULL,
   duration REAL NOT NULL,
   watched INTEGER NOT NULL,
-  last_played_at INTEGER NOT NULL
+  last_played_at INTEGER NOT NULL,
+  PRIMARY KEY (profile_id, video_id)
 );
 CREATE TABLE IF NOT EXISTS play_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   video_id TEXT NOT NULL,
+  profile_id TEXT NOT NULL DEFAULT 'default',
   started_at INTEGER NOT NULL,
   last_active_at INTEGER NOT NULL,
   last_position REAL NOT NULL,
@@ -172,6 +238,7 @@ CREATE TABLE IF NOT EXISTS recently_deleted (
   meta TEXT,
   tag_ids TEXT NOT NULL,
   watch TEXT,
+  profile_meta TEXT,
   collection_ids TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS library_snapshot (
@@ -201,6 +268,25 @@ CREATE TABLE IF NOT EXISTS duplicate_hashes (
   sample TEXT,
   full TEXT,
   updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS profiles (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  pin_hash TEXT,
+  position INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS profiles_position_idx ON profiles (position);
+-- The per-profile rating/favorite slice. The base video_meta row keeps the
+-- shared facts (probe results, folder defaults); a row here wins whenever it
+-- exists. NULL rating means "cleared by this profile" and is distinct from
+-- an absent row (no override at all).
+CREATE TABLE IF NOT EXISTS profile_video_meta (
+  profile_id TEXT NOT NULL,
+  video_id TEXT NOT NULL,
+  rating INTEGER,
+  favorite INTEGER,
+  PRIMARY KEY (profile_id, video_id)
 );
 `
 
@@ -236,11 +322,12 @@ function openDatabase(): Database.Database {
 // being silently reinterpreted. Each entry upgrades the version by one; index
 // i upgrades from i to i + 1. New schema changes append an entry and bump
 // SCHEMA_VERSION — never edit a migration that has already shipped.
-const SCHEMA_VERSION = 3
+const SCHEMA_VERSION = 4
 const SCHEMA_MIGRATIONS: Array<(database: Database.Database) => void> = [
   migrateFaceProcessedEngine,
   addCollectionItemsForeignKey,
   addMissingColumns,
+  migratePerProfileUserData,
 ]
 
 // A file written by a newer build is a downgrade, not a corrupt database:
@@ -413,6 +500,100 @@ function absorbFaceProcessedLegacy(db: Database.Database): void {
   db.exec('DROP TABLE face_processed_legacy')
 }
 
+// Household profiles arrived in version 4. Three things move at once, and all
+// of them only affect rows written before profiles existed — every such row
+// belongs to the default profile:
+// 1. watch_state is rebuilt with a (profile_id, video_id) key, exactly like
+//    the face_processed engine rebuild: SQLite cannot change a primary key in
+//    place, so the table is renamed, recreated from the declared shape and
+//    refilled.
+// 2. play_events gains profile_id via the generic column migration (the
+//    declared DEFAULT 'default' backfills every existing row).
+// 3. The user-set slice of video_meta (hand-set ratings and favorites) is
+//    split into profile_video_meta rows for the default profile and stripped
+//    from the base JSON, so the base only ever carries shared facts from now
+//    on. Folder ratings (ratingSource 'folder') stay in the base — every
+//    profile falls back to them. Legacy unmarked ratings follow the same
+//    provenance rule the one-time rating migration applies: an unmarked 3 was
+//    a folder-template artifact and resets to unrated, any other unmarked
+//    value could only come from a human and moves into the profile layer.
+function migratePerProfileUserData(db: Database.Database): void {
+  // The generic column migration (which runs BEFORE this one) may already
+  // have added watch_state.profile_id from the declared schema — an old-shape
+  // table with a bolted-on column. The reliable old/new discriminator is the
+  // primary key layout: the new shape puts profile_id inside the PK, the old
+  // shape keeps video_id as the sole key.
+  const watchColumns = db.prepare('PRAGMA table_info(watch_state)').all() as Array<{ name: string; pk: number }>
+  const hasCompositeKey = watchColumns.some(column => column.name === 'profile_id' && column.pk > 0)
+  db.prepare('INSERT OR IGNORE INTO profiles (id, name, pin_hash, position, created_at) '
+    + "VALUES ('default', '默认', NULL, 0, ?)").run(Date.now())
+  if (hasCompositeKey) return
+  db.exec('ALTER TABLE watch_state RENAME TO watch_state_legacy')
+  db.exec(`CREATE TABLE watch_state (
+    profile_id TEXT NOT NULL DEFAULT 'default',
+    video_id TEXT NOT NULL,
+    position REAL NOT NULL,
+    duration REAL NOT NULL,
+    watched INTEGER NOT NULL,
+    last_played_at INTEGER NOT NULL,
+    PRIMARY KEY (profile_id, video_id)
+  )`)
+  db.exec(`INSERT INTO watch_state (profile_id, video_id, position, duration, watched, last_played_at)
+    SELECT 'default', video_id, position, duration, watched, last_played_at FROM watch_state_legacy`)
+  db.exec('DROP TABLE watch_state_legacy')
+  // The play_events profile_id column is declared in DB_SCHEMA with a backfill
+  // default; the generic migration adds it to this (now upgraded) file.
+  addMissingColumns(db)
+  splitUserMetaIntoProfiles(db)
+}
+
+// The rating/favorite split (part 3 above), factored out so the fresh-seed
+// path can never run it and the migration stays the only entry point.
+function splitUserMetaIntoProfiles(db: Database.Database): void {
+  const rows = db.prepare('SELECT video_id, meta FROM video_meta').all() as Array<{ video_id: string; meta: string }>
+  const upsertOverride = db.prepare(
+    'INSERT INTO profile_video_meta (profile_id, video_id, rating, favorite) VALUES (?, ?, ?, ?) '
+    + 'ON CONFLICT(profile_id, video_id) DO UPDATE SET rating = excluded.rating, favorite = excluded.favorite')
+  const updateBase = db.prepare('UPDATE video_meta SET meta = ? WHERE video_id = ?')
+  let movedRatings = 0
+  let movedFavorites = 0
+  let resetLegacyThrees = 0
+  for (const row of rows) {
+    let meta: VideoMeta
+    try { meta = JSON.parse(row.meta) as VideoMeta } catch { continue }
+    let userRating: number | null = null
+    if (meta.ratingSource === 'user') {
+      userRating = typeof meta.rating === 'number' ? meta.rating : null
+    } else if (meta.ratingSource === undefined) {
+      if (meta.rating === 3) {
+        // Same verdict as migrateRatingProvenance: an unmarked 3 was written
+        // by the folder template, not by a human.
+        meta.rating = 0
+        resetLegacyThrees++
+      } else if (typeof meta.rating === 'number' && meta.rating > 0) {
+        userRating = meta.rating
+      }
+    }
+    const favorite = meta.favorite === true ? 1 : null
+    if (userRating === null && favorite === null) continue
+    if (userRating !== null && userRating > 0) movedRatings++
+    if (favorite !== null) movedFavorites++
+    upsertOverride.run('default', row.video_id, userRating, favorite)
+    delete meta.favorite
+    if (userRating !== null || meta.ratingSource === 'user') {
+      // The hand-set rating left the base; the folder default (if any) must
+      // not be re-hidden by a stale 'user' provenance stamp.
+      meta.rating = 0
+      delete meta.ratingSource
+    }
+    updateBase.run(JSON.stringify(meta), row.video_id)
+  }
+  if (movedRatings || movedFavorites || resetLegacyThrees) {
+    console.log(`[data] profile migration: moved ${movedRatings} user rating(s) and ${movedFavorites} favorite(s) `
+      + `into the default profile, reset ${resetLegacyThrees} legacy unmarked 3-star(s)`)
+  }
+}
+
 function readSettingsList(key: string, fallback: string[]): string[] {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined
   if (!row) return fallback
@@ -490,8 +671,17 @@ function loadAllData(): AppData {
     } catch { /* skip a corrupt row */ }
   }
   const watchState: AppData['watchState'] = {}
-  for (const row of db.prepare('SELECT video_id, position, duration, watched, last_played_at FROM watch_state').all() as Array<{ video_id: string; position: number; duration: number; watched: number; last_played_at: number }>) {
-    watchState[row.video_id] = { position: row.position, duration: row.duration, watched: row.watched !== 0, lastPlayedAt: row.last_played_at }
+  for (const row of db.prepare('SELECT profile_id, video_id, position, duration, watched, last_played_at FROM watch_state').all() as Array<{ profile_id: string; video_id: string; position: number; duration: number; watched: number; last_played_at: number }>) {
+    watchState[watchKey(row.profile_id, row.video_id)] = { position: row.position, duration: row.duration, watched: row.watched !== 0, lastPlayedAt: row.last_played_at }
+  }
+  const profiles: AppData['profiles'] = (db.prepare('SELECT id, name, pin_hash, position, created_at FROM profiles ORDER BY position, rowid').all() as Array<{ id: string; name: string; pin_hash: string | null; position: number; created_at: number }>)
+    .map(row => ({ id: row.id, name: row.name, pinHash: row.pin_hash, position: row.position, createdAt: row.created_at }))
+  const profileVideoMeta: AppData['profileVideoMeta'] = {}
+  for (const row of db.prepare('SELECT profile_id, video_id, rating, favorite FROM profile_video_meta').all() as Array<{ profile_id: string; video_id: string; rating: number | null; favorite: number | null }>) {
+    const override: ProfileVideoMeta = {}
+    if (row.rating !== null) override.rating = row.rating
+    if (row.favorite !== null) override.favorite = row.favorite !== 0
+    if (Object.keys(override).length > 0) profileVideoMeta[watchKey(row.profile_id, row.video_id)] = override
   }
   const collections: AppData['collections'] = []
   const itemStmt = db.prepare('SELECT video_id, added_at FROM collection_items WHERE collection_id = ? ORDER BY position')
@@ -523,6 +713,8 @@ function loadAllData(): AppData {
     faceClusters,
     faceSuppressed,
     watchState,
+    profiles,
+    profileVideoMeta,
     collections,
   })
 }
@@ -1075,7 +1267,8 @@ export function getDatabaseHealth(): { writable: boolean; error?: string; dbByte
 
 const upsertMetaRow = () => db.prepare('INSERT INTO video_meta (video_id, meta) VALUES (?, ?) ON CONFLICT(video_id) DO UPDATE SET meta = excluded.meta')
 const upsertVideoTagsRow = () => db.prepare('INSERT INTO video_tags (video_id, tags) VALUES (?, ?) ON CONFLICT(video_id) DO UPDATE SET tags = excluded.tags')
-const upsertWatchRow = () => db.prepare('INSERT INTO watch_state (video_id, position, duration, watched, last_played_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(video_id) DO UPDATE SET position = excluded.position, duration = excluded.duration, watched = excluded.watched, last_played_at = excluded.last_played_at')
+const upsertWatchRow = () => db.prepare('INSERT INTO watch_state (profile_id, video_id, position, duration, watched, last_played_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(profile_id, video_id) DO UPDATE SET position = excluded.position, duration = excluded.duration, watched = excluded.watched, last_played_at = excluded.last_played_at')
+const upsertProfileMetaRow = () => db.prepare('INSERT INTO profile_video_meta (profile_id, video_id, rating, favorite) VALUES (?, ?, ?, ?) ON CONFLICT(profile_id, video_id) DO UPDATE SET rating = excluded.rating, favorite = excluded.favorite')
 const upsertFaceProcessedRow = () => db.prepare('INSERT INTO face_processed (video_id, engine) VALUES (?, ?) ON CONFLICT(video_id, engine) DO NOTHING')
 const upsertFaceRow = () => db.prepare('INSERT INTO faces (id, video_id, cluster_id, data) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET video_id = excluded.video_id, cluster_id = excluded.cluster_id, data = excluded.data')
 const upsertFaceClusterRow = () => db.prepare('INSERT INTO face_clusters (id, name, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, data = excluded.data')
@@ -1150,6 +1343,24 @@ function persistVideoMeta(videoId: string): void {
   maybeAutoBackupDatabase()
 }
 
+// The per-profile rating/favorite slice. A missing override row (both fields
+// NULL/absent in memory) deletes the stored row so "cleared" never resurrects
+// on reload.
+function persistProfileMeta(profileId: string, videoId: string): void {
+  const key = watchKey(profileId, videoId)
+  guardedPersist(() => {
+    const override = data.profileVideoMeta[key]
+    if (override && (override.rating !== undefined || override.favorite !== undefined)) {
+      upsertProfileMetaRow().run(profileId, videoId, override.rating ?? null, override.favorite === undefined ? null : override.favorite ? 1 : 0)
+    } else {
+      delete data.profileVideoMeta[key]
+      db.prepare('DELETE FROM profile_video_meta WHERE profile_id = ? AND video_id = ?').run(profileId, videoId)
+    }
+  })
+  noteVideoMetaChanged(videoId)
+  maybeAutoBackupDatabase()
+}
+
 // One transaction for a whole folder's default-metadata application: thousands
 // of single upserts would each pay their own write, and a failure mid-way would
 // leave the folder half-filled.
@@ -1190,37 +1401,37 @@ function watchFacetSignature(watch: WatchState | null): string {
 
 function refreshWatchFacetSignatures(): void {
   watchFacetSignatures.clear()
-  for (const [videoId, watch] of Object.entries(data.watchState)) {
-    watchFacetSignatures.set(videoId, watchFacetSignature(watch))
+  for (const [key, watch] of Object.entries(data.watchState)) {
+    watchFacetSignatures.set(key, watchFacetSignature(watch))
   }
 }
 
 // The two writes that make up one progress report. Shared by the separate
 // helpers below and by the combined transactional path.
-function writeWatchRow(videoId: string): void {
-  const watch = data.watchState[videoId]
+function writeWatchRow(profileId: string, videoId: string): void {
+  const watch = data.watchState[watchKey(profileId, videoId)]
   if (watch) {
-    upsertWatchRow().run(videoId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
+    upsertWatchRow().run(profileId, videoId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
   } else {
     // Removing the history record also removes the video's contribution to
     // watch statistics, so both views always tell the same story.
-    db.prepare('DELETE FROM watch_state WHERE video_id = ?').run(videoId)
-    db.prepare('DELETE FROM play_events WHERE video_id = ?').run(videoId)
+    db.prepare('DELETE FROM watch_state WHERE profile_id = ? AND video_id = ?').run(profileId, videoId)
+    db.prepare('DELETE FROM play_events WHERE profile_id = ? AND video_id = ?').run(profileId, videoId)
   }
 }
 
-function writePlayEventRow(videoId: string, position: number): void {
+function writePlayEventRow(profileId: string, videoId: string, position: number): void {
   const now = Date.now()
   const open = db.prepare(
-    'SELECT id, last_active_at, last_position FROM play_events WHERE video_id = ? ORDER BY started_at DESC, id DESC LIMIT 1'
-  ).get(videoId) as { id: number; last_active_at: number; last_position: number } | undefined
+    'SELECT id, last_active_at, last_position FROM play_events WHERE video_id = ? AND profile_id = ? ORDER BY started_at DESC, id DESC LIMIT 1'
+  ).get(videoId, profileId) as { id: number; last_active_at: number; last_position: number } | undefined
   if (open && now - open.last_active_at <= PLAY_SESSION_GAP_MS) {
     const credit = position - open.last_position
     db.prepare('UPDATE play_events SET last_active_at = ?, last_position = ?, seconds_watched = seconds_watched + ? WHERE id = ?')
       .run(now, position, credit > 0 && credit <= PLAY_EVENT_MAX_CREDIT_S ? credit : 0, open.id)
   } else {
-    db.prepare('INSERT INTO play_events (video_id, started_at, last_active_at, last_position, seconds_watched) VALUES (?, ?, ?, ?, 0)')
-      .run(videoId, now, now, position)
+    db.prepare('INSERT INTO play_events (video_id, profile_id, started_at, last_active_at, last_position, seconds_watched) VALUES (?, ?, ?, ?, ?, 0)')
+      .run(videoId, profileId, now, now, position)
   }
 }
 
@@ -1228,36 +1439,38 @@ function writePlayEventRow(videoId: string, position: number): void {
 // crash between two independent autocommits left the log missing the report
 // the stored position came from, so both statements share one transaction.
 // Built lazily: this module is imported before the database is opened.
-let persistWatchProgressTx: ((videoId: string, position: number) => void) | null = null
+let persistWatchProgressTx: ((profileId: string, videoId: string, position: number) => void) | null = null
 
-function runWatchProgressTx(videoId: string, position: number): void {
+function runWatchProgressTx(profileId: string, videoId: string, position: number): void {
   if (!persistWatchProgressTx) {
-    persistWatchProgressTx = db.transaction((id: string, pos: number) => {
-      writeWatchRow(id)
-      writePlayEventRow(id, pos)
+    persistWatchProgressTx = db.transaction((pid: string, id: string, pos: number) => {
+      writeWatchRow(pid, id)
+      writePlayEventRow(pid, id, pos)
     })
   }
-  persistWatchProgressTx(videoId, position)
+  persistWatchProgressTx(profileId, videoId, position)
 }
 
-function persistWatchProgress(videoId: string, position: number): void {
-  const signature = watchFacetSignature(data.watchState[videoId] ?? null)
-  if (watchFacetSignatures.get(videoId) !== signature) {
-    watchFacetSignatures.set(videoId, signature)
+function persistWatchProgress(profileId: string, videoId: string, position: number): void {
+  const key = watchKey(profileId, videoId)
+  const signature = watchFacetSignature(data.watchState[key] ?? null)
+  if (watchFacetSignatures.get(key) !== signature) {
+    watchFacetSignatures.set(key, signature)
     noteFacetsChanged()
   }
   prunePlayEvents()
-  guardedPersist(() => { runWatchProgressTx(videoId, position) })
+  guardedPersist(() => { runWatchProgressTx(profileId, videoId, position) })
   maybeAutoBackupDatabase()
 }
 
-function persistWatch(videoId: string): void {
-  const signature = watchFacetSignature(data.watchState[videoId] ?? null)
-  if (watchFacetSignatures.get(videoId) !== signature) {
-    watchFacetSignatures.set(videoId, signature)
+function persistWatch(profileId: string, videoId: string): void {
+  const key = watchKey(profileId, videoId)
+  const signature = watchFacetSignature(data.watchState[key] ?? null)
+  if (watchFacetSignatures.get(key) !== signature) {
+    watchFacetSignatures.set(key, signature)
     noteFacetsChanged()
   }
-  guardedPersist(() => { writeWatchRow(videoId) })
+  guardedPersist(() => { writeWatchRow(profileId, videoId) })
   maybeAutoBackupDatabase()
 }
 
@@ -1315,15 +1528,16 @@ function clearPlayEvents(): number {
 
 // Records one progress report into the session log: extends the open session
 // while reports keep arriving, otherwise opens a new one.
-function recordPlayEvent(videoId: string, position: number): void {
+function recordPlayEvent(profileId: string, videoId: string, position: number): void {
   prunePlayEvents()
-  guardedPersist(() => { writePlayEventRow(videoId, position) })
+  guardedPersist(() => { writePlayEventRow(profileId, videoId, position) })
   maybeAutoBackupDatabase()
 }
 
 // Watch statistics over the session log. `days` scopes the daily curve; the
 // all-time total and the top list cover whatever the retention window kept.
-function getPlayStats(days: number): PlayStats {
+// Statistics are per profile: the session rows carry the profile that played.
+function getPlayStats(days: number, profileId: string): PlayStats {
   const now = new Date()
   const dayKey = (ts: number) => {
     const d = new Date(ts)
@@ -1337,8 +1551,8 @@ function getPlayStats(days: number): PlayStats {
     daily.push({ day: key, seconds: 0, plays: 0 })
   }
   for (const row of db.prepare(
-    'SELECT video_id, started_at, seconds_watched FROM play_events WHERE started_at >= ?'
-  ).all(now.getTime() - days * 86400000) as Array<{ video_id: string; started_at: number; seconds_watched: number }>) {
+    'SELECT video_id, started_at, seconds_watched FROM play_events WHERE started_at >= ? AND profile_id = ?'
+  ).all(now.getTime() - days * 86400000, profileId) as Array<{ video_id: string; started_at: number; seconds_watched: number }>) {
     const index = dayIndex.get(dayKey(row.started_at))
     if (index !== undefined) {
       daily[index].seconds += row.seconds_watched
@@ -1353,8 +1567,8 @@ function getPlayStats(days: number): PlayStats {
   // all-time pair still reads the table, but retention keeps it bounded to one
   // year of sessions.
   const windowTotals = (since: number) => db.prepare(
-    'SELECT COALESCE(SUM(seconds_watched), 0) AS seconds, COUNT(*) AS plays FROM play_events WHERE started_at >= ?'
-  ).get(since) as { seconds: number; plays: number }
+    'SELECT COALESCE(SUM(seconds_watched), 0) AS seconds, COUNT(*) AS plays FROM play_events WHERE started_at >= ? AND profile_id = ?'
+  ).get(since, profileId) as { seconds: number; plays: number }
   const todayTotals = windowTotals(todayStart)
   const weekTotals = windowTotals(weekStart)
   const monthTotals = windowTotals(monthStart)
@@ -1363,16 +1577,16 @@ function getPlayStats(days: number): PlayStats {
   // scanning the whole table (which is what made stats slow down over months).
   const retentionStart = now.getTime() - PLAY_EVENT_RETENTION_DAYS * 86400000
   const allTotals = db.prepare(
-    'SELECT COALESCE(SUM(seconds_watched), 0) AS seconds, COUNT(*) AS plays FROM play_events WHERE started_at >= ?'
-  ).get(retentionStart) as { seconds: number; plays: number }
+    'SELECT COALESCE(SUM(seconds_watched), 0) AS seconds, COUNT(*) AS plays FROM play_events WHERE started_at >= ? AND profile_id = ?'
+  ).get(retentionStart, profileId) as { seconds: number; plays: number }
   const today = todayTotals.seconds
   const week = weekTotals.seconds
   const month = monthTotals.seconds
   const all = allTotals.seconds
   const plays = allTotals.plays
   const top = (db.prepare(
-    'SELECT video_id, SUM(seconds_watched) AS seconds, COUNT(*) AS plays FROM play_events WHERE started_at >= ? GROUP BY video_id ORDER BY seconds DESC LIMIT 5'
-  ).all(retentionStart) as Array<{ video_id: string; seconds: number; plays: number }>)
+    'SELECT video_id, SUM(seconds_watched) AS seconds, COUNT(*) AS plays FROM play_events WHERE started_at >= ? AND profile_id = ? GROUP BY video_id ORDER BY seconds DESC LIMIT 5'
+  ).all(retentionStart, profileId) as Array<{ video_id: string; seconds: number; plays: number }>)
     .map(row => ({ videoId: row.video_id, seconds: row.seconds, plays: row.plays }))
   return { daily, totals: { today, week, month, all, plays }, top }
 }
@@ -1547,9 +1761,19 @@ const persistVideoMigrationTx = () => db.transaction((oldId: string, newId: stri
   db.prepare('DELETE FROM video_tags WHERE video_id = ?').run(oldId)
   const tags = data.videoTags[newId]
   if (tags) upsertVideoTagsRow().run(newId, JSON.stringify(tags))
+  // Watch rows exist per profile; every one of them follows the video.
   db.prepare('DELETE FROM watch_state WHERE video_id = ?').run(oldId)
-  const watch = data.watchState[newId]
-  if (watch) upsertWatchRow().run(newId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
+  for (const [key, watch] of Object.entries(data.watchState)) {
+    const parsed = parseWatchKey(key)
+    if (!parsed || parsed.videoId !== newId) continue
+    upsertWatchRow().run(parsed.profileId, newId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
+  }
+  db.prepare('DELETE FROM profile_video_meta WHERE video_id = ?').run(oldId)
+  for (const [key, override] of Object.entries(data.profileVideoMeta)) {
+    const parsed = parseWatchKey(key)
+    if (!parsed || parsed.videoId !== newId) continue
+    upsertProfileMetaRow().run(parsed.profileId, newId, override.rating ?? null, override.favorite === undefined ? null : override.favorite ? 1 : 0)
+  }
   db.prepare('DELETE FROM face_processed WHERE video_id = ?').run(oldId)
   if (data.faceProcessed[newId]) upsertFaceProcessedRow().run(newId, FACE_ENGINE_ID)
   db.prepare('UPDATE face_suppressed SET video_id = ? WHERE video_id = ?').run(newId, oldId)
@@ -1589,7 +1813,7 @@ function deleteVideoMergeHistory(database: Database.Database, videoIds: string[]
 // the memory-side purge (purgeVideoData).
 const persistVideoPurgeTx = () => db.transaction((videoId: string, affectedClusterIds: string[], suppressedFaceIds: string[]) => {
   deleteVideoMergeHistory(db, [videoId])
-  for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'face_suppressed', 'play_events']) {
+  for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'face_suppressed', 'play_events', 'profile_video_meta']) {
     db.prepare(`DELETE FROM ${table} WHERE video_id = ?`).run(videoId)
   }
   for (const id of suppressedFaceIds) {
@@ -1710,7 +1934,7 @@ function persistAllData(next: AppData, supplement?: Partial<SupplementalExport>,
     // library_snapshot stays untouched unless the payload carries it: the
     // snapshot tracks the last on-disk scan and is independent of imported
     // metadata, exactly like the legacy import never rewrote it.
-    for (const table of ['tags', 'video_tags', 'video_meta', 'face_processed', 'faces', 'face_clusters', 'face_suppressed', 'watch_state', 'collections', 'collection_items']) {
+    for (const table of ['tags', 'video_tags', 'video_meta', 'face_processed', 'faces', 'face_clusters', 'face_suppressed', 'watch_state', 'profiles', 'profile_video_meta', 'collections', 'collection_items']) {
       db.prepare(`DELETE FROM ${table}`).run()
     }
     // Only the AppData-owned settings are replaced. Wiping the whole table also
@@ -1763,9 +1987,25 @@ function persistAllData(next: AppData, supplement?: Partial<SupplementalExport>,
     for (const suppressed of Object.values(next.faceSuppressed ?? {})) {
       insertSuppressed.run(suppressed.id, suppressed.videoId, JSON.stringify(suppressed))
     }
-    const insertWatch = db.prepare('INSERT INTO watch_state (video_id, position, duration, watched, last_played_at) VALUES (?, ?, ?, ?, ?)')
-    for (const [videoId, watch] of Object.entries(next.watchState)) {
-      insertWatch.run(videoId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
+    const insertProfile = db.prepare('INSERT INTO profiles (id, name, pin_hash, position, created_at) VALUES (?, ?, ?, ?, ?)')
+    // The default profile must always exist: every legacy row lands there and
+    // the cookie resolution falls back to it.
+    for (const profile of next.profiles ?? []) {
+      insertProfile.run(profile.id, profile.name, profile.pinHash, profile.position, profile.createdAt)
+    }
+    db.prepare('INSERT OR IGNORE INTO profiles (id, name, pin_hash, position, created_at) '
+      + "VALUES ('default', '默认', NULL, 0, ?)").run(Date.now())
+    const insertWatch = db.prepare('INSERT INTO watch_state (profile_id, video_id, position, duration, watched, last_played_at) VALUES (?, ?, ?, ?, ?, ?)')
+    for (const [key, watch] of Object.entries(next.watchState)) {
+      const parsed = parseWatchKey(key)
+      if (!parsed) continue
+      insertWatch.run(parsed.profileId, parsed.videoId, watch.position, watch.duration, watch.watched ? 1 : 0, watch.lastPlayedAt)
+    }
+    const insertOverride = db.prepare('INSERT INTO profile_video_meta (profile_id, video_id, rating, favorite) VALUES (?, ?, ?, ?)')
+    for (const [key, override] of Object.entries(next.profileVideoMeta ?? {})) {
+      const parsed = parseWatchKey(key)
+      if (!parsed) continue
+      insertOverride.run(parsed.profileId, parsed.videoId, override.rating ?? null, override.favorite === undefined ? null : override.favorite ? 1 : 0)
     }
     const insertCollection = db.prepare('INSERT INTO collections (id, name, created_at, position) VALUES (?, ?, ?, ?)')
     const insertItem = db.prepare('INSERT INTO collection_items (collection_id, video_id, position, added_at) VALUES (?, ?, ?, ?)')
@@ -1794,7 +2034,8 @@ function persistAllData(next: AppData, supplement?: Partial<SupplementalExport>,
           record.videoId, record.path, record.name, record.size, record.deletedAt,
           record.meta ? JSON.stringify(record.meta) : null,
           JSON.stringify(record.tagIds ?? []),
-          record.watch ? JSON.stringify(record.watch) : null,
+          stashWatchJson(record),
+          record.profileMetas?.length ? JSON.stringify(record.profileMetas) : null,
           JSON.stringify(record.collectionIds ?? []),
         )
       }
@@ -1986,6 +2227,8 @@ function openAndLoadDatabase(allowSeed = true): boolean {
         faceClusters: {},
         faceSuppressed: {},
         watchState: {},
+        profiles: [],
+        profileVideoMeta: {},
         collections: [],
       })
       persistAllData(seed)
@@ -2311,6 +2554,22 @@ function loadData(_readOnly = false): AppData {
 // cache files, but the metadata travels into this stash: a one-click restore
 // re-registers the file and reinstates tags, rating, watch progress and
 // collection membership (the path-derived video id stays stable).
+// One stashed watch row per profile: deleting a video hides it from every
+// member, and restoring brings each member's progress back.
+export interface StashedWatch {
+  profileId: string
+  position: number
+  duration: number
+  watched: boolean
+  lastPlayedAt: number
+}
+
+export interface StashedProfileMeta {
+  profileId: string
+  rating?: number
+  favorite?: boolean
+}
+
 export interface DeletedVideoRecord {
   videoId: string
   path: string
@@ -2319,41 +2578,94 @@ export interface DeletedVideoRecord {
   deletedAt: number
   meta: VideoMeta | null
   tagIds: string[]
+  // Legacy single-profile stash (pre-profile rows and old exports). Kept so
+  // a restore of an old record still lands in the default profile.
   watch: WatchState | null
+  watches: StashedWatch[]
+  // The per-profile rating/favorite overrides that died with the video; a
+  // restore reinstates them for the members that still exist.
+  profileMetas: StashedProfileMeta[]
   collectionIds: string[]
+}
+
+// The stash `watch` column carries either the legacy single WatchState object
+// or this build's per-profile array. Parsing accepts both forever: rows
+// written before the profile migration stay restorable without a schema
+// migration of their own.
+function parseStashedWatch(raw: string | null): { watch: WatchState | null; watches: StashedWatch[] } {
+  if (!raw) return { watch: null, watches: [] }
+  try {
+    const parsed = JSON.parse(raw)
+    if (Array.isArray(parsed)) {
+      return {
+        watch: null,
+        watches: parsed.filter((entry: unknown): entry is StashedWatch =>
+          !!entry && typeof entry === 'object' && typeof (entry as StashedWatch).profileId === 'string'
+          && typeof (entry as StashedWatch).position === 'number'),
+      }
+    }
+    if (parsed && typeof parsed === 'object' && typeof (parsed as WatchState).position === 'number') {
+      return { watch: parsed as WatchState, watches: [] }
+    }
+  } catch { /* a corrupt stash row restores without progress */ }
+  return { watch: null, watches: [] }
 }
 
 function loadRecentlyDeleted(): void {
   recentlyDeleted = (db.prepare(
-    'SELECT video_id, path, name, size, deleted_at, meta, tag_ids, watch, collection_ids FROM recently_deleted'
+    'SELECT video_id, path, name, size, deleted_at, meta, tag_ids, watch, profile_meta, collection_ids FROM recently_deleted'
   ).all() as Array<{
     video_id: string; path: string; name: string; size: number; deleted_at: number;
-    meta: string | null; tag_ids: string; watch: string | null; collection_ids: string
-  }>).map(row => ({
-    videoId: row.video_id,
-    path: row.path,
-    name: row.name,
-    size: row.size,
-    deletedAt: row.deleted_at,
-    meta: row.meta ? JSON.parse(row.meta) : null,
-    tagIds: JSON.parse(row.tag_ids) as string[],
-    watch: row.watch ? JSON.parse(row.watch) : null,
-    collectionIds: JSON.parse(row.collection_ids) as string[],
-  })).sort((a, b) => b.deletedAt - a.deletedAt)
+    meta: string | null; tag_ids: string; watch: string | null; profile_meta: string | null; collection_ids: string
+  }>).map(row => {
+    const stashed = parseStashedWatch(row.watch)
+    let profileMetas: StashedProfileMeta[] = []
+    if (row.profile_meta) {
+      try {
+        const parsed = JSON.parse(row.profile_meta)
+        if (Array.isArray(parsed)) {
+          profileMetas = parsed.filter((entry: unknown): entry is StashedProfileMeta =>
+            !!entry && typeof entry === 'object' && typeof (entry as StashedProfileMeta).profileId === 'string')
+        }
+      } catch { /* a corrupt stash row restores without overrides */ }
+    }
+    return {
+      videoId: row.video_id,
+      path: row.path,
+      name: row.name,
+      size: row.size,
+      deletedAt: row.deleted_at,
+      meta: row.meta ? JSON.parse(row.meta) : null,
+      tagIds: JSON.parse(row.tag_ids) as string[],
+      watch: stashed.watch,
+      watches: stashed.watches,
+      profileMetas,
+      collectionIds: JSON.parse(row.collection_ids) as string[],
+    }
+  }).sort((a, b) => b.deletedAt - a.deletedAt)
 }
 
 const upsertDeletedRow = () => db.prepare(
-  'INSERT INTO recently_deleted (video_id, path, name, size, deleted_at, meta, tag_ids, watch, collection_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) '
+  'INSERT INTO recently_deleted (video_id, path, name, size, deleted_at, meta, tag_ids, watch, profile_meta, collection_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
   + 'ON CONFLICT(video_id) DO UPDATE SET path = excluded.path, name = excluded.name, size = excluded.size, deleted_at = excluded.deleted_at, '
-  + 'meta = excluded.meta, tag_ids = excluded.tag_ids, watch = excluded.watch, collection_ids = excluded.collection_ids'
+  + 'meta = excluded.meta, tag_ids = excluded.tag_ids, watch = excluded.watch, profile_meta = excluded.profile_meta, collection_ids = excluded.collection_ids'
 )
+
+// The stash column keeps this build's per-profile array. The legacy single
+// object stays on records that have not been rewritten yet (parseStashedWatch
+// reads both shapes).
+function stashWatchJson(record: DeletedVideoRecord): string | null {
+  if (record.watches.length > 0) return JSON.stringify(record.watches)
+  return record.watch ? JSON.stringify(record.watch) : null
+}
 
 function persistDeletedRecord(record: DeletedVideoRecord): void {
   guardedPersist(() => upsertDeletedRow().run(
     record.videoId, record.path, record.name, record.size, record.deletedAt,
     record.meta ? JSON.stringify(record.meta) : null,
     JSON.stringify(record.tagIds),
-    record.watch ? JSON.stringify(record.watch) : null,
+    stashWatchJson(record),
+    record.profileMetas.length > 0 ? JSON.stringify(record.profileMetas) : null,
     JSON.stringify(record.collectionIds),
   ))
 }
@@ -2367,6 +2679,21 @@ function stashDeletedVideo(data: AppData, video: VideoInfo): void {
   const collectionIds = (data.collections ?? [])
     .filter(collection => collection.items.some(item => item.videoId === video.id))
     .map(collection => collection.id)
+  // Every member's progress and rating/favorite overrides go into the stash:
+  // the deletion is library-wide (the file is gone for everyone), so the
+  // restore must bring all of it back.
+  const watches: StashedWatch[] = []
+  for (const [key, watch] of Object.entries(data.watchState)) {
+    const parsed = parseWatchKey(key)
+    if (!parsed || parsed.videoId !== video.id) continue
+    watches.push({ profileId: parsed.profileId, ...watch })
+  }
+  const profileMetas: StashedProfileMeta[] = []
+  for (const [key, override] of Object.entries(data.profileVideoMeta)) {
+    const parsed = parseWatchKey(key)
+    if (!parsed || parsed.videoId !== video.id) continue
+    profileMetas.push({ profileId: parsed.profileId, ...override })
+  }
   const record: DeletedVideoRecord = {
     videoId: video.id,
     path: video.path,
@@ -2375,7 +2702,9 @@ function stashDeletedVideo(data: AppData, video: VideoInfo): void {
     deletedAt: Date.now(),
     meta: data.videoMeta[video.id] ?? null,
     tagIds: data.videoTags[video.id] ?? [],
-    watch: data.watchState[video.id] ?? null,
+    watch: null,
+    watches,
+    profileMetas,
     collectionIds,
   }
   recentlyDeleted = [record, ...recentlyDeleted.filter(entry => entry.videoId !== video.id)]
@@ -2414,7 +2743,7 @@ function scrubOneBackup(name: string, byId: string[]): boolean {
       if (hasTable.get('face_merge_history')) {
         deleteVideoMergeHistory(backupDb!, byId)
       }
-      for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'face_suppressed', 'library_snapshot', 'play_events', 'faces', 'collection_items']) {
+      for (const table of ['video_meta', 'video_tags', 'watch_state', 'face_processed', 'face_suppressed', 'library_snapshot', 'play_events', 'faces', 'collection_items', 'profile_video_meta']) {
         if (!hasTable.get(table)) continue
         backupDb!.prepare(`DELETE FROM ${table} WHERE video_id IN (${placeholders})`).run(...byId)
       }
@@ -2633,6 +2962,32 @@ export async function waitForPendingAutoBackup(): Promise<void> {
 // memo so the next census reflects reality immediately.
 export function resetCacheStatsMemo(): void { cacheStatsMemo = null }
 
+// Remove every per-profile row of one video from the in-memory maps (watch
+// progress of all members + profile rating/favorite overrides). The database
+// side is handled by persistVideoPurge / persistVideoMigration.
+export function purgeVideoProfileRows(data: AppData, videoId: string): void {
+  for (const key of Object.keys(data.watchState)) {
+    const parsed = parseWatchKey(key)
+    if (parsed?.videoId === videoId) delete data.watchState[key]
+  }
+  for (const key of Object.keys(data.profileVideoMeta)) {
+    const parsed = parseWatchKey(key)
+    if (parsed?.videoId === videoId) delete data.profileVideoMeta[key]
+  }
+}
+
+// True when any profile still holds a row for the video — the "residual data"
+// check for interrupted batch recovery, which used to be a plain map lookup.
+export function hasProfileRowsForVideo(data: AppData, videoId: string): boolean {
+  for (const key of Object.keys(data.watchState)) {
+    if (parseWatchKey(key)?.videoId === videoId) return true
+  }
+  for (const key of Object.keys(data.profileVideoMeta)) {
+    if (parseWatchKey(key)?.videoId === videoId) return true
+  }
+  return false
+}
+
 export {
   applyDataMigrations, looksLikeAppData, loadAllData, backupDatabaseFile, listDbBackups,
   closeDatabase, persistSetting, persistTags, persistVideoTags, persistVideoMeta, persistWatch,
@@ -2642,6 +2997,7 @@ export {
   readLegacySnapshot, renameMigratedFile, loadData, stashDeletedVideo, persistDeletedRecord,
   deleteDeletedRow, deleteSnapshotRow, scrubVideoFromBackups, queueBackupScrub, defaultMeta, DB_FILE, DATA_DIR,
   recordPlayEvent, persistWatchProgress, getPlayStats, getBackupHealth, stopWalCheckpointTimer,
+  persistProfileMeta,
   // waitForPendingAutoBackup is exported inline above (duplicate export here
   // would break the bundle build).
 }

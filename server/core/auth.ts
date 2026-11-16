@@ -69,6 +69,18 @@ export function hasPassword(): boolean {
   return passwordHash !== null
 }
 
+// Shared scrypt helpers for other short-secret stores (the per-profile switch
+// PIN lives in the profiles table, not in auth.json — it protects nothing the
+// access password does not already gate, and it must travel with the library
+// export).
+export function hashSecret(secret: string): string {
+  return hashPassword(secret)
+}
+
+export function verifySecret(stored: string | null, secret: string): boolean {
+  return stored !== null && verifyAgainst(stored, secret)
+}
+
 export function verifyPassword(password: string): boolean {
   return passwordHash !== null && verifyAgainst(passwordHash, password)
 }

@@ -319,7 +319,9 @@ test('batch move relocates the file and migrates its identity, metadata and cach
   assert.equal(data.videoMeta[newId].rating, 5, 'ratings follow the file')
   assert.deepEqual(data.videoTags[newId], ['t_keep'], 'tags are re-keyed, not duplicated')
   assert.equal(data.videoTags[f.id], undefined)
-  assert.equal(data.watchState[newId].position, 50)
+  // Watch rows are keyed per profile; the seed's bare-key row lands in the
+  // default member's slice and follows the move like every other row.
+  assert.equal(data.watchState[`default:${newId}`].position, 50)
   assert.equal(data.faces[faceId].videoId, newId, 'face records follow the file')
   assert.equal(fs.existsSync(path.join(f.dataDir, 'thumbnails', `${newId}.jpg`)), true)
   assert.equal(fs.existsSync(path.join(f.dataDir, 'shots', newId, '0.jpg')), true)
