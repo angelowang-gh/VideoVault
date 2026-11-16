@@ -119,6 +119,9 @@ export const api = {
   createProfile: (name: string) => request<ProfileInfo>('/profiles', { method: 'POST', body: JSON.stringify({ name }) }),
   renameProfile: (id: string, name: string) => request<ProfileInfo>(`/profiles/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ name }) }),
   deleteProfile: (id: string) => request<{ id: string }>(`/profiles/${encodeURIComponent(id)}`, { method: 'DELETE', body: '{}' }),
+  // Upload (or replace) a sidecar subtitle next to the video. Manager-only.
+  uploadSubtitle: (videoId: string, payload: { filename: string; contentBase64: string }) =>
+    request<{ filename: string }>(`/videos/${encodeURIComponent(videoId)}/subtitles`, { method: 'POST', body: JSON.stringify(payload) }),
   setProfilePin: (id: string, pin: string | null) =>
     request<ProfileInfo>(`/profiles/${encodeURIComponent(id)}/pin`, { method: 'PUT', body: JSON.stringify({ pin }) }),
 

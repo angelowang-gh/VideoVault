@@ -9,6 +9,8 @@ import { useState, useRef, useEffect, useMemo, useCallback } from 'react'
 import type { CSSProperties, MouseEvent as ReactMouseEvent, TouchEvent as ReactTouchEvent } from 'react'
 import { cn } from '@/lib/utils'
 import { RatioMenu, SpeedMenu, ChapterMenu, QualityMenu, SubtitleMenu, AudioMenu, RATIO_VALUES, SPEED_OPTIONS, PLAYBACK_RATE_STORAGE_KEY } from './player/controls'
+import { useSubtitleSettings, useSubtitlePreferenceEffects, pickDefaultTrack } from './player/use-subtitle-settings'
+import { canManage } from '@/lib/api'
 import type { FitMode, RatioOption, QualityChoice } from './player/controls'
 import { pickRecommendations, ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, RecommendationsOverlay } from './player/overlays'
 import { useHlsPlayback } from './player/use-hls'
@@ -227,6 +229,42 @@ export function VideoPlayerPage() {
     if (videoId) { try { localStorage.removeItem(SUBTITLE_STORAGE_PREFIX + videoId) } catch { /* private mode */ } }
   }, [playbackTracks, subtitleId, videoId])
 
+  // Subtitle presentation preferences (offset / size / background / default
+  // language), remembered globally like the playback speed.
+  const subtitlePrefs = useSubtitleSettings()
+  const [uploadingSubtitle, setUploadingSubtitle] = useState(false)
+  const subtitleUploadRef = useRef<HTMLInputElement>(null)
+  const videoEl = videoRef.current
+  useSubtitlePreferenceEffects(videoEl, subtitlePrefs.offset, subtitlePrefs.setSize, subtitlePrefs.backgroundOn)
+  // When the video has no remembered track choice, pick one by preference:
+  // the remembered default language, then Chinese, then English, then the
+  // first track. The per-video choice (set once the user picks manually)
+  // always wins over this chain.
+  useEffect(() => {
+    if (!playbackTracks) return
+    try { if (localStorage.getItem(SUBTITLE_STORAGE_PREFIX + videoId)) return } catch { return }
+    const autoId = pickDefaultTrack(playbackTracks.subtitles, subtitlePrefs.defaultLanguage)
+    if (autoId && autoId !== subtitleId) setSubtitleId(autoId)
+  }, [playbackTracks, videoId, subtitlePrefs.defaultLanguage, subtitleId])
+  const uploadSubtitle = async (file: File) => {
+    if (!videoId) return
+    setUploadingSubtitle(true)
+    try {
+      const contentBase64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result).slice(String(reader.result).indexOf(',') + 1))
+        reader.onerror = () => reject(new Error("Could not read the file"))
+        reader.readAsDataURL(file)
+      })
+      const result = await api.uploadSubtitle(videoId, { filename: file.name, contentBase64 })
+      toast(`Subtitle saved as ${result.filename}`)
+      api.getPlaybackTracks(videoId).then(tracks => setPlaybackTracks(tracks)).catch(() => {})
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Subtitle upload failed', 'error')
+    } finally {
+      setUploadingSubtitle(false)
+    }
+  }
   // The browser cannot decode every container/codec the library indexes (HEVC,
   // AVI, WMV...); when the <video> element errors out, offer the OS player.
   const [decodeFailed, setDecodeFailed] = useState(false)
@@ -926,7 +964,34 @@ export function VideoPlayerPage() {
             >
               <Maximize className="h-4 w-4" />
             </button>
-            <SubtitleMenu tracks={playbackTracks?.subtitles ?? []} value={subtitleId} onPick={selectSubtitle} />
+            <SubtitleMenu
+              tracks={playbackTracks?.subtitles ?? []}
+              value={subtitleId}
+              onPick={selectSubtitle}
+              offset={subtitlePrefs.offset}
+              onNudgeOffset={subtitlePrefs.nudgeOffset}
+              onResetOffset={() => subtitlePrefs.setOffset(0)}
+              setSize={subtitlePrefs.setSize}
+              onSetSize={subtitlePrefs.setSetSize}
+              backgroundOn={subtitlePrefs.backgroundOn}
+              onToggleBackground={() => subtitlePrefs.setBackgroundOn(!subtitlePrefs.backgroundOn)}
+              defaultLanguage={subtitlePrefs.defaultLanguage}
+              onRememberLanguage={subtitlePrefs.setDefaultLanguage}
+              canUpload={canManage()}
+              onUpload={() => subtitleUploadRef.current?.click()}
+              uploading={uploadingSubtitle}
+            />
+            <input
+              ref={subtitleUploadRef}
+              type="file"
+              accept=".srt,.vtt,.ass,.ssa"
+              className="hidden"
+              onChange={event => {
+                const file = event.target.files?.[0]
+                event.target.value = ''
+                if (file) void uploadSubtitle(file)
+              }}
+            />
             <AudioMenu tracks={playbackTracks?.audio ?? []} value={hlsAudio} onPick={handleAudioPick} />
             <ChapterMenu times={chapterTimes} onSeek={seekToTime} />
             <SpeedMenu rate={playbackRate} onRate={changePlaybackRate} />

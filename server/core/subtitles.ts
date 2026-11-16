@@ -43,6 +43,8 @@ export interface PlaybackTracks {
 }
 
 const SUBTITLE_EXTENSIONS = new Set(['.srt', '.vtt', '.ass', '.ssa'])
+// The accepted upload extensions, exported for the upload route's validation.
+export const SUBTITLE_FILE_EXTENSIONS = SUBTITLE_EXTENSIONS
 
 // Recognized language tokens: the name is what the menu shows, the code goes
 // into `srclang`. Matching is case-insensitive and tolerates the usual ISO
@@ -352,6 +354,92 @@ function isFresh(cachePath: string, sourcePath: string): boolean {
   }
 }
 
+// Sidecar subtitles in the wild are frequently GBK/Big5/UTF-16 encoded, while
+// ffmpeg's subtitle decoders mostly assume UTF-8 for text formats (and the
+// WebVTT fast path used to be a plain byte copy). Everything is decoded here
+// first and re-encoded to UTF-8 before conversion, so every cached track is
+// clean UTF-8. Detection: a BOM wins, then a strict UTF-8 decode, then — when
+// the bytes are neither — gb18030 vs big5 decided by a plausibility score.
+// The two encodings' byte ranges overlap, so both strict decoders often
+// "succeed"; the score counts characters against a small set of the most
+// common Chinese characters and penalizes the rare-hanzi garbage a wrong
+// encoding produces. GB18030 wins ties (Simplified subtitles dominate).
+const COMMON_CJK_SET = new Set([
+  ...'的一是了我不人在他有这上们来到时大地为子中你说生国年着就那和要她出也得里后自以会家可下而过天去能对小多然于心学么之都好看起发当没成只如事把还用第样道想作种开',
+  ...'的一是了我不人在他有這上們來到時大為子中你說生國年著就那和要她出也得裡後自以會家可下而過天去能對小多然於心學麼之都好看起發當沒成只如事把還用第樣道想作種開',
+  ...'你好世界简体繁體字幕时间轴下载来自网盘资源组請勿用于商業轉載完結劇場版第一季特別篇',
+])
+
+function scoreDecodedText(text: string): number {
+  let score = 0
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0
+    if (code >= 0x3400 && code <= 0x9FFF) {
+      score += COMMON_CJK_SET.has(char) ? 1 : -2
+    }
+  }
+  return score
+}
+
+export function decodeSubtitleBytes(raw: Buffer): string {
+  // Byte-order marks identify their encoding outright.
+  if (raw.length >= 3 && raw[0] === 0xEF && raw[1] === 0xBB && raw[2] === 0xBF) {
+    return raw.subarray(3).toString('utf8')
+  }
+  if (raw.length >= 2 && raw[0] === 0xFF && raw[1] === 0xFE) {
+    return new TextDecoder('utf-16le').decode(raw.subarray(2))
+  }
+  if (raw.length >= 2 && raw[0] === 0xFE && raw[1] === 0xFF) {
+    return new TextDecoder('utf-16be').decode(raw.subarray(2))
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(raw)
+  } catch { /* not UTF-8 — try the CJK legacy encodings */ }
+  // ASCII is a subset of every candidate below; the interesting case is CJK
+  // content. gb18030 and big5 both strictly decode most of each other's byte
+  // pairs (their ranges overlap), so "a decode succeeded" proves nothing —
+  // compare plausibility instead.
+  const candidates: Array<{ encoding: string; text: string }> = []
+  for (const encoding of ['gb18030', 'big5'] as const) {
+    try {
+      candidates.push({ encoding, text: new TextDecoder(encoding, { fatal: true }).decode(raw) })
+    } catch { /* not this encoding */ }
+  }
+  if (candidates.length === 1) return candidates[0].text
+  if (candidates.length === 2) {
+    const gbScore = scoreDecodedText(candidates[0].text)
+    const big5Score = scoreDecodedText(candidates[1].text)
+    return gbScore >= big5Score ? candidates[0].text : candidates[1].text
+  }
+  // Nothing decoded strictly (mixed garbage): fall back to lossy UTF-8 so the
+  // track still renders instead of failing outright.
+  return raw.toString('utf8')
+}
+
+
+// Middle tokens of an uploaded subtitle name ("movie.chs.forced" ->
+// ["chs", "forced"]). A leading token that merely names the original video
+// is dropped when a later token already carries the language/variant — the
+// target name is built from the VIDEO base, not the uploaded base.
+export function subtitleVariantTokens(uploadedBase: string): string[] {
+  const tokens = uploadedBase.split('.').filter(Boolean)
+  if (tokens.length > 1) {
+    const rest = tokens.slice(1)
+    const meaningful = rest.some(token =>
+      lookupLanguage(token) !== null
+      || FORCED_TOKENS.has(token.toLowerCase())
+      || SDH_TOKENS.has(token.toLowerCase()))
+    if (meaningful) return rest
+  }
+  return tokens
+}
+// Normalizes one sidecar file to UTF-8 text and hands the caller the decoded
+// string plus its extension. Exported for the upload route, which applies the
+// same normalization before storing.
+export function readSidecarText(sourcePath: string): { text: string; ext: string } {
+  return { text: decodeSubtitleBytes(fs.readFileSync(sourcePath)), ext: path.extname(sourcePath).toLowerCase() }
+}
+
 // Converts (or extracts) one track into its cached WebVTT file. Concurrent
 // requests for the same track share one ffmpeg job; conversion runs through the
 // shared pool, so playback and thumbnails keep their slots.
@@ -370,15 +458,21 @@ export function ensureSubtitleVtt(videoId: string, videoPath: string, track: Sub
   const job = (async () => {
     fs.mkdirSync(path.dirname(outPath), { recursive: true })
     const tmpPath = `${outPath}.tmp-${Date.now()}.vtt`
+    let utf8InputPath: string | null = null
     try {
       let ok = false
       if (track.source === 'sidecar' && sourcePath) {
-        if (path.extname(sourcePath).toLowerCase() === '.vtt') {
-          // Already WebVTT — a byte copy avoids an ffmpeg round trip.
-          fs.copyFileSync(sourcePath, tmpPath)
+        // Decode once to UTF-8 regardless of the source encoding; ffmpeg then
+        // only ever sees clean input, and .vtt files skip the ffmpeg hop by
+        // writing the decoded text straight out.
+        const { text, ext } = readSidecarText(sourcePath)
+        if (ext === '.vtt') {
+          fs.writeFileSync(tmpPath, Buffer.from(text, 'utf8'))
           ok = true
         } else {
-          ok = await runFfmpeg(['-i', toExternalPath(sourcePath), '-f', 'webvtt', toExternalPath(tmpPath)], 60_000)
+          utf8InputPath = `${outPath}.in-${Date.now()}${ext}`
+          fs.writeFileSync(utf8InputPath, Buffer.from(text, 'utf8'))
+          ok = await runFfmpeg(['-i', toExternalPath(utf8InputPath), '-f', 'webvtt', toExternalPath(tmpPath)], 60_000)
         }
       } else {
         const ordinal = Number(track.id.slice('em-'.length))
@@ -402,6 +496,8 @@ export function ensureSubtitleVtt(videoId: string, videoPath: string, track: Sub
       // route answer 503 instead of caching a failure.
       if (isFfmpegCancelled(err) || isFfmpegQueueFull(err)) throw err
       return false
+    } finally {
+      if (utf8InputPath) { try { fs.rmSync(utf8InputPath, { force: true }) } catch { /* gone already */ } }
     }
   })()
   vttJobs.set(key, job)
@@ -415,5 +511,8 @@ export const __subtitleTest = {
   listEmbeddedSubtitles,
   listAudioTracks,
   subtitleCachePath,
+  decodeSubtitleBytes,
+  ensureSubtitleVtt,
+  subtitleVariantTokens,
   resetTrackCache: resetPlaybackTrackCache,
 }

@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Captions, Languages, Layers, Milestone, Scaling } from 'lucide-react'
+import { Captions, Languages, Layers, Milestone, Scaling, Upload, Loader2 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import type { AudioTrackInfo, HlsQuality, SubtitleTrack } from '@/lib/types'
 
@@ -251,10 +251,22 @@ const MENU_ITEM_CLS = (active: boolean) =>
 // Subtitle picker: off plus every sidecar/embedded track the server found.
 // Selecting one flips the corresponding <track>'s mode; the choice is persisted
 // per video by the player, so the same subtitle comes back on the next open.
-export function SubtitleMenu({ tracks, value, onPick }: {
+export function SubtitleMenu({ tracks, value, onPick, offset, onNudgeOffset, onResetOffset, setSize, onSetSize, backgroundOn, onToggleBackground, defaultLanguage, onRememberLanguage, canUpload, onUpload, uploading }: {
   tracks: SubtitleTrack[]
   value: string | null
   onPick: (trackId: string | null) => void
+  offset: number
+  onNudgeOffset: (delta: number) => void
+  onResetOffset: () => void
+  setSize: 'sm' | 'md' | 'lg'
+  onSetSize: (size: 'sm' | 'md' | 'lg') => void
+  backgroundOn: boolean
+  onToggleBackground: () => void
+  defaultLanguage: string | null
+  onRememberLanguage: (code: string | null) => void
+  canUpload?: boolean
+  onUpload?: () => void
+  uploading?: boolean
 }) {
   const [open, setOpen] = useState(false)
   if (tracks.length === 0) return null
@@ -287,10 +299,56 @@ export function SubtitleMenu({ tracks, value, onPick }: {
                 className={MENU_ITEM_CLS(value === track.id)}
                 title={track.source === 'sidecar' ? `Sidecar file (${track.format})` : `Embedded stream (${track.format})`}
               >
-                <span className="truncate">{track.label}</span>
+                <span className="truncate">{track.label}{defaultLanguage && track.language === defaultLanguage ? ' · default' : ''}</span>
                 <span className="ml-auto shrink-0 text-[10px] uppercase text-muted-foreground">{track.format}</span>
               </button>
             ))}
+            {tracks.some(track => track.language) && (
+              <button
+                onClick={() => { onRememberLanguage(tracks.find(track => track.id === value)?.language ?? null); setOpen(false) }}
+                disabled={!value || !tracks.find(track => track.id === value)?.language}
+                className={MENU_ITEM_CLS(false)}
+                title="Reopen future videos with this language selected automatically"
+              >
+                <span className="truncate">Remember language as default</span>
+              </button>
+            )}
+          </div>
+          <div className="mt-1 border-t border-border/60 p-1.5 text-xs">
+            <div className="flex items-center justify-between px-2 py-1">
+              <span className="text-[10px] text-muted-foreground">Offset</span>
+              <div className="flex items-center gap-1">
+                <button onClick={() => onNudgeOffset(-0.5)} title="Subtitles 0.5s earlier" className="rounded bg-surface-hover px-1.5 py-0.5 hover:text-foreground">−0.5s</button>
+                <span className={cn("w-12 text-center tabular-nums", offset !== 0 && "text-primary")}>{offset > 0 ? `+${offset.toFixed(1)}` : offset.toFixed(1)}s</span>
+                <button onClick={() => onNudgeOffset(0.5)} title="Subtitles 0.5s later" className="rounded bg-surface-hover px-1.5 py-0.5 hover:text-foreground">+0.5s</button>
+                <button onClick={onResetOffset} disabled={offset === 0} title="Reset offset" className="rounded px-1 text-muted-foreground hover:text-foreground disabled:opacity-40">Reset</button>
+              </div>
+            </div>
+            <div className="flex items-center justify-between px-2 py-1">
+              <span className="text-[10px] text-muted-foreground">Size</span>
+              <div className="flex items-center gap-1">
+                {(['sm', 'md', 'lg'] as const).map(size => (
+                  <button key={size} onClick={() => onSetSize(size)}
+                    className={cn("rounded px-1.5 py-0.5", setSize === size ? "bg-primary text-primary-foreground" : "bg-surface-hover hover:text-foreground")}
+                    title={size === 'sm' ? 'Small' : size === 'md' ? 'Medium' : 'Large'}>
+                    {size === 'sm' ? 'S' : size === 'md' ? 'M' : 'L'}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="flex items-center justify-between px-2 py-1">
+              <span className="text-[10px] text-muted-foreground">Background</span>
+              <button onClick={onToggleBackground} className={cn("rounded px-2 py-0.5", backgroundOn ? "bg-primary text-primary-foreground" : "bg-surface-hover hover:text-foreground")}>
+                {backgroundOn ? 'On' : 'Off'}
+              </button>
+            </div>
+            {canUpload && onUpload && (
+              <button onClick={() => { onUpload(); setOpen(false) }} disabled={uploading}
+                className={cn(MENU_ITEM_CLS(false), "mt-1 w-full justify-center border-t border-border/60 pt-2")}>
+                {uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+                <span className="truncate">{uploading ? "Uploading…" : "Upload subtitle file"}</span>
+              </button>
+            )}
           </div>
         </>
       )}

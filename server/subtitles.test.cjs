@@ -147,3 +147,41 @@ test('converted VTT paths stay inside the per-video cache directory', t => {
   const cachePath = test.subtitleTest.subtitleCachePath('v_abc123', 'sc-deadbeef')
   assert.match(cachePath, /subtitles[\\/]v_abc123[\\/]sc-deadbeef\.vtt$/)
 })
+
+// --- Encoding detection: the wild is full of GBK/Big5/UTF-16 sidecars ---
+
+test('subtitle bytes decode from BOM-marked, UTF-8, GBK and Big5 sources', t => {
+  const { test } = fixture(t)
+  const decode = test.subtitleTest.decodeSubtitleBytes
+  const utf8Text = '1\n00:00:01,000 --> 00:00:02,000\n你好,世界\n'
+  // BOMs identify their encodings outright.
+  assert.equal(decode(Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(utf8Text, 'utf8')])), utf8Text)
+  assert.equal(decode(Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(utf8Text, 'utf16le')])), utf8Text)
+  // Plain UTF-8 survives the strict decode unchanged.
+  assert.equal(decode(Buffer.from(utf8Text, 'utf8')), utf8Text)
+  // GBK bytes (你 C4E3, 好 BAC3) are invalid UTF-8, so the strict decoder
+  // rejects them and the gb18030 fallback gets its turn.
+  assert.equal(decode(Buffer.from([0xC4, 0xE3, 0xBA, 0xC3])), '你好')
+  // Big5 bytes (你 A741, 好 A66E) are also invalid UTF-8 and invalid GBK.
+  assert.equal(decode(Buffer.from([0xA7, 0x41, 0xA6, 0x6E])), '你好')
+  // ASCII (the bulk of any timing line) decodes identically everywhere.
+  assert.equal(decode(Buffer.from('00:00:01,000 --> 00:00:02,000', 'latin1')), '00:00:01,000 --> 00:00:02,000')
+})
+
+test('a GBK-encoded sidecar converts to a readable UTF-8 VTT cache file', async t => {
+  const { root, test } = fixture(t)
+  const videoPath = path.join(root, 'legacy.mkv')
+  fs.writeFileSync(videoPath, '')
+  // 你好,世界 in GBK (C4E3 BAC3 2C CAC0 BDE7), written as raw bytes.
+  const srt = Buffer.concat([
+    Buffer.from('1\n00:00:01,000 --> 00:00:02,000\n'),
+    Buffer.from([0xC4, 0xE3, 0xBA, 0xC3, 0x2C, 0xCA, 0xC0, 0xBD, 0xE7]),
+    Buffer.from('\n'),
+  ])
+  fs.writeFileSync(path.join(root, 'legacy.chs.srt'), srt)
+  const track = test.subtitleTest.scanSidecars(videoPath)[0]
+  const ok = await test.subtitleTest.ensureSubtitleVtt("v_gbk", videoPath, track)
+  assert.equal(ok, true)
+  const cached = fs.readFileSync(test.subtitleTest.subtitleCachePath("v_gbk", track.id), "utf8")
+  assert.match(cached, /你好,世界/, "GBK bytes survived as real characters, not mojibake")
+})
