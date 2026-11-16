@@ -4,6 +4,7 @@ import { isLocalControlRequest, allowedHostsSummary } from '../core/access'
 import { stopDlna } from './dlna'
 import {
   hasPassword, verifyPassword, setPassword,
+  hasManagerPassword, verifyManagerPassword, setManagerPassword,
   createSession, sessionCookieHeader, clearSessionCookieHeader,
   requestAuthenticated, destroyRequestSession, sanitizeNext,
   loginRateLimited, noteLoginFailure, noteLoginSuccess,
@@ -102,13 +103,25 @@ app.post('/auth/login', express.json({ limit: '8kb' }), (req, res) => {
   }
   if (loginRateLimited(req, res)) return
   const password = (req.body ?? {}).password
-  if (typeof password !== 'string' || !verifyPassword(password)) {
+  if (typeof password !== 'string') {
+    res.status(401).json({ success: false, error: 'Wrong password' })
+    return
+  }
+  // One login field, two secrets: the manager password (when configured)
+  // creates a manager session, the access password a viewer session. Every
+  // failed attempt counts against the same throttle regardless of which
+  // secret it aimed at.
+  const role = verifyManagerPassword(password) ? 'manager'
+    : !hasManagerPassword() && verifyPassword(password) ? 'manager'
+    : verifyPassword(password) ? 'viewer'
+    : null
+  if (role === null) {
     noteLoginFailure(req)
     res.status(401).json({ success: false, error: 'Wrong password' })
     return
   }
   noteLoginSuccess(req)
-  sessionCookieHeader(req, res, createSession())
+  sessionCookieHeader(req, res, createSession(role))
   res.json({ success: true, data: { next: sanitizeNext((req.body ?? {}).next) ?? '/' } })
 })
 
@@ -132,7 +145,45 @@ app.get('/api/access/allowed-hosts', (req, res) => {
 
 // Public status: the settings panel reads it to render the password section.
 app.get('/auth/status', (req, res) => {
-  res.json({ success: true, data: { enabled: hasPassword(), authenticated: requestAuthenticated(req) || !hasPassword() } })
+  res.json({
+    success: true,
+    data: {
+      enabled: hasPassword(),
+      authenticated: requestAuthenticated(req) || !hasPassword(),
+      managerPasswordEnabled: hasManagerPassword(),
+    },
+  })
+})
+
+// The manager password decides which LAN sign-ins may organize the library.
+// Like the access password itself, this is a host-machine control: a LAN
+// client can never see, set or clear it.
+app.post('/auth/manager-password', express.json({ limit: '8kb' }), (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Password settings are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const password = (req.body ?? {}).password
+  if (password !== null && (typeof password !== 'string' || (password.length > 0 && password.length < 4) || password.length > 256)) {
+    res.status(400).json({ success: false, error: 'password must be a string of 4-256 characters (empty string or null removes the manager password)' })
+    return
+  }
+  const wasEnabled = hasManagerPassword()
+  setManagerPassword(typeof password === 'string' && password.length > 0 ? password : null)
+  res.json({
+    success: true,
+    data: {
+      managerPasswordEnabled: hasManagerPassword(),
+      message: !hasManagerPassword()
+        ? 'Manager password removed — every sign-in gets full library editing again'
+        : wasEnabled ? 'Manager password changed — all devices must sign in again'
+        : 'Manager password enabled — access-password sign-ins are read-only now',
+    },
+  })
 })
 
 // Changing the password is a host-machine control, like scan paths and file

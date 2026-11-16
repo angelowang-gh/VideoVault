@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { api, isLocalClient } from '@/lib/api'
+import { api, canManage } from '@/lib/api'
 import { useApp } from '@/lib/store'
 import { useIsTouchDevice } from '@/lib/use-touch'
 import { ChevronDown, ChevronRight, Pencil, Plus, Tags, Trash2 } from 'lucide-react'
@@ -177,7 +177,7 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
         </button>
         {/* Deleting is host-only (it cascades through every video_tags row), so
             a LAN device does not get a button that can only answer 403. */}
-        {isLocalClient && (
+        {canManage() && (
           <button
             type="button"
             title="Delete tag"

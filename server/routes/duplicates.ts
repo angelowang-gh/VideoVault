@@ -6,7 +6,8 @@ import { v4 as uuidv4 } from 'uuid'
 import { loadData, execSql, selectSql, getSettingValue, persistSettingScalar } from '../core/data'
 import { VIDEO_EXTENSIONS } from '../core/paths'
 import { generateVideoId } from '../core/scan'
-import { isTrustedWriteRequest } from '../core/access'
+import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
+import { capabilityAtLeast } from '../core/capability'
 import { compareStableIds } from './people'
 
 // --- Read-only duplicate detection ---
@@ -648,6 +649,10 @@ app.post('/api/video-duplicates/refresh', async (req, res) => {
     res.status(403).json({ success: false, error: 'Duplicate scanning is only available to the host machine or same-origin clients' })
     return
   }
+  if (!capabilityAtLeast(req, 'manager')) {
+    res.status(403).json({ success: false, error: 'This action requires signing in with the manager password' })
+    return
+  }
   try {
     const data = loadData(true)
     syncDuplicatePaths(data.scanPaths)
@@ -690,6 +695,10 @@ app.post('/api/video-duplicates/check', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
   if (!isTrustedWriteRequest(req)) {
     res.status(403).json({ success: false, error: 'Duplicate checks are only available to the host machine or same-origin clients' })
+    return
+  }
+  if (!capabilityAtLeast(req, 'manager')) {
+    res.status(403).json({ success: false, error: 'This action requires signing in with the manager password' })
     return
   }
   if (!req.is('application/json')) {
@@ -739,6 +748,10 @@ app.post('/api/video-duplicates/scope', async (req, res) => {
     res.status(403).json({ success: false, error: 'Duplicate checks are only available to the host machine or same-origin clients' })
     return
   }
+  if (!capabilityAtLeast(req, 'manager')) {
+    res.status(403).json({ success: false, error: 'This action requires signing in with the manager password' })
+    return
+  }
   if (!req.is('application/json')) {
     res.status(415).json({ success: false, error: 'A JSON request is required' })
     return
@@ -786,6 +799,10 @@ app.post('/api/video-duplicates/state', (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
   if (!isTrustedWriteRequest(req)) {
     res.status(403).json({ success: false, error: 'Duplicate checks are only available to the host machine or same-origin clients' })
+    return
+  }
+  if (!capabilityAtLeast(req, 'manager')) {
+    res.status(403).json({ success: false, error: 'This action requires signing in with the manager password' })
     return
   }
   if (!req.is('application/json')) {

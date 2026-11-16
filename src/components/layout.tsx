@@ -13,7 +13,7 @@ import { getTagColorStyle } from './tag-badge'
 import { ShortcutsDialog } from './shortcuts-dialog'
 import { ProfileSwitcher } from './profile-switcher'
 import { cn } from '@/lib/utils'
-import { isLocalClient } from '@/lib/api'
+import { isLocalClient, canManage } from '@/lib/api'
 
 // --- Sidebar navigation state (desktop collapse + mobile drawer) ---
 
@@ -712,7 +712,7 @@ function DuplicateControls() {
   // Duplicate checking is host-only on the server (it walks the whole library
   // and drives ffmpeg); hide the control bar rather than render buttons whose
   // requests are refused.
-  if (!isLocalClient) return null
+  if (!isLocalClient || !canManage()) return null
 
   const progress = `${duplicateScan?.processed ?? 0}/${duplicateScan?.total ?? 0}`
   const prefixMb = duplicateScan?.prefixMb ?? 0
@@ -943,16 +943,18 @@ export function TopBar({ nav }: { nav?: SidebarNav }) {
         <Button variant="ghost" size="icon" onClick={() => setShowHelp(true)} title="Keyboard shortcuts and search syntax (?)" aria-label="Help">
           <HelpCircle className="h-4 w-4" />
         </Button>
-        <Button
-          variant={selectionMode ? "default" : "ghost"}
-          size="sm"
-          title="Batch selection: set tags, rating, country, scene or person for the selected videos. Shift+click a second card to select the whole range between them."
-          aria-pressed={selectionMode}
-          onClick={() => { if (selectionMode) setSelectedVideoIds([]); setSelectionMode(!selectionMode) }}
-        >
-          <CheckSquare className="h-4 w-4" />
-          Select
-        </Button>
+        {canManage() && (
+          <Button
+            variant={selectionMode ? "default" : "ghost"}
+            size="sm"
+            title="Batch selection: set tags, rating, country, scene or person for the selected videos. Shift+click a second card to select the whole range between them."
+            aria-pressed={selectionMode}
+            onClick={() => { if (selectionMode) setSelectedVideoIds([]); setSelectionMode(!selectionMode) }}
+          >
+            <CheckSquare className="h-4 w-4" />
+            Select
+          </Button>
+        )}
         <div className="flex rounded-lg border border-border bg-surface p-0.5">
           <button onClick={() => setViewMode('grid')} className={cn("rounded-md p-1.5 transition-smooth", viewMode === 'grid' ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground")}>
             <Grid3X3 className="h-4 w-4" />

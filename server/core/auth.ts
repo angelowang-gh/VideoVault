@@ -20,7 +20,8 @@ const SESSION_COOKIE = 'vv_session'
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const SCRYPT_KEYLEN = 32
 
-let passwordHash: string | null = readStoredHash()
+let passwordHash: string | null = readStoredHash().passwordHash
+let managerPasswordHash: string | null = readStoredHash().managerPasswordHash
 
 // VIDEOVAULT_PASSWORD is authoritative at boot: adopt it unless the stored
 // hash already matches (a matching hash must not wipe live sessions).
@@ -32,21 +33,30 @@ if (typeof envPassword === 'string' && envPassword.length > 0) {
   }
 }
 
-function readStoredHash(): string | null {
+function readStoredHash(): { passwordHash: string | null; managerPasswordHash: string | null } {
   try {
-    const raw = JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8')) as { passwordHash?: unknown }
-    return typeof raw.passwordHash === 'string' && raw.passwordHash.includes(':') ? raw.passwordHash : null
+    const raw = JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8')) as { passwordHash?: unknown; managerPasswordHash?: unknown }
+    return {
+      passwordHash: typeof raw.passwordHash === 'string' && raw.passwordHash.includes(':') ? raw.passwordHash : null,
+      // The manager hash may legitimately be absent (single-password
+      // deployments keep the household-wide manager default).
+      managerPasswordHash: typeof raw.managerPasswordHash === 'string' && raw.managerPasswordHash.includes(':') ? raw.managerPasswordHash : null,
+    }
   } catch {
-    return null
+    return { passwordHash: null, managerPasswordHash: null }
   }
 }
 
-function storePasswordHash(hash: string | null): void {
-  passwordHash = hash
+function storePasswordHash(hash: string | null | undefined, managerHash?: string | null): void {
+  if (hash !== undefined) passwordHash = hash
+  if (managerHash !== undefined) managerPasswordHash = managerHash
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true })
-    if (hash === null) fs.rmSync(AUTH_FILE, { force: true })
-    else fs.writeFileSync(AUTH_FILE, JSON.stringify({ passwordHash: hash }, null, 2))
+    if (passwordHash === null && managerPasswordHash === null) fs.rmSync(AUTH_FILE, { force: true })
+    else fs.writeFileSync(AUTH_FILE, JSON.stringify({
+      ...(passwordHash !== null ? { passwordHash } : {}),
+      ...(managerPasswordHash !== null ? { managerPasswordHash } : {}),
+    }, null, 2))
   } catch (err) {
     console.error('[auth] persisting auth.json failed:', err instanceof Error ? err.message : err)
   }
@@ -67,6 +77,27 @@ function verifyAgainst(stored: string, password: string): boolean {
 
 export function hasPassword(): boolean {
   return passwordHash !== null
+}
+
+export function hasManagerPassword(): boolean {
+  return managerPasswordHash !== null
+}
+
+export function verifyManagerPassword(password: string): boolean {
+  return managerPasswordHash !== null && verifyAgainst(managerPasswordHash, password)
+}
+
+// The manager password is optional: while unset, every successful sign-in is
+// a manager session (the single-password status quo). Setting or clearing it
+// drops every session — a role change must never leave stale-role cookies
+// behind.
+export function setManagerPassword(password: string | null): void {
+  if (password === null || password.length === 0) {
+    storePasswordHash(undefined, null)
+  } else {
+    storePasswordHash(undefined, hashPassword(password))
+  }
+  destroyAllSessions()
 }
 
 // Shared scrypt helpers for other short-secret stores (the per-profile switch
@@ -98,16 +129,22 @@ export function setPassword(password: string): void {
 
 // --- Sessions (in-memory on purpose: a restart signs everyone out instead of
 // leaving bearer tokens on disk) ---
-const sessions = new Map<string, number>()
+// A session carries the role it was created with: signing in with the manager
+// password grants 'manager', the plain access password grants 'viewer'. There
+// is no per-session elevation — switching roles means signing in again.
+export type SessionRole = 'viewer' | 'manager'
+
+interface SessionRecord { expiresAt: number; role: SessionRole }
+const sessions = new Map<string, SessionRecord>()
 
 const SESSION_MAX_COUNT = 500
-export function createSession(): string {
+export function createSession(role: SessionRole): string {
   const token = crypto.randomBytes(32).toString('hex')
-  sessions.set(token, Date.now() + SESSION_TTL_MS)
+  sessions.set(token, { expiresAt: Date.now() + SESSION_TTL_MS, role })
   if (sessions.size > SESSION_MAX_COUNT) {
     const now = Date.now()
-    for (const [existing, expiresAt] of sessions) {
-      if (expiresAt <= now) sessions.delete(existing)
+    for (const [existing, record] of sessions) {
+      if (record.expiresAt <= now) sessions.delete(existing)
     }
     // 500 was a soft cap: a LAN full of devices with long-lived sessions could
     // grow the map without bound. The oldest tokens go first.
@@ -121,13 +158,19 @@ export function createSession(): string {
 }
 
 function sessionValid(token: string): boolean {
-  const expiresAt = sessions.get(token)
-  if (expiresAt === undefined) return false
-  if (Date.now() > expiresAt) {
+  const record = sessions.get(token)
+  if (record === undefined) return false
+  if (Date.now() > record.expiresAt) {
     sessions.delete(token)
     return false
   }
   return true
+}
+
+export function requestSession(req: express.Request): SessionRecord | null {
+  const token = readSessionToken(req)
+  if (token === null || !sessionValid(token)) return null
+  return sessions.get(token)!
 }
 
 function destroyAllSessions(): void {

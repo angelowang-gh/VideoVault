@@ -12,7 +12,8 @@ import './index.css'
 // the loopback-hostname guess rather than degrading the whole session.
 async function start() {
   try {
-    applyClientContext((await api.getLibraryVersion()).local)
+    const version = await api.getLibraryVersion()
+    applyClientContext(version.local, version.capability)
   } catch {
     applyClientContext(guessLocalClient())
   }

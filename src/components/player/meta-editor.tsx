@@ -1,4 +1,5 @@
 import { useMemo } from 'react'
+import { canManage } from '@/lib/api'
 import { Tag, Star, Heart, Globe, Clapperboard, Users, Film, Circle, CircleCheck } from 'lucide-react'
 import { useApp } from '@/lib/store'
 import type { Rating, VideoFile, VideoMeta } from '@/lib/types'
@@ -137,6 +138,9 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
             </div>
           </div>
 
+          {/* Shared classification is a manager concern; a viewer's editor
+              shows only the personal watched/favorite/rating slice. */}
+          {canManage() ? (<>
           {/* Country */}
           <div className="flex items-center gap-2">
             <Globe className="h-3.5 w-3.5 text-muted-foreground" />
@@ -189,9 +193,11 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
             <span className="text-xs text-muted-foreground">Cast:</span>
             <CastField cast={video.meta.cast ?? []} onChange={cast => void saveMeta({ cast })} />
           </div>
+          </>
+          ) : null}
         </div>
 
-        {/* Tags row */}
+        {canManage() ? (
         <div className="ml-auto flex min-w-0 max-w-[45%] flex-wrap items-center justify-end gap-2 [&>span]:max-w-full [&>span]:break-all">
           <Tag className="h-4 w-4 text-muted-foreground shrink-0" />
           {videoTags.map(tag => (
@@ -211,12 +217,14 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
             <span className="text-xs text-muted-foreground">No tags available</span>
           )}
         </div>
+        ) : null}
       </div>
 
-      {/* Synopsis row */}
+      {canManage() ? (
       <div className="mt-2 border-t border-border/60 pt-2">
         <SynopsisField synopsis={video.meta.synopsis} onSave={synopsis => void saveMeta({ synopsis })} />
       </div>
+      ) : null}
       {dialog}
     </div>
   )

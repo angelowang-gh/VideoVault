@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { api, isLocalClient } from '@/lib/api'
+import { api, canManage } from '@/lib/api'
 import { useApp } from '@/lib/store'
 import {
   BookmarkPlus, ChevronDown, ChevronRight, ChevronUp, ListVideo,
@@ -282,7 +282,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
             </button>
             {/* Deleting a list is host-only; hide the affordance on LAN devices
                 instead of letting it fail with a 403. */}
-            {isLocalClient && (
+            {canManage() && (
               <button
                 type="button"
                 title="Delete collection"

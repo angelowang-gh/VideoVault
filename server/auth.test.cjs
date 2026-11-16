@@ -244,7 +244,7 @@ test('document navigations bounce to the login page, /auth itself stays open', a
 
   const status = await f.server.request('GET', '/auth/status', { remoteAddress: LAN_CLIENT })
   assert.equal(status.status, 200)
-  assert.deepEqual(status.body.data, { enabled: true, authenticated: false })
+  assert.deepEqual(status.body.data, { enabled: true, authenticated: false, managerPasswordEnabled: false })
 })
 
 test('signing in with the right password grants a working session cookie', async t => {
@@ -332,7 +332,7 @@ test('password changes and removal behave like the settings panel expects', asyn
   assert.equal(open.status, 200, 'removing the password restores open-LAN mode')
 
   const status = await f.server.request('GET', '/auth/status', { remoteAddress: LAN_CLIENT })
-  assert.deepEqual(status.body.data, { enabled: false, authenticated: true })
+  assert.deepEqual(status.body.data, { enabled: false, authenticated: true, managerPasswordEnabled: false })
 })
 
 test('a set password pins DLNA off at both the switch and the HTTP surface', async t => {

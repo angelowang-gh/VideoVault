@@ -3,6 +3,7 @@ import type { AppData, Collection, CollectionItem } from '../core/types'
 import { app } from '../app'
 import { loadData, persistCollections } from '../core/data'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
+import { capabilityAtLeast } from '../core/capability'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
 
 // --- Collections (ordered manual lists) ---
@@ -29,6 +30,10 @@ app.post('/api/collections', (req, res) => {
     res.status(403).json({ success: false, error: 'Collection changes are only available to the host machine or same-origin clients' })
     return
   }
+  if (!capabilityAtLeast(req, 'manager')) {
+    res.status(403).json({ success: false, error: 'This action requires signing in with the manager password' })
+    return
+  }
   if (!req.is('application/json')) {
     res.status(415).json({ success: false, error: 'A JSON request is required' })
     return
@@ -48,6 +53,10 @@ app.post('/api/collections', (req, res) => {
 app.put('/api/collections/:id', (req, res) => {
   if (!isTrustedWriteRequest(req)) {
     res.status(403).json({ success: false, error: 'Collection changes are only available to the host machine or same-origin clients' })
+    return
+  }
+  if (!capabilityAtLeast(req, 'manager')) {
+    res.status(403).json({ success: false, error: 'This action requires signing in with the manager password' })
     return
   }
   if (!req.is('application/json')) {
@@ -122,6 +131,10 @@ app.post('/api/collections/:id/videos', (req, res) => {
     res.status(403).json({ success: false, error: 'Collection changes are only available to the host machine or same-origin clients' })
     return
   }
+  if (!capabilityAtLeast(req, 'manager')) {
+    res.status(403).json({ success: false, error: 'This action requires signing in with the manager password' })
+    return
+  }
   if (!req.is('application/json')) {
     res.status(415).json({ success: false, error: 'A JSON request is required' })
     return
@@ -150,6 +163,10 @@ app.delete('/api/collections/:id/videos', (req, res) => {
     res.status(403).json({ success: false, error: 'Collection changes are only available to the host machine or same-origin clients' })
     return
   }
+  if (!capabilityAtLeast(req, 'manager')) {
+    res.status(403).json({ success: false, error: 'This action requires signing in with the manager password' })
+    return
+  }
   if (!req.is('application/json')) {
     res.status(415).json({ success: false, error: 'A JSON request is required' })
     return
@@ -172,6 +189,10 @@ app.delete('/api/collections/:id/videos', (req, res) => {
 app.put('/api/collections/:id/videos', (req, res) => {
   if (!isTrustedWriteRequest(req)) {
     res.status(403).json({ success: false, error: 'Collection changes are only available to the host machine or same-origin clients' })
+    return
+  }
+  if (!capabilityAtLeast(req, 'manager')) {
+    res.status(403).json({ success: false, error: 'This action requires signing in with the manager password' })
     return
   }
   if (!req.is('application/json')) {

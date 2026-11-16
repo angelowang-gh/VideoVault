@@ -5,20 +5,28 @@ import { app } from '../app'
 import { defaultMeta, loadData, persistSetting, persistTags, persistDeletedTag, persistVideoTags, persistVideoMeta, persistProfileMeta, withDbTransaction, effectiveMeta, getProfileMeta, watchKey } from '../core/data'
 import { findVideo } from '../core/scan'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
+import { capabilityAtLeast } from '../core/capability'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
 import { resolveProfileId } from '../core/profiles'
 
 // --- Shared write guards ---
-// Every route in this module mutates library state, so they all pass through
-// the same three checks. Previously only classification and batch-tags did;
-// the rest accepted a cross-origin request and an arbitrary body, which on a
+// Every route in this module mutates shared library state, so they all pass
+// through the same checks: same-origin trust (CSRF) plus the manager role —
+// a viewer session may watch and rate for themselves, never rewrite the
+// library. Previously only classification and batch-tags did; the rest
+// accepted a cross-origin request and an arbitrary body, which on a
 // LAN-shared instance meant any page could rewrite tags, ratings, countries
 // and scenes.
 const WRITE_DENIED = 'Library editing is only available to the host machine or same-origin clients'
+const MANAGER_DENIED = 'This action requires signing in with the manager password'
 
 function guardWrite(req: express.Request, res: express.Response): boolean {
   if (!isTrustedWriteRequest(req)) {
     res.status(403).json({ success: false, error: WRITE_DENIED })
+    return false
+  }
+  if (!capabilityAtLeast(req, 'manager')) {
+    res.status(403).json({ success: false, error: MANAGER_DENIED })
     return false
   }
   // A bodyless request (DELETE /tags/:id from the settings panel) legitimately
@@ -366,7 +374,13 @@ function applyProfilePatch(data: AppData, profileId: string, videoId: string, pr
 }
 
 app.put('/api/videos/:id/meta', (req, res) => {
-  if (!guardWrite(req, res)) return
+  // Same-origin trust applies to everything; the manager role only to shared
+  // fields. A patch that only touches rating/favorite is the member's
+  // personal slice — a viewer may set those for themselves.
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: WRITE_DENIED })
+    return
+  }
   const { id } = req.params
   if (!isVideoId(id)) {
     res.status(400).json({ success: false, error: 'Invalid video id' })
@@ -375,6 +389,10 @@ app.put('/api/videos/:id/meta', (req, res) => {
   const patch = pickWritableMeta(req.body)
   if (!patch) {
     res.status(400).json({ success: false, error: 'A recognized metadata patch is required' })
+    return
+  }
+  if (Object.keys(splitProfilePatch(patch).base).length > 0 && !capabilityAtLeast(req, 'manager')) {
+    res.status(403).json({ success: false, error: MANAGER_DENIED })
     return
   }
   const data = loadData()

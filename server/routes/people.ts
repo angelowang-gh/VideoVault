@@ -16,6 +16,7 @@ import { FACE_ENGINE_ID, FACE_MERGE_SUGGESTION_SIMILARITY, cosineSimilarity, ens
 import { FACE_MERGE_EXCLUSIONS_KEY, isReclusterInFlight, runRecluster, nextPersonName } from '../core/face-recluster'
 import { getFaceVersion, noteFacesChanged } from '../core/library-version'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
+import { capabilityAtLeast } from '../core/capability'
 import { prepareFaceMerge, listFaceMergeHistory, undoFaceMerge } from '../core/face-merge-history'
 import type { MergePair } from '../core/face-merge-history'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
@@ -30,6 +31,12 @@ const PEOPLE_WRITE_DENIED = 'People changes are only available to the host machi
 export function guardWrite(req: express.Request, res: express.Response): boolean {
   if (!isTrustedWriteRequest(req)) {
     res.status(403).json({ success: false, error: PEOPLE_WRITE_DENIED })
+    return false
+  }
+  // Face/cluster organization is shared across every member, so it needs the
+  // manager role on top of the same-origin trust.
+  if (!capabilityAtLeast(req, 'manager')) {
+    res.status(403).json({ success: false, error: 'This action requires signing in with the manager password' })
     return false
   }
   return true

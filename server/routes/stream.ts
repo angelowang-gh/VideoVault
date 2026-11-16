@@ -18,6 +18,7 @@ import {
   type FfmpegPriority,
 } from '../core/media'
 import { clientKey, isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
+import { capabilityAtLeast } from '../core/capability'
 import { createRateLimiter } from '../core/rate-limit'
 import { ensureSubtitleVtt, listPlaybackTracks, subtitleCachePath } from '../core/subtitles'
 import { clearJob, journalJob, readJob } from '../core/job-journal'
@@ -1582,6 +1583,10 @@ app.put('/api/videos/:videoId/cover', (req, res) => {
     res.status(403).json({ success: false, error: 'Cover selection is not allowed from this client' })
     return
   }
+  if (!capabilityAtLeast(req, 'manager')) {
+    res.status(403).json({ success: false, error: 'This action requires signing in with the manager password' })
+    return
+  }
   const { videoId } = req.params
   if (!/^\w+$/.test(videoId)) {
     res.status(400).json({ success: false, error: 'Invalid video id' })
@@ -1721,6 +1726,10 @@ app.post('/api/thumbnails/:videoId', (req, res) => {
   // disk with junk files named after ids that do not exist.
   if (!isTrustedWriteRequest(req)) {
     res.status(403).json({ success: false, error: 'Thumbnail upload is not allowed from this client' })
+    return
+  }
+  if (!capabilityAtLeast(req, 'manager')) {
+    res.status(403).json({ success: false, error: 'This action requires signing in with the manager password' })
     return
   }
   const { videoId } = req.params

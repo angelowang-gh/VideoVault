@@ -58,11 +58,24 @@ export async function getAllowedHosts(): Promise<{ hosts: string[] }> {
   return json.data as { hosts: string[] }
 }
 
-export async function getAuthStatus(): Promise<{ enabled: boolean; authenticated: boolean }> {
+export async function getAuthStatus(): Promise<{ enabled: boolean; authenticated: boolean; managerPasswordEnabled: boolean }> {
   const res = await fetch('/auth/status')
-  const json: ApiResponse<{ enabled: boolean; authenticated: boolean }> = await res.json()
+  const json: ApiResponse<{ enabled: boolean; authenticated: boolean; managerPasswordEnabled: boolean }> = await res.json()
   if (!res.ok || !json.success) throw new ApiError(json.error || 'Request failed', res.status)
-  return json.data as { enabled: boolean; authenticated: boolean }
+  return json.data as { enabled: boolean; authenticated: boolean; managerPasswordEnabled: boolean }
+}
+
+// The manager password decides which LAN sign-ins may organize the library.
+// Host-only, like the access password itself.
+export async function setManagerPassword(password: string | null): Promise<{ managerPasswordEnabled: boolean; message: string }> {
+  const res = await fetch('/auth/manager-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  })
+  const json: ApiResponse<{ managerPasswordEnabled: boolean; message: string }> = await res.json()
+  if (!res.ok || !json.success) throw new ApiError(json.error || 'Request failed', res.status)
+  return json.data as { managerPasswordEnabled: boolean; message: string }
 }
 
 export async function setAccessPassword(password: string): Promise<{ enabled: boolean; message: string }> {
@@ -97,7 +110,7 @@ export const api = {
   // collection / series chain without depending on the loaded window.
   getVideosByIds: (ids: string[]) =>
     request<VideoFile[]>(`/videos/ids?ids=${encodeURIComponent(ids.join(','))}`),
-  getLibraryVersion: (signal?: AbortSignal) => request<{ structureVersion: number; metaVersion: number; collectionsVersion: number; local: boolean }>('/library-version', { signal }),
+  getLibraryVersion: (signal?: AbortSignal) => request<{ structureVersion: number; metaVersion: number; collectionsVersion: number; local: boolean; capability: ClientCapability; managerPasswordEnabled: boolean }>('/library-version', { signal }),
 
   // --- Household profiles (watch progress / rating / favorite per member) ---
   getProfiles: (signal?: AbortSignal) => request<{ profiles: ProfileInfo[]; current: string }>('/profiles', { signal }),
@@ -586,9 +599,20 @@ export function getHlsManifestUrl(videoId: string, quality?: HlsQuality, audio =
 // that name, so the host reaching its own UI through a LAN address was treated
 // as remote. main.tsx applies the verdict from /api/library-version before the
 // first render; until then nothing host-only is shown.
+// `capability` drives the viewer/manager matrix on top: read-only clients hide
+// every library-organizing control instead of tripping 403s.
+export type ClientCapability = 'viewer' | 'manager' | 'host'
 export let isLocalClient = false
-export function applyClientContext(local: boolean): void {
+export let clientCapability: ClientCapability = 'viewer'
+export function applyClientContext(local: boolean, capability: ClientCapability = local ? 'host' : 'viewer'): void {
   isLocalClient = local
+  clientCapability = capability
+}
+
+// Library-organizing controls (batch edits, collections, tags, duplicates,
+// face management) exist for manager-and-above sessions only.
+export function canManage(): boolean {
+  return clientCapability === 'manager' || clientCapability === 'host'
 }
 
 // Used only when the startup status call fails: same-host browsing through a

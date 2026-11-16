@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useApp } from '@/lib/store'
+import { canManage } from '@/lib/api'
 import { BookmarkPlus, Check, ChevronDown, Loader2, X } from 'lucide-react'
 import { Button } from './ui/button'
 import { toast } from './ui/toast'
@@ -25,6 +26,9 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
   const [busyId, setBusyId] = useState<string | 'create' | null>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
+
+  // Collection membership is a shared write: the affordance is manager-only.
+  if (!canManage()) return null
 
   const openPanel = () => {
     const rect = buttonRef.current?.getBoundingClientRect()

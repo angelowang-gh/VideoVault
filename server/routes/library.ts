@@ -28,7 +28,8 @@ import { getMetaBackfillStatus, setMetaBackfillPaused } from '../core/meta-backf
 import { clearJob, journalJob, readJob } from '../core/job-journal'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
 import { isLocalControlRequest } from '../core/access'
-import { hasPassword } from '../core/auth'
+import { hasPassword, hasManagerPassword } from '../core/auth'
+import { requestCapability } from '../core/capability'
 import { resolveProfileId } from '../core/profiles'
 import { parseSearchQuery } from '../../src/lib/search-query'
 import { parseSeriesInfo } from '../../src/lib/series'
@@ -48,8 +49,18 @@ app.get('/api/library-version', (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
   // `local` is the server's own verdict on host-only capability. The client used
   // to guess it from window.location.hostname, which hid host-only controls from
-  // the host itself whenever it browsed through its LAN address.
-  res.json({ success: true, data: { ...getLibraryVersion(), local: isLocalControlRequest(req) } })
+  // the host itself whenever it browsed through its LAN address. `capability`
+  // drives the wider viewer/manager matrix: read-only clients hide every
+  // library-organizing control instead of tripping 403s.
+  res.json({
+    success: true,
+    data: {
+      ...getLibraryVersion(),
+      local: isLocalControlRequest(req),
+      capability: requestCapability(req),
+      managerPasswordEnabled: hasManagerPassword(),
+    },
+  })
 })
 // Registered before /api/videos/:videoId/* so "meta-delta" cannot be captured
 // as an id parameter.
