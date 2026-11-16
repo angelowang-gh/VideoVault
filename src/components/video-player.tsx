@@ -10,6 +10,7 @@ import type { CSSProperties, MouseEvent as ReactMouseEvent, TouchEvent as ReactT
 import { cn } from '@/lib/utils'
 import { RatioMenu, SpeedMenu, ChapterMenu, QualityMenu, SubtitleMenu, AudioMenu, RATIO_VALUES, SPEED_OPTIONS, PLAYBACK_RATE_STORAGE_KEY } from './player/controls'
 import { useSubtitleSettings, useSubtitlePreferenceEffects, pickDefaultTrack } from './player/use-subtitle-settings'
+import { OfflineSaveButton } from './player/offline-button'
 import { canManage } from '@/lib/api'
 import type { FitMode, RatioOption, QualityChoice } from './player/controls'
 import { pickRecommendations, ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, RecommendationsOverlay } from './player/overlays'
@@ -964,6 +965,7 @@ export function VideoPlayerPage() {
             >
               <Maximize className="h-4 w-4" />
             </button>
+            <OfflineSaveButton video={video} />
             <SubtitleMenu
               tracks={playbackTracks?.subtitles ?? []}
               value={subtitleId}

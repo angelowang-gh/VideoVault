@@ -7,6 +7,7 @@ import { BackupSection } from './settings/backup-section'
 import { CacheSection } from './settings/cache-section'
 import { DlnaSection } from './settings/dlna-section'
 import { AccessSection } from './settings/access-section'
+import { OfflineSection } from './settings/offline-section'
 import { ConvertSection } from './settings/transcoding-section'
 import { OrphanDataSection } from './settings/orphans-section'
 import { ScanPathsSection } from './settings/scan-paths-section'
@@ -56,6 +57,7 @@ export function SettingsPanel() {
           <NavSection id="backup"><BackupSection /></NavSection>
           <NavSection id="caches"><CacheSection /></NavSection>
           <NavSection id="dlna"><DlnaSection /></NavSection>
+          <NavSection id="offline"><OfflineSection /></NavSection>
           <NavSection id="access"><AccessSection /></NavSection>
           <NavSection id="transcoding"><ConvertSection /></NavSection>
           <NavSection id="orphans"><OrphanDataSection /></NavSection>

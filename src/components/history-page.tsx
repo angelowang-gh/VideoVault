@@ -4,10 +4,11 @@ import { useApp } from '@/lib/store'
 import { api, isLocalClient } from '@/lib/api'
 import { formatFileSize, formatDuration } from '@/lib/utils'
 import type { VideoFile, PlayStats, WatchHistoryEntry } from '@/lib/types'
-import { History, Trash2, X, Loader2, BarChart3 } from 'lucide-react'
+import { History, Trash2, X, Loader2, BarChart3, Download } from 'lucide-react'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
+import { saveManyOffline } from './player/offline-button'
 import { Thumbnail } from './video-card'
 import { cn } from '@/lib/utils'
 
@@ -61,6 +62,23 @@ export function HistoryPage() {
     overscan: 8,
     getItemKey: index => entries[index].id,
   })
+
+  // 最近播放预取:把最近 5 个播放过的视频依次下载为离线副本。
+  const [savingOffline, setSavingOffline] = useState<{ done: number; total: number } | null>(null)
+  const handleSaveRecent = async () => {
+    if (savingOffline) return
+    const recent = entries.slice(0, 5).map(entry => ({ id: entry.id, name: entry.name, size: entry.size }))
+    if (recent.length === 0) return
+    setSavingOffline({ done: 0, total: recent.length })
+    try {
+      const result = await saveManyOffline(recent, (done, total) => setSavingOffline({ done, total }))
+      const summary = '已缓存 ' + result.saved + '/' + recent.length + ' 个最近播放'
+        + (result.failed.length > 0 ? ',失败 ' + result.failed.length + ' 个' : '')
+      toast(summary, result.failed.length > 0 ? 'error' : 'success')
+    } finally {
+      setSavingOffline(null)
+    }
+  }
 
   const handleClear = async () => {
     if (busy || entries.length === 0) return
@@ -123,6 +141,16 @@ export function HistoryPage() {
           <span className="text-xs text-muted-foreground">{entries.length} entries</span>
         </div>
         <div className="flex items-center gap-2">
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={!!savingOffline || entries.length === 0}
+            title="把最近 5 个播放过的视频下载为离线副本"
+            onClick={() => void handleSaveRecent()}
+          >
+            {savingOffline ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Download className="mr-1 h-3.5 w-3.5" />}
+            {savingOffline ? `缓存最近播放 ${savingOffline.done}/${savingOffline.total}` : '缓存最近播放'}
+          </Button>
           {isLocalClient && (
             <>
               <Button

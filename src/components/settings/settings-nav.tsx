@@ -14,6 +14,7 @@ const SETTINGS_NAV: Array<{ group: string; items: Array<{ id: string; label: str
       { id: 'backup', label: 'Backup & Restore' },
       { id: 'caches', label: 'Derived Caches' },
       { id: 'dlna', label: 'LAN Sharing (DLNA)' },
+      { id: 'offline', label: 'Offline Content' },
       { id: 'access', label: 'Access Password' },
       { id: 'transcoding', label: 'Transcoding' },
       { id: 'orphans', label: 'Orphaned Data' },
