@@ -1,0 +1,195 @@
+import { useEffect, useMemo, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { useApp } from '@/lib/store'
+import { api, getThumbnailUrl, canManage } from '@/lib/api'
+import { toast } from './ui/toast'
+import { Button } from './ui/button'
+import { useConfirm } from './ui/confirm'
+import { Loader2, ScanSearch, Trash2, Equal } from 'lucide-react'
+
+// Duplicate review: side-by-side comparison per confirmed group (resolution,
+// codec, duration, size, bitrate), pick the keeper, optionally pull the
+// donors' tags/ratings/favorites/watch progress into it, and recycle the rest
+// through the restorable trash pipeline. Host-only — the tab appears only for
+// host clients with confirmed groups.
+
+interface ResolveMigrate {
+  tags: boolean
+  rating: boolean
+  favorite: boolean
+  watch: boolean
+}
+
+function bitrateOf(size: number, duration: number | undefined): string | null {
+  if (!duration || duration <= 0) return null
+  const kbits = (size * 8) / duration / 1000
+  if (kbits >= 1000) return `${(kbits / 1000).toFixed(1)} Mbps`
+  return `${Math.round(kbits)} kbps`
+}
+
+export function DuplicatesPage() {
+  const navigate = useNavigate()
+  const { videos, duplicateScan, duplicateError, checkAllDuplicates } = useApp()
+  const { confirm, dialog } = useConfirm()
+  const [migrate, setMigrate] = useState<ResolveMigrate>({ tags: true, rating: true, favorite: true, watch: true })
+  const [busy, setBusy] = useState(false)
+  const scanning = duplicateScan?.running === true
+
+  // Groups come straight from the confirmed scan; members not in the loaded
+  // window resolve through the batch-ids endpoint the player already uses.
+  const groups = useMemo(() => duplicateScan?.groups ?? [], [duplicateScan])
+  const byId = useMemo(() => new Map(videos.map(video => [video.id, video])), [videos])
+  const [details, setDetails] = useState<Record<string, typeof videos[number]>>({})
+  const missingIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const group of groups) for (const id of group) if (!byId.has(id)) ids.add(id)
+    return [...ids]
+  }, [groups, byId])
+  useEffect(() => {
+    if (missingIds.length === 0) return
+    let cancelled = false
+    api.getVideosByIds(missingIds)
+      .then(fetched => { if (!cancelled) setDetails(current => {
+        const next = { ...current }
+        for (const video of fetched) next[video.id] = video
+        return next
+      }) })
+      .catch(() => { /* comparison falls back to the loaded window */ })
+    return () => { cancelled = true }
+  }, [missingIds])
+
+  const resolveAt = (video: typeof videos[number] | undefined) => details[video?.id ?? ''] ?? video
+
+  const resolveGroup = async (group: string[]) => {
+    const [keep, ...rest] = group
+    const keeper = resolveAt(byId.get(keep))
+    const ok = await confirm(
+      `保留「${keeper?.name ?? keep}」,把其余 ${rest.length} 个副本的${[
+        migrate.tags && '标签', migrate.rating && '评分', migrate.favorite && '收藏', migrate.watch && '进度',
+      ].filter(Boolean).join('、') || '无'}并入后移入回收站?(可在回收站还原)`
+    )
+    if (!ok) return
+    setBusy(true)
+    try {
+      const result = await api.resolveDuplicates({ keepVideoId: keep, deleteVideoIds: rest, migrate })
+      toast(`已保留 1 个,移除 ${result.deleted.length} 个副本(可在回收站还原)`, 'success')
+      await checkAllDuplicates()
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '处置失败', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (!canManage()) return null
+
+  return (
+    <div className="flex-1 overflow-y-auto">
+      {dialog}
+      <div className="mx-auto max-w-5xl px-6 py-6">
+        <div className="mb-4 flex items-center justify-between">
+          <div>
+            <h2 className="text-base font-semibold text-foreground">重复项处置</h2>
+            <p className="text-xs text-muted-foreground">
+              {groups.length > 0
+                ? `已确认 ${groups.length} 组重复(完整 SHA-256 校验)。每组选一个保留副本,其余进回收站。`
+                : '尚无已确认的重复组。点「扫描重复」开始全库比对。'}
+            </p>
+          </div>
+          <Button variant="outline" size="sm" disabled={scanning} onClick={() => checkAllDuplicates()}>
+            {scanning ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanSearch className="h-4 w-4" />}
+            {scanning ? '扫描中…' : '扫描重复'}
+          </Button>
+        </div>
+        {duplicateError && (
+          <p className="mb-3 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">{duplicateError}</p>
+        )}
+        {groups.length === 0 && !scanning ? (
+          <div className="rounded-lg border border-dashed border-border p-10 text-center text-sm text-muted-foreground">
+            <Equal className="mx-auto mb-2 h-6 w-6" />
+            没有发现完全相同的文件。
+          </div>
+        ) : (
+          <div className="space-y-6">
+            {groups.map((group, index) => (
+              <div key={group.join(',')} className="rounded-lg border border-border bg-surface">
+                <div className="flex items-center justify-between border-b border-border px-4 py-2">
+                  <span className="text-xs font-medium text-muted-foreground">第 {index + 1} 组 · {group.length} 个副本</span>
+                  <Button size="sm" variant="destructive" disabled={busy || group.length < 2} onClick={() => void resolveGroup(group)}>
+                    <Trash2 className="mr-1 h-3.5 w-3.5" /> 保留首个并移除其余
+                  </Button>
+                </div>
+                <div className="grid gap-3 p-3" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(240px, 1fr))` }}>
+                  {group.map(id => {
+                    const video = resolveAt(byId.get(id))
+                    if (!video) {
+                      return (
+                        <div key={id} className="rounded-md border border-border p-3 text-xs text-muted-foreground">
+                          <Loader2 className="mr-1 inline h-3 w-3 animate-spin" /> {id}
+                        </div>
+                      )
+                    }
+                    const bitrate = bitrateOf(video.size, video.meta.duration)
+                    return (
+                      <div key={id} className="rounded-md border border-border bg-background overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/video/${video.id}`)}
+                          className="block w-full"
+                          title="打开播放页"
+                        >
+                          <img
+                            src={getThumbnailUrl(video.id, video.meta.cover?.version)}
+                            alt=""
+                            className="aspect-video w-full object-cover"
+                            loading="lazy"
+                          />
+                        </button>
+                        <div className="space-y-1 p-2 text-xs">
+                          <p className="truncate font-medium text-foreground" title={video.name}>{video.name}</p>
+                          <p className="truncate text-muted-foreground" title={video.path}>{video.path}</p>
+                          <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-muted-foreground">
+                            {video.meta.resolution && <span>{video.meta.resolution}</span>}
+                            {video.meta.codec && <span>{video.meta.codec}</span>}
+                            {video.meta.duration ? <span>{formatMinutes(video.meta.duration)}</span> : null}
+                            <span>{formatBytes(video.size)}</span>
+                            {bitrate && <span>{bitrate}</span>}
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-border px-4 py-2 text-xs text-muted-foreground">
+                  <span>并入保留副本:</span>
+                  {([['tags', '标签'], ['rating', '评分'], ['favorite', '收藏'], ['watch', '观看进度']] as const).map(([key, label]) => (
+                    <label key={key} className="flex items-center gap-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={migrate[key]}
+                        onChange={event => setMigrate(current => ({ ...current, [key]: event.target.checked }))}
+                      />
+                      {label}
+                    </label>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function formatBytes(size: number): string {
+  if (size >= 1024 * 1024 * 1024) return `${(size / 1024 / 1024 / 1024).toFixed(1)} GB`
+  if (size >= 1024 * 1024) return `${(size / 1024 / 1024).toFixed(1)} MB`
+  return `${Math.round(size / 1024)} KB`
+}
+
+function formatMinutes(duration: number): string {
+  const minutes = Math.floor(duration / 60)
+  const seconds = Math.round(duration % 60)
+  return `${minutes}:${String(seconds).padStart(2, '0')}`
+}

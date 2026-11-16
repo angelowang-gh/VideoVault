@@ -1,4 +1,4 @@
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo, SavedFilterInfo } from './types'
 
 const BASE = '/api'
 
@@ -119,6 +119,23 @@ export const api = {
   createProfile: (name: string) => request<ProfileInfo>('/profiles', { method: 'POST', body: JSON.stringify({ name }) }),
   renameProfile: (id: string, name: string) => request<ProfileInfo>(`/profiles/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ name }) }),
   deleteProfile: (id: string) => request<{ id: string }>(`/profiles/${encodeURIComponent(id)}`, { method: 'DELETE', body: '{}' }),
+  // Virtual directory tree over the library snapshot (readable by everyone).
+  getLibraryDirs: (path: string, signal?: AbortSignal) =>
+    request<{ parent: string | null; children: Array<{ name: string; path: string; count: number }> }>(`/library/dirs?path=${encodeURIComponent(path)}`, { signal }),
+  // Resolve a confirmed duplicate group: keep one copy, merge the donors'
+  // tags/ratings/favorites/watch progress into it, recycle the donors.
+  resolveDuplicates: (payload: { keepVideoId: string; deleteVideoIds: string[]; migrate?: { tags?: boolean; rating?: boolean; favorite?: boolean; watch?: boolean } }) =>
+    request<{ kept: string; deleted: string[]; keptFiles: Array<{ id: string; error: string }> }>('/video-duplicates/resolve', { method: 'POST', body: JSON.stringify(payload) }),
+
+  // --- Saved searches (smart collections) ---
+  getSavedFilters: (signal?: AbortSignal) => request<SavedFilterInfo[]>('/saved-filters', { signal }),
+  createSavedFilter: (name: string, criteria: Record<string, string>) =>
+    request<SavedFilterInfo>('/saved-filters', { method: 'POST', body: JSON.stringify({ name, criteria }) }),
+  updateSavedFilter: (id: string, patch: { name?: string; criteria?: Record<string, string> }) =>
+    request<SavedFilterInfo>(`/saved-filters/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(patch) }),
+  deleteSavedFilter: (id: string) =>
+    request<{ id: string }>(`/saved-filters/${encodeURIComponent(id)}`, { method: 'DELETE', body: '{}' }),
+
   // Upload (or replace) a sidecar subtitle next to the video. Manager-only.
   uploadSubtitle: (videoId: string, payload: { filename: string; contentBase64: string }) =>
     request<{ filename: string }>(`/videos/${encodeURIComponent(videoId)}/subtitles`, { method: 'POST', body: JSON.stringify(payload) }),

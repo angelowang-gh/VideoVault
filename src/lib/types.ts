@@ -758,3 +758,13 @@ export interface ProfileInfo {
   hasPin: boolean
   position: number
 }
+
+// Saved search ("smart collection"): the /api/videos query parameters stored
+// verbatim; membership is computed fresh on every open.
+export interface SavedFilterInfo {
+  id: string
+  name: string
+  criteria: Record<string, string>
+  createdAt: number
+  position: number
+}

@@ -98,6 +98,13 @@ function normalizeSupplement(raw: unknown): { supplement?: Partial<SupplementalE
       return [{ videoId: entry.videoId, path: entry.path, name: entry.name, size: entry.size }]
     })
   }
+  if (Array.isArray(raw.savedFilters)) {
+    supplement.savedFilters = raw.savedFilters.flatMap(entry => {
+      if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.name !== 'string'
+        || typeof entry.criteria !== 'string' || !isFiniteNumber(entry.createdAt)) return []
+      return [{ id: entry.id, name: entry.name.slice(0, 60), criteria: entry.criteria, createdAt: entry.createdAt, position: isFiniteNumber(entry.position) ? entry.position : 0 }]
+    })
+  }
   if (Array.isArray(raw.duplicateHashes)) {
     supplement.duplicateHashes = raw.duplicateHashes.flatMap(entry => {
       if (!isRecord(entry) || typeof entry.statKey !== 'string' || !isFiniteNumber(entry.updatedAt)) return []

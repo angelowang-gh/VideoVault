@@ -38,6 +38,7 @@ import { ensureThumbnail, ensureShots, enforceDerivedCacheLimit } from './stream
 import { startDlna, stopDlna } from './dlna'
 import { journalBatchDelete, clearBatchDelete, journalBatchMove, clearBatchMove, readBatchDeleteJournals, readBatchMoveJournals } from './batch-ops'
 import { restoreFromRecycleBin } from './trash'
+import { deleteToRecycleBin } from '../core/recycle'
 import { syncDuplicatePaths, isInsideVideoRoot, videoStatKey, scanPathsKey, validateDuplicateFile } from './duplicates'
 
 // The query path is synchronous, so the dictionary must already be in memory
@@ -522,7 +523,7 @@ function optionalString(value: unknown): string | undefined {
 // 400: the client only ever sends canonical values, so anything else is a bug
 // or a hand-built URL that should fail loudly instead of silently matching
 // everything.
-function parseVideoQuery(search: Record<string, unknown>): VideoQuery | null {
+export function parseVideoQuery(search: Record<string, unknown>): VideoQuery | null {
   const query: VideoQuery = { selectedTagIds: [], tagMatch: 'any', dir: 'desc' }
   query.searchQuery = optionalString(search.searchQuery)
   if (typeof search.selectedTagIds === 'string' && search.selectedTagIds !== '') {
@@ -1138,6 +1139,69 @@ app.get('/api/browse-dir', (req, res) => {
   res.json({ success: true, data: { current, parent, entries } })
 })
 
+// --- Virtual directory tree over the library snapshot ---
+// The scan roots are a flat list; this endpoint exposes the subfolder
+// hierarchy that actually contains videos, aggregated in memory from the
+// snapshot (no filesystem walk, so it is safe to serve to every reader).
+// `path` empty lists the roots; a subpath must sit inside a loaded root,
+// which keeps the endpoint from probing arbitrary filesystem locations.
+function pathUnderRoot(childPath: string, rootPath: string): boolean {
+  const child = path.resolve(childPath)
+  const root = path.resolve(rootPath)
+  const fold = (value: string) => (process.platform === 'win32' || process.platform === 'darwin' ? value.toLowerCase() : value)
+  const normalizedRoot = fold(root.endsWith(path.sep) ? root : root + path.sep)
+  return fold(child).startsWith(normalizedRoot)
+}
+
+app.get('/api/library/dirs', (req, res) => {
+  const data = loadData(true)
+  const snapshot = readLibrarySnapshotRows()
+  const entries = Object.values(snapshot)
+  const raw = typeof req.query.path === 'string' ? req.query.path.trim() : ''
+  const dirName = (value: string) => value.split(/[\\/]/).filter(Boolean).pop() ?? value
+  if (!raw) {
+    const children = data.scanPaths.map(scanPath => ({
+      name: dirName(scanPath),
+      path: scanPath,
+      count: entries.filter(entry => pathUnderRoot(entry.path, scanPath)).length,
+    })).sort((a, b) => a.name.localeCompare(b.name))
+    res.json({ success: true, data: { parent: null, children } })
+    return
+  }
+  const requested = path.resolve(raw)
+  const root = data.scanPaths.find(scanPath =>
+    pathUnderRoot(requested, scanPath) || path.resolve(scanPath) === requested)
+  if (!root) {
+    res.status(400).json({ success: false, error: 'Path is not inside the loaded folders' })
+    return
+  }
+  const prefix = requested.endsWith(path.sep) ? requested : requested + path.sep
+  const childDirs = new Map<string, number>()
+  let ownCount = 0
+  for (const entry of entries) {
+    if (!pathUnderRoot(entry.path, requested)) continue
+    ownCount++
+    const relative = entry.path.slice(prefix.length)
+    // The tree expands one level at a time: only the FIRST segment of the
+    // relative path is a child here (deeper levels come from expanding that
+    // child). A single-segment relative path is a file sitting directly in
+    // this folder — it contributes to the count but has no child node.
+    const segments = relative.split(/[\\/]/)
+    if (segments.length > 1 && segments[0]) {
+      childDirs.set(segments[0], (childDirs.get(segments[0]) ?? 0) + 1)
+    }
+  }
+  const children = [...childDirs.entries()].map(([segment, count]) => ({
+    name: segment,
+    path: path.join(requested, segment),
+    count,
+  })).sort((a, b) => a.name.localeCompare(b.name))
+  const parent = path.resolve(requested) === path.resolve(root)
+    ? null
+    : path.dirname(requested)
+  res.json({ success: true, data: { parent, children, count: ownCount } })
+})
+
 // Adding or removing scan paths decides which local folders the server reads
 // and watches — a host decision, not something a LAN client may make.
 // Windows and macOS volumes are case-insensitive: C:\Videos and c:\videos are
@@ -1215,7 +1279,7 @@ app.post('/api/library/refresh', (req, res) => {
 
 // Shared validation for the file-mutating batch endpoints: every id must
 // resolve to a real file inside the loaded folders.
-function resolveVideosForFileOps(res: express.Response, videoIds: unknown): VideoInfo[] | null {
+export function resolveVideosForFileOps(res: express.Response, videoIds: unknown): VideoInfo[] | null {
   const validId = (id: unknown) => typeof id === 'string' && /^v_[a-z0-9]{1,16}$/.test(id)
   if (!Array.isArray(videoIds) || videoIds.length === 0 || videoIds.length > 5000 || !videoIds.every(validId)) {
     res.status(400).json({ success: false, error: 'A non-empty videoIds array is required' })
@@ -1237,39 +1301,7 @@ function resolveVideosForFileOps(res: express.Response, videoIds: unknown): Vide
   return videos
 }
 
-// PowerShell's VisualBasic FileIO is the only reliable per-file way into the
-// recycle bin; "in use" errors surface as dialogs the local user can dismiss.
-function deleteToRecycleBin(paths: string[]): Promise<void> {
-  // The VisualBasic recycle-bin API cannot take a \\?\ path, and past MAX_PATH
-  // it would fail file by file with no explanation. Refuse up front so the
-  // caller can tell the user which file needs to be shortened or deleted by hand.
-  const tooLong = paths.find(p => toExternalPath(p) !== p)
-  if (tooLong) return Promise.reject(new Error(`the recycle bin cannot handle paths longer than 260 characters: ${tooLong}`))
-  const list = paths.map(p => `'${p.replace(/'/g, "''")}'`).join(',')
-  const script = [
-    'Add-Type -AssemblyName Microsoft.VisualBasic',
-    `foreach ($p in @(${list})) {`,
-    '  if (Test-Path -LiteralPath $p) {',
-    '    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin, [Microsoft.VisualBasic.FileIO.UICancelOption]::DoNothing)',
-    '  }',
-    '}',
-  ].join('\r\n')
-  return new Promise((resolve, reject) => {
-    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true })
-    const timer = setTimeout(() => {
-      child.kill()
-      reject(new Error('recycle-bin request timed out'))
-    }, 120000)
-    let stderr = ''
-    child.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
-    child.once('error', err => { clearTimeout(timer); reject(err) })
-    child.once('close', code => {
-      clearTimeout(timer)
-      if (code === 0) resolve()
-      else reject(new Error(`recycle-bin command failed (${code}): ${stderr.trim().slice(0, 300)}`))
-    })
-  })
-}
+
 
 // Remove every trace of deleted videos: metadata, tags, watch history, face
 // records and caches, and the library snapshot entry so a future same-size

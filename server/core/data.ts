@@ -269,6 +269,16 @@ CREATE TABLE IF NOT EXISTS duplicate_hashes (
   full TEXT,
   updated_at INTEGER NOT NULL
 );
+-- Saved searches ("smart collections"): the criteria are the same URL query
+-- parameters /api/videos accepts, stored verbatim. Membership is dynamic —
+-- never materialized — so a saved filter always reflects the current library.
+CREATE TABLE IF NOT EXISTS saved_filters (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  criteria TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  position INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS profiles (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -1859,6 +1869,7 @@ export interface SupplementalExport {
   faceMergeHistory: Array<{ id: string; createdAt: number; undoneAt: number | null; data: string }>
   librarySnapshot: Array<{ videoId: string; path: string; name: string; size: number }>
   duplicateHashes: Array<{ statKey: string; sample: string | null; full: string | null; updatedAt: number }>
+  savedFilters: Array<{ id: string; name: string; criteria: string; createdAt: number; position: number }>
 }
 
 export function readSupplementalExport(): SupplementalExport {
@@ -1877,6 +1888,10 @@ export function readSupplementalExport(): SupplementalExport {
     'SELECT stat_key, sample, full, updated_at FROM duplicate_hashes ORDER BY stat_key'
   ).all() as Array<{ stat_key: string; sample: string | null; full: string | null; updated_at: number }>)
     .map(row => ({ statKey: row.stat_key, sample: row.sample, full: row.full, updatedAt: row.updated_at }))
+  const savedFilters = (db.prepare(
+    'SELECT id, name, criteria, created_at, position FROM saved_filters ORDER BY position, rowid'
+  ).all() as Array<{ id: string; name: string; criteria: string; created_at: number; position: number }>)
+    .map(row => ({ id: row.id, name: row.name, criteria: row.criteria, createdAt: row.created_at, position: row.position }))
   const librarySnapshot = Object.entries(readLibrarySnapshotRows())
     .map(([videoId, entry]) => ({ videoId, path: entry.path, name: entry.name, size: entry.size }))
   return {
@@ -1885,6 +1900,7 @@ export function readSupplementalExport(): SupplementalExport {
     faceMergeHistory,
     librarySnapshot,
     duplicateHashes,
+    savedFilters,
   }
 }
 
@@ -1947,6 +1963,7 @@ function persistAllData(next: AppData, supplement?: Partial<SupplementalExport>,
     if (supplement?.recentlyDeleted) db.prepare('DELETE FROM recently_deleted').run()
     if (supplement?.librarySnapshot) db.prepare('DELETE FROM library_snapshot').run()
     if (supplement?.duplicateHashes) db.prepare('DELETE FROM duplicate_hashes').run()
+    if (supplement?.savedFilters) db.prepare('DELETE FROM saved_filters').run()
     const insertSetting = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)')
     insertSetting.run('scanPaths', JSON.stringify(next.scanPaths))
     insertSetting.run('countries', JSON.stringify(next.countries))
@@ -2050,6 +2067,12 @@ function persistAllData(next: AppData, supplement?: Partial<SupplementalExport>,
       const insertHash = db.prepare('INSERT INTO duplicate_hashes (stat_key, sample, full, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(stat_key) DO UPDATE SET sample = excluded.sample, full = excluded.full, updated_at = excluded.updated_at')
       for (const row of supplement.duplicateHashes) {
         insertHash.run(row.statKey, row.sample, row.full, row.updatedAt)
+      }
+    }
+    if (supplement?.savedFilters) {
+      const insertSaved = db.prepare('INSERT INTO saved_filters (id, name, criteria, created_at, position) VALUES (?, ?, ?, ?, ?)')
+      for (const row of supplement.savedFilters) {
+        insertSaved.run(row.id, row.name, row.criteria, row.createdAt, row.position)
       }
     }
     db.prepare("INSERT INTO settings (key, value) VALUES ('initialized', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run()

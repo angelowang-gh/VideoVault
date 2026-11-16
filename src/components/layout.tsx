@@ -1,17 +1,17 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { useApp, type Filters } from '@/lib/store'
 import { RESOLUTION_OPTIONS, ORIENTATION_LABELS, DURATION_OPTIONS, DURATION_LABELS, type Orientation } from '@/lib/types'
-import {
-  Search, Grid3X3, List, Settings, Film, FolderOpen, Plus, RefreshCw,
+import { Search, Grid3X3, List, Settings, Film, FolderOpen, Plus, RefreshCw,
   Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users, ChevronDown, X, Tag, Calendar,
   Pause, Play, ScanSearch, LoaderCircle, Copy, History, Clock, CheckSquare, ScanFace,
   ListVideo, Shuffle, Tv, Trash2, Menu, PanelLeft, PanelLeftClose, Heart,
-  HelpCircle,
-} from 'lucide-react'
+  HelpCircle, Equal } from 'lucide-react'
 import { Button } from './ui/button'
 import { getTagColorStyle } from './tag-badge'
 import { ShortcutsDialog } from './shortcuts-dialog'
 import { ProfileSwitcher } from './profile-switcher'
+import { SmartFiltersSection, SaveSmartFilterButton } from './smart-filters'
+import { SidebarDirTree } from './sidebar-dir-tree'
 import { cn } from '@/lib/utils'
 import { isLocalClient, canManage } from '@/lib/api'
 
@@ -106,7 +106,7 @@ export function Sidebar({ nav, onNavigateToVideos }: { nav?: SidebarNav; onNavig
     setShowSettings, scanPaths, faceClusters, tags, tagCounts,
     collections, collectionCounts, seriesNavGroups,
     resolutionCounts, orientationCounts, ratingCounts,
-    durationCounts, countryCounts, sceneCounts, personCounts, pathCounts, yearCounts, yearDuplicateCounts,
+    durationCounts, countryCounts, sceneCounts, personCounts, yearCounts, yearDuplicateCounts,
     continueCount, recentCount, codecCounts, favoriteCount, totalCount,
   } = useApp()
   const { mobileOpen, closeMobile } = nav ?? {}
@@ -323,6 +323,9 @@ export function Sidebar({ nav, onNavigateToVideos }: { nav?: SidebarNav; onNavig
           </SidebarSection>
         )}
 
+        {/* Saved searches: dynamic membership, applied with one click. */}
+        <SmartFiltersSection />
+
         {/* Series derived from filenames (S01E02 etc), >= 2 episodes. The
             source switches with the view: server census in query mode, local
             index while browsing. */}
@@ -346,21 +349,13 @@ export function Sidebar({ nav, onNavigateToVideos }: { nav?: SidebarNav; onNavig
           </SidebarSection>
         )}
 
-        {/* Scan Paths */}
+        {/* Scan Paths: expandable tree over the library snapshot. */}
         {scanPaths.length > 0 && (
           <SidebarSection title="Folders" icon={FolderOpen}>
-            {scanPaths.map(sp => {
-              const label = sp.split(/[/\\]/).filter(Boolean).pop() || sp
-              return (
-                <FilterItem
-                  key={sp}
-                  label={label}
-                  count={pathCounts[sp] || 0}
-                  active={filters.selectedPath === sp}
-                  onClick={() => setFilter('selectedPath', filters.selectedPath === sp ? null : sp)}
-                />
-              )
-            })}
+            <SidebarDirTree
+              selectedPath={filters.selectedPath ?? null}
+              onSelect={path => setFilter('selectedPath', path)}
+            />
           </SidebarSection>
         )}
 
@@ -621,7 +616,7 @@ export function Sidebar({ nav, onNavigateToVideos }: { nav?: SidebarNav; onNavig
         <div className="border-t border-border px-3 py-2">
           <div className="flex items-center justify-between mb-1.5">
             <span className="text-xs text-muted-foreground">Active Filters</span>
-            <button onClick={clearFilters} className="text-xs text-primary hover:underline">Clear all</button>
+            <span className="flex items-center gap-2"><SaveSmartFilterButton /><button onClick={clearFilters} className="text-xs text-primary hover:underline">Clear all</button></span>
           </div>
           <div className="flex flex-wrap gap-1">
             {filters.selectedPath && (
@@ -806,7 +801,7 @@ function DuplicateControls() {
 }
 
 // --- Main area tabs ---
-export type MainTab = 'videos' | 'people' | 'tags' | 'collections' | 'history' | 'trash' | 'settings'
+export type MainTab = 'videos' | 'people' | 'tags' | 'collections' | 'history' | 'duplicates' | 'trash' | 'settings'
 
 export function MainTabs({ tab, onChange, showSettings, onCloseSettings, trashCount }: {
   tab: MainTab
@@ -818,7 +813,7 @@ export function MainTabs({ tab, onChange, showSettings, onCloseSettings, trashCo
   return (
     <div className="flex h-11 shrink-0 items-center gap-3 border-b border-border bg-background px-3 [container-type:inline-size]">
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-        {(['videos', 'people', 'tags', 'collections', 'history', ...(trashCount > 0 ? ['trash'] as const : [])] as const).map(t => (
+        {(['videos', 'people', 'tags', 'collections', 'history', ...(isLocalClient && canManage() ? ['duplicates'] as const : []), ...(trashCount > 0 ? ['trash'] as const : [])] as const).map(t => (
           <button
             key={t}
             title={t[0].toUpperCase() + t.slice(1)}
@@ -836,6 +831,7 @@ export function MainTabs({ tab, onChange, showSettings, onCloseSettings, trashCo
               : t === 'tags' ? <Tag className="h-3.5 w-3.5 shrink-0" />
               : t === 'collections' ? <ListVideo className="h-3.5 w-3.5 shrink-0" />
               : t === 'trash' ? <Trash2 className="h-3.5 w-3.5 shrink-0" />
+              : t === 'duplicates' ? <Equal className="h-3.5 w-3.5 shrink-0" />
               : <History className="h-3.5 w-3.5 shrink-0" />}
             <span className="truncate [@container(max-width:480px)]:hidden">{t}</span>
           </button>
