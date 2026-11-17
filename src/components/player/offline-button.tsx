@@ -3,7 +3,7 @@ import { toast } from '../ui/toast'
 import { cn } from '@/lib/utils'
 import { Download, Check, Loader2 } from 'lucide-react'
 import {
-  registryHas, downloadVideoOffline, progressFraction,
+  registryHas, downloadVideoOffline, downloadOfflineExtras, progressFraction,
   OFFLINE_MAX_FILE_BYTES,
 } from '@/lib/offline'
 
@@ -35,6 +35,9 @@ export function OfflineSaveButton({ video }: {
       await downloadVideoOffline(video, {
         onProgress: downloaded => setProgress(progressFraction(downloaded, video.size)),
       })
+      // Best effort: subtitles and chapter times ride along when the server
+      // is reachable at save time.
+      await downloadOfflineExtras(video.id).catch(() => {})
       setSaved(true)
       toast('已保存离线副本', 'success')
     } catch (err) {
@@ -74,7 +77,7 @@ export function OfflineSaveButton({ video }: {
   return (
     <button
       onClick={() => void start()}
-      title="保存离线副本(下载整个文件,可在无网时播放)"
+      title="保存离线副本(下载整个文件,断网可播;本机缓存,本设备全体成员可见)"
       aria-label="保存离线副本"
       className={cn('rounded-md bg-background/70 p-1.5 text-muted-foreground transition-smooth hover:text-foreground')}
     >

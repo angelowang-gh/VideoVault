@@ -1,3 +1,4 @@
+import { enqueueOfflineProgress } from './offline-progress'
 import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo, SavedFilterInfo } from './types'
 
 const BASE = '/api'
@@ -294,6 +295,9 @@ export const api = {
       if (!response.ok) throw new Error(`Progress save failed (${response.status})`)
     }).catch(err => {
       console.warn('[progress] final save on page hide failed:', err)
+      // The page is going away and the network may be down: park the report
+      // in the offline queue so the next online session replays it.
+      enqueueOfflineProgress({ videoId, position, duration, playedAt: Date.now(), ...meta })
     }),
 
   setVideoWatched: (videoId: string, watched: boolean) =>

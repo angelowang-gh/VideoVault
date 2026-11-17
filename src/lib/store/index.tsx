@@ -6,6 +6,7 @@ import type { Collection, VideoFile, VideoMeta, VideoClassification, VideoTagCha
 import type { AppContextType, AppState, Filters } from './types'
 import { defaultFilters } from './types'
 import { searchParamsToFilters, searchParamsToViewState, hasQueryCriteria, queryCriteriaToParams } from '../filters-query'
+import { enqueueOfflineProgress, flushOfflineProgress } from '../offline-progress'
 
 // Browser-only store seed: test harnesses render the provider inside VM
 // sandboxes without a window/location.
@@ -570,8 +571,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setState(s => ({ ...s, loading: true }))
       await Promise.all([refreshVideos(), refreshTags(), refreshCollections(), refreshTrash(), refreshCountries(), refreshScenes(), refreshPersons()])
       setState(s => ({ ...s, loading: false }))
+      // Reports parked while offline replay now that the server answered.
+      void flushOfflineProgress()
     }
     init()
+    // Coming back online is the other natural replay trigger. Guarded: the
+    // store test sandbox runs effects without a window object.
+    if (typeof window !== 'undefined') {
+      const onOnline = () => { void flushOfflineProgress() }
+      window.addEventListener('online', onOnline)
+      return () => window.removeEventListener('online', onOnline)
+    }
   }, [refreshVideos, refreshTags, refreshCollections, refreshTrash, refreshCountries, refreshScenes, refreshPersons])
 
   // Merges per-video changes (edits from another client, probe write-backs)
@@ -830,8 +840,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const saveProgress = useCallback(async (videoId: string, position: number, duration: number, meta?: ProgressMeta) => {
     // The response is the authoritative state; a dropped late report answers
     // with the newer server value, which this write-through then applies.
-    const watch = await api.saveProgress(videoId, position, duration, meta)
-    applyWatchState(videoId, watch)
+    try {
+      const watch = await api.saveProgress(videoId, position, duration, meta)
+      applyWatchState(videoId, watch)
+    } catch (err) {
+      // Offline blob playback (or a dropped connection): park the report so
+      // the next online session replays it (server seq-dedup keeps replay
+      // idempotent). Re-throw so callers' status effects stay honest.
+      enqueueOfflineProgress({ videoId, position, duration, playedAt: Date.now(), ...meta })
+      throw err
+    }
   }, [applyWatchState])
 
   const setVideoWatched = useCallback(async (videoId: string, watched: boolean) => {

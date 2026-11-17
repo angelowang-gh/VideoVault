@@ -1,3 +1,5 @@
+import type { PlaybackTracks } from './types'
+
 // Offline playback cache: streaming downloads into the Cache API, keyed
 // separately from the playback URL (`?offline=1`) so the service worker's
 // "never cache /video-stream" rule stays untouched and a cached copy can
@@ -8,10 +10,18 @@
 const OFFLINE_CACHE_NAME = 'vv-offline-videos-v1'
 const REGISTRY_KEY = 'videovault-offline-registry'
 
-// Per-file and total caps. A 2 GiB library slice fits comfortably inside the
-// typical origin quota browsers grant for Cache API storage.
+// Per-file and total caps. The 2 GiB total is the FALLBACK when the browser
+// does not expose a storage estimate; with one, admission is quota-based
+// (see decideOfflineQuota).
 export const OFFLINE_MAX_FILE_BYTES = 512 * 1024 * 1024
 export const OFFLINE_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+
+// Meta entries (tracks JSON, subtitle VTTs, chapter times) share the video
+// cache under namespaced keys, so offline playback gets its subtitles and
+// chapters without ever touching the service worker's /api/ no-cache rule.
+export function offlineMetaKey(videoId: string, kind: 'tracks' | 'chapters' | `sub-${string}`): string {
+  return `vv-offline-meta:${encodeURIComponent(videoId)}:${kind}`
+}
 
 // The distinct URL the offline download fetches (and the cache key): the query
 // parameter keeps it disjoint from every URL the player streams with, so the
@@ -84,19 +94,41 @@ export interface OfflineDownloadEvents {
   onProgress?: (downloaded: number, totalBytes: number) => void
 }
 
+// Quota admission for one download. With a storage estimate the browser's own
+// budget decides (10% headroom for the meta entries and other origins); the
+// 2 GiB registry-based constant only applies when estimate is unavailable.
+// Registry entries whose cache blob was evicted do not count — they occupy
+// nothing.
+export async function decideOfflineQuota(sizeBytes: number): Promise<{ allowed: boolean; reason: string | null }> {
+  if (sizeBytes > OFFLINE_MAX_FILE_BYTES) {
+    return { allowed: false, reason: `This file (${Math.round(sizeBytes / 1024 / 1024)} MB) exceeds the offline limit (${Math.round(OFFLINE_MAX_FILE_BYTES / 1024 / 1024)} MB)` }
+  }
+  const estimate = await offlineStorageEstimate()
+  if (estimate && estimate.quotaBytes > 0) {
+    const freeBytes = estimate.quotaBytes - estimate.usageBytes
+    if (sizeBytes > freeBytes * 0.9) {
+      return {
+        allowed: false,
+        reason: `Not enough browser storage: ${Math.round(freeBytes / 1024 / 1024)} MB free of a ${Math.round(estimate.quotaBytes / 1024 / 1024)} MB quota`,
+      }
+    }
+    return { allowed: true, reason: null }
+  }
+  const alive = (await listOfflineVideos()).filter(entry => entry.present)
+  const usedBytes = alive.reduce((sum, entry) => sum + entry.size, 0)
+  if (usedBytes + sizeBytes > OFFLINE_MAX_TOTAL_BYTES) {
+    return { allowed: false, reason: `The offline library is full (${Math.round(usedBytes / 1024 / 1024)} MB used). Remove a download first.` }
+  }
+  return { allowed: true, reason: null }
+}
+
 export async function downloadVideoOffline(
   video: { id: string; name: string; size: number },
   events: OfflineDownloadEvents = {},
 ): Promise<void> {
   if (typeof caches === 'undefined') throw new Error('This browser does not expose the Cache API needed for offline storage')
-  if (video.size > OFFLINE_MAX_FILE_BYTES) {
-    throw new Error(`This file (${Math.round(video.size / 1024 / 1024)} MB) exceeds the offline limit (${Math.round(OFFLINE_MAX_FILE_BYTES / 1024 / 1024)} MB)`)
-  }
-  const existing = readRegistry()
-  const usedBytes = existing.reduce((sum, entry) => sum + entry.size, 0)
-  if (usedBytes + video.size > OFFLINE_MAX_TOTAL_BYTES) {
-    throw new Error(`The offline library is full (${Math.round(usedBytes / 1024 / 1024)} MB used). Remove a download first.`)
-  }
+  const quota = await decideOfflineQuota(video.size)
+  if (!quota.allowed) throw new Error(quota.reason ?? 'Download rejected by storage quota')
   const cache = await caches.open(OFFLINE_CACHE_NAME)
   const url = offlineUrlFor(video.id)
   // Streaming fetch with the session cookie (same-origin default). The server
@@ -177,4 +209,78 @@ export async function offlineStorageEstimate(): Promise<{ usageBytes: number; qu
 export function progressFraction(downloaded: number, totalBytes: number): number {
   if (totalBytes <= 0) return 0
   return Math.min(1, downloaded / totalBytes)
+}
+
+// --- Offline playback metadata (subtitles + chapters) ---
+// Cached best-effort right after the video lands: the tracks list, one VTT
+// text per subtitle track, and the chapter times extracted from the shots
+// listing. Everything is optional — a failure only costs that capability
+// offline, never the download itself.
+
+export interface OfflinePlaybackMeta {
+  tracks: PlaybackTracks | null
+  chapters: number[] | null
+  /** trackId → VTT text; the player turns these into blob URLs for <track>. */
+  trackTexts: Record<string, string>
+}
+
+export async function downloadOfflineExtras(videoId: string): Promise<void> {
+  if (typeof caches === 'undefined') return
+  const cache = await caches.open(OFFLINE_CACHE_NAME)
+  const id = encodeURIComponent(videoId)
+  // Tracks list + one VTT per track.
+  try {
+    const tracksResponse = await fetch(`/api/videos/${id}/tracks`, { credentials: 'same-origin' })
+    if (tracksResponse.ok) {
+      const tracksText = await tracksResponse.text()
+      await cache.put(offlineMetaKey(videoId, 'tracks'),
+        new Response(tracksText, { headers: { 'Content-Type': 'application/json' } }))
+      const parsed = JSON.parse(tracksText) as { subtitles?: Array<{ id: string }> }
+      for (const track of parsed.subtitles ?? []) {
+        try {
+          const vtt = await fetch(`/api/videos/${id}/subtitles/${encodeURIComponent(track.id)}.vtt`, { credentials: 'same-origin' })
+          if (vtt.ok) {
+            await cache.put(offlineMetaKey(videoId, `sub-${track.id}`),
+              new Response(await vtt.text(), { headers: { 'Content-Type': 'text/vtt; charset=utf-8' } }))
+          }
+        } catch { /* best effort per track */ }
+      }
+    }
+  } catch { /* best effort */ }
+  // Chapter times (from the shots listing; images are not cached — offline
+  // hover previews are the one capability that stays behind).
+  try {
+    const shotsResponse = await fetch(`/api/videos/${id}/shots`, { credentials: 'same-origin' })
+    if (shotsResponse.ok) {
+      const data = await shotsResponse.json() as { shots?: Array<{ time?: number }> }
+      const times = (data.shots ?? [])
+        .map(shot => shot.time)
+        .filter((time): time is number => typeof time === 'number' && Number.isFinite(time))
+        .sort((a, b) => a - b)
+      if (times.length > 0) {
+        await cache.put(offlineMetaKey(videoId, 'chapters'),
+          new Response(JSON.stringify(times), { headers: { 'Content-Type': 'application/json' } }))
+      }
+    }
+  } catch { /* best effort */ }
+}
+
+export async function loadOfflineMeta(videoId: string): Promise<OfflinePlaybackMeta | null> {
+  if (typeof caches === 'undefined') return null
+  try {
+    const cache = await caches.open(OFFLINE_CACHE_NAME)
+    const tracksMatch = await cache.match(offlineMetaKey(videoId, 'tracks'))
+    if (!tracksMatch) return null
+    const tracks = JSON.parse(await tracksMatch.text()) as PlaybackTracks
+    const trackTexts: Record<string, string> = {}
+    for (const track of tracks.subtitles ?? []) {
+      const sub = await cache.match(offlineMetaKey(videoId, `sub-${track.id}`))
+      if (sub) trackTexts[track.id] = await sub.text()
+    }
+    const chaptersMatch = await cache.match(offlineMetaKey(videoId, 'chapters'))
+    const chapters = chaptersMatch ? JSON.parse(await chaptersMatch.text()) as number[] : null
+    return { tracks, chapters, trackTexts }
+  } catch {
+    return null
+  }
 }

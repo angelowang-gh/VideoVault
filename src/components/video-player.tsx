@@ -11,6 +11,7 @@ import { cn } from '@/lib/utils'
 import { RatioMenu, SpeedMenu, ChapterMenu, QualityMenu, SubtitleMenu, AudioMenu, RATIO_VALUES, SPEED_OPTIONS, PLAYBACK_RATE_STORAGE_KEY } from './player/controls'
 import { useSubtitleSettings, useSubtitlePreferenceEffects, pickDefaultTrack } from './player/use-subtitle-settings'
 import { OfflineSaveButton } from './player/offline-button'
+import { loadOfflinePlaybackUrl, loadOfflineMeta, registryHas, type OfflinePlaybackMeta } from '@/lib/offline'
 import { canManage } from '@/lib/api'
 import type { FitMode, RatioOption, QualityChoice } from './player/controls'
 import { pickRecommendations, ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, RecommendationsOverlay } from './player/overlays'
@@ -194,6 +195,48 @@ export function VideoPlayerPage() {
   const resumePendingRef = useRef(false)
   const videoId = video?.id
 
+  // Offline playback: when the network is down (or the online stream just
+  // failed) and a saved copy exists, play it from the Cache API as a blob
+  // URL. Cached subtitle texts and chapter times restore those capabilities
+  // for the offline copy; HLS/audio-switching/Chromecast stay online-only.
+  const [offlineSrc, setOfflineSrc] = useState<string | null>(null)
+  const [offlineMeta, setOfflineMeta] = useState<OfflinePlaybackMeta | null>(null)
+  const previousOfflineUrlRef = useRef<string | null>(null)
+  useEffect(() => {
+    let cancelled = false
+    const prepare = async () => {
+      if (previousOfflineUrlRef.current) {
+        URL.revokeObjectURL(previousOfflineUrlRef.current)
+        previousOfflineUrlRef.current = null
+      }
+      setOfflineSrc(null)
+      setOfflineMeta(null)
+      if (!videoId || navigator.onLine) return
+      const url = await loadOfflinePlaybackUrl(videoId)
+      if (cancelled || !url) return
+      previousOfflineUrlRef.current = url
+      setOfflineMeta(await loadOfflineMeta(videoId))
+      setOfflineSrc(url)
+    }
+    void prepare()
+    return () => { cancelled = true }
+  }, [videoId])
+  const isOfflinePlayback = offlineSrc !== null
+  // Cached subtitle texts become blob URLs for the <track> elements; the
+  // per-meta cleanup revokes them when the offline meta is replaced or the
+  // player unmounts.
+  const offlineSubtitleUrls = useMemo(() => {
+    if (!offlineMeta) return {} as Record<string, string>
+    const map: Record<string, string> = {}
+    for (const [trackId, text] of Object.entries(offlineMeta.trackTexts)) {
+      map[trackId] = URL.createObjectURL(new Blob([text], { type: 'text/vtt' }))
+    }
+    return map
+  }, [offlineMeta])
+  useEffect(() => () => {
+    for (const url of Object.values(offlineSubtitleUrls)) URL.revokeObjectURL(url)
+  }, [offlineSubtitleUrls])
+
   // Subtitle discovery: sidecar files next to the video plus text streams
   // embedded in the container. The menu appears once the list resolves; a
   // failed request only means no subtitle UI, never a blocked player.
@@ -202,12 +245,14 @@ export function VideoPlayerPage() {
   useEffect(() => {
     setPlaybackTracks(null)
     if (!videoId) return
+    // Offline playback: the cached tracks list replaces the network fetch.
+    if (isOfflinePlayback) { setPlaybackTracks(offlineMeta?.tracks ?? null); return }
     let cancelled = false
     api.getPlaybackTracks(videoId)
       .then(tracks => { if (!cancelled) setPlaybackTracks(tracks) })
       .catch(() => { /* playback does not depend on the track list */ })
     return () => { cancelled = true }
-  }, [videoId])
+  }, [videoId, isOfflinePlayback, offlineMeta])
   // The chosen subtitle is remembered per video, so reopening an episode keeps
   // the language the viewer picked last time.
   useEffect(() => {
@@ -266,6 +311,7 @@ export function VideoPlayerPage() {
       setUploadingSubtitle(false)
     }
   }
+
   // The browser cannot decode every container/codec the library indexes (HEVC,
   // AVI, WMV...); when the <video> element errors out, offer the OS player.
   const [decodeFailed, setDecodeFailed] = useState(false)
@@ -504,7 +550,7 @@ export function VideoPlayerPage() {
     navigate(`/video/${upNext.id}${contextQuery}`)
   }, [upNext, countdown, contextQuery, navigate])
 
-  const { chapterTimes, hoverPreview, hoverShot, handleTimelineHover, clearHoverPreview } = useTimelinePreview(videoId, videoRef)
+  const { chapterTimes, hoverPreview, hoverShot, handleTimelineHover, clearHoverPreview } = useTimelinePreview(videoId, videoRef, isOfflinePlayback ? (offlineMeta?.chapters ?? null) : undefined)
 
   const seekToTime = (time: number) => {
     const el = videoRef.current
@@ -824,7 +870,7 @@ export function VideoPlayerPage() {
         >
           <video
             ref={videoRef}
-            key={`${video.id}#${decodeRetry}#${hlsMode ? 'hls' : 'native'}`}
+            key={`${video.id}#${decodeRetry}#${hlsMode ? 'hls' : 'native'}#${isOfflinePlayback ? 'offline' : 'online'}`}
             controls
             autoPlay
             playsInline
@@ -843,6 +889,18 @@ export function VideoPlayerPage() {
               // re-tries the same undecodable stream, so accepting this error
               // would fire a remux request that cannot succeed either.
               if (decodeFailedRef.current) return
+              // Online stream failed but a saved copy exists: fall back to the
+              // offline blob instead of the remux/decode-failed chain.
+              if (!isOfflinePlayback && registryHas(video.id)) {
+                void (async () => {
+                  const url = await loadOfflinePlaybackUrl(video.id)
+                  if (!url) { setRemuxing(false); markDecodeFailed(); return }
+                  previousOfflineUrlRef.current = url
+                  setOfflineMeta(await loadOfflineMeta(video.id))
+                  setOfflineSrc(url)
+                })()
+                return
+              }
               // In HLS mode the element is fed by hls.js, whose own error
               // events handle failures — this only fires for the Safari
               // native-HLS path.
@@ -861,7 +919,7 @@ export function VideoPlayerPage() {
               }
               if (v.videoWidth && v.videoHeight) setNaturalAspect(v.videoWidth / v.videoHeight)
             }}
-            src={hlsMode ? undefined : `${getVideoStreamUrl(video.id)}${useRemux ? '?remux=1' : ''}`}
+            src={offlineSrc ?? (hlsMode ? undefined : `${getVideoStreamUrl(video.id)}${useRemux ? '?remux=1' : ''}`)}
             onEnded={() => {
               const el = videoRef.current
               const duration = el?.duration && !Number.isNaN(el.duration) ? el.duration : 0
@@ -884,7 +942,7 @@ export function VideoPlayerPage() {
               <track
                 key={track.id}
                 kind="subtitles"
-                src={getSubtitleUrl(video.id, track.id)}
+                src={offlineSubtitleUrls[track.id] ?? getSubtitleUrl(video.id, track.id)}
                 srcLang={track.language ?? 'und'}
                 label={track.label}
                 data-track-id={track.id}
@@ -994,11 +1052,11 @@ export function VideoPlayerPage() {
                 if (file) void uploadSubtitle(file)
               }}
             />
-            <AudioMenu tracks={playbackTracks?.audio ?? []} value={hlsAudio} onPick={handleAudioPick} />
+            {!isOfflinePlayback && <AudioMenu tracks={playbackTracks?.audio ?? []} value={hlsAudio} onPick={handleAudioPick} />}
             <ChapterMenu times={chapterTimes} onSeek={seekToTime} />
             <SpeedMenu rate={playbackRate} onRate={changePlaybackRate} />
-            <QualityMenu value={hlsMode ? hlsQuality : 'source'} onPick={handleQualityPick} software={softwareTranscode} />
-            {castAvailable && (
+            {!isOfflinePlayback && <QualityMenu value={hlsMode ? hlsQuality : 'source'} onPick={handleQualityPick} software={softwareTranscode} />}
+            {castAvailable && !isOfflinePlayback && (
               <button
                 onClick={() => (casting ? castStop() : castRequestConnect())}
                 title={casting ? `Casting to ${castDevice ?? 'Chromecast'} — click to stop` : 'Cast to a Chromecast device'}

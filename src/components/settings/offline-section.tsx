@@ -62,7 +62,7 @@ export function OfflineSection() {
       {dialog}
       <h3 className="mb-2 text-sm font-semibold text-foreground">Offline Content</h3>
       <p className="mb-3 text-xs text-muted-foreground">
-        每台设备自己保存的离线视频副本(整文件下载,可断网播放)。副本保存在浏览器的 Cache API 中,不占用服务器磁盘。
+        每台设备自己保存的离线视频副本(整文件下载,可断网播放;离线字幕与章节时间一并缓存)。副本保存在**本机浏览器的 Cache API** 中,不占用服务器磁盘,且**本设备上的全体成员可见**(切换成员不会隔离开线列表)。
       </p>
       {items === null ? (
         <div className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 animate-spin" /> 读取中…</div>

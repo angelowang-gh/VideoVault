@@ -38,7 +38,14 @@ function nearestShot(shots: VideoShot[], time: number): VideoShot | null {
 // Owns the captured shots of the current video: the hover bubble above the
 // native control strip (with a dwell delay so brushing the pause button never
 // summons it) and the chapter times derived from the shot cuts.
-export function useTimelinePreview(videoId: string | undefined, videoRef: RefObject<HTMLVideoElement | null>) {
+// `offlineChapterTimes` switches the hook into offline mode: the cached
+// chapter list replaces the shots fetch entirely (hover previews need shot
+// images, which do not exist offline), and the chapter menu keeps working.
+export function useTimelinePreview(
+  videoId: string | undefined,
+  videoRef: RefObject<HTMLVideoElement | null>,
+  offlineChapterTimes?: number[] | null,
+) {
   // Timeline hover preview: shots resolve lazily per video and stay hidden
   // while they load or when the video has none.
   const [shots, setShots] = useState<VideoShot[] | null>(null)
@@ -56,11 +63,12 @@ export function useTimelinePreview(videoId: string | undefined, videoRef: RefObj
   useEffect(() => {
     setShots(null)
     setHoverPreview(null)
+    if (offlineChapterTimes !== undefined) return
     if (!videoId) return
     let alive = true
     void getShots(videoId).then(result => { if (alive) setShots(result) })
     return () => { alive = false }
-  }, [videoId])
+  }, [videoId, offlineChapterTimes])
 
   useEffect(() => () => {
     if (hoverDelayTimer.current !== null) window.clearTimeout(hoverDelayTimer.current)
@@ -71,6 +79,7 @@ export function useTimelinePreview(videoId: string | undefined, videoRef: RefObj
   // a heuristic for the Chromium control layout; the tooltip is informational
   // only and never swallows clicks (pointer-events: none).
   const handleTimelineHover = (e: ReactMouseEvent<HTMLVideoElement>) => {
+    if (offlineChapterTimes !== undefined) { clearHoverPreview(); return }
     const el = videoRef.current
     if (!el || !el.duration || Number.isNaN(el.duration)) { clearHoverPreview(); return }
     const rect = el.getBoundingClientRect()
@@ -102,7 +111,10 @@ export function useTimelinePreview(videoId: string | undefined, videoRef: RefObj
   }
 
   // Chapter navigation rides on the (scene-cut) screenshot times.
-  const chapterTimes = useMemo(() => (shots ?? []).map(shot => shot.time).sort((a, b) => a - b), [shots])
+  const chapterTimes = useMemo(() => {
+    if (offlineChapterTimes !== undefined) return [...(offlineChapterTimes ?? [])].sort((a, b) => a - b)
+    return (shots ?? []).map(shot => shot.time).sort((a, b) => a - b)
+  }, [shots, offlineChapterTimes])
   const hoverShot = hoverPreview && shots ? nearestShot(shots, hoverPreview.time) : null
 
   return { chapterTimes, hoverPreview, hoverShot, handleTimelineHover, clearHoverPreview }

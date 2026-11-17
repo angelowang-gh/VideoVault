@@ -54,3 +54,37 @@ test('the registry degrades gracefully without localStorage', () => {
   assert.deepEqual(offline.readRegistry(), [])
   assert.equal(offline.registryHas('v_x'), false)
 })
+
+test('quota admission: file cap, estimate-based, registry fallback', async () => {
+  // File cap first, regardless of anything else.
+  const tooBig = await offline.decideOfflineQuota(offline.OFFLINE_MAX_FILE_BYTES + 1)
+  assert.equal(tooBig.allowed, false)
+  assert.match(tooBig.reason, /exceeds the offline limit/)
+
+  // With a storage estimate the browser budget decides (10% headroom).
+  const navigatorWithQuota = { storage: { estimate: async () => ({ usage: 100, quota: 1000 }) } }
+  const moduleQuota = loadOfflineWith(navigatorWithQuota)
+  const denied = await moduleQuota.decideOfflineQuota(900)
+  assert.equal(denied.allowed, false, "900 > (1000-100)*0.9")
+  const allowed = await moduleQuota.decideOfflineQuota(100)
+  assert.equal(allowed.allowed, true)
+
+  // Without estimate the registry-based 2GB fallback applies (empty registry).
+  const moduleFallback = loadOfflineWith(undefined)
+  const fallback = await moduleFallback.decideOfflineQuota(offline.OFFLINE_MAX_TOTAL_BYTES)
+  assert.equal(fallback.allowed, false)
+})
+
+// Re-bundle offline.ts with a navigator double injected.
+function loadOfflineWith(navigatorDouble) {
+  const module = { exports: {} }
+  new Function("module", "exports", "localStorage", "caches", "navigator", "URL", result.outputFiles[0].text)(
+    module, module.exports, undefined, undefined, navigatorDouble, URL)
+  return module.exports
+}
+
+test('meta keys are namespaced per video and kind', () => {
+  assert.equal(offline.offlineMetaKey('v_abc', 'tracks'), 'vv-offline-meta:v_abc:tracks')
+  assert.equal(offline.offlineMetaKey('v_abc', 'chapters'), 'vv-offline-meta:v_abc:chapters')
+  assert.equal(offline.offlineMetaKey('v_abc', 'sub-sc-1234'), 'vv-offline-meta:v_abc:sub-sc-1234')
+})
