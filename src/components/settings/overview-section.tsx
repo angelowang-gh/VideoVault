@@ -9,7 +9,7 @@ import { toast } from '../ui/toast'
 import type { HealthStatus, MetaBackfillStatus } from '@/lib/types'
 
 export function StatsSection() {
-  const { videos, libraryCounts, videosFullyLoaded } = useApp()
+  const { libraryCounts } = useApp()
   const [backfill, setBackfill] = useState<MetaBackfillStatus | null>(null)
   const [health, setHealth] = useState<HealthStatus | null>(null)
   const [toggling, setToggling] = useState(false)
@@ -24,11 +24,11 @@ export function StatsSection() {
   usePoll(load, 5000)
 
   const stats = useMemo(() => {
-    // The grid only holds the cursor window it has scrolled through. While
-    // pages are still arriving, the server's aggregates describe the whole
-    // library; once everything is loaded the local pass is exact and reacts
-    // to edits without waiting for a refresh.
-    const counts = videosFullyLoaded ? null : libraryCounts
+    // The server census is the single source of truth: it always describes
+    // the whole library (not the loaded cursor window) and it is computed
+    // for the requesting profile, so switching members can never show a
+    // stale mix of window data and another member's aggregates.
+    const counts = libraryCounts
     let totalDuration = counts ? counts.totalDuration : 0
     let unknownDuration = counts ? counts.unknownDuration : 0
     let totalSize = counts ? counts.totalBytes : 0
@@ -40,20 +40,7 @@ export function StatsSection() {
     let probedDuration = counts ? counts.probed.duration : 0
     let probedResolution = counts ? counts.probed.resolution : 0
     let probedCodec = counts ? counts.probed.codec : 0
-    if (!counts) {
-      for (const video of videos) {
-        totalSize += video.size
-        if (video.meta.duration && video.meta.duration > 0) { totalDuration += video.meta.duration; probedDuration++ }
-        else unknownDuration++
-        if (video.meta.resolution) probedResolution++
-        if (video.meta.codec) probedCodec++
-        const watch = video.watch
-        if (watch?.watched) watched++
-        else if (watch && watch.position > 0) inProgress++
-        ratings[video.meta.rating] = (ratings[video.meta.rating] || 0) + 1
-      }
-    }
-    const total = counts ? counts.total : videos.length
+    const total = counts?.total ?? 0
     const hours = Math.floor(totalDuration / 3600)
     const minutes = Math.round((totalDuration % 3600) / 60)
     const pct = (n: number) => total ? Math.round(n / total * 100) : 0
@@ -72,7 +59,7 @@ export function StatsSection() {
         codec: { known: probedCodec, pct: pct(probedCodec) },
       },
     }
-  }, [videos, libraryCounts, videosFullyLoaded])
+  }, [libraryCounts])
 
   const toggleBackfill = async () => {
     if (!backfill) return

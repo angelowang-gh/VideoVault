@@ -41,6 +41,10 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
   // on edits made from this page; changes made elsewhere show up on the next
   // expand.
   const [expandedVideos, setExpandedVideos] = useState<Record<string, VideoFile[] | null>>({})
+  // Very large collections window their expanded list: the first 200 render,
+  // an explicit button reveals the rest (thousands of thumbnail rows mounting
+  // at once was the one remaining unvirtualized list).
+  const [renderLimits, setRenderLimits] = useState<Record<string, number>>({})
   // A failed fetch must NOT be cached as an empty list: [] is truthy, so the
   // expand effect would never retry and every item would read as "removed".
   const [expandedErrors, setExpandedErrors] = useState<Record<string, string>>({})
@@ -317,7 +321,12 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
               </div>
             ) : (
               <ol className="space-y-1.5">
-                {collection.items.map((item, index) => {
+                {(() => {
+                  const renderLimit = renderLimits[collection.id]
+                  const itemsToRender = renderLimit !== undefined
+                    ? collection.items
+                    : collection.items.slice(0, 200)
+                  return itemsToRender.map((item, index) => {
                   const video = resolvedById.get(item.videoId)
                   if (!video) {
                     const fetching = expandedVideos[collection.id] === undefined
@@ -369,7 +378,19 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
                       </span>
                     </li>
                   )
-                })}
+                  })
+                })()}
+                {renderLimits[collection.id] === undefined && collection.items.length > 200 && (
+                  <li key="show-all" className="rounded-md border border-dashed border-border px-2 py-1.5 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setRenderLimits(current => ({ ...current, [collection.id]: collection.items.length }))}
+                      className="text-xs text-primary hover:underline"
+                    >
+                      显示全部 {collection.items.length} 条(首屏只渲染前 200 条以保持流畅)
+                    </button>
+                  </li>
+                )}
               </ol>
             )}
           </div>

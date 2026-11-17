@@ -856,16 +856,10 @@ function stampDecodeFailuresForPage(videos: VideoInfo[]) {
   }
 }
 
-app.get('/api/videos', (req, res) => {
-  const data = loadData()
-  // Reads stay read-shaped: watcher sync lives in the routes that change scan
-  // paths (and in POST /api/library/refresh for import/restore follow-ups),
-  // and the path-health verdict — statSync + readdirSync per scan root, which
-  // a slow or offline network drive turns into an event-loop stall on EVERY
-  // page request — is served from a short production-only cache. The
-  // remaining side effect is the throttled, fully asynchronous revalidation
-  // walk below: a "pure read" there would strand externally renamed files on
-  // their old ids until the next restart, and it costs nothing but a schedule.
+// Shared rows access for every route that needs the whole library in memory
+// (the paged grid, similarity recommendations). Builds the memo on demand
+// and reuses it while the scan freshness key is unchanged.
+function ensureLibraryRows(data: AppData): LibraryRowsMemo {
   const health = scanPathsHealthCached(data.scanPaths)
   const keyOf = () => JSON.stringify([
     getScanFreshnessStamp(data.scanPaths),
@@ -879,6 +873,80 @@ app.get('/api/videos', (req, res) => {
     memo.key = keyOf()
     libraryRowsMemo = memo
   }
+  return memo
+}
+
+// --- Similarity recommendations (whole library, not the loaded window) ---
+// Mirrors the client fallback's weights exactly (shared tag +4, same person
+// +4, shared face cluster +2, same folder +2, country +1, scene +1,
+// unwatched +3) but ranks every row server-side, so a 10k-row library
+// recommends beyond the 500-row window the client holds. The unwatched
+// boost follows the requesting profile, like every other per-profile view.
+app.get('/api/videos/:videoId/recommendations', (req, res) => {
+  const data = loadData()
+  const profileId = resolveProfileId(req)
+  const current = lookupVideoRaw(req.params.videoId)
+  if (!current) {
+    res.status(404).json({ success: false, error: 'Video not found' })
+    return
+  }
+  const limitParam = Number(req.query.limit)
+  const limit = Number.isInteger(limitParam) && limitParam >= 1 && limitParam <= 30 ? limitParam : 15
+
+  const rows = ensureLibraryRows(data).rows
+  // Face clusters by video: the client builds the same reverse index.
+  const clusterIdsByVideo = new Map<string, string[]>()
+  for (const face of Object.values(data.faces)) {
+    if (!face) continue
+    const list = clusterIdsByVideo.get(face.videoId) ?? []
+    if (!list.includes(face.clusterId)) list.push(face.clusterId)
+    clusterIdsByVideo.set(face.videoId, list)
+  }
+  const folderOf = (filePath: string) => {
+    const dir = path.dirname(filePath)
+    return process.platform === 'win32' ? dir.toLowerCase() : dir
+  }
+  const currentFolder = folderOf(current.path)
+  const currentClusters = clusterIdsByVideo.get(current.id) ?? []
+
+  const scored: Array<{ entry: RawVideoEntry; score: number }> = []
+  for (const entry of rows) {
+    if (entry.id === current.id) continue
+    const meta = data.videoMeta[entry.id] || defaultMeta
+    const currentMeta = data.videoMeta[current.id] || defaultMeta
+    let score = 0
+    const entryTags = new Set(data.videoTags[entry.id] ?? [])
+    for (const tagId of data.videoTags[current.id] ?? []) {
+      if (entryTags.has(tagId)) score += 4
+    }
+    if (meta.person && meta.person === currentMeta.person) score += 4
+    for (const clusterId of clusterIdsByVideo.get(entry.id) ?? []) {
+      if (currentClusters.includes(clusterId)) score += 2
+    }
+    if (folderOf(entry.path) === currentFolder) score += 2
+    if (meta.country && meta.country === currentMeta.country) score += 1
+    if (meta.scene && meta.scene === currentMeta.scene) score += 1
+    if (!getWatchState(data, profileId, entry.id)?.watched) score += 3
+    if (score <= 0) continue
+    scored.push({ entry, score })
+  }
+  scored.sort((a, b) => b.score - a.score || (a.entry.id < b.entry.id ? -1 : a.entry.id > b.entry.id ? 1 : 0))
+  const page = scored.slice(0, limit).map(item => projectRawVideo(item.entry, data, profileId))
+  stampDecodeFailuresForPage(page)
+  res.json({ success: true, data: { recommendations: page } })
+})
+
+app.get('/api/videos', (req, res) => {
+  const data = loadData()
+  // Reads stay read-shaped: watcher sync lives in the routes that change scan
+  // paths (and in POST /api/library/refresh for import/restore follow-ups),
+  // and the path-health verdict — statSync + readdirSync per scan root, which
+  // a slow or offline network drive turns into an event-loop stall on EVERY
+  // page request — is served from a short production-only cache. The
+  // remaining side effect is the throttled, fully asynchronous revalidation
+  // walk below: a "pure read" there would strand externally renamed files on
+  // their old ids until the next restart, and it costs nothing but a schedule.
+  const memo = ensureLibraryRows(data)
   const rows = memo.rows
   // Consume migration notifications once, even when later pages reuse the rows.
   const migrations = memo.migrations
@@ -887,7 +955,7 @@ app.get('/api/videos', (req, res) => {
   memo.migrationRejections = []
   // Memo hits must still revalidate paths beyond the watcher's reach.
   if (isProductionListening()) {
-    for (const entry of health) {
+    for (const entry of scanPathsHealthCached(data.scanPaths)) {
       if (entry.status === 'online') scheduleScanRevalidate(entry.path)
     }
   }

@@ -107,6 +107,10 @@ export const api = {
     return request<ScanResult>(`/videos${query ? `?${query}` : ''}`)
   },
   getVideo: (videoId: string) => request<VideoFile>(`/videos/${videoId}`),
+  // Server-wide similarity ranking for the player's up-next/overlay; the
+  // client window list stays as the offline/failure fallback.
+  getRecommendations: (videoId: string, limit?: number, signal?: AbortSignal) =>
+    request<{ recommendations: VideoFile[] }>(`/videos/${encodeURIComponent(videoId)}/recommendations?limit=${limit ?? 15}`, { signal }).then(data => data.recommendations),
   // Exact ids, in the requested order. The player uses it to rebuild the
   // collection / series chain without depending on the loaded window.
   getVideosByIds: (ids: string[]) =>

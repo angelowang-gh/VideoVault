@@ -505,13 +505,24 @@ export function VideoPlayerPage() {
 
   // One fresh cancel closure per render; the keydown effect (registered once)
   // reaches it through the ref below.
+  // Recommendation list refresh: the window-based client ranking answers
+  // instantly (and is the offline answer); the server-wide ranking then
+  // overrides it for libraries far beyond the loaded 500-row window.
+  const refreshRecommendations = (current: VideoFile) => {
+    setRecommendList(pickRecommendations(current, videos, faceClusters))
+    api.getRecommendations(current.id)
+      .then(list => { if (list.length > 0) setRecommendList(list) })
+      .catch(() => { /* offline or transient: the window answer stands */ })
+  }
+  const refreshRecommendationsRef = useRef(refreshRecommendations)
+  refreshRecommendationsRef.current = refreshRecommendations
   const cancelUpNext = () => {
     setUpNext(null)
     // Same deep-link caveat as the resume prompt: `videos` is only the loaded
     // window, so fall back to the by-id fetch or there are no recommendations.
     const current = video
     if (current) {
-      setRecommendList(pickRecommendations(current, videos, faceClusters))
+      refreshRecommendationsRef.current(current)
       setShowRecommend(true)
     }
   }
@@ -931,7 +942,7 @@ export function VideoPlayerPage() {
                 return
               }
               // Similarity-ranked picks: shared tags/person/folder first, unwatched boosted.
-              setRecommendList(pickRecommendations(video, videos, faceClusters))
+              refreshRecommendationsRef.current(video)
               setShowRecommend(true)
             }}
           >
@@ -1125,7 +1136,7 @@ export function VideoPlayerPage() {
               onClose={() => setShowRecommend(false)}
               onShuffle={() => {
                 const current = video
-                if (current) setRecommendList(pickRecommendations(current, videos, faceClusters))
+                if (current) refreshRecommendationsRef.current(current)
               }}
               onPlay={v => navigate(`/video/${v.id}`)}
             />
