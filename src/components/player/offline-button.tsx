@@ -12,7 +12,7 @@ import {
 // the stream fails). Progress is per-download; the saved state reads the
 // localStorage registry.
 export function OfflineSaveButton({ video }: {
-  video: { id: string; name: string; size: number }
+  video: { id: string; name: string; size: number; meta?: { codec?: string; undecodable?: boolean }; extension?: string }
 }) {
   const [saved, setSaved] = useState(() => registryHas(video.id))
   const [progress, setProgress] = useState<number | null>(null)
@@ -32,9 +32,13 @@ export function OfflineSaveButton({ video }: {
     }
     setProgress(0)
     try {
-      await downloadVideoOffline(video, {
-        onProgress: downloaded => setProgress(progressFraction(downloaded, video.size)),
-      })
+      await downloadVideoOffline(
+        { id: video.id, name: video.name, size: video.size, meta: video.meta, extension: video.extension },
+        {
+          onProgress: downloaded => setProgress(progressFraction(downloaded, video.size)),
+          onTranscodeFallback: reason => toast(`转码失败,已保存原始文件(${reason})——设备可能无法直接播放`, 'error'),
+        },
+      )
       // Best effort: subtitles and chapter times ride along when the server
       // is reachable at save time.
       await downloadOfflineExtras(video.id).catch(() => {})

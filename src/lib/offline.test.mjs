@@ -88,3 +88,13 @@ test('meta keys are namespaced per video and kind', () => {
   assert.equal(offline.offlineMetaKey('v_abc', 'chapters'), 'vv-offline-meta:v_abc:chapters')
   assert.equal(offline.offlineMetaKey('v_abc', 'sub-sc-1234'), 'vv-offline-meta:v_abc:sub-sc-1234')
 })
+test('decideOfflineStrategy: undecodable sources transcode, friendly ones download as-is', () => {
+  assert.equal(offline.decideOfflineStrategy({ codec: 'hevc' }, 'mp4'), 'transcode')
+  assert.equal(offline.decideOfflineStrategy({ codec: 'h264' }, 'mp4'), 'original')
+  assert.equal(offline.decideOfflineStrategy({ codec: 'h264' }, 'mkv'), 'original')
+  assert.equal(offline.decideOfflineStrategy({ codec: 'h264' }, 'avi'), 'transcode')
+  assert.equal(offline.decideOfflineStrategy({ codec: 'wmv3' }, 'wmv'), 'transcode')
+  assert.equal(offline.decideOfflineStrategy({ codec: 'vp9' }, 'webm'), 'original')
+  assert.equal(offline.decideOfflineStrategy({ undecodable: true, codec: 'h264' }, 'mp4'), 'transcode')
+  assert.equal(offline.decideOfflineStrategy({ codec: '' }, 'mp4'), 'original', 'an unprobed codec is trusted')
+})

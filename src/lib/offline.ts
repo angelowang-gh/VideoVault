@@ -1,3 +1,4 @@
+import { isLegacyCodec } from './types'
 import type { PlaybackTracks } from './types'
 
 // Offline playback cache: streaming downloads into the Cache API, keyed
@@ -92,6 +93,8 @@ async function collectBlob(response: Response, onProgress?: (downloaded: number)
 
 export interface OfflineDownloadEvents {
   onProgress?: (downloaded: number, totalBytes: number) => void
+  /** Fired when the transcoded path failed and the original file is used. */
+  onTranscodeFallback?: (reason: string) => void
 }
 
 // Quota admission for one download. With a storage estimate the browser's own
@@ -123,12 +126,24 @@ export async function decideOfflineQuota(sizeBytes: number): Promise<{ allowed: 
 }
 
 export async function downloadVideoOffline(
-  video: { id: string; name: string; size: number },
+  video: { id: string; name: string; size: number; meta?: { codec?: string; undecodable?: boolean }; extension?: string },
   events: OfflineDownloadEvents = {},
 ): Promise<void> {
   if (typeof caches === 'undefined') throw new Error('This browser does not expose the Cache API needed for offline storage')
   const quota = await decideOfflineQuota(video.size)
   if (!quota.allowed) throw new Error(quota.reason ?? 'Download rejected by storage quota')
+  // Undecodable sources transcode first; any prepare/poll/download failure
+  // falls back to the original file (a bad-quality offline copy beats none —
+  // the error text tells the user what happened).
+  const strategy = decideOfflineStrategy({ codec: video.meta?.codec, undecodable: video.meta?.undecodable }, video.extension ?? '')
+  if (strategy === 'transcode') {
+    try {
+      await downloadPreparedTranscode(video, events)
+      return
+    } catch (err) {
+      events.onTranscodeFallback?.(err instanceof Error ? err.message : 'transcode failed')
+    }
+  }
   const cache = await caches.open(OFFLINE_CACHE_NAME)
   const url = offlineUrlFor(video.id)
   // Streaming fetch with the session cookie (same-origin default). The server
@@ -283,4 +298,72 @@ export async function loadOfflineMeta(videoId: string): Promise<OfflinePlaybackM
   } catch {
     return null
   }
+}
+
+
+// --- Source strategy: original download vs server-side friendly transcode ---
+// A blob of an undecodable source plays nowhere: HEVC/legacy codecs and
+// unfriendly containers (avi/ts/wmv...) need the server to produce an
+// H.264 MP4 first (routes/stream.ts offline-prepare, reusing the convert
+// queue). An unprobed codec is trusted — the player's own fallback chain
+// is the arbiter for those.
+const UNDECODABLE_CODECS = new Set(['hevc', 'h265', 'vc1', 'mpeg4', 'mpeg2video', 'mpegvideo', 'wmv3', 'vp6', 'vp6f', 'flv1'])
+const FRIENDLY_CONTAINERS = new Set(['mp4', 'mov', 'm4v', 'webm', 'mkv'])
+
+export function decideOfflineStrategy(
+  meta: { codec?: string; undecodable?: boolean },
+  extension: string,
+): 'original' | 'transcode' {
+  if (meta.undecodable === true) return 'transcode'
+  const codec = (meta.codec ?? '').toLowerCase()
+  if (codec === '') return 'original'
+  if (isLegacyCodec(codec) || UNDECODABLE_CODECS.has(codec)) return 'transcode'
+  if (!FRIENDLY_CONTAINERS.has(extension.toLowerCase())) return 'transcode'
+  return 'original'
+}
+
+// Prepares (transcodes), waits for readiness and downloads the prepared copy.
+async function downloadPreparedTranscode(
+  video: { id: string; name: string; size: number },
+  events: OfflineDownloadEvents,
+): Promise<void> {
+  const id = encodeURIComponent(video.id)
+  const prepare = await fetch(`/api/videos/${id}/offline-prepare`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+    credentials: 'same-origin',
+  })
+  if (!prepare.ok) throw new Error(prepare.status === 403 ? '离线转码需要管理口令登录' : `Transcode prepare failed (HTTP ${prepare.status})`)
+  // Poll readiness; a big file transcodes for a while, so the budget is generous.
+  const deadline = Date.now() + 30 * 60 * 1000
+  for (;;) {
+    await new Promise(resolve => setTimeout(resolve, 2000))
+    const statusResponse = await fetch(`/api/videos/${id}/offline-status`, { credentials: 'same-origin' })
+    if (!statusResponse.ok) throw new Error(`Transcode status failed (HTTP ${statusResponse.status})`)
+    const status = JSON.parse(await statusResponse.text()) as { data: { ready: boolean; percent: number | null; error: string | null; queued: boolean } }["data"]
+    if (status.ready) break
+    if (status.error) throw new Error(`Transcode failed: ${status.error}`)
+    if (status.percent !== null && status.percent > 0) events.onProgress?.(status.percent / 100 * Math.max(1, video.size), video.size)
+    if (Date.now() > deadline) throw new Error('Transcode timed out')
+  }
+  const cache = await caches.open(OFFLINE_CACHE_NAME)
+  const response = await fetch(`/api/videos/${id}/offline-file`, { credentials: 'same-origin' })
+  if (!response.ok) throw new Error(`Offline copy download failed (HTTP ${response.status})`)
+  const blob = await collectBlob(response, downloaded => events.onProgress?.(downloaded, Math.max(1, video.size)))
+  if (blob.size > OFFLINE_MAX_FILE_BYTES) {
+    throw new Error(`Transcoded copy (${Math.round(blob.size / 1024 / 1024)} MB) exceeds the offline limit`)
+  }
+  const stored = new Response(blob, {
+    headers: {
+      'Content-Type': 'video/mp4',
+      'Content-Length': String(blob.size),
+      'X-VV-Name': encodeURIComponent(video.name),
+      'X-VV-Saved-At': String(Date.now()),
+    },
+  })
+  await cache.put(offlineUrlFor(video.id), stored)
+  upsertRegistry({ videoId: video.id, name: video.name, size: blob.size, savedAt: Date.now() })
+  // The server-side copy served its purpose once downloaded.
+  await fetch(`/api/videos/${id}/offline-file`, { method: 'DELETE', credentials: 'same-origin' }).catch(() => {})
 }
