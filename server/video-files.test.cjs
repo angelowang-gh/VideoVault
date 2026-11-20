@@ -35,12 +35,24 @@ function generateVideoId(filePath) {
 function makeFakeSpawn(behavior) {
   return (cmd, args) => {
     assert.equal(cmd, 'powershell.exe', 'deletion must go through PowerShell')
-    if (behavior.scripts) behavior.scripts.push(String(args[3]))
+    const script = String(args[3])
+    if (behavior.scripts) behavior.scripts.push(script)
     const child = new (projectRequire('events').EventEmitter)()
     child.stderr = { on: () => {} }
+    // The presence-proof pass ($items) and the quota probe (BitBucket) are
+    // emulated: every listed file is "in the bin", no volume caps a quota.
+    // The stdout data callbacks must fire synchronously — the fixture's own
+    // nextTick(close) is queued first, and a real process streams its output
+    // before exit.
+    if (script.includes('$items = @(')) {
+      const count = (script.match(/n='/g) || []).length
+      child.stdout = { on: (_evt, cb) => cb(Buffer.from('1'.repeat(count))) }
+    } else if (script.includes('BitBucket')) {
+      child.stdout = { on: (_evt, cb) => cb(Buffer.from('[]')) }
+    }
     process.nextTick(() => {
       if (behavior.deleteFiles) {
-        for (const match of String(args[3]).matchAll(/'((?:[^']|'')+)'/g)) {
+        for (const match of script.matchAll(/'((?:[^']|'')+)'/g)) {
           const p = match[1].replace(/''/g, "'")
           if (fs.existsSync(p)) fs.unlinkSync(p)
         }
@@ -173,6 +185,17 @@ async function fixture(t, { videoName = 'clip.mp4' } = {}) {
   server = await startServer(root, behavior)
   const f = {
     root, id, api, videoPath, dirA, dirB, behavior, server,
+    // Batch move is 202 + progress poll now; this collapses the job contract
+    // back into the single `{ moved, failed }` shape the assertions use.
+    async moveBatch(body) {
+      const started = await api('POST', '/api/videos/batch-move', body, 202)
+      for (;;) {
+        const progress = await api('GET', `/api/videos/batch-move/progress?batchId=${encodeURIComponent(started.batchId)}`)
+        if (progress.state === 'done') return { moved: progress.moved, failed: progress.failed }
+        if (progress.state === 'failed') throw new Error(progress.error ?? 'Batch move failed')
+        await new Promise(resolve => setTimeout(resolve, 20))
+      }
+    },
     dataDir: path.join(root, 'data'),
     readState: () => JSON.parse(JSON.stringify(server.state.getState())),
     snapshot: () => server.state.getSnapshot(),
@@ -243,7 +266,7 @@ test('deleting a video recycles the file and purges every trace of it', async t 
   f.behavior.deleteFiles = true
 
   const result = await f.api('POST', '/api/videos/batch-delete', { videoIds: [f.id] })
-  assert.deepEqual(result, { deleted: [f.id], kept: [] })
+  assert.deepEqual(result, { deleted: [f.id], kept: [], permanentDeleted: [] })
 
   assert.equal(fs.existsSync(f.videoPath), false, 'the file must leave the disk')
   const data = f.readState()
@@ -282,7 +305,7 @@ test('a recycle-bin miss keeps the video and its metadata untouched', async t =>
   // behavior.deleteFiles stays false: the shell command runs but deletes nothing,
   // the way a cancelled or locked recycle-bin request leaves the file behind.
   const result = await f.api('POST', '/api/videos/batch-delete', { videoIds: [f.id] })
-  assert.deepEqual(result, { deleted: [], kept: [{ id: f.id, error: 'file still exists (locked or cancelled)' }] })
+  assert.deepEqual(result, { deleted: [], kept: [{ id: f.id, error: 'file still exists (locked or cancelled)' }], permanentDeleted: [] })
   assert.ok(fs.existsSync(f.videoPath))
   const data = f.readState()
   assert.equal(data.videoMeta[f.id].rating, 2, 'metadata of a kept video must survive')
@@ -306,7 +329,7 @@ test('batch move relocates the file and migrates its identity, metadata and cach
   const newPath = path.join(f.dirB, path.basename(f.videoPath))
   const newId = generateVideoId(newPath)
 
-  const result = await f.api('POST', '/api/videos/batch-move', { videoIds: [f.id], targetPath: f.dirB })
+  const result = await f.moveBatch({ videoIds: [f.id], targetPath: f.dirB })
   assert.equal(result.moved.length, 1)
   assert.equal(result.moved[0].oldId, f.id)
   assert.equal(result.moved[0].newId, newId)
@@ -346,7 +369,7 @@ test('batch move rejects bad targets and same-name collisions without losing fil
 
   // A name collision skips the colliding file but still reports a successful batch.
   fs.copyFileSync(f.videoPath, path.join(f.dirB, path.basename(f.videoPath)))
-  const result = await f.api('POST', '/api/videos/batch-move', { videoIds: [f.id], targetPath: f.dirB })
+  const result = await f.moveBatch({ videoIds: [f.id], targetPath: f.dirB })
   assert.equal(result.moved.length, 0)
   assert.equal(result.failed[0].error, 'a file with the same name exists in the target folder')
   assert.ok(fs.existsSync(f.videoPath), 'the original file stays in place')
@@ -356,11 +379,12 @@ test('batch move rejects bad targets and same-name collisions without losing fil
 test('moving into the same folder and empty targets are rejected without side effects', async t => {
   const f = await fixture(t)
   const before = f.readState()
-  const response = await f.server.request('POST', '/api/videos/batch-move',
-    { body: { videoIds: [f.id], targetPath: f.dirA } })
-  assert.equal(response.status, 200)
-  assert.deepEqual(response.body.data.failed, [{ id: f.id, error: 'already in the target folder' }])
-  assert.deepEqual(response.body.data.moved, [])
+  // "Already in the target folder" is a per-file failure inside the job, not a
+  // request-level rejection: the batch completes with the file listed in
+  // `failed` and nothing changed on disk.
+  const result = await f.moveBatch({ videoIds: [f.id], targetPath: f.dirA })
+  assert.deepEqual(result.failed, [{ id: f.id, error: 'already in the target folder' }])
+  assert.deepEqual(result.moved, [])
   assert.deepEqual(f.readState(), before, 'a no-op move must not save')
 
   for (const body of [{ videoIds: [f.id] }, { videoIds: [f.id], targetPath: '' }]) {

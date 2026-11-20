@@ -5,7 +5,7 @@ import type { AppData, Profile } from '../core/types'
 import { loadData, withDbTransaction, execSql } from '../core/data'
 import { DEFAULT_PROFILE_ID } from '../core/data'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
-import { hashSecret, verifySecret } from '../core/auth'
+import { hashSecret, verifySecret, loginRateLimited, noteLoginFailure, noteLoginSuccess } from '../core/auth'
 import { resolveProfileId, profileCookieHeader } from '../core/profiles'
 
 // --- Household profiles ---
@@ -56,6 +56,12 @@ app.get('/api/profiles', (req, res) => {
 })
 
 app.post('/api/profiles/switch', (req, res) => {
+  // A PIN is 4-8 digits: without throttling, a 4-digit code falls to minute-scale
+  // enumeration — and each attempt pays a blocking scryptSync on the event loop.
+  // The login limiter (15-minute window, 8 failures per address, shared with the
+  // access-password gate) is exactly the right shape for that, so it is reused
+  // rather than a profile-private counter.
+  if (loginRateLimited(req, res)) return
   if (!isTrustedWriteRequest(req)) {
     res.status(403).json({ success: false, error: 'Profile switching is only available to the host machine or same-origin clients' })
     return
@@ -76,9 +82,11 @@ app.post('/api/profiles/switch', (req, res) => {
   }
   if (profile.pinHash !== null) {
     if (typeof pin !== 'string' || !verifySecret(profile.pinHash, pin)) {
+      noteLoginFailure(req)
       res.status(403).json({ success: false, error: 'This profile is protected by a PIN' })
       return
     }
+    noteLoginSuccess(req)
   }
   profileCookieHeader(req, res, profile.id)
   res.json({ success: true, data: { current: profile.id, name: profile.name } })

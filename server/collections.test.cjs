@@ -151,12 +151,23 @@ async function fixture(t, { withMoveTarget = false } = {}) {
     assert.equal(response.body.success, status < 400)
     return response.body.data
   }
+  // Batch move is 202 + progress poll now; this collapses the job contract
+  // back into the single `{ moved, failed }` shape the assertions use.
+  const moveBatch = async body => {
+    const started = await api('POST', '/api/videos/batch-move', body, 202)
+    for (;;) {
+      const progress = await api('GET', `/api/videos/batch-move/progress?batchId=${encodeURIComponent(started.batchId)}`)
+      if (progress.state === 'done') return { moved: progress.moved, failed: progress.failed }
+      if (progress.state === 'failed') throw new Error(progress.error ?? 'Batch move failed')
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+  }
   server = await startServer(root)
   await api('POST', '/api/scan-paths', { path: library })
   if (withMoveTarget) await api('POST', '/api/scan-paths', { path: path.join(root, 'target') })
   await api('GET', '/api/videos')
   server.resetIO()
-  return { root, server, api, videos, dataFile: path.join(root, 'data', 'app-data.json') }
+  return { root, server, api, moveBatch, videos, dataFile: path.join(root, 'data', 'app-data.json') }
 }
 
 const listCollections = async f => f.api('GET', '/api/collections')
@@ -242,7 +253,7 @@ test('moving a video migrates its collection entry to the new id in place', asyn
   const created = await f.api('POST', '/api/collections', { name: 'List' })
   await f.api('POST', `/api/collections/${created.id}/videos`, { videoIds: [a] })
 
-  const { moved } = await f.api('POST', '/api/videos/batch-move', { videoIds: [a], targetPath: target })
+  const { moved } = await f.moveBatch({ videoIds: [a], targetPath: target })
   assert.equal(moved.length, 1)
 
   const items = await listCollections(f).then(list => list[0].items)

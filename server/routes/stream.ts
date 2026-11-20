@@ -1938,7 +1938,7 @@ function pumpConvertQueue(): void {
           fs.renameSync(item.tmpPath, item.outPath)
           rememberOfflinePrepared(item.videoId)
         } else {
-        moveVideoFile(item.tmpPath, item.outPath)
+        await moveVideoFile(item.tmpPath, item.outPath)
         // Stamp the copy with the source's modification time so it lands in
         // the same month group as the original instead of "today".
         const srcStat = fs.statSync(item.srcPath)

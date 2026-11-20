@@ -15,8 +15,8 @@ import {
 import {
   getLibraryVersion, getScanFreshnessStamp, noteLibraryStructureChanged, syncLibraryWatchers, invalidateScanCache,
   scanDirectoryRaw, scanDirectory, scheduleScanRevalidate, isProductionListening,
-  purgeVideoData, moveVideoFile, hlsHook,
-  classifyDuration, findVideo, generateVideoId, scanPathsHealth, scanPathsHealthCached, isScanComplete,
+  purgeVideoData, moveVideoFile, hlsHook, restoreScanSnapshots,
+  classifyDuration, findVideo, generateVideoId, pathFingerprint, scanPathsHealth, scanPathsHealthAsync, scanPathsHealthCached, isScanComplete,
   scanUnreadableDirPaths,
   seedScanPathDefaults, applyScanPathDefaults, lookupVideoRaw,
 } from '../core/scan'
@@ -38,7 +38,7 @@ import { ensureThumbnail, ensureShots, enforceDerivedCacheLimit } from './stream
 import { startDlna, stopDlna } from './dlna'
 import { journalBatchDelete, clearBatchDelete, journalBatchMove, clearBatchMove, readBatchDeleteJournals, readBatchMoveJournals } from './batch-ops'
 import { restoreFromRecycleBin } from './trash'
-import { deleteToRecycleBin } from '../core/recycle'
+import { deleteToRecycleBin, getRecycleBinQuotas, verifyInRecycleBinBatch, type RecycleBinQuota } from '../core/recycle'
 import { syncDuplicatePaths, isInsideVideoRoot, videoStatKey, scanPathsKey, validateDuplicateFile } from './duplicates'
 
 // The query path is synchronous, so the dictionary must already be in memory
@@ -860,7 +860,11 @@ function stampDecodeFailuresForPage(videos: VideoInfo[]) {
 // (the paged grid, similarity recommendations). Builds the memo on demand
 // and reuses it while the scan freshness key is unchanged.
 function ensureLibraryRows(data: AppData): LibraryRowsMemo {
-  const health = scanPathsHealthCached(data.scanPaths)
+  // 'online' for a not-yet-probed folder: the row builder walks it (the walk
+  // records unreadable roots itself), while the destructive gates keep the
+  // fail-closed default. A provisional 'offline' here would blank the whole
+  // listing on the first request after boot.
+  const health = scanPathsHealthCached(data.scanPaths, 'online')
   const keyOf = () => JSON.stringify([
     getScanFreshnessStamp(data.scanPaths),
     health.map(entry => [entry.path, entry.status]),
@@ -1327,20 +1331,226 @@ app.delete('/api/scan-paths', (req, res) => {
   res.json({ success: true, data: data.scanPaths })
 })
 
+// --- Scan path prefix remap ---
+// Renaming a root folder, moving the library to another drive, or restoring a
+// machine onto a new disk changes every absolute path — and because video ids
+// hash the full path, a plain rescan re-ids the whole library: tags, ratings,
+// progress, faces, collections and watch history all detach, and the orphan
+// cleanup (which also scrubs the daily backups) would then destroy them for
+// good. This endpoint remaps the old prefix to the new one BEFORE any rescan:
+// every snapshot row under the old prefix whose file exists at the new
+// location migrates its id with the same machinery a batch move uses, so
+// nothing detaches at all. Video files themselves are not touched — only ids,
+// the snapshot, the configured scan paths and the per-id disk caches move.
+interface ScanPathRemapJob {
+  state: 'planning' | 'migrating' | 'done' | 'failed'
+  total: number
+  migratedCount: number
+  current: string | null
+  unmatched: Array<{ path: string; name: string }>
+  error: string | null
+  finishedAt: number | null
+}
+const scanPathRemapJobs = new Map<string, ScanPathRemapJob>()
+const SCAN_PATH_REMAP_JOB_TTL_MS = 5 * 60 * 1000
+function pruneScanPathRemapJobs(): void {
+  const now = Date.now()
+  for (const [id, job] of scanPathRemapJobs) {
+    if (job.finishedAt !== null && now - job.finishedAt > SCAN_PATH_REMAP_JOB_TTL_MS) scanPathRemapJobs.delete(id)
+  }
+}
+
+app.post('/api/scan-paths/remap', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Scan path changes are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { oldPrefix, newPrefix } = req.body ?? {}
+  if (typeof oldPrefix !== 'string' || !oldPrefix.trim() || typeof newPrefix !== 'string' || !newPrefix.trim()) {
+    res.status(400).json({ success: false, error: 'An oldPrefix and a newPrefix are required' })
+    return
+  }
+  const resolvedOld = path.resolve(oldPrefix.trim())
+  const resolvedNew = path.resolve(newPrefix.trim())
+  // Byte equality only: a case-only rename (Media → media) changes every id
+  // just like a drive change does — the ids hash the path string verbatim —
+  // so the lowercase comparison scanPathKey uses elsewhere must not reject it.
+  if (resolvedOld === resolvedNew) {
+    res.status(400).json({ success: false, error: 'The new path must differ from the old one' })
+    return
+  }
+  if (!fs.existsSync(resolvedNew) || !fs.statSync(resolvedNew).isDirectory()) {
+    res.status(400).json({ success: false, error: 'The new path does not exist' })
+    return
+  }
+  pruneScanPathRemapJobs()
+  if ([...scanPathRemapJobs.values()].some(job => job.finishedAt === null)) {
+    res.status(409).json({ success: false, error: 'A remap is already running — poll its progress first' })
+    return
+  }
+  // Planning is pure string work over the in-memory snapshot: every row under
+  // the old prefix (case-insensitive on Windows) is a candidate. Whether the
+  // file actually exists at the new location is checked in the job — thousands
+  // of stats must not run on the request thread.
+  const oldKey = scanPathKey(resolvedOld)
+  const prefixKey = oldKey.endsWith(path.sep) ? oldKey : oldKey + path.sep
+  const snapshot = loadLibrarySnapshot()
+  const candidates: Array<{ oldId: string; name: string; rel: string }> = []
+  for (const [id, entry] of Object.entries(snapshot)) {
+    const entryKey = scanPathKey(entry.path)
+    // scanPathKey resolves+lowercases; the entry path is already resolved, so
+    // the lowercase form matches the prefix key while the slice below stays on
+    // the original strings. Strictly-under-the-prefix only: a row exactly at
+    // the prefix path itself cannot exist (the prefix is a directory).
+    if (!entryKey.startsWith(prefixKey)) continue
+    candidates.push({ oldId: id, name: entry.name, rel: entry.path.slice(resolvedOld.length) })
+  }
+  if (candidates.length === 0) {
+    res.status(404).json({ success: false, error: 'No library entries are recorded under that path' })
+    return
+  }
+  const jobId = `remap-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+  const job: ScanPathRemapJob = {
+    state: 'planning', total: candidates.length, migratedCount: 0, current: null,
+    unmatched: [], error: null, finishedAt: null,
+  }
+  scanPathRemapJobs.set(jobId, job)
+  pumpScanPathRemap(job, resolvedOld, resolvedNew, candidates)
+  res.status(202).json({ success: true, data: { started: true, jobId, total: candidates.length } })
+})
+
+function pumpScanPathRemap(
+  job: ScanPathRemapJob,
+  resolvedOld: string,
+  resolvedNew: string,
+  candidates: Array<{ oldId: string; name: string; rel: string }>,
+): void {
+  void (async () => {
+    const data = loadData()
+    try {
+      // Which files actually made it to the new location? Anything missing
+      // stays untouched and is reported, never guessed at.
+      const matched: Array<{ oldId: string; newPath: string; name: string }> = []
+      for (const candidate of candidates) {
+        job.current = candidate.name
+        const newPath = resolvedNew + candidate.rel
+        if (fs.existsSync(newPath)) {
+          matched.push({ oldId: candidate.oldId, newPath, name: candidate.name })
+        } else {
+          job.unmatched.push({ path: resolvedOld + candidate.rel, name: candidate.name })
+        }
+      }
+      // Plain ids go to the lexicographically first path, matching how a
+      // scanner resolves hash collisions; anything already claimed takes the
+      // fingerprint-derived id, exactly like disambiguateIds.
+      matched.sort((a, b) => (a.newPath < b.newPath ? -1 : a.newPath > b.newPath ? 1 : 0))
+      const snapshot = loadLibrarySnapshot()
+      const remappedOldIds = new Set(matched.map(entry => entry.oldId))
+      const claimedIds = new Set(Object.keys(snapshot).filter(id => !remappedOldIds.has(id)))
+      const idFor = (newPath: string): string => {
+        const plain = generateVideoId(newPath)
+        if (!claimedIds.has(plain)) {
+          claimedIds.add(plain)
+          return plain
+        }
+        const derived = plain + pathFingerprint(newPath)
+        claimedIds.add(derived)
+        return derived
+      }
+      // The old scan path values must be captured before the swap: the per-path
+      // scan snapshot rows (videos + state) are keyed by exactly those strings.
+      const oldKey = scanPathKey(resolvedOld)
+      const oldPrefixKey = oldKey.endsWith(path.sep) ? oldKey : oldKey + path.sep
+      const oldScanPathRows = data.scanPaths.filter(scanPath => {
+        const key = scanPathKey(scanPath)
+        return key === oldKey || key.startsWith(oldPrefixKey)
+      })
+      job.state = 'migrating'
+      withDbTransaction(() => {
+        for (const entry of matched) {
+          job.current = entry.name
+          const newId = idFor(entry.newPath)
+          migrateVideoData(data, entry.oldId, newId)
+          delete snapshot[entry.oldId]
+          snapshot[newId] = {
+            path: entry.newPath,
+            name: entry.name,
+            size: fs.statSync(entry.newPath).size,
+          }
+          job.migratedCount++
+        }
+        // Scan path rows under the old prefix move with the tree, so the next
+        // scan walks the new location and finds files whose ids already match.
+        data.scanPaths = data.scanPaths.map(scanPath => {
+          const key = scanPathKey(scanPath)
+          if (key !== oldKey && !key.startsWith(oldPrefixKey)) return scanPath
+          return resolvedNew + scanPath.slice(resolvedOld.length)
+        })
+        persistSetting('scanPaths')
+        for (const oldRow of oldScanPathRows) purgeScanSnapshot(oldRow)
+        saveLibrarySnapshot(snapshot)
+      })
+      syncDuplicatePaths(data.scanPaths)
+      syncLibraryWatchers(data.scanPaths)
+      // The old subtree must not keep serving cached entries.
+      invalidateScanCache(resolvedOld)
+      job.state = 'done'
+    } catch (err) {
+      // The transaction rolled back; reload so a later persist cannot write the
+      // half-migrated in-memory shape back. Cache dirs already renamed under
+      // new ids regenerate on demand — they are caches, not records.
+      reloadData()
+      job.state = 'failed'
+      job.error = err instanceof Error ? err.message : 'Scan path remap failed'
+    } finally {
+      job.current = null
+      job.finishedAt = Date.now()
+    }
+  })()
+}
+
+app.get('/api/scan-paths/remap/progress', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Scan path changes are only available to local clients' })
+    return
+  }
+  pruneScanPathRemapJobs()
+  const jobId = typeof req.query.jobId === 'string' ? req.query.jobId : ''
+  const job = scanPathRemapJobs.get(jobId)
+  if (!job) {
+    res.status(404).json({ success: false, error: 'Unknown remap job id — it never started or its result expired' })
+    return
+  }
+  res.json({ success: true, data: {
+    state: job.state,
+    total: job.total,
+    migratedCount: job.migratedCount,
+    current: job.current,
+    unmatched: job.unmatched,
+    error: job.error,
+  } })
+})
+
 // Explicit refresh: re-syncs the folder watchers against the current scan
 // paths and answers live (uncached) path health. The routes above change scan
 // paths and sync inline, an app-data import / backup restore syncs after the
 // swap; this endpoint covers everything else — including a manual "the
 // library looks stale" click — without the read endpoints having to carry the
 // side effects (and the synchronous stat/readdir cost) themselves.
-app.post('/api/library/refresh', (req, res) => {
+app.post('/api/library/refresh', async (req, res) => {
   if (!isLocalControlRequest(req)) {
     res.status(403).json({ success: false, error: 'Library refresh is only available to local clients' })
     return
   }
   const data = loadData()
   syncLibraryWatchers(data.scanPaths)
-  const health = scanPathsHealth(data.scanPaths)
+  // Live (uncached) freshness, but off the event loop: a dead network share
+  // must not freeze this request — or anything else — on its SMB timeout.
+  const health = await scanPathsHealthAsync(data.scanPaths)
   res.json({ success: true, data: { scanPaths: data.scanPaths, health: { complete: isScanComplete(health), paths: health } } })
 })
 // --- Batch file management (delete to recycle bin, move between folders) ---
@@ -1507,10 +1717,67 @@ app.post('/api/videos/batch-delete', async (req, res) => {
     return
   }
   if (replayIdempotentBatch(req, res)) return
-  const videos = resolveVideosForFileOps(res, (req.body ?? {}).videoIds)
+  const body = req.body ?? {}
+  const videos = resolveVideosForFileOps(res, body.videoIds)
   if (!videos) return
   if (process.platform !== 'win32') {
     res.status(501).json({ success: false, error: 'Recycle bin deletion is only supported on Windows' })
+    return
+  }
+  const permanent = body.permanent === true
+  // Recycle-bin quota precheck: a bin over its capacity makes Windows pop its
+  // own "permanently delete?" dialog — up to two minutes of nothing on the
+  // server, and a Yes answer really deletes the file while the caller would
+  // still record it as restorable. Refuse up front (per drive, in batch order)
+  // so the client can ask for an explicit confirmation instead; volumes whose
+  // capacity Windows does not expose are skipped (the post-delete verification
+  // still catches the outcome).
+  if (!permanent) {
+    const overflows = await findRecycleBinQuotaOverflows(videos)
+    if (overflows.length > 0) {
+      res.status(409).json({
+        success: false,
+        error: `The recycle bin on ${overflows[0].drive} cannot hold this deletion (${overflows.length} file(s) exceed the remaining capacity). Confirm a permanent delete instead.`,
+        code: 'recycle-bin-full',
+        data: { needsPermanent: true, over: overflows },
+      })
+      return
+    }
+  }
+  if (permanent) {
+    // Explicitly confirmed: gone means gone. No trash record is created for a
+    // file that no longer exists anywhere, and no recycle journal either —
+    // the startup recovery's compensation path assumes recycled (restorable)
+    // files and would fabricate records for these.
+    const data = loadData()
+    const deleted: string[] = []
+    const kept: Array<{ id: string; error: string }> = []
+    const snapshot = loadLibrarySnapshot()
+    let snapshotChanged = false
+    try {
+      withDbTransaction(() => {
+        for (const video of videos) {
+          try {
+            fs.rmSync(path.resolve(video.path), { force: true })
+          } catch (err) {
+            kept.push({ id: video.id, error: err instanceof Error ? err.message : 'could not delete the file' })
+            continue
+          }
+          deleted.push(video.id)
+          purgeVideoData(data, video.id)
+          if (snapshot[video.id]) { delete snapshot[video.id]; snapshotChanged = true }
+        }
+        if (snapshotChanged) saveLibrarySnapshot(snapshot)
+      })
+    } catch (err) {
+      reloadData()
+      res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Permanent delete failed' })
+      return
+    }
+    invalidateScanCache()
+    const responseBody = { success: true, data: { deleted, kept, permanent: true } }
+    rememberIdempotentBatch(req, 200, responseBody)
+    res.json(responseBody)
     return
   }
   // Journal the intent before the first file moves: files-first leaves one
@@ -1526,8 +1793,22 @@ app.post('/api/videos/batch-delete', async (req, res) => {
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Recycle bin deletion failed' })
     return
   }
+  // Presence proof: only files a $I/$R pair puts IN the bin get a restorable
+  // record. A Windows "permanently delete?" Yes answer (bin full) or a bin
+  // auto-eviction really deletes the file — the old code still claimed those
+  // were recoverable, and every later restore attempt failed for good.
+  let verified: boolean[]
+  try {
+    verified = await verifyInRecycleBinBatch(videos.map(video => ({ name: video.name, size: video.size })))
+  } catch {
+    // Verification unavailable: fail closed. The file is gone either way; the
+    // difference is only whether a record claims recoverability it cannot
+    // prove, so nothing is stashed and nothing pretends.
+    verified = videos.map(() => false)
+  }
   const data = loadData()
   const deleted: string[] = []
+  const permanentDeleted: Array<{ id: string; name: string }> = []
   const kept: Array<{ id: string; error: string }> = []
   const snapshot = loadLibrarySnapshot()
   let snapshotChanged = false
@@ -1536,9 +1817,18 @@ app.post('/api/videos/batch-delete', async (req, res) => {
   // leaving the database half-purged.
   try {
     withDbTransaction(() => {
-      for (const video of videos) {
+      for (const [index, video] of videos.entries()) {
         if (fs.existsSync(video.path)) {
           kept.push({ id: video.id, error: 'file still exists (locked or cancelled)' })
+          continue
+        }
+        if (!verified[index]) {
+          // Genuinely gone, provably not in the bin: purge the records with it
+          // and report it as permanent so the client can say so.
+          deleted.push(video.id)
+          permanentDeleted.push({ id: video.id, name: video.name })
+          purgeVideoData(data, video.id)
+          if (snapshot[video.id]) { delete snapshot[video.id]; snapshotChanged = true }
           continue
         }
         deleted.push(video.id)
@@ -1569,10 +1859,150 @@ app.post('/api/videos/batch-delete', async (req, res) => {
   }
   clearBatchDelete(batchId)
   invalidateScanCache()
-  const body = { success: true, data: { deleted, kept } }
-  rememberIdempotentBatch(req, 200, body)
-  res.json(body)
+  const responseBody = { success: true, data: { deleted, kept, permanentDeleted } }
+  rememberIdempotentBatch(req, 200, responseBody)
+  res.json(responseBody)
 })
+
+// Groups the batch per volume and refuses the deletions a recycle bin cannot
+// hold. Volumes without a readable capacity (or a failed quota probe) pass —
+// the post-delete verification is the safety net for those.
+async function findRecycleBinQuotaOverflows(videos: VideoInfo[]): Promise<Array<{ id: string; name: string; drive: string }>> {
+  let quotas: RecycleBinQuota[]
+  try {
+    quotas = await getRecycleBinQuotas()
+  } catch {
+    return []
+  }
+  const remaining = new Map<string, number>()
+  for (const quota of quotas) {
+    if (quota.maxBytes === null) continue
+    remaining.set(quota.drive.toLowerCase(), Math.max(0, quota.maxBytes - quota.usedBytes))
+  }
+  if (remaining.size === 0) return []
+  const overflows: Array<{ id: string; name: string; drive: string }> = []
+  const spent = new Map<string, number>()
+  for (const video of videos) {
+    const drive = path.parse(path.resolve(video.path)).root.toLowerCase()
+    const free = remaining.get(drive)
+    if (free === undefined) continue
+    const usedSoFar = spent.get(drive) ?? 0
+    if (video.size + usedSoFar > free) {
+      overflows.push({ id: video.id, name: video.name, drive })
+      continue
+    }
+    spent.set(drive, usedSoFar + video.size)
+  }
+  return overflows
+}
+
+// --- Batch move as a background job ---
+// A cross-drive move of a multi-GB video is copy + byte-verify + unlink.
+// Running that inside the request handler held the HTTP request open for the
+// whole copy and stalled the client for minutes; the fs helpers are async now,
+// but a batch of files still serializes into one long request. The route
+// validates and journals up front, answers 202 with the batch id, and a
+// background pump performs the file moves and the id migration exactly as the
+// old inline path did; the client polls the progress endpoint for the outcome.
+interface BatchMoveJob {
+  batchId: string
+  videos: Array<{ id: string; path: string; name: string; size: number }>
+  target: string
+  state: 'moving' | 'migrating' | 'done' | 'failed'
+  total: number
+  movedCount: number
+  current: string | null
+  moved: Array<{ oldId: string; newId: string; name: string; path: string }>
+  failed: Array<{ id: string; error: string }>
+  error: string | null
+  finishedAt: number | null
+}
+const batchMoveJobs = new Map<string, BatchMoveJob>()
+// Late pollers still deserve the final verdict, but finished jobs must not
+// accumulate forever; each start or poll sweeps the expired ones.
+const BATCH_MOVE_JOB_TTL_MS = 5 * 60 * 1000
+function pruneBatchMoveJobs(): void {
+  const now = Date.now()
+  for (const [id, job] of batchMoveJobs) {
+    if (job.finishedAt !== null && now - job.finishedAt > BATCH_MOVE_JOB_TTL_MS) batchMoveJobs.delete(id)
+  }
+}
+
+function pumpBatchMove(job: BatchMoveJob): void {
+  void (async () => {
+    const data = loadData()
+    const movedFiles: Array<{ oldId: string; from: string; path: string; name: string }> = []
+    try {
+      for (const video of job.videos) {
+        job.current = video.name
+        const source = path.resolve(video.path)
+        const destination = path.join(job.target, video.name)
+        try {
+          if (source === destination) throw new Error('already in the target folder')
+          if (fs.existsSync(destination)) throw new Error('a file with the same name exists in the target folder')
+          await moveVideoFile(source, destination)
+        } catch (err) {
+          job.failed.push({ id: video.id, error: err instanceof Error ? err.message : 'move failed' })
+          continue
+        }
+        movedFiles.push({ oldId: video.id, from: source, path: destination, name: video.name })
+        job.movedCount = movedFiles.length
+      }
+      job.current = null
+      job.state = 'migrating'
+      const snapshot = loadLibrarySnapshot()
+      let snapshotChanged = false
+      // One transaction migrating exactly the files that moved: a failure
+      // part-way rolls every id back instead of leaving half of them migrated.
+      try {
+        withDbTransaction(() => {
+          for (const movedFile of movedFiles) {
+            const newId = generateVideoId(movedFile.path)
+            migrateVideoData(data, movedFile.oldId, newId)
+            if (snapshot[movedFile.oldId]) {
+              delete snapshot[movedFile.oldId]
+              snapshot[newId] = { path: movedFile.path, name: movedFile.name, size: fs.statSync(movedFile.path).size }
+              snapshotChanged = true
+            }
+            job.moved.push({ oldId: movedFile.oldId, newId, name: movedFile.name, path: movedFile.path })
+          }
+          if (snapshotChanged) {
+            saveLibrarySnapshot(snapshot)
+          }
+        })
+      } catch (err) {
+        // The transaction rolled back to the old ids, but the in-memory state
+        // was already migrated inside it — reload so a later persist cannot
+        // write the migrated shape back under the old database ids.
+        reloadData()
+        // Move the files back so both sides agree the move did not happen.
+        // Whatever cannot move back stays journaled for the startup recovery,
+        // which re-runs the migration for exactly those files.
+        let allRestored = true
+        for (const movedFile of movedFiles) {
+          try {
+            await moveVideoFile(movedFile.path, movedFile.from)
+          } catch {
+            allRestored = false
+          }
+        }
+        if (allRestored) clearBatchMove(job.batchId)
+        job.state = 'failed'
+        job.error = err instanceof Error ? err.message : 'Batch move failed'
+        return
+      }
+      clearBatchMove(job.batchId)
+      invalidateScanCache()
+      job.state = 'done'
+    } catch (err) {
+      job.state = 'failed'
+      job.error = err instanceof Error ? err.message : 'Batch move failed'
+    } finally {
+      job.current = null
+      job.finishedAt = Date.now()
+    }
+  })()
+}
 
 app.post('/api/videos/batch-move', (req, res) => {
   if (!isLocalControlRequest(req)) {
@@ -1602,8 +2032,7 @@ app.post('/api/videos/batch-move', (req, res) => {
     res.status(400).json({ success: false, error: 'Target folder is not inside the loaded folders' })
     return
   }
-  const moved: Array<{ oldId: string; newId: string; name: string; path: string }> = []
-  const failed: Array<{ id: string; error: string }> = []
+  pruneBatchMoveJobs()
   // Journal the intent before the first file moves, then move the files
   // OUTSIDE the database transaction: a cross-drive copy of a multi-GB file
   // must not hold the write lock for minutes, and the journal covers the
@@ -1613,70 +2042,56 @@ app.post('/api/videos/batch-move', (req, res) => {
     videoId: video.id, from: path.resolve(video.path), to: path.join(target, video.name),
     name: video.name, size: video.size,
   })))
-  const movedFiles: Array<{ oldId: string; from: string; path: string; name: string }> = []
-  for (const video of videos) {
-    const source = path.resolve(video.path)
-    const destination = path.join(target, video.name)
-    try {
-      if (source === destination) throw new Error('already in the target folder')
-      if (fs.existsSync(destination)) throw new Error('a file with the same name exists in the target folder')
-      moveVideoFile(source, destination)
-    } catch (err) {
-      failed.push({ id: video.id, error: err instanceof Error ? err.message : 'move failed' })
-      continue
-    }
-    movedFiles.push({ oldId: video.id, from: source, path: destination, name: video.name })
+  const job: BatchMoveJob = {
+    batchId,
+    videos: videos.map(video => ({ id: video.id, path: video.path, name: video.name, size: video.size })),
+    target,
+    state: 'moving',
+    total: videos.length,
+    movedCount: 0,
+    current: null,
+    moved: [],
+    failed: [],
+    error: null,
+    finishedAt: null,
   }
-  const snapshot = loadLibrarySnapshot()
-  let snapshotChanged = false
-  // One transaction migrating exactly the files that moved: a failure part-way
-  // rolls every id back instead of leaving half of them migrated.
-  try {
-    withDbTransaction(() => {
-      for (const movedFile of movedFiles) {
-        const newId = generateVideoId(movedFile.path)
-        migrateVideoData(data, movedFile.oldId, newId)
-        if (snapshot[movedFile.oldId]) {
-          delete snapshot[movedFile.oldId]
-          snapshot[newId] = { path: movedFile.path, name: movedFile.name, size: fs.statSync(movedFile.path).size }
-          snapshotChanged = true
-        }
-        moved.push({ oldId: movedFile.oldId, newId, name: movedFile.name, path: movedFile.path })
-      }
-      if (snapshotChanged) {
-        saveLibrarySnapshot(snapshot)
-      }
-    })
-  } catch (err) {
-    // The transaction rolled back to the old ids, but the in-memory state was
-    // already migrated inside it — reload so a later persist cannot write the
-    // migrated shape back under the old database ids.
-    reloadData()
-    // Move the files back so both sides agree the move did not happen.
-    // Whatever cannot move back stays journaled for the startup recovery,
-    // which re-runs the migration for exactly those files.
-    let allRestored = true
-    for (const movedFile of movedFiles) {
-      try {
-        moveVideoFile(movedFile.path, movedFile.from)
-      } catch {
-        allRestored = false
-      }
-    }
-    if (allRestored) clearBatchMove(batchId)
-    res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Batch move failed' })
+  batchMoveJobs.set(batchId, job)
+  pumpBatchMove(job)
+  const response = { success: true, data: { started: true, batchId } }
+  rememberIdempotentBatch(req, 202, response)
+  res.status(202).json(response)
+})
+
+app.get('/api/videos/batch-move/progress', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Batch move progress is only available to local clients' })
     return
   }
-  clearBatchMove(batchId)
-  invalidateScanCache()
-  const response = { success: true, data: { moved, failed } }
-  rememberIdempotentBatch(req, 200, response)
-  res.json(response)
+  pruneBatchMoveJobs()
+  const batchId = typeof req.query.batchId === 'string' ? req.query.batchId : ''
+  const job = batchMoveJobs.get(batchId)
+  if (!job) {
+    res.status(404).json({ success: false, error: 'Unknown batch id — the job never started or its result expired' })
+    return
+  }
+  res.json({ success: true, data: {
+    state: job.state,
+    total: job.total,
+    movedCount: job.movedCount,
+    current: job.current,
+    // The migrated id list is only meaningful once the transaction committed;
+    // on failure the files were moved back, so the list is empty again.
+    moved: job.state === 'done' ? job.moved : [],
+    failed: job.failed,
+    error: job.error,
+  } })
 })
 // --- Orphaned data report + cleanup ---
 
 app.get('/api/library/orphans', (_req, res) => {
-  const scanHealth = scanPathsHealth(loadData().scanPaths)
+  // Cached verdict, refreshed off the event loop: the orphan report used to
+  // pay a live statSync per root, freezing on a dead network share.
+  const scanHealth = scanPathsHealthCached(loadData().scanPaths)
   // Every readable client may list orphans, so the entries carry no absolute
   // filesystem paths — those stay behind the host-only preview, which is the
   // step that leads to a destructive action.
@@ -1693,7 +2108,7 @@ app.get('/api/library/orphans', (_req, res) => {
 // Per-folder reachability for the settings page: which loaded folders are
 // currently online, offline (not present) or failed (present but unreadable).
 app.get('/api/library/scan-health', (_req, res) => {
-  const scanHealth = scanPathsHealth(loadData().scanPaths)
+  const scanHealth = scanPathsHealthCached(loadData().scanPaths)
   res.json({ success: true, data: { complete: isScanComplete(scanHealth), paths: scanHealth } })
 })
 
@@ -1723,7 +2138,10 @@ function cleanupScope(ids: string[]): { ids: string[]; targets: string[] } {
 // so its videos pose as orphans; isScanComplete checks the nested unreadable
 // dirs as well as the root status. Returns true after sending a 409.
 function refuseIncompleteScan(res: express.Response): boolean {
-  const health = scanPathsHealth(loadData().scanPaths)
+  // Cached verdict (refreshed off the event loop): gating destructive actions
+  // on the last known health fails closed the same way without blocking on a
+  // dead share's connect timeout.
+  const health = scanPathsHealthCached(loadData().scanPaths)
   if (isScanComplete(health)) return false
   const listing = health
     .filter(entry => entry.status !== 'online' || entry.unreadableDirs > 0)
@@ -2197,6 +2615,10 @@ function reconcileLibrary(data: AppData, current: RawVideoEntry[], offlinePaths?
   if (JSON.stringify(nextSnapshot) !== JSON.stringify(snapshot)) {
     saveLibrarySnapshot(nextSnapshot)
   }
+  // A rebuild that saw every folder readable pays off the global invalidation
+  // a batch op triggered before this scan: cold-start snapshots are allowed
+  // again. A partial scan (offline roots) keeps them off until a complete one.
+  if (offlinePrefixes.length === 0) restoreScanSnapshots()
   return { migrations, rejections }
 }
 

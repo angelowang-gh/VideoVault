@@ -66,6 +66,9 @@ export interface AppState {
   showSettings: boolean
   selectionMode: boolean
   selectedVideoIds: string[]
+  // Live batch-move progress while a background move job runs (a cross-drive
+  // copy takes minutes); null when no move is in flight.
+  moveProgress: { movedCount: number; total: number; current: string | null } | null
   lastScanMigrations: VideoMigration[]
   lastScanMigrationRejections: MigrationRejection[]
   shuffleSeed: number | null
@@ -118,7 +121,13 @@ export interface AppContextType extends AppState {
   batchUpdateTags: (videoIds: string[], mode: 'add' | 'replace', tagIds: string[]) => Promise<void>
   // `kept` carries the server's per-file reason (locked, missing, cancelled) —
   // the batch bar used to only count the difference and drop it.
-  deleteVideos: (videoIds: string[]) => Promise<{ deleted: string[]; kept: Array<{ id: string; error: string }> }>
+  // `permanentDeleted` lists files the recycle bin really destroyed (bin full,
+  // auto-eviction) which therefore carry no restorable record.
+  deleteVideos: (videoIds: string[], options?: { permanent?: boolean }) => Promise<{
+    deleted: string[]
+    kept: Array<{ id: string; error: string }>
+    permanentDeleted: Array<{ id: string; name: string }>
+  }>
   moveVideos: (videoIds: string[], targetPath: string) => Promise<{
     moved: Array<{ oldId: string; newId: string; name: string }>
     failed: Array<{ id: string; error: string }>

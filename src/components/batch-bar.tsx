@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useApp } from '@/lib/store'
+import { ApiError } from '@/lib/api'
 import { api, isLocalClient } from '@/lib/api'
 import { CheckSquare, Tag, Star, X, Loader2, FolderInput, Trash2, BookmarkPlus, Sparkles, MonitorPlay } from 'lucide-react'
 import { Button } from './ui/button'
@@ -82,8 +83,31 @@ export function BatchActionBar() {
   const applyDelete = () => guard(async () => {
     const ok = await confirm(`Move ${count} video(s) to the recycle bin?\nThe files leave the disk (restorable from the recycle bin); their ratings, tags, watch history and screenshot caches are cleaned up too.\nFace detections on these videos are removed as well — restoring from the recycle bin brings the file back but not its faces.`)
     if (!ok) return
-    const { deleted, kept } = await deleteVideos(selectedVideoIds)
-    if (deleted.length > 0) toast(`Moved ${deleted.length} video(s) to the recycle bin`, 'success')
+    let result
+    let confirmedPermanent = false
+    try {
+      result = await deleteVideos(selectedVideoIds)
+    } catch (err) {
+      // The server refuses a deletion that would overflow the recycle bin —
+      // letting Windows pop its own "permanently delete?" dialog mid-request
+      // would hang the server and destroy files that were promised restorable.
+      // An explicit confirmation keeps the destructive step the user's choice.
+      if (!(err instanceof ApiError && err.code === 'recycle-bin-full')) throw err
+      const again = await confirm(`The recycle bin cannot hold ${count} video(s).\nDelete them permanently instead, bypassing the recycle bin?\nThe files are destroyed immediately and cannot be restored.`)
+      if (!again) return
+      result = await deleteVideos(selectedVideoIds, { permanent: true })
+      confirmedPermanent = true
+    }
+    const { deleted, kept, permanentDeleted } = result
+    if (deleted.length > 0) {
+      toast(confirmedPermanent
+        ? `Permanently deleted ${deleted.length} video(s)`
+        : `Moved ${deleted.length} video(s) to the recycle bin`, 'success')
+    }
+    if (!confirmedPermanent && permanentDeleted.length > 0) {
+      const names = permanentDeleted.slice(0, 2).map(entry => entry.name).join(', ')
+      toast(`${permanentDeleted.length} video(s) were permanently deleted (recycle bin full or auto-evicted): ${names}${permanentDeleted.length > 2 ? ' …' : ''}`, 'error')
+    }
     if (kept.length > 0) {
       const reasons = kept.slice(0, 2).map(entry => entry.error).join('; ')
       toast(`${kept.length} video(s) could not be deleted: ${reasons}${kept.length > 2 ? ' …' : ''}`, 'error')
@@ -355,6 +379,7 @@ function BatchMoveDialog({ count, scanPaths, busy, onClose, onSubmit }: {
 }) {
   const { confirm, dialog } = useConfirm()
   const dialogRef = useNativeModal()
+  const moveProgress = useApp().moveProgress
   const [target, setTarget] = useState('')
 
   const submit = async () => {
@@ -376,6 +401,12 @@ function BatchMoveDialog({ count, scanPaths, busy, onClose, onSubmit }: {
       <div className="p-5" onClick={e => e.stopPropagation()}>
         <h3 id="batch-move-title" className="text-base font-semibold">Move to folder</h3>
         <p className="mt-1 text-xs text-muted-foreground">Applies to the {count} selected video(s); ratings, tags and watch history travel along.</p>
+        {moveProgress && (
+          <p className="mt-2 text-xs text-muted-foreground" role="status">
+            Moving {moveProgress.movedCount}/{moveProgress.total}
+            {moveProgress.current ? ` — ${moveProgress.current}` : ''}…
+          </p>
+        )}
         <div className="mt-4 max-h-64 space-y-1.5 overflow-y-auto scrollbar-thin">
           {scanPaths.map(sp => {
             const label = sp.split(/[/\\]/).filter(Boolean).pop() || sp

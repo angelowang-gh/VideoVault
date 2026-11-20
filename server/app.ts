@@ -147,6 +147,14 @@ app.use('/api/app-data/import', (req, res, next) => {
   }
   next()
 }, express.json({ limit: '256mb' }))
+// Subtitle uploads carry the file base64-encoded, so the JSON body legitimately
+// reaches ~13 MB for a 10 MB subtitle. The real route (routes/stream.ts) mounts
+// its own 16 MB parser, but this module evaluates first and the global parser
+// below would reject anything over 2 MB with a 413 before that parser ever
+// runs. Mount the same parser here so the body is parsed before the global
+// limit; body-parser skips when req._body is already set, so the parser inside
+// the route stays a no-op for it.
+app.post('/api/videos/:videoId/subtitles', express.json({ limit: '16mb' }))
 app.use(express.json({ limit: '2mb' }))
 
 export { app, PORT }

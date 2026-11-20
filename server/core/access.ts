@@ -29,17 +29,40 @@ function isOwnInterfaceAddress(address: string): boolean {
   return false
 }
 
+function isLoopbackAddress(address: string): boolean {
+  return address === '::1'
+    || /^(?:::ffff:)?127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(address)
+}
+
 function isLocalControlRequest(req: express.Request): boolean {
   // req.ip honors X-Forwarded-For only when the deployment opted in via
   // VIDEOVAULT_TRUST_PROXY (see server-config); the default reads the socket
   // address and ignores forwarded headers outright, so a LAN device cannot
-  // masquerade as 127.0.0.1 with a header. A same-machine reverse proxy
-  // therefore presents its own loopback address and every local-only gate
-  // opens for its clients — a proxy deployment must authenticate its clients
-  // itself, or bind the server away from the proxy's reach.
-  const address = TRUST_PROXY ? (req.ip || '') : (req.socket.remoteAddress || '')
-  const loopback = address === '::1'
-    || /^(?:::ffff:)?127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(address)
+  // masquerade as 127.0.0.1 with a header.
+  const socketAddress = req.socket.remoteAddress || ''
+  let address = TRUST_PROXY ? (req.ip || '') : socketAddress
+  // The dev setup fronts the API with the Vite proxy (`npm run dev`). When
+  // that proxy is exposed with `vite --host`, every LAN device's request
+  // arrives from the proxy's own loopback connection — without this branch
+  // the proxy address alone would hand every LAN visitor the host's
+  // local-only powers (filesystem browsing, scan-path edits, deletes,
+  // password changes). Our vite.config sets `xfwd`, so the proxy appends the
+  // real client address to X-Forwarded-For: only when the peer is loopback
+  // AND a forwarded header is present (and TRUST_PROXY is off, so this is
+  // not a declared reverse-proxy deployment), the LAST entry — the address
+  // our own hop appended, which the client cannot choose — is judged like a
+  // direct peer. A LAN device then loses the local-only gates and falls back
+  // to the password flow; the host's own browser behind the same proxy still
+  // reads as loopback. A direct client cannot exploit the header: its socket
+  // is not loopback, so the header is ignored exactly as before.
+  if (!TRUST_PROXY && isLoopbackAddress(socketAddress)) {
+    const forwarded = req.get('X-Forwarded-For')
+    if (forwarded) {
+      const last = forwarded.split(',').map(part => part.trim()).filter(Boolean).pop()
+      if (last && net.isIP(last) !== 0) address = last
+    }
+  }
+  const loopback = isLoopbackAddress(address)
   if (!loopback && !isOwnInterfaceAddress(address)) return false
   const origin = req.get('Origin')
   if (origin === undefined) return true
@@ -216,7 +239,20 @@ export function clientKey(req: express.Request): string {
     if (ip && net.isIP(ip.replace(/^::ffff:/, '')) !== 0) return ip
     return req.socket.remoteAddress || 'local'
   }
-  return req.socket.remoteAddress || 'local'
+  // Same unwinding as isLocalControlRequest for the dev Vite proxy: a
+  // loopback peer carrying X-Forwarded-For buckets by the address our own
+  // hop appended, so LAN visitors behind `vite --host` do not all share one
+  // rate-limit bucket. A non-loopback peer keeps the socket address — its
+  // header is never believed.
+  const socketAddress = req.socket.remoteAddress || ''
+  if (isLoopbackAddress(socketAddress)) {
+    const forwarded = req.get('X-Forwarded-For')
+    if (forwarded) {
+      const last = forwarded.split(',').map(part => part.trim()).filter(Boolean).pop()
+      if (last && net.isIP(last) !== 0) return last
+    }
+  }
+  return socketAddress || 'local'
 }
 
 export { isLocalControlRequest, isTrustedWriteRequest, hostAllowed, allowedHostsSummary, linkableAllowedHosts }

@@ -198,7 +198,7 @@ function runFfmpegCollect(args: string[], timeoutMs = 60000, priority: FfmpegPri
       }, timeoutMs)
       proc.stderr?.on('data', (d: Buffer) => { output += d.toString() })
       proc.on('close', () => finish(() => resolve(output)))
-      proc.on('error', (err: Error) => finish(() => reject(err)))
+      proc.on('error', (err: Error) => { noteSpawnFailure(err); finish(() => reject(err)) })
     }
     launch()
   })
@@ -246,7 +246,7 @@ function runFfmpeg(args: string[], timeoutMs = 60000, priority: FfmpegPriority =
       }, timeoutMs)
       proc.stderr?.on('data', (d: Buffer) => console.error('[ffmpeg]', d.toString().trim()))
       proc.on('close', code => finish(code === 0))
-      proc.on('error', (err: Error) => { console.error('[ffmpeg spawn error]', err.message); finish(false) })
+      proc.on('error', (err: Error) => { console.error('[ffmpeg spawn error]', err.message); noteSpawnFailure(err); finish(false) })
     }
     launch()
   })
@@ -305,7 +305,7 @@ export function runFfmpegCapture(
       proc.stdout?.on('data', (d: Buffer) => { stdout += d.toString() })
       proc.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
       proc.on('close', code => finish({ stdout, stderr, exitCode: code, timedOut: false }))
-      proc.on('error', () => finish({ stdout, stderr, exitCode: null, timedOut: false }))
+      proc.on('error', (err: Error) => { noteSpawnFailure(err); finish({ stdout, stderr, exitCode: null, timedOut: false }) })
     }
     launch()
   })
@@ -443,6 +443,12 @@ export function parseProbeOutput(stderr: string): ProbeInfo {
 // probe that *timed out* (slow network share, healthy file) must not be
 // recorded like a corrupt file — it gets a short TTL and a real retry.
 const PROBE_TIMEOUT_INFO: ProbeInfo = {}
+// The same idea for a probe that never ran at all: spawn failures (antivirus
+// briefly locking ffmpeg.exe, EMFILE/EBUSY, a binary being upgraded) and a
+// missing ffmpeg path are events about the *machine*, not about the file.
+// Recording them as a day-long CORRUPT badge would stamp every healthy video
+// probed during such a window as undecodable and stop retrying for 24h.
+const PROBE_SPAWN_ERROR_INFO: ProbeInfo = {}
 
 function probeVideoInfo(videoPath: string, priority: FfmpegPriority = 'foreground'): Promise<ProbeInfo> {
   const background = priority === 'background'
@@ -457,7 +463,7 @@ function probeVideoInfo(videoPath: string, priority: FfmpegPriority = 'foregroun
         if (!queueWaiter(launch, background)) reject(new FfmpegQueueFullError())
         return
       }
-      if (!ffmpegPath) { resolve({}); return }
+      if (!ffmpegPath) { resolve(PROBE_SPAWN_ERROR_INFO); return }
       activeFfmpeg++
       const finish = (info: ProbeInfo) => {
         if (settled) return
@@ -474,10 +480,29 @@ function probeVideoInfo(videoPath: string, priority: FfmpegPriority = 'foregroun
       proc.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
       const timer = setTimeout(() => { try { proc.kill() } catch { /* already gone */ } finish(PROBE_TIMEOUT_INFO) }, 20000)
       proc.on('close', () => finish(parseProbeOutput(stderr)))
-      proc.on('error', () => finish({}))
+      proc.on('error', (err: Error) => { noteSpawnFailure(err); finish(PROBE_SPAWN_ERROR_INFO) })
     }
     launch()
   })
+}
+
+// --- Spawn-failure window ---
+// A spawn that never ran (ENOENT, EACCES, EMFILE, EBUSY — antivirus briefly
+// locking ffmpeg.exe, a binary upgrade window, descriptor exhaustion) is an
+// event about the *machine*, not about the file. Whatever path records a
+// decode failure while ffmpeg cannot even start gets the short TTL instead of
+// the day-long corrupt badge: the file was never looked at, so the mark must
+// age out quickly and let the next request retry for real. A genuinely corrupt
+// file probed inside such a window gets a retry instead of a day-long badge —
+// the cheap side of the trade-off.
+const TRANSIENT_SPAWN_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'EMFILE', 'ENFILE', 'EBUSY', 'EAGAIN', 'EINTR', 'ENOMEM', 'ETIMEDOUT'])
+const SPAWN_BROKEN_WINDOW_MS = 60 * 1000
+let spawnBrokenUntil = 0
+function noteSpawnFailure(err: unknown): void {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code
+  if (typeof code === 'string' && TRANSIENT_SPAWN_CODES.has(code)) {
+    spawnBrokenUntil = Date.now() + SPAWN_BROKEN_WINDOW_MS
+  }
 }
 
 // --- Decode-failure cache ---
@@ -489,6 +514,8 @@ function probeVideoInfo(videoPath: string, priority: FfmpegPriority = 'foregroun
 // FFmpeg *timeout* is a different animal: on a slow network share a perfectly
 // healthy file can exceed the probe budget, so timeouts only get a short TTL
 // (the next card browse retries for real) instead of a day-long CORRUPT badge.
+// A *spawn* failure is the same kind of non-verdict: the probe never looked at
+// the file, so it also only gets the short TTL.
 const DECODE_FAILURE_TTL_MS = 24 * 60 * 60 * 1000
 export const PROBE_TIMEOUT_TTL_MS = 5 * 60 * 1000
 const decodeFailures = new Map<string, { failedAt: number; ttlMs: number }>()
@@ -503,7 +530,11 @@ function isDecodeFailureCached(videoId: string): boolean {
   return true
 }
 
-function recordDecodeFailure(videoId: string, ttlMs = DECODE_FAILURE_TTL_MS): void {
+// The default TTL classifies by the spawn window: a failure recorded while
+// ffmpeg cannot even start is machine-flavored (short TTL, quick retry), any
+// other default-recorded failure is the day-long corrupt badge. Callers with
+// an explicit verdict (timeout / spawn sentinels) pass their own TTL.
+function recordDecodeFailure(videoId: string, ttlMs = spawnBrokenUntil > Date.now() ? PROBE_TIMEOUT_TTL_MS : DECODE_FAILURE_TTL_MS): void {
   const cached = decodeFailures.has(videoId)
   decodeFailures.set(videoId, { failedAt: Date.now(), ttlMs })
   if (cached) return
@@ -548,7 +579,9 @@ function probeVideoInfoCached(videoId: string, videoPath: string, priority: Ffmp
   // clears any stale mark.
   void job.then(info => {
     if (info.codec || info.width || info.duration) clearDecodeFailure(videoId)
-    else recordDecodeFailure(videoId, info === PROBE_TIMEOUT_INFO ? PROBE_TIMEOUT_TTL_MS : DECODE_FAILURE_TTL_MS)
+    else if (info === PROBE_TIMEOUT_INFO || info === PROBE_SPAWN_ERROR_INFO) {
+      recordDecodeFailure(videoId, PROBE_TIMEOUT_TTL_MS)
+    } else recordDecodeFailure(videoId, DECODE_FAILURE_TTL_MS)
   }, err => {
     // A shutdown-cancelled probe is neither a verdict nor a failure: nothing
     // recorded, nothing persisted — the next boot probes for real. A probe
@@ -688,6 +721,13 @@ export function activeFfmpegCount(): number { return activeFfmpeg }
 // and growing number points at a systematic problem (offline network share,
 // storage dying) rather than a handful of bad files.
 export function decodeFailureCount(): number { return decodeFailures.size }
+
+// Test hook: the TTL a mark currently carries (probe timeouts and spawn
+// windows take the short TTL; real read failures the day-long one).
+export function decodeFailureTtlMs(videoId: string): number | null {
+  const entry = decodeFailures.get(videoId)
+  return entry ? entry.ttlMs : null
+}
 
 export {
   streamFile, parseRangeHeader, THUMB_WIDTH, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT,

@@ -6,6 +6,19 @@ export default defineConfig(() => {
   // Reuse the backend port override so `PORT=4000 npm run dev` proxies to the
   // server it actually started instead of a hardcoded 3001.
   const backend = `http://localhost:${process.env.PORT || 3001}`
+  // xfwd makes the proxy append the real client address to X-Forwarded-For.
+  // Without it, a `vite --host` session would make every LAN device's API
+  // request look like it came from this machine's loopback connection, and
+  // the backend's local-only gates would open for the whole network. The
+  // backend (core/access.ts) unwinds exactly this header for loopback peers.
+  const proxyTarget = { target: backend, xfwd: true }
+  // Same reason, stated as a warning: `vite --host` is the "check the page on
+  // my phone" shortcut, and with no access password set the LAN visitors now
+  // fall back to an open gate for everything the password would protect.
+  if (process.argv.includes('--host')) {
+    console.warn('[vite] --host is set: the dev proxy exposes the app to the LAN. '
+      + 'Set an access password in the app before letting others open this page.')
+  }
   return {
     plugins: [react()],
     resolve: {
@@ -15,9 +28,9 @@ export default defineConfig(() => {
     },
     server: {
       proxy: {
-        '/api': backend,
-        '/video-stream': backend,
-        '/auth': backend,
+        '/api': proxyTarget,
+        '/video-stream': { ...proxyTarget },
+        '/auth': { ...proxyTarget },
       },
     },
     build: {

@@ -252,6 +252,52 @@ test('switching profiles is a trusted write and honors a profile PIN', async t =
   assert.equal(plain.status, 200, plain.text)
 })
 
+test('PIN attempts are throttled like logins', async t => {
+  // A 4-8 digit PIN without throttling falls to minute-scale enumeration, and
+  // every attempt pays a blocking scryptSync — the login limiter's 15-minute /
+  // 8-failure window is reused for exactly that shape of abuse.
+  const f = await fixture(t)
+  const kid = await createProfile(f.server, 'Kid')
+  await f.server.request('PUT', `/api/profiles/${kid.id}/pin`, { body: { pin: '4321' } })
+
+  const sameOrigin = { Origin: originOf(f.server) }
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const wrong = await f.server.request('POST', '/api/profiles/switch', {
+      body: { id: kid.id, pin: '9999' },
+      remoteAddress: LAN_CLIENT, headers: sameOrigin,
+    })
+    assert.equal(wrong.status, 403, `attempt ${attempt + 1} must be a plain PIN refusal`)
+  }
+  const locked = await f.server.request('POST', '/api/profiles/switch', {
+    body: { id: kid.id, pin: '9999' },
+    remoteAddress: LAN_CLIENT, headers: sameOrigin,
+  })
+  assert.equal(locked.status, 429, 'the 9th attempt must be throttled')
+  assert.match(locked.body.error, /Too many failed attempts/)
+  // Even the correct PIN is refused while the window is open: the lock is on
+  // the address, not on the guess.
+  const correctDuringLock = await f.server.request('POST', '/api/profiles/switch', {
+    body: { id: kid.id, pin: '4321' },
+    remoteAddress: LAN_CLIENT, headers: sameOrigin,
+  })
+  assert.equal(correctDuringLock.status, 429)
+
+  // A different address is unaffected.
+  const otherDevice = await f.server.request('POST', '/api/profiles/switch', {
+    body: { id: kid.id, pin: '4321' },
+    remoteAddress: '192.168.1.51', headers: sameOrigin,
+  })
+  assert.equal(otherDevice.status, 200, otherDevice.text)
+
+  // Resetting the limiter (fixture hook) re-opens the address.
+  f.server.state.authResetInMemoryState()
+  const afterReset = await f.server.request('POST', '/api/profiles/switch', {
+    body: { id: kid.id, pin: '4321' },
+    remoteAddress: LAN_CLIENT, headers: sameOrigin,
+  })
+  assert.equal(afterReset.status, 200, afterReset.text)
+})
+
 test('watch progress and ratings stay isolated per profile', async t => {
   const f = await fixture(t)
   const kid = await createProfile(f.server, 'Kid')

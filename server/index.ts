@@ -17,7 +17,7 @@ import { startDlna, stopDlna } from './routes/dlna'
 import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode } from './routes/stream'
 import { seedEncoderProbeForTests, resetEncoderProbeForTests, probeEncoders, cachedEncoders, hasSettledEncoderProbe, probeFilterSupport, setFilterProbeRetryTtlForTests } from './core/transcode-plan'
-import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, terminateAllFfmpeg, suspendFfmpegLaunch, drainFfmpeg, activeFfmpegCount, recordDecodeFailure, isDecodeFailureCached, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT, parseProbeOutput } from './core/media'
+import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, terminateAllFfmpeg, suspendFfmpegLaunch, drainFfmpeg, activeFfmpegCount, recordDecodeFailure, isDecodeFailureCached, decodeFailureTtlMs, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT, parseProbeOutput } from './core/media'
 import { __subtitleTest } from './core/subtitles'
 import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
 import { BIND_LOOPBACK } from './core/server-config'
@@ -573,7 +573,7 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     verifyCopiedFile,
     // Decode-failure TTL test hook: plant a short-TTL mark and watch it age
     // out (the probe-timeout path is a 5-minute cache, not a day-long badge).
-    recordDecodeFailure, isDecodeFailureCached,
+    recordDecodeFailure, isDecodeFailureCached, decodeFailureTtlMs,
     // Batch-op journal hooks: plant the interrupted states the startup
     // recovery finishes, without hand-writing the journal file format.
     journalBatchDelete, journalBatchMove,

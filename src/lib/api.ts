@@ -204,9 +204,12 @@ export const api = {
       body: JSON.stringify(settings),
     }),
   getCacheStats: () => request<CacheStats>('/library/cache-stats'),
-  getDbBackups: () => request<{ backups: DatabaseBackupEntry[] }>('/library/db-backups'),
+  getDbBackups: () => request<{ backups: DatabaseBackupEntry[]; backupDir: string }>('/library/db-backups'),
   restoreDbBackup: (name?: string) =>
     request<DatabaseRestoreResult>('/library/db-backups/restore', { method: 'POST', body: JSON.stringify(name ? { name } : {}) }),
+  // The backup output directory: null reverts to the default data/ location.
+  setDbBackupDir: (dir: string | null) =>
+    request<{ backupDir: string }>('/library/db-backup-dir', { method: 'PUT', body: JSON.stringify({ dir }) }),
   updateCacheLimit: (limits: { limitBytes?: number; shotsLimitBytes?: number }) =>
     request<{ limitBytes: number; shotsLimitBytes: number }>('/library/cache-limit', { method: 'PUT', body: JSON.stringify(limits) }),
   evictCaches: () =>
@@ -266,17 +269,54 @@ export const api = {
       body: JSON.stringify({ videoIds, mode, tagIds }),
     }),
 
-  deleteVideos: (videoIds: string[]) =>
-    request<{ deleted: string[]; kept: Array<{ id: string; error: string }> }>('/videos/batch-delete', {
+  // Batch delete moves to the recycle bin; `permanent` bypasses it after an
+  // explicit client-side confirmation (the server refuses an overflowing bin
+  // with 409 + code 'recycle-bin-full' instead of letting Windows pop its own
+  // "permanently delete?" dialog mid-request). `permanentDeleted` lists files
+  // Windows really destroyed (bin full/auto-eviction) that therefore got no
+  // restorable record.
+  deleteVideos: (videoIds: string[], options: { permanent?: boolean } = {}) =>
+    request<{ deleted: string[]; kept: Array<{ id: string; error: string }>; permanent?: boolean; permanentDeleted?: Array<{ id: string; name: string }> }>('/videos/batch-delete', {
       method: 'POST',
-      body: JSON.stringify({ videoIds }),
+      body: JSON.stringify({ videoIds, ...(options.permanent ? { permanent: true } : {}) }),
     }),
 
-  moveVideos: (videoIds: string[], targetPath: string) =>
-    request<{ moved: Array<{ oldId: string; newId: string; name: string; path: string }>; failed: Array<{ id: string; error: string }> }>('/videos/batch-move', {
+  // Batch move is a background job: the POST answers 202 with a batch id (a
+  // cross-drive copy of a multi-GB file must not hold one HTTP request open
+  // for minutes) and the outcome arrives through the progress poll.
+  startBatchMove: (videoIds: string[], targetPath: string) =>
+    request<{ started: boolean; batchId: string }>('/videos/batch-move', {
       method: 'POST',
       body: JSON.stringify({ videoIds, targetPath }),
     }),
+
+  pollBatchMoveProgress: (batchId: string) =>
+    request<{
+      state: 'moving' | 'migrating' | 'done' | 'failed'
+      total: number
+      movedCount: number
+      current: string | null
+      moved: Array<{ oldId: string; newId: string; name: string; path: string }>
+      failed: Array<{ id: string; error: string }>
+      error: string | null
+    }>(`/videos/batch-move/progress?batchId=${encodeURIComponent(batchId)}`),
+
+  // Scan path remap is a background job like batch move: 202 + progress poll.
+  startScanPathRemap: (oldPrefix: string, newPrefix: string) =>
+    request<{ started: boolean; jobId: string; total: number }>('/scan-paths/remap', {
+      method: 'POST',
+      body: JSON.stringify({ oldPrefix, newPrefix }),
+    }),
+
+  pollScanPathRemap: (jobId: string) =>
+    request<{
+      state: 'planning' | 'migrating' | 'done' | 'failed'
+      total: number
+      migratedCount: number
+      current: string | null
+      unmatched: Array<{ path: string; name: string }>
+      error: string | null
+    }>(`/scan-paths/remap/progress?jobId=${encodeURIComponent(jobId)}`),
 
   // session + seq let the server drop a late report that would move progress
   // backwards; the response carries the authoritative state either way.

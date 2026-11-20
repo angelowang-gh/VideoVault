@@ -208,3 +208,47 @@ test('subtitle upload writes a UTF-8 sidecar next to the video; viewer is refuse
   })
   assert.equal(wrongType.status, 400, wrongType.text)
 })
+
+// The route's 16 MB parser must be mounted BEFORE the global 2 MB json limit:
+// a base64 subtitle ~4 MB wide used to die with a 413 at the global parser and
+// never reach the route. The route's own 10 MB decoded-content cap stays.
+test('a subtitle larger than the global 2mb body limit uploads fine', async t => {
+  const f = await fixture(t)
+  await enablePasswords(f.server, "open", "manage")
+  const manager = await login(f.server, "manage")
+  // ~3 MB of decoded content -> ~4 MB of base64 -> JSON body well over 2 MB.
+  const bigContent = '1\n00:00:01,000 --> 00:00:02,000\n' + 'A'.repeat(3 * 1024 * 1024) + '\n'
+  const payload = {
+    filename: 'movie.big.srt',
+    contentBase64: Buffer.from(bigContent, 'utf8').toString('base64'),
+  }
+  const ok = await f.server.request("POST", `/api/videos/${f.id}/subtitles`, {
+    body: payload, remoteAddress: LAN_CLIENT, headers: { Cookie: manager, Origin: originOf(f.server) },
+  })
+  assert.equal(ok.status, 200, ok.text)
+  // The upload keeps the uploaded name's tokens as variant markers
+  // ("movie.big.srt" -> "clip.movie.big.srt").
+  const expected = path.join(path.dirname(f.videoPath), "clip.movie.big.srt")
+  assert.equal(ok.body.data.filename, "clip.movie.big.srt")
+  assert.equal(fs.existsSync(expected), true, "the large sidecar lands next to the video")
+})
+
+// The 16 MB parser limit is real: content beyond the route's 10 MB cap passes
+// the parsers and reaches the route's own validation instead of a transport
+// error.
+test('a subtitle beyond the 10mb route cap is refused by the route, not the parser', async t => {
+  const f = await fixture(t)
+  await enablePasswords(f.server, "open", "manage")
+  const manager = await login(f.server, "manage")
+  // ~11 MB decoded -> ~14.7 MB base64: over the route cap, under the parser cap.
+  const hugeContent = 'x'.repeat(11 * 1024 * 1024)
+  const payload = {
+    filename: 'movie.huge.srt',
+    contentBase64: Buffer.from(hugeContent, 'utf8').toString('base64'),
+  }
+  const refused = await f.server.request("POST", `/api/videos/${f.id}/subtitles`, {
+    body: payload, remoteAddress: LAN_CLIENT, headers: { Cookie: manager, Origin: originOf(f.server) },
+  })
+  assert.equal(refused.status, 400, refused.text)
+  assert.match(refused.text, /10 MB/)
+})

@@ -28,7 +28,7 @@ const compiledServer = require('../server-bundle.cjs')
 // The background scene upgrader would race the spawn-count assertions.
 process.env.VIDEOVAULT_SCENE_UPGRADE = '0'
 
-async function startServer(tempRoot) {
+async function startServer(tempRoot, { ffmpegStatic } = {}) {
   let capturedApp
   const spawnCalls = []
   const wrappedExpress = Object.assign(function (...args) {
@@ -40,7 +40,7 @@ async function startServer(tempRoot) {
   const trackedChildProcess = {
     ...childProcess,
     spawn(command, args, options) {
-      assert.equal(command, ffmpegPath, 'only the installed ffmpeg may be spawned')
+      assert.equal(command, ffmpegStatic ?? ffmpegPath, 'only the resolved ffmpeg may be spawned')
       spawnCalls.push([...args])
       return childProcess.spawn(command, args, { ...options, timeout: 30000 })
     },
@@ -50,6 +50,7 @@ async function startServer(tempRoot) {
   vm.runInNewContext(compiledServer, {
     require: id => {
       if (id === 'express') return wrappedExpress
+      if (id === 'ffmpeg-static' && ffmpegStatic) return ffmpegStatic
       if (id === 'child_process' || id === 'node:child_process') return trackedChildProcess
       return projectRequire(id)
     },
@@ -125,7 +126,7 @@ async function startServer(tempRoot) {
   }
 }
 
-async function fixture(t) {
+async function fixture(t, { ffmpegStatic } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-decode-cache-'))
   let server
   t.after(async () => {
@@ -150,7 +151,7 @@ async function fixture(t) {
   const brokenB = path.join(library, 'broken-b.avi')
   for (const file of [brokenA, brokenB]) fs.writeFileSync(file, Buffer.alloc(65536, 7))
 
-  server = await startServer(root)
+  server = await startServer(root, { ffmpegStatic })
   const scan = await server.request('POST', '/api/scan-paths', { path: library })
   assert.equal(scan.status, 200, scan.text)
   const catalog = await server.request('GET', '/api/videos')
@@ -301,4 +302,31 @@ test('a decode-failure mark with a short TTL ages out on its own', async t => {
   assert.equal(f.state.isDecodeFailureCached('v_timeouted'), true, 'the short-TTL mark is live while fresh')
   await new Promise(resolve => setTimeout(resolve, 200))
   assert.equal(f.state.isDecodeFailureCached('v_timeouted'), false, 'the mark ages out at its own TTL')
+})
+
+test('a spawn failure is a short machine-flavored mark, not a day-long corrupt badge', async t => {
+  // ffmpeg "missing" (ENOENT on every spawn — antivirus lock, upgrade window,
+  // EMFILE): a healthy video's probe and capture attempts all fail without
+  // ever looking at the file. The old behavior resolved empty probe info and
+  // stamped every healthy video probed during that window with the day-long
+  // undecodable badge and stopped retrying for 24h.
+  const missingFfmpeg = path.join(os.tmpdir(), `missing-ffmpeg-${Date.now()}.exe`)
+  const f = await fixture(t, { ffmpegStatic: missingFfmpeg })
+
+  const first = await f.server.request('POST', `/api/videos/${f.healthy.id}/shots/ensure`)
+  assert.equal(first.status, 500, 'without a spawnable ffmpeg nothing can be generated')
+  assert.equal(f.state.decodeFailureTtlMs(f.healthy.id), 5 * 60 * 1000,
+    'a spawn-window failure must carry the short TTL, not 24h')
+  assert.equal(f.state.isDecodeFailureCached(f.healthy.id), true,
+    'the mark is live: a repeat must not respawn')
+  const spent = f.spawnsFor(f.healthy.path)
+  const second = await f.server.request('POST', `/api/videos/${f.healthy.id}/shots/ensure`)
+  assert.equal(second.status, 500)
+  assert.equal(f.spawnsFor(f.healthy.path), spent, 'the cached mark answers without another spawn')
+
+  // The badge does ride along on the listing (it is short-lived), and a
+  // genuinely healthy sibling is never marked by its own probe.
+  const listing = await f.server.request('GET', '/api/videos')
+  const metaFor = id => listing.body.data.videos.find(item => item.id === id).meta
+  assert.equal(metaFor(f.healthy.id).undecodable, true)
 })

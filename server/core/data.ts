@@ -745,10 +745,30 @@ export interface ScanSnapshotEntry {
 export function persistScanSnapshot(scanPath: string, entries: ScanSnapshotEntry[]): void {
   guardedPersist(() => {
     db.transaction(() => {
-      db.prepare('DELETE FROM videos WHERE scan_path = ?').run(scanPath)
-      const insert = db.prepare('INSERT INTO videos (scan_path, video_id, name, path, size, last_modified, extension) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      for (const entry of entries) {
-        insert.run(scanPath, entry.id, entry.name, entry.path, entry.size, entry.lastModified, entry.extension)
+      // Diff against the stored rows instead of rewriting the whole segment: a
+      // ten-thousand-file library where one file was renamed used to DELETE and
+      // re-INSERT every row on every scan completion, synchronously on the
+      // persisting request. Removed rows go, changed rows are rewritten, and
+      // untouched rows — the overwhelming majority — are not touched at all.
+      const rows = db.prepare('SELECT video_id AS id, name, path, size, last_modified AS lastModified, extension FROM videos WHERE scan_path = ?').all(scanPath) as ScanSnapshotEntry[]
+      const incoming = new Map(entries.map(entry => [entry.id, entry]))
+      const remove = db.prepare('DELETE FROM videos WHERE scan_path = ? AND video_id = ?')
+      const upsert = db.prepare('INSERT OR REPLACE INTO videos (scan_path, video_id, name, path, size, last_modified, extension) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      for (const row of rows) {
+        const next = incoming.get(row.id)
+        if (!next) {
+          remove.run(scanPath, row.id)
+          incoming.delete(row.id)
+          continue
+        }
+        if (row.name !== next.name || row.path !== next.path || row.size !== next.size
+          || row.lastModified !== next.lastModified || row.extension !== next.extension) {
+          upsert.run(scanPath, row.id, next.name, next.path, next.size, next.lastModified, next.extension)
+        }
+        incoming.delete(row.id)
+      }
+      for (const [id, entry] of incoming) {
+        upsert.run(scanPath, id, entry.name, entry.path, entry.size, entry.lastModified, entry.extension)
       }
       db.prepare('INSERT INTO scan_path_state (scan_path, scanned_at) VALUES (?, ?) '
         + 'ON CONFLICT(scan_path) DO UPDATE SET scanned_at = excluded.scanned_at').run(scanPath, Date.now())
@@ -819,9 +839,12 @@ function verifyDatabaseFile(filePath: string, options: { discardSidecars?: boole
 function backupDatabaseHandle(handle: Database.Database): string | null {
   if (!fs.existsSync(DB_FILE)) return null
   ensureDataDir()
+  // The output directory is the operator's choice (another drive, a UNC
+  // share); it degrades to data/ when unusable, see resolveDbBackupDir.
+  const backupDir = ensureBackupOutputDir()
   handle.pragma('wal_checkpoint(TRUNCATE)')
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
-  let backupPath = `${DB_FILE}.bak-${stamp}`
+  let backupPath = path.join(backupDir, `${path.basename(DB_FILE)}.bak-${stamp}`)
   // Same-second collision (a forced second backup): disambiguate with a
   // millisecond suffix instead of overwriting a backup that may itself be the
   // newest recoverable copy. backupStampMs ignores the suffix.
@@ -907,9 +930,11 @@ async function backupDatabaseFileAsync(): Promise<string | null> {
   autoBackupInFlight = true
   try {
     ensureDataDir()
+    // Same output-directory resolution as the synchronous writer above.
+    const backupDir = ensureBackupOutputDir()
     db.pragma('wal_checkpoint(TRUNCATE)')
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
-    let backupPath = `${DB_FILE}.bak-${stamp}`
+    let backupPath = path.join(backupDir, `${path.basename(DB_FILE)}.bak-${stamp}`)
     if (fs.existsSync(backupPath)) backupPath += `-${String(Date.now() % 1000).padStart(3, '0')}`
     const stagedPath = `${backupPath}.tmp-${process.pid}-${Date.now().toString(36)}`
     try {
@@ -1065,21 +1090,27 @@ function recoverInterruptedDatabaseRestore(): string | null {
 }
 
 function cleanupStaleBackupArtifacts(): void {
-  let entries: fs.Dirent[] = []
-  try {
-    entries = fs.readdirSync(DATA_DIR, { withFileTypes: true })
-  } catch { /* the data directory is about to be created anyway */ }
   const now = Date.now()
-  for (const entry of entries) {
-    if (!entry.isFile()) continue
-    const ageLimit = BACKUP_ARTIFACT_SWEEPS.find(([pattern]) => pattern.test(entry.name))?.[1]
-    if (ageLimit === undefined) continue
-    const fullPath = path.join(DATA_DIR, entry.name)
+  // Staging copies land next to their backup, so both the default data/
+  // directory and the configured output directory need the sweep.
+  const configured = resolveDbBackupDir()
+  const dirs = configured === DATA_DIR ? [DATA_DIR] : [DATA_DIR, configured]
+  for (const dir of dirs) {
+    let entries: fs.Dirent[] = []
     try {
-      if (now - fs.statSync(fullPath).mtimeMs < ageLimit) continue
-      fs.unlinkSync(fullPath)
-      console.log(`[data] removed stale backup artifact ${entry.name}`)
-    } catch { /* best effort — the next startup retries */ }
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch { /* the directory is about to be created anyway */ }
+    for (const entry of entries) {
+      if (!entry.isFile()) continue
+      const ageLimit = BACKUP_ARTIFACT_SWEEPS.find(([pattern]) => pattern.test(entry.name))?.[1]
+      if (ageLimit === undefined) continue
+      const fullPath = path.join(dir, entry.name)
+      try {
+        if (now - fs.statSync(fullPath).mtimeMs < ageLimit) continue
+        fs.unlinkSync(fullPath)
+        console.log(`[data] removed stale backup artifact ${entry.name}`)
+      } catch { /* best effort — the next startup retries */ }
+    }
   }
 }
 
@@ -1100,21 +1131,23 @@ function backupStampMs(name: string): number {
 // later (a bad import, an accidental bulk edit) still has an older copy to
 // restore from. Everything older goes, manifest included.
 function pruneDbBackups(): void {
-  const backups = listDbBackups() // ascending by name = ascending by time
+  // Ascending by name = ascending by time; each backup deletes in the
+  // directory it actually lives in (the configured output dir or legacy data/).
+  const backups = listDbBackupLocations()
   const now = Date.now()
   const keep = new Set<string>()
   let weeklyKept = false
   for (let i = backups.length - 1; i >= 0; i--) {
-    const name = backups[i]
+    const { name, dir } = backups[i]
     if (keep.size < DB_BACKUP_KEEP) { keep.add(name); continue }
     if (!weeklyKept && now - backupStampMs(name) >= DB_BACKUP_WEEKLY_TIER_MS) {
       keep.add(name)
       weeklyKept = true
       continue
     }
-    try { fs.unlinkSync(path.join(DATA_DIR, name)) } catch { /* already gone */ }
-    try { fs.unlinkSync(path.join(DATA_DIR, `${name}.manifest.json`)) } catch { /* already gone */ }
-    try { fs.unlinkSync(path.join(DATA_DIR, `${name}.job-journal.json`)) } catch { /* already gone */ }
+    try { fs.unlinkSync(path.join(dir, name)) } catch { /* already gone */ }
+    try { fs.unlinkSync(path.join(dir, `${name}.manifest.json`)) } catch { /* already gone */ }
+    try { fs.unlinkSync(path.join(dir, `${name}.job-journal.json`)) } catch { /* already gone */ }
   }
 }
 
@@ -2091,9 +2124,111 @@ function persistAllData(next: AppData, supplement?: Partial<SupplementalExport>,
 const DB_BACKUP_NAME_RE = /^videovault\.db\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}(-\d{3})?$/
 const LEGACY_BACKUP_NAME_RE = /^app-data\.json\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/
 
+// --- Configurable backup output directory ---
+// By default backups live beside the live database in data/. A backup on the
+// same disk as the library is not insurance against that disk dying, so the
+// operator can point the backup writer at another drive (or a UNC share). The
+// setting lives in the settings table, but boot-time disaster recovery runs
+// before any table is readable — a corrupt database is exactly the moment the
+// backup directory is needed most — so the value is mirrored to a one-line
+// sidecar file that costs nothing to keep current and needs no database.
+const BACKUP_DIR_SIDECAR = path.join(DATA_DIR, 'backup-dir.txt')
+
+function readSidecarBackupDir(): string | null {
+  try {
+    const raw = fs.readFileSync(BACKUP_DIR_SIDECAR, 'utf8').trim()
+    return raw || null
+  } catch { return null }
+}
+
+function writeSidecarBackupDir(dir: string | null): void {
+  try {
+    if (dir === null) {
+      fs.rmSync(BACKUP_DIR_SIDECAR, { force: true })
+      return
+    }
+    const staged = `${BACKUP_DIR_SIDECAR}.tmp-${process.pid}`
+    fs.writeFileSync(staged, `${dir}\n`, 'utf8')
+    fs.renameSync(staged, BACKUP_DIR_SIDECAR)
+  } catch (err) {
+    console.error('[backup] backup-dir sidecar write failed:', err instanceof Error ? err.message : err)
+  }
+}
+
+export function setDbBackupDir(dir: string | null): string {
+  const resolved = dir === null ? null : path.resolve(dir)
+  persistSettingScalar('dbBackupDir', resolved)
+  writeSidecarBackupDir(resolved)
+  return resolveDbBackupDir()
+}
+
+// The directory new backups are written to. A configured directory is
+// validated on every use: a vanished drive or a removed share must degrade to
+// the default location (with a loud note) instead of failing every daily
+// snapshot silently.
+export function resolveDbBackupDir(): string {
+  let configured: string | null = null
+  try {
+    const value = getSettingValue<string | null>('dbBackupDir', null)
+    if (typeof value === 'string' && value.trim()) configured = value
+  } catch { /* no database yet — the sidecar below answers */ }
+  if (configured === null) configured = readSidecarBackupDir()
+  if (!configured) return DATA_DIR
+  if (path.resolve(configured) === path.resolve(DATA_DIR)) return DATA_DIR
+  try {
+    fs.mkdirSync(configured, { recursive: true })
+    fs.accessSync(configured, fs.constants.W_OK)
+    return configured
+  } catch (err) {
+    console.error(`[backup] configured backup directory is unusable (${err instanceof Error ? err.message : err}) — falling back to ${DATA_DIR}`)
+    return DATA_DIR
+  }
+}
+
+// Resolve a backup NAME to its file: the configured directory wins, the legacy
+// data/ location answers for backups written before the setting existed (and
+// for recovery while the configured drive is offline).
+export function resolveDbBackupPath(name: string): string | null {
+  if (!DB_BACKUP_NAME_RE.test(name) && !LEGACY_BACKUP_NAME_RE.test(name)) return null
+  const configured = resolveDbBackupDir()
+  const dirs = configured === DATA_DIR ? [DATA_DIR] : [configured, DATA_DIR]
+  for (const dir of dirs) {
+    const candidate = path.join(dir, name)
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate
+    } catch { /* not here */ }
+  }
+  return null
+}
+
+interface DbBackupLocation { name: string; dir: string }
+
+function listDbBackupLocations(): DbBackupLocation[] {
+  const configured = resolveDbBackupDir()
+  const dirs = configured === DATA_DIR ? [DATA_DIR] : [configured, DATA_DIR]
+  const byName = new Map<string, string>()
+  for (const dir of dirs) {
+    let entries: string[] = []
+    try { entries = fs.readdirSync(dir) } catch { /* missing directory */ }
+    for (const name of entries) {
+      if (!DB_BACKUP_NAME_RE.test(name) && !LEGACY_BACKUP_NAME_RE.test(name)) continue
+      // The configured directory wins for a name that exists in both.
+      if (!byName.has(name)) byName.set(name, dir)
+    }
+  }
+  return [...byName.entries()]
+    .map(([name, dir]) => ({ name, dir }))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+}
+
+function ensureBackupOutputDir(): string {
+  const dir = resolveDbBackupDir()
+  fs.mkdirSync(dir, { recursive: true })
+  return dir
+}
+
 function listDbBackups(): string[] {
-  if (!fs.existsSync(DATA_DIR)) return []
-  return fs.readdirSync(DATA_DIR).filter(name => DB_BACKUP_NAME_RE.test(name)).sort()
+  return listDbBackupLocations().map(location => location.name)
 }
 
 function listLegacyBackups(): string[] {
@@ -2176,9 +2311,13 @@ function initializePersistence(): void {
     // Only when every backup fails does the server start from an empty one.
     let restoredFrom: string | null = null
     for (const candidate of listDbBackups().reverse()) {
+      // Backups may live in the configured output directory (which the sidecar
+      // still answers for while the database is unusable), not only in data/.
+      const candidatePath = resolveDbBackupPath(candidate)
+      if (!candidatePath) continue
       try {
         setAsideUnusableDatabase()
-        fs.copyFileSync(path.join(DATA_DIR, candidate), DB_FILE)
+        fs.copyFileSync(candidatePath, DB_FILE)
         openAndLoadDatabase()
         restoredFrom = candidate
         break
@@ -2326,11 +2465,11 @@ export interface DatabaseBackupEntry {
 }
 
 export function listDatabaseBackupsDetailed(): DatabaseBackupEntry[] {
-  return listDbBackups().map(name => {
+  return listDbBackupLocations().map(({ name, dir }) => {
     const entry: DatabaseBackupEntry = { name, createdAtMs: backupStampMs(name), sizeBytes: 0, manifest: null }
-    try { entry.sizeBytes = fs.statSync(path.join(DATA_DIR, name)).size } catch { /* vanished */ }
+    try { entry.sizeBytes = fs.statSync(path.join(dir, name)).size } catch { /* vanished */ }
     try {
-      const raw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, `${name}.manifest.json`), 'utf-8'))
+      const raw = JSON.parse(fs.readFileSync(path.join(dir, `${name}.manifest.json`), 'utf-8'))
       if (raw && typeof raw === 'object' && raw.caches && typeof raw.caches === 'object') {
         entry.manifest = {
           createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : entry.createdAtMs,
@@ -2437,7 +2576,8 @@ function restoreDatabaseBackupSync(name?: string): DatabaseRestoreResult {
   const target = name ?? backups[backups.length - 1]
   if (!target) throw new Error('No database backup exists to restore from')
   if (!backups.includes(target)) throw new Error(`Unknown backup: ${target}`)
-  const sourcePath = path.join(DATA_DIR, target)
+  const sourcePath = resolveDbBackupPath(target)
+  if (!sourcePath) throw new Error(`Unknown backup: ${target}`)
 
   // Stage the target's bytes first: the safety backup below lands in the same
   // directory with the same-second timestamp as the target in the common

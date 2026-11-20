@@ -71,24 +71,74 @@ function removeFromRegistry(videoId: string): void {
   writeRegistry(readRegistry().filter(row => row.videoId !== videoId))
 }
 
-// Assembles the downloaded stream into one Blob. Chunks accumulate as an
-// array and join into a single Blob at the end — the browser may spill Blob
-// backing storage to disk, which is what keeps this viable for large files.
-async function collectBlob(response: Response, onProgress?: (downloaded: number) => void): Promise<Blob> {
-  if (!response.body) return response.blob()
-  const reader = response.body.getReader()
-  const chunks: BlobPart[] = []
-  let downloaded = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    if (value) {
-      chunks.push(value)
-      downloaded += value.byteLength
-      onProgress?.(downloaded)
-    }
+// Streams the download straight into the Cache API: chunks flow through a
+// ReadableStream into cache.put, so the browser spills them to its disk-backed
+// storage as they arrive instead of accumulating every ArrayBuffer on the JS
+// heap (a 512 MB offline copy used to peak at 512 MB of heap — exactly on the
+// low-memory phones offline mode is for). The old assembly also lost everything
+// when the page closed mid-download; a failed or aborted put now leaves no
+// partial entry behind to masquerade as a complete download.
+//
+// Engines without a streaming cache.put reject the put; the error surfaces to
+// the user instead of silently buffering half a gigabyte — the offline limit
+// (512 MB) is above what any modern mobile browser should buffer in JS.
+async function saveResponseToCache(
+  cache: Cache,
+  key: string,
+  response: Response,
+  options: {
+    contentType: string
+    name: string
+    /** Hard stop while streaming: exceeding it errors the stream so nothing is stored. */
+    maxBytes?: number
+    onProgress?: (downloaded: number) => void
+  },
+): Promise<number> {
+  const storedHeaders = () => {
+    const headers = new Headers(response.headers)
+    headers.set('Content-Type', options.contentType)
+    headers.set('X-VV-Name', encodeURIComponent(options.name))
+    headers.set('X-VV-Saved-At', String(Date.now()))
+    return headers
   }
-  return new Blob(chunks)
+  if (!response.body) {
+    // No streaming body (very old engines): fall back to buffering.
+    const blob = await response.blob()
+    await cache.put(key, new Response(blob, { headers: storedHeaders() }))
+    return blob.size
+  }
+  const source = response.body.getReader()
+  let downloaded = 0
+  let streamError: unknown = null
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { done, value } = await source.read()
+      if (done) {
+        controller.close()
+        return
+      }
+      if (value) {
+        downloaded += value.byteLength
+        if (options.maxBytes !== undefined && downloaded > options.maxBytes) {
+          streamError = new Error(`The copy (${Math.round(downloaded / 1024 / 1024)} MB) exceeds the offline limit (${Math.round(options.maxBytes / 1024 / 1024)} MB)`)
+          controller.error(streamError)
+          return
+        }
+        options.onProgress?.(downloaded)
+        controller.enqueue(value)
+      }
+    },
+    async cancel(reason) {
+      await source.cancel(reason).catch(() => { /* the download is gone either way */ })
+    },
+  })
+  try {
+    await cache.put(key, new Response(stream, { headers: storedHeaders() }))
+  } catch (err) {
+    await cache.delete(key).catch(() => { /* nothing to clean */ })
+    throw streamError ?? err
+  }
+  return downloaded
 }
 
 export interface OfflineDownloadEvents {
@@ -151,17 +201,12 @@ export async function downloadVideoOffline(
   const response = await fetch(url, { credentials: 'same-origin' })
   if (!response.ok) throw new Error(`Download failed (HTTP ${response.status})`)
   if (response.status !== 200) throw new Error('The server answered a range request instead of the full file')
-  const blob = await collectBlob(response, downloaded => events.onProgress?.(downloaded, video.size))
-  const stored = new Response(blob, {
-    headers: {
-      'Content-Type': 'application/octet-stream',
-      'Content-Length': String(blob.size),
-      'X-VV-Name': encodeURIComponent(video.name),
-      'X-VV-Saved-At': String(Date.now()),
-    },
+  const size = await saveResponseToCache(cache, url, response, {
+    contentType: 'application/octet-stream',
+    name: video.name,
+    onProgress: downloaded => events.onProgress?.(downloaded, video.size),
   })
-  await cache.put(url, stored)
-  upsertRegistry({ videoId: video.id, name: video.name, size: blob.size, savedAt: Date.now() })
+  upsertRegistry({ videoId: video.id, name: video.name, size, savedAt: Date.now() })
 }
 
 export interface OfflineListEntry extends OfflineRegistryEntry {
@@ -350,20 +395,15 @@ async function downloadPreparedTranscode(
   const cache = await caches.open(OFFLINE_CACHE_NAME)
   const response = await fetch(`/api/videos/${id}/offline-file`, { credentials: 'same-origin' })
   if (!response.ok) throw new Error(`Offline copy download failed (HTTP ${response.status})`)
-  const blob = await collectBlob(response, downloaded => events.onProgress?.(downloaded, Math.max(1, video.size)))
-  if (blob.size > OFFLINE_MAX_FILE_BYTES) {
-    throw new Error(`Transcoded copy (${Math.round(blob.size / 1024 / 1024)} MB) exceeds the offline limit`)
-  }
-  const stored = new Response(blob, {
-    headers: {
-      'Content-Type': 'video/mp4',
-      'Content-Length': String(blob.size),
-      'X-VV-Name': encodeURIComponent(video.name),
-      'X-VV-Saved-At': String(Date.now()),
-    },
+  // The size cap is enforced while streaming: an over-limit copy errors the
+  // stream, so cache.put rejects and stores nothing.
+  const size = await saveResponseToCache(cache, offlineUrlFor(video.id), response, {
+    contentType: 'video/mp4',
+    name: video.name,
+    maxBytes: OFFLINE_MAX_FILE_BYTES,
+    onProgress: downloaded => events.onProgress?.(downloaded, Math.max(1, video.size)),
   })
-  await cache.put(offlineUrlFor(video.id), stored)
-  upsertRegistry({ videoId: video.id, name: video.name, size: blob.size, savedAt: Date.now() })
+  upsertRegistry({ videoId: video.id, name: video.name, size, savedAt: Date.now() })
   // The server-side copy served its purpose once downloaded.
   await fetch(`/api/videos/${id}/offline-file`, { method: 'DELETE', credentials: 'same-origin' }).catch(() => {})
 }

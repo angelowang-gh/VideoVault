@@ -38,6 +38,14 @@ function makeFakeSpawn() {
     // argument; extract the quoted paths and delete them, which is what a
     // successful SendToRecycleBin would look like to the caller.
     const script = Array.isArray(args) ? args.join(' ') : String(args ?? '')
+    if (script.includes('$items = @(')) {
+      // The presence-proof pass: every listed file counts as "in the bin".
+      const count = (script.match(/n='/g) || []).length
+      child.stdout = { on: (_evt, cb) => process.nextTick(() => cb(Buffer.from('1'.repeat(count)))) }
+    } else if (script.includes('BitBucket')) {
+      // The quota probe: no volume caps a quota.
+      child.stdout = { on: (_evt, cb) => process.nextTick(() => cb(Buffer.from('[]'))) }
+    }
     const matches = [...script.matchAll(/'((?:[^']|'')*)'/g)].map(match => match[1].replace(/''/g, "'"))
     setTimeout(() => {
       for (const candidate of matches) {

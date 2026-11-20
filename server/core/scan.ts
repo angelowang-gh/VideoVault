@@ -475,6 +475,15 @@ function invalidateScanCache(dirPath?: string): void {
   scanCacheGeneration++
   videoRawIndex = null
 }
+
+// A full scan over every loaded folder — with zero offline roots — has rebuilt
+// the snapshot table from fresh walks, so cold-start snapshots are trustworthy
+// again. Without this restore the global invalidation (batch ops, trash
+// empties, imports) disabled cold snapshots for the rest of the process, and
+// every later cold cache fell into a full synchronous tree walk.
+function restoreScanSnapshots(): void {
+  scanSnapshotsAllowed = true
+}
 // --- Library watching ---
 // The scan signature already catches tree changes lazily, but clients only
 // refetch when told to. Structure bumps (add/delete/move) restart the client's
@@ -678,6 +687,55 @@ function scanPathStatus(scanPath: string): ScanPathStatus {
   return 'online'
 }
 
+// --- Async health verdicts ---
+// A sync stat on a dead network share blocks the event loop for the whole SMB
+// connect timeout — the async twin answers off the request thread with a hard
+// timeout, so a hanging stat can never freeze playback and thumbnails. The
+// underlying fs promise may outlive the timeout (nothing can cancel a hung
+// SMB stat); the in-flight map keeps one job per path so the abandoned
+// promises do not pile up, and each job still settles within the budget.
+const SCAN_HEALTH_TIMEOUT_MS = 3000
+const healthInFlight = new Map<string, Promise<ScanPathStatus>>()
+
+function withHealthTimeout<T>(promise: Promise<T>, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${what} timed out`)), SCAN_HEALTH_TIMEOUT_MS)
+      timer.unref?.()
+    }),
+  ]).finally(() => clearTimeout(timer))
+}
+
+async function scanPathStatusAsync(scanPath: string): Promise<ScanPathStatus> {
+  const existing = healthInFlight.get(scanPath)
+  if (existing) return existing
+  const job = (async () => {
+    try {
+      const stat = await withHealthTimeout(fsp.stat(scanPath), `stat ${scanPath}`)
+      if (!stat.isDirectory()) return 'failed'
+      await withHealthTimeout(fsp.readdir(scanPath), `readdir ${scanPath}`)
+      return 'online'
+    } catch (err) {
+      if (err instanceof Error && err.message.endsWith('timed out')) return 'failed'
+      return (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'offline' : 'failed'
+    } finally {
+      healthInFlight.delete(scanPath)
+    }
+  })()
+  healthInFlight.set(scanPath, job)
+  return job
+}
+
+async function scanPathsHealthAsync(scanPaths: string[]): Promise<ScanPathHealth[]> {
+  return Promise.all(scanPaths.map(async scanPath => ({
+    path: scanPath,
+    status: await scanPathStatusAsync(scanPath),
+    unreadableDirs: scanUnreadableDirs.get(scanPath)?.size ?? 0,
+  })))
+}
+
 function scanPathsHealth(scanPaths: string[]): ScanPathHealth[] {
   return scanPaths.map(scanPath => ({
     path: scanPath,
@@ -693,26 +751,41 @@ export function scanUnreadableDirPaths(scanPath: string): string[] {
   return [...(scanUnreadableDirs.get(scanPath) ?? [])]
 }
 
-// The per-call verdict costs statSync + readdirSync on every scan root.
-// Pointed at a slow or unplugged network drive, one call can block the event
-// loop for the whole connect timeout — and the video-list endpoint used to
-// pay that on EVERY page request. In production the answer is therefore
-// cached briefly (the watchers and the background revalidation are the real
-// freshness mechanism; a path coming back online shows up within the TTL).
-// The test harness never marks production listening, so it keeps the live
-// per-call freshness its assertions rely on.
+// The per-call verdict costs a stat + readdir on every scan root. Pointed at a
+// slow or unplugged network drive, one call used to block the event loop for
+// the whole connect timeout — and the video-list endpoint paid that on EVERY
+// page request. In production the answer is therefore served from a short-TTL
+// cache that is refreshed OFF the event loop: the cached (possibly stale)
+// verdict answers instantly and the async twin re-probes in the background.
+// Until the first verdict arrives the answer fails closed ('offline'), which
+// only briefly gates destructive operations — never a wrong delete. The test
+// harness never marks production listening, so it keeps the live per-call
+// freshness its assertions rely on.
 const SCAN_HEALTH_CACHE_TTL_MS = 2000
 let scanHealthCache: { key: string; at: number; health: ScanPathHealth[] } | null = null
-function scanPathsHealthCached(scanPaths: string[]): ScanPathHealth[] {
-  if (productionListening) {
-    const key = JSON.stringify(scanPaths)
-    const cached = scanHealthCache
-    if (cached && cached.key === key && Date.now() - cached.at < SCAN_HEALTH_CACHE_TTL_MS) return cached.health
-    const health = scanPathsHealth(scanPaths)
-    scanHealthCache = { key, at: Date.now(), health }
-    return health
+let scanHealthRefresh: Promise<void> | null = null
+// `unknownVerdict` decides what a folder with no verdict yet answers:
+// - 'offline' (default, fail-closed): destructive gates and status displays
+//   prefer refusing over guessing.
+// - 'online': the library row builder walks the folder anyway — the walk
+//   itself records unreadable roots, so a dead share costs one slow walk and
+//   the snapshot machinery carries its videos forward; answering 'offline'
+//   here would blank the whole listing on the first request after boot.
+function scanPathsHealthCached(scanPaths: string[], unknownVerdict: 'offline' | 'online' = 'offline'): ScanPathHealth[] {
+  if (!productionListening) return scanPathsHealth(scanPaths)
+  const key = JSON.stringify(scanPaths)
+  const cached = scanHealthCache
+  if (cached && cached.key === key && Date.now() - cached.at < SCAN_HEALTH_CACHE_TTL_MS) return cached.health
+  if (!scanHealthRefresh) {
+    scanHealthRefresh = scanPathsHealthAsync(scanPaths)
+      .then(health => { scanHealthCache = { key, at: Date.now(), health } })
+      .catch(() => { /* keep the previous verdict; the next TTL expiry retries */ })
+      .finally(() => { scanHealthRefresh = null })
   }
-  return scanPathsHealth(scanPaths)
+  if (cached && cached.key === key) return cached.health
+  // No verdict for this folder set yet: answer the provisional health instead
+  // of blocking on a hanging SMB stat.
+  return scanPaths.map(scanPath => ({ path: scanPath, status: unknownVerdict, unreadableDirs: 0 }))
 }
 
 // True only when every loaded folder was fully readable for this scan.
@@ -770,21 +843,24 @@ function purgeVideoData(data: AppData, videoId: string) {
 // Cross-device renames fail, so a move falls back to copy + verify + unlink.
 // The verify is a full chunk-by-chunk byte comparison: a size check alone once
 // passed a truncated or mid-write copy (equal sizes, different bytes) and then
-// deleted the only source copy the user had.
-export function verifyCopiedFile(from: string, to: string): void {
-  if (fs.statSync(from).size !== fs.statSync(to).size) {
+// deleted the only source copy the user had. Async because these calls used to
+// run on the request thread: a 4 GB cross-drive copy held the whole event loop
+// (every HLS stream, thumbnail and API call frozen) for the duration.
+export async function verifyCopiedFile(from: string, to: string): Promise<void> {
+  const [fromStat, toStat] = await Promise.all([fsp.stat(from), fsp.stat(to)])
+  if (fromStat.size !== toStat.size) {
     throw new Error('cross-drive copy could not be verified')
   }
   const chunkSize = 1024 * 1024
   const sourceBuffer = Buffer.alloc(chunkSize)
   const targetBuffer = Buffer.alloc(chunkSize)
-  const sourceFd = fs.openSync(from, 'r')
-  const targetFd = fs.openSync(to, 'r')
+  const sourceFd = await fsp.open(from, 'r')
+  const targetFd = await fsp.open(to, 'r')
   try {
     let position = 0
     for (;;) {
-      const sourceBytes = fs.readSync(sourceFd, sourceBuffer, 0, chunkSize, position)
-      const targetBytes = fs.readSync(targetFd, targetBuffer, 0, chunkSize, position)
+      const sourceBytes = (await sourceFd.read(sourceBuffer, 0, chunkSize, position)).bytesRead
+      const targetBytes = (await targetFd.read(targetBuffer, 0, chunkSize, position)).bytesRead
       if (sourceBytes !== targetBytes
         || !sourceBuffer.subarray(0, sourceBytes).equals(targetBuffer.subarray(0, targetBytes))) {
         throw new Error('cross-drive copy could not be verified')
@@ -793,24 +869,23 @@ export function verifyCopiedFile(from: string, to: string): void {
       position += sourceBytes
     }
   } finally {
-    fs.closeSync(sourceFd)
-    fs.closeSync(targetFd)
+    await Promise.allSettled([sourceFd.close(), targetFd.close()])
   }
 }
 
-function moveVideoFile(from: string, to: string) {
+export async function moveVideoFile(from: string, to: string): Promise<void> {
   try {
-    fs.renameSync(from, to)
+    await fsp.rename(from, to)
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err
-    fs.copyFileSync(from, to)
+    await fsp.copyFile(from, to)
     try {
-      verifyCopiedFile(from, to)
+      await verifyCopiedFile(from, to)
     } catch (err) {
-      try { fs.rmSync(to, { force: true }) } catch { /* best effort */ }
+      try { await fsp.rm(to, { force: true }) } catch { /* best effort */ }
       throw err
     }
-    fs.rmSync(from, { force: true })
+    await fsp.rm(from, { force: true })
   }
 }
 // --- Raw video lookup index ---
@@ -897,8 +972,8 @@ export function getScanFreshnessStamp(scanPaths: string[]): string {
 }
 
 export {
-  generateVideoId, classifyDuration, classifyResolution, classifyOrientation, scanDirectoryRaw, invalidateScanCache, scanDirectory,
-  getActiveVideoIds, noteLibraryStructureChanged, syncLibraryWatchers, closeLibraryWatchers, purgeVideoData, moveVideoFile,
-  lookupVideoRaw, findVideo, scanPathStatus, scanPathsHealth, scanPathsHealthCached, isScanComplete, scheduleScanRevalidate,
+  generateVideoId, pathFingerprint, classifyDuration, classifyResolution, classifyOrientation, scanDirectoryRaw, invalidateScanCache, restoreScanSnapshots, scanDirectory,
+  getActiveVideoIds, noteLibraryStructureChanged, syncLibraryWatchers, closeLibraryWatchers, purgeVideoData,
+  lookupVideoRaw, findVideo, scanPathStatus, scanPathsHealth, scanPathsHealthAsync, scanPathsHealthCached, isScanComplete, scheduleScanRevalidate,
   inferVideoYear, seedScanPathDefaults, applyScanPathDefaults,
 }

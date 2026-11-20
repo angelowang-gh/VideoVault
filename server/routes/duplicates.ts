@@ -8,7 +8,7 @@ import { VIDEO_EXTENSIONS } from '../core/paths'
 import { generateVideoId, purgeVideoData, invalidateScanCache } from '../core/scan'
 import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { capabilityAtLeast } from '../core/capability'
-import { deleteToRecycleBin } from '../core/recycle'
+import { deleteToRecycleBin, verifyInRecycleBinBatch } from '../core/recycle'
 import { resolveVideosForFileOps } from './library'
 import { restoreFromRecycleBin } from './trash'
 import { compareStableIds } from './people'
@@ -973,15 +973,25 @@ app.post('/api/video-duplicates/resolve', async (req, res) => {
   const kept: Array<{ id: string; error: string }> = []
   const snapshot = readLibrarySnapshotRows()
   let snapshotChanged = false
+  // Same presence proof as the batch-delete route: a donor that Windows really
+  // deleted (full-bin dialog answered with Yes) must not get a restorable
+  // record. A donor is redundant by definition, so an unverified one is simply
+  // purged without a trash entry.
+  let verified: boolean[]
+  try {
+    verified = await verifyInRecycleBinBatch(donors.map(donor => ({ name: donor.name, size: donor.size })))
+  } catch {
+    verified = donors.map(() => false)
+  }
   try {
     withDbTransaction(() => {
-      for (const donor of donors) {
+      for (const [index, donor] of donors.entries()) {
         if (fs.existsSync(donor.path)) {
           kept.push({ id: donor.id, error: 'file still exists (locked or cancelled)' })
           continue
         }
         deleted.push(donor.id)
-        stashDeletedVideo(data, donor)
+        if (verified[index]) stashDeletedVideo(data, donor)
         purgeVideoData(data, donor.id)
         if (snapshot[donor.id]) { delete snapshot[donor.id]; snapshotChanged = true }
       }

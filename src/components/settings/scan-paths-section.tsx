@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { FolderPlus, FolderOpen, SlidersHorizontal, Trash2, Loader2, Wand2 } from 'lucide-react'
+import { FolderPlus, FolderOpen, SlidersHorizontal, Trash2, Loader2, Wand2, ArrowRightLeft } from 'lucide-react'
 import { api, isLocalClient } from '@/lib/api'
 import { Button } from '../ui/button'
 import { FolderPicker } from '../folder-picker'
@@ -197,6 +197,149 @@ function DefaultsDialog({
   )
 }
 
+// Path remap: video ids hash the absolute path, so renaming a root folder on
+// disk (or moving the library to another drive) would re-id the whole subtree
+// at the next scan and detach tags, ratings, progress, faces and collections.
+// The remap migrates the recorded ids to the new prefix before any rescan.
+function RemapDialog({
+  scanPath,
+  onClose,
+  onRemapped,
+}: {
+  scanPath: string
+  onClose: () => void
+  onRemapped: (newPath: string) => Promise<void>
+}) {
+  const dialogRef = useNativeModal()
+  const [picking, setPicking] = useState(false)
+  const [target, setTarget] = useState('')
+  const [jobId, setJobId] = useState<string | null>(null)
+  const [progress, setProgress] = useState<Awaited<ReturnType<typeof api.pollScanPathRemap>> | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const start = async () => {
+    if (busy || !target) return
+    setBusy(true)
+    try {
+      const { jobId: id } = await api.startScanPathRemap(scanPath, target)
+      setJobId(id)
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Failed to start the remap', 'error')
+      setBusy(false)
+    }
+  }
+
+  // Poll the job until a terminal state; the server keeps the result for a
+  // few minutes, so a slow reader still gets the verdict.
+  useEffect(() => {
+    if (!jobId) return
+    let cancelled = false
+    const poll = async () => {
+      try {
+        const next = await api.pollScanPathRemap(jobId)
+        if (cancelled) return
+        setProgress(next)
+        if (next.state === 'done' || next.state === 'failed') return
+      } catch { /* transient — keep polling */ }
+      if (!cancelled) setTimeout(() => void poll(), 800)
+    }
+    void poll()
+    return () => { cancelled = true }
+  }, [jobId])
+
+  const finished = progress?.state === 'done' || progress?.state === 'failed'
+  const close = async () => {
+    if (progress?.state === 'done') {
+      // The server already swapped the configured folders; refresh the store
+      // list (and the library) from what the server answers.
+      try { await onRemapped(target) } catch { /* the section still shows the old list */ }
+    }
+    onClose()
+  }
+
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-labelledby="scan-path-remap-title"
+      onCancel={e => { e.preventDefault(); if (!finished) onClose() }}
+      onClick={e => { e.preventDefault(); if (e.target === e.currentTarget && !finished) onClose() }}
+      className="m-auto w-[calc(100%-2rem)] max-w-md overflow-hidden rounded-xl border border-border bg-card p-0 text-foreground shadow-card-hover backdrop:bg-black/70"
+    >
+      <div className="p-4" onClick={e => e.stopPropagation()}>
+        <h3 id="scan-path-remap-title" className="flex items-center gap-2 text-sm font-semibold">
+          <ArrowRightLeft className="h-4 w-4 text-primary" />
+          Re-attach metadata to a moved folder
+        </h3>
+        <p className="mt-1 break-all text-[11px] text-muted-foreground" title={scanPath}>{scanPath}</p>
+        {!progress ? (
+          <>
+            <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+              Renamed this folder on disk, or moved it to another drive? Video ids come from the
+              full path, so a plain rescan would detach tags, ratings, watch progress, faces and
+              collections from every video under it. Pick the folder&apos;s new location and the
+              recorded ids are migrated to it before the next scan. Files are never moved by this
+              action.
+            </p>
+            <div className="mt-3 flex gap-2">
+              <Button variant="outline" size="sm" className="h-8 px-3 text-xs" onClick={() => setPicking(true)}>
+                <FolderOpen className="mr-1 h-3.5 w-3.5" />
+                Pick new location
+              </Button>
+              {target && <span className="min-w-0 flex-1 truncate self-center text-xs text-foreground" title={target}>{target}</span>}
+            </div>
+            <div className="mt-4 flex justify-end gap-2">
+              <Button variant="outline" size="sm" className="h-8 px-3 text-xs" onClick={onClose}>Cancel</Button>
+              <Button size="sm" className="h-8 px-3 text-xs" disabled={!target || busy} onClick={() => void start()}>
+                {busy && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}
+                Remap
+              </Button>
+            </div>
+          </>
+        ) : progress.state === 'failed' ? (
+          <>
+            <p role="alert" className="mt-2 text-xs text-destructive">Remap failed: {progress.error ?? 'unknown error'}</p>
+            <p className="mt-1 text-xs text-muted-foreground">Nothing was changed — the operation rolls back as a whole.</p>
+            <div className="mt-4 flex justify-end">
+              <Button variant="outline" size="sm" className="h-8 px-3 text-xs" onClick={() => void close()}>Close</Button>
+            </div>
+          </>
+        ) : (
+          <>
+            <p className="mt-2 text-xs text-foreground" role="status">
+              {progress.state === 'done'
+                ? `Remapped ${progress.migratedCount} of ${progress.total} video(s) to the new location.`
+                : `Remapping ${progress.migratedCount}/${progress.total}${progress.current ? ` — ${progress.current}` : ''}…`}
+            </p>
+            {progress.unmatched.length > 0 && (
+              <div className="mt-2 max-h-32 space-y-1 overflow-y-auto scrollbar-thin rounded-lg border border-dashed border-border p-2">
+                <p className="text-[11px] text-muted-foreground">
+                  {progress.unmatched.length} file(s) were not found at the new location and keep their old
+                  records — move them there (or restore the folder) and remap again, or clean them up via the
+                  orphan report.
+                </p>
+                {progress.unmatched.map(entry => (
+                  <p key={entry.path} className="break-all text-[11px] text-muted-foreground" title={entry.path}>{entry.name}</p>
+                ))}
+              </div>
+            )}
+            {progress.state === 'done' && (
+              <div className="mt-4 flex justify-end">
+                <Button size="sm" className="h-8 px-3 text-xs" onClick={() => void close()}>Done</Button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+      <FolderPicker
+        open={picking}
+        title="Pick the folder's new location"
+        onClose={() => setPicking(false)}
+        onPick={folder => { setTarget(folder); setPicking(false) }}
+      />
+    </dialog>
+  )
+}
+
 export function ScanPathsSection({
   scanPaths,
   countries,
@@ -216,6 +359,7 @@ export function ScanPathsSection({
   const [health, setHealth] = useState<ScanPathHealth[]>([])
   const [defaultsMap, setDefaultsMap] = useState<Record<string, ScanPathDefault | null>>({})
   const [editing, setEditing] = useState<string | null>(null)
+  const [remapping, setRemapping] = useState<string | null>(null)
   const { confirm, dialog } = useConfirm()
 
   // Removal is destructive: confirm first, then wait for the server before
@@ -333,6 +477,13 @@ export function ScanPathsSection({
                 {isLocalClient && (
                   <>
                     <button
+                      onClick={() => setRemapping(p)}
+                      title="Folder renamed or moved on disk? Re-attach tags, ratings, progress and faces to the new location"
+                      className="rounded-md p-1.5 text-muted-foreground hover:bg-surface-foreground/5 hover:text-foreground transition-smooth"
+                    >
+                      <ArrowRightLeft className="h-4 w-4" />
+                    </button>
+                    <button
                       onClick={() => setEditing(p)}
                       title={hasDefaults ? `Default metadata: ${Object.entries(defaults).map(([key, value]) => `${key} ${value}`).join(', ')}` : 'Set default metadata for new videos in this folder'}
                       className={`rounded-md p-1.5 transition-smooth ${hasDefaults ? 'text-primary hover:bg-primary/10' : 'text-muted-foreground hover:bg-surface-foreground/5 hover:text-foreground'}`}
@@ -368,6 +519,13 @@ export function ScanPathsSection({
           initial={draftFromDefaults(defaultsMap[editing] ?? undefined)}
           onClose={() => setEditing(null)}
           onChanged={patch => setDefaultsMap(previous => ({ ...previous, ...patch }))}
+        />
+      )}
+      {isLocalClient && remapping && (
+        <RemapDialog
+          scanPath={remapping}
+          onClose={() => setRemapping(null)}
+          onRemapped={onAdd}
         />
       )}
       {dialog}

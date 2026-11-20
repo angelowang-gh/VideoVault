@@ -441,3 +441,61 @@ test('irreversible deletes stay host-only even for a same-origin LAN client', as
   })
   assert.equal(hostCollectionDelete.status, 200, hostCollectionDelete.text)
 })
+
+// The dev Vite proxy (vite.config sets xfwd) appends the real client address
+// to X-Forwarded-For. A loopback peer carrying that header is unwound: a LAN
+// visitor behind `vite --host` must lose the local-only gates, while the
+// host's own browser behind the same proxy stays local. A direct client's
+// forged header is still ignored — only a loopback socket is unwound.
+test('the dev vite proxy is unwound from X-Forwarded-For on loopback peers', async t => {
+  const f = await fixture(t)
+
+  // LAN device behind the proxy: loopback socket + forwarded LAN address.
+  const proxiedLan = await f.server.request('GET', '/api/library-version', {
+    remoteAddress: '127.0.0.1',
+    headers: { 'X-Forwarded-For': '192.168.1.50' },
+  })
+  assert.equal(proxiedLan.status, 200, proxiedLan.text)
+  assert.equal(proxiedLan.body.data.local, false, 'a proxied LAN visitor must not read as local')
+  const proxiedBrowse = await f.server.request('GET', '/api/browse-dir', {
+    remoteAddress: '127.0.0.1',
+    headers: { 'X-Forwarded-For': '192.168.1.50' },
+  })
+  assert.equal(proxiedBrowse.status, 403, proxiedBrowse.text)
+  assert.match(proxiedBrowse.body.error, /only available to local clients/)
+
+  // The host's own browser behind the same proxy: forwarded loopback.
+  const proxiedHost = await f.server.request('GET', '/api/browse-dir', {
+    remoteAddress: '127.0.0.1',
+    headers: { 'X-Forwarded-For': '127.0.0.1' },
+  })
+  assert.equal(proxiedHost.status, 200, proxiedHost.text)
+
+  // The host browsing via its own LAN address behind the proxy keeps host
+  // capability, exactly like a direct connection from that interface.
+  const ownAddress = Object.values(os.networkInterfaces())
+    .flat()
+    .filter(Boolean)
+    .find(address => !address.internal && (address.family === 'IPv4' || address.family === 4))
+  if (ownAddress) {
+    const proxiedSelfLan = await f.server.request('GET', '/api/browse-dir', {
+      remoteAddress: '127.0.0.1',
+      headers: { 'X-Forwarded-For': ownAddress.address },
+    })
+    assert.equal(proxiedSelfLan.status, 200, proxiedSelfLan.text)
+  }
+
+  // A direct LAN client forging the header gains nothing: its socket is not
+  // loopback, so the header is ignored outright.
+  const forged = await f.server.request('GET', '/api/browse-dir', {
+    remoteAddress: LAN_CLIENT,
+    headers: { 'X-Forwarded-For': '127.0.0.1' },
+  })
+  assert.equal(forged.status, 403, forged.text)
+
+  // No forwarded header: the loopback socket still means local, unchanged.
+  const directHost = await f.server.request('GET', '/api/browse-dir', {
+    remoteAddress: '127.0.0.1',
+  })
+  assert.equal(directHost.status, 200, directHost.text)
+})

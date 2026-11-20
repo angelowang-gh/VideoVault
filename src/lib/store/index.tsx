@@ -119,6 +119,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     showSettings: false,
     selectionMode: false,
     selectedVideoIds: [],
+    moveProgress: null,
     lastScanMigrations: [],
     lastScanMigrationRejections: [],
     shuffleSeed: initialViewFromLocation().shuffleSeed ?? null,
@@ -796,21 +797,43 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // The server moves files into the recycle bin; whatever vanished is gone from
   // the library together with its metadata, faces and thumbnail caches.
-  const deleteVideos = useCallback(async (videoIds: string[]) => {
+  const deleteVideos = useCallback(async (videoIds: string[], options: { permanent?: boolean } = {}) => {
     // Keep the server's per-file reasons: "3 of 10 could not be deleted" without
     // saying why is exactly the silent failure the batch bar had.
-    const { deleted, kept } = await api.deleteVideos(videoIds)
+    const { deleted, kept, permanentDeleted } = await api.deleteVideos(videoIds, options)
     if (deleted.length > 0) {
       const removed = new Set(deleted)
       setState(s => ({ ...s, videos: s.videos.filter(v => !removed.has(v.id)) }))
       await refreshFaces()
       await refreshTrash()
     }
-    return { deleted, kept: kept ?? [] }
+    return { deleted, kept: kept ?? [], permanentDeleted: permanentDeleted ?? [] }
   }, [refreshFaces, refreshTrash])
 
   const moveVideos = useCallback(async (videoIds: string[], targetPath: string) => {
-    const { moved, failed } = await api.moveVideos(videoIds, targetPath)
+    // The move runs as a server-side job (cross-drive copies take minutes);
+    // poll until the final state, mirroring live progress into the store for
+    // the move dialog. A same-drive rename still answers on the first tick.
+    const { batchId } = await api.startBatchMove(videoIds, targetPath)
+    setState(s => ({ ...s, moveProgress: { movedCount: 0, total: videoIds.length, current: null } }))
+    let final: Awaited<ReturnType<typeof api.pollBatchMoveProgress>>
+    try {
+      for (;;) {
+        await new Promise(resolve => setTimeout(resolve, 1000))
+        const progress = await api.pollBatchMoveProgress(batchId)
+        setState(s => ({ ...s, moveProgress: { movedCount: progress.movedCount, total: progress.total, current: progress.current } }))
+        if (progress.state === 'done' || progress.state === 'failed') {
+          final = progress
+          break
+        }
+      }
+    } finally {
+      setState(s => ({ ...s, moveProgress: null }))
+    }
+    if (final.state === 'failed') {
+      throw new Error(final.error ?? 'Batch move failed')
+    }
+    const { moved, failed } = final
     if (moved.length > 0) {
       const byOldId = new Map(moved.map(m => [m.oldId, m]))
       setState(s => ({

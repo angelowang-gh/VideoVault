@@ -65,13 +65,13 @@ test('verifyCopiedFile compares bytes, not just sizes', async t => {
   const same = Buffer.alloc(3 * 1024 * 1024 + 17, 9)
   fs.writeFileSync(path.join(root, 'a.mp4'), same)
   fs.writeFileSync(path.join(root, 'b.mp4'), same)
-  verify(path.join(root, 'a.mp4'), path.join(root, 'b.mp4'))
+  await verify(path.join(root, 'a.mp4'), path.join(root, 'b.mp4'))
 
   const emptyA = path.join(root, 'empty-a')
   const emptyB = path.join(root, 'empty-b')
   fs.writeFileSync(emptyA, '')
   fs.writeFileSync(emptyB, '')
-  verify(emptyA, emptyB)
+  await verify(emptyA, emptyB)
 
   // Equal size, different bytes — the case the old size-only check missed.
   const base = Buffer.alloc(1024 * 1024 + 5, 7)
@@ -79,12 +79,12 @@ test('verifyCopiedFile compares bytes, not just sizes', async t => {
   const flipped = Buffer.from(base)
   flipped[1024 * 512] ^= 0xff
   fs.writeFileSync(path.join(root, 'corrupt.mp4'), flipped)
-  assert.throws(() => verify(path.join(root, 'good.mp4'), path.join(root, 'corrupt.mp4')),
+  await assert.rejects(() => verify(path.join(root, 'good.mp4'), path.join(root, 'corrupt.mp4')),
     /could not be verified/)
 
   // Different sizes are refused up front.
   fs.writeFileSync(path.join(root, 'short.mp4'), Buffer.alloc(10))
-  assert.throws(() => verify(path.join(root, 'good.mp4'), path.join(root, 'short.mp4')),
+  await assert.rejects(() => verify(path.join(root, 'good.mp4'), path.join(root, 'short.mp4')),
     /could not be verified/)
 
   // Move semantics end to end: the verified copy deletes the source, the
@@ -92,5 +92,5 @@ test('verifyCopiedFile compares bytes, not just sizes', async t => {
   // rename-free path — rename succeeds on one drive, so exercise the
   // copy+verify branch by verifying after a manual copyFileSync.
   fs.copyFileSync(path.join(root, 'good.mp4'), path.join(root, 'moved.mp4'))
-  verify(path.join(root, 'good.mp4'), path.join(root, 'moved.mp4'))
+  await verify(path.join(root, 'good.mp4'), path.join(root, 'moved.mp4'))
 })

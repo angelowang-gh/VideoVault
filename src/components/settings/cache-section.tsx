@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { api, isLocalClient } from '@/lib/api'
 import { usePoll } from '@/lib/use-poll'
-import { Trash2, Image, RefreshCw, Loader2, DatabaseBackup, Undo2 } from 'lucide-react'
+import { Trash2, Image, RefreshCw, Loader2, DatabaseBackup, Undo2, FolderOpen, HardDriveDownload } from 'lucide-react'
 import { Button } from '../ui/button'
+import { FolderPicker } from '../folder-picker'
 import { formatFileSize } from '@/lib/utils'
 import { toast } from '../ui/toast'
 import { useConfirm } from '../ui/confirm'
@@ -206,18 +207,43 @@ export function CacheSection() {
 function DatabaseBackupsPanel() {
   const { confirm, dialog } = useConfirm()
   const [backups, setBackups] = useState<DatabaseBackupEntry[] | null>(null)
+  const [backupDir, setBackupDir] = useState<string | null>(null)
   const [result, setResult] = useState<DatabaseRestoreResult | null>(null)
   const [restoring, setRestoring] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  const [pickingDir, setPickingDir] = useState(false)
+  const [dirBusy, setDirBusy] = useState(false)
 
   const load = () => {
     setLoading(true)
     api.getDbBackups()
-      .then(data => setBackups(data.backups))
+      .then(data => {
+        setBackups(data.backups)
+        setBackupDir(data.backupDir)
+      })
       .catch(err => toast(`Could not load backups: ${(err as Error).message}`, 'error'))
       .finally(() => setLoading(false))
   }
   useEffect(load, [])
+
+  // Snapshots written next to the library's own data/ die with that disk.
+  // Pointing the writer at another drive (or a UNC share) is what makes them
+  // real disaster-recovery copies.
+  const changeBackupDir = async (dir: string | null) => {
+    setDirBusy(true)
+    try {
+      const { backupDir: effective } = await api.setDbBackupDir(dir)
+      setBackupDir(effective)
+      toast(dir === null
+        ? 'Backups are written to the default data/ location again'
+        : `Backups are now written to ${effective}`, 'success')
+      load()
+    } catch (err) {
+      toast(`Could not change the backup directory: ${(err as Error).message}`, 'error')
+    } finally {
+      setDirBusy(false)
+    }
+  }
 
   const restore = async (backup: DatabaseBackupEntry) => {
     const ok = await confirm(
@@ -251,6 +277,28 @@ function DatabaseBackupsPanel() {
       <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
         The server snapshots the database daily and keeps a 7-day tier. Restoring swaps the live database for the chosen snapshot — the current state is backed up first, so a wrong restore can be undone by restoring again.
       </p>
+      {backupDir && (
+        <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-border bg-background/50 px-2.5 py-1.5">
+          <HardDriveDownload className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1 break-all text-[11px] text-muted-foreground">
+            Backups are written to <span className="font-mono text-foreground">{backupDir}</span> — a
+            different drive or network share survives a failure of the library disk.
+          </span>
+          <Button variant="outline" size="sm" className="h-7 px-2 text-[11px]" disabled={dirBusy} onClick={() => setPickingDir(true)}>
+            <FolderOpen className="mr-1 h-3 w-3" />
+            Change…
+          </Button>
+          <Button variant="ghost" size="sm" className="h-7 px-2 text-[11px]" disabled={dirBusy} onClick={() => void changeBackupDir(null)}>
+            Reset
+          </Button>
+        </div>
+      )}
+      <FolderPicker
+        open={pickingDir}
+        title="Pick a backup output directory (another drive or network share)"
+        onClose={() => setPickingDir(false)}
+        onPick={folder => { setPickingDir(false); void changeBackupDir(folder) }}
+      />
       {backups && backups.length === 0 && (
         <p className="mt-2 text-xs text-muted-foreground">No backups yet — one is written automatically after the first data change.</p>
       )}

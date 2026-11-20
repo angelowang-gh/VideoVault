@@ -1,9 +1,10 @@
 import path from 'path'
+import fs from 'fs'
 import type { AppData, Profile } from '../core/types'
 import { app } from '../app'
-import { loadData, persistAllData, replaceState, backupDatabaseFile, DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_SHOTS_CACHE_LIMIT_BYTES, listDatabaseBackupsDetailed, restoreDatabaseBackup, readSupplementalExport, readEngineSettings, ENGINE_SETTING_KEYS, defaultMeta } from '../core/data'
+import { loadData, persistAllData, replaceState, backupDatabaseFile, DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_SHOTS_CACHE_LIMIT_BYTES, listDatabaseBackupsDetailed, restoreDatabaseBackup, readSupplementalExport, readEngineSettings, ENGINE_SETTING_KEYS, defaultMeta, setDbBackupDir, resolveDbBackupDir } from '../core/data'
 import type { SupplementalExport, DeletedVideoRecord } from '../core/data'
-import { DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS } from '../core/paths'
+import { DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, DATA_DIR } from '../core/paths'
 import { isLocalControlRequest } from '../core/access'
 import { syncLibraryWatchers } from '../core/scan'
 
@@ -562,7 +563,51 @@ app.get('/api/library/db-backups', (req, res) => {
     res.status(403).json({ success: false, error: 'Backup management is only available to local clients' })
     return
   }
-  res.json({ success: true, data: { backups: listDatabaseBackupsDetailed() } })
+  res.json({ success: true, data: { backups: listDatabaseBackupsDetailed(), backupDir: resolveDbBackupDir() } })
+})
+
+// The backup output directory. Snapshots written next to the library's own
+// data/ die with that disk; pointing the writer at another drive (or a UNC
+// share) is what turns the daily snapshots into real disaster-recovery copies.
+// `dir: null` reverts to the default location.
+app.put('/api/library/db-backup-dir', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Backup management is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const body = req.body ?? {}
+  if (body.dir !== null && typeof body.dir !== 'string') {
+    res.status(400).json({ success: false, error: 'dir must be a directory path or null' })
+    return
+  }
+  let resolved: string | null = null
+  if (typeof body.dir === 'string') {
+    const trimmed = body.dir.trim()
+    if (!trimmed) {
+      res.status(400).json({ success: false, error: 'A directory path is required (send null to reset)' })
+      return
+    }
+    resolved = path.resolve(trimmed)
+    if (resolved === path.resolve(DATA_DIR)) {
+      res.status(400).json({ success: false, error: 'Use null to reset the output directory to the default data/ location' })
+      return
+    }
+    try {
+      fs.mkdirSync(resolved, { recursive: true })
+      const probe = path.join(resolved, `.videovault-backup-test-${process.pid}`)
+      fs.writeFileSync(probe, 'ok')
+      fs.rmSync(probe, { force: true })
+    } catch (err) {
+      res.status(400).json({ success: false, error: `Directory is not writable: ${err instanceof Error ? err.message : 'unknown error'}` })
+      return
+    }
+  }
+  const backupDir = setDbBackupDir(resolved)
+  res.json({ success: true, data: { backupDir } })
 })
 
 app.post('/api/library/db-backups/restore', async (req, res) => {
