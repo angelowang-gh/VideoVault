@@ -379,7 +379,7 @@ async function downloadPreparedTranscode(
     body: '{}',
     credentials: 'same-origin',
   })
-  if (!prepare.ok) throw new Error(prepare.status === 403 ? '离线转码需要管理口令登录' : `Transcode prepare failed (HTTP ${prepare.status})`)
+  if (!prepare.ok) throw new Error(prepare.status === 403 ? 'Offline transcoding requires signing in with the manager password' : `Transcode prepare failed (HTTP ${prepare.status})`)
   // Poll readiness; a big file transcodes for a while, so the budget is generous.
   const deadline = Date.now() + 30 * 60 * 1000
   for (;;) {

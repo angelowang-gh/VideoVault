@@ -1,8 +1,9 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useApp } from '@/lib/store'
 import { api } from '@/lib/api'
 import { usePoll } from '@/lib/use-poll'
-import { BarChart3, Loader2, Pause, Play } from 'lucide-react'
+import { canInstall, onInstallAvailabilityChange, promptInstall } from '@/lib/pwa-install'
+import { BarChart3, Loader2, Pause, Play, Smartphone } from 'lucide-react'
 import { formatFileSize } from '@/lib/utils'
 import { Button } from '../ui/button'
 import { toast } from '../ui/toast'
@@ -82,6 +83,7 @@ export function StatsSection() {
         <BarChart3 className="h-5 w-5 text-primary" />
         <h3 className="text-sm font-semibold text-foreground">Library Overview</h3>
       </div>
+      <InstallCard />
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <StatTile label="Total videos" value={String(stats.total)} />
         <StatTile
@@ -219,6 +221,39 @@ function HealthRow({ label, value, alert }: { label: string; value: string; aler
     <div className="flex items-center gap-2 text-xs">
       <span className="w-20 shrink-0 text-muted-foreground">{label}</span>
       <span className={alert ? 'break-words text-destructive' : 'text-foreground'}>{value}</span>
+    </div>
+  )
+}
+
+// Explicit install button for the PWA. Chromium fires `beforeinstallprompt`
+// once the install criteria are met; capturing it lets the user install from
+// here instead of hunting for the browser's address-bar icon. iOS Safari has
+// no such event — the card simply never renders there.
+function InstallCard() {
+  const [available, setAvailable] = useState(canInstall)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => onInstallAvailabilityChange(() => setAvailable(canInstall)), [])
+
+  if (!available) return null
+  const install = async () => {
+    setBusy(true)
+    const outcome = await promptInstall()
+    setBusy(false)
+    if (outcome === 'accepted') toast('Installing — find VideoVault on your home screen / app list', 'success')
+  }
+  return (
+    <div className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-border p-3">
+      <div className="min-w-0">
+        <p className="text-sm text-foreground">Install this app</p>
+        <p className="mt-0.5 text-xs text-muted-foreground">
+          Adds VideoVault to the home screen / app list with its own window — no browser address bar.
+        </p>
+      </div>
+      <Button size="sm" disabled={busy} onClick={() => void install()}>
+        {busy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Smartphone className="mr-1 h-3.5 w-3.5" />}
+        Install
+      </Button>
     </div>
   )
 }

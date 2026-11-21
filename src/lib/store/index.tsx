@@ -57,8 +57,8 @@ const LIBRARY_POLL_INTERVAL_MS = 5000
 const MERGE_WATCHED_FIELDS = ['rating', 'country', 'scene', 'person', 'title', 'year', 'favorite'] as const
 type MergeWatchedField = typeof MERGE_WATCHED_FIELDS[number]
 const MERGE_WATCHED_LABELS: Record<MergeWatchedField, string> = {
-  rating: '评分', country: '国家 / 地区', scene: '场景', person: '人物',
-  title: '标题', year: '年份', favorite: '收藏',
+  rating: 'rating', country: 'country', scene: 'scene', person: 'person',
+  title: 'title', year: 'year', favorite: 'favorite',
 }
 // A local edit that never comes back as a delta (server restart drops the ring,
 // or the video left the loaded window) must not stay armed forever.
@@ -616,8 +616,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return touched ? { ...s, videos } : s
     })
     if (overwritten.length > 0) {
-      const labels = overwritten.map(field => MERGE_WATCHED_LABELS[field]).join('、')
-      toast(`另一台设备覆盖了本机的修改（${labels}）`, 'info')
+      const labels = overwritten.map(field => MERGE_WATCHED_LABELS[field]).join(', ')
+      toast(`Another device overwrote this device's edits (${labels})`, 'info')
     }
   }, [])
 

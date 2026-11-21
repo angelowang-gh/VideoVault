@@ -3,6 +3,7 @@ import { api, isLocalClient } from '@/lib/api'
 import { toast } from '@/components/ui/toast'
 import { cn } from '@/lib/utils'
 import { Button } from './ui/button'
+import { useConfirm } from './ui/confirm'
 import { ChevronDown, UserRound, Trash2, KeyRound, Plus } from 'lucide-react'
 
 // Household profile switcher: pick the member whose progress, ratings and
@@ -28,10 +29,15 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
   const [open, setOpen] = useState(false)
   const [pendingPin, setPendingPin] = useState<ProfileInfo | null>(null)
   const [pinInput, setPinInput] = useState('')
+  // Setting a PIN reuses the same modal shape as entering one — window.prompt
+  // cannot validate the 4-8 digit rule or block on it.
+  const [pinSetup, setPinSetup] = useState<ProfileInfo | null>(null)
+  const [pinSetupInput, setPinSetupInput] = useState('')
   const [newName, setNewName] = useState<string | null>(null)
   const [renaming, setRenaming] = useState<ProfileInfo | null>(null)
   const [renameInput, setRenameInput] = useState('')
   const containerRef = useRef<HTMLDivElement>(null)
+  const { confirm, dialog } = useConfirm()
 
   const load = (signal?: AbortSignal) => {
     api.getProfiles(signal)
@@ -92,10 +98,10 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
     if (!name) return
     try {
       await api.createProfile(name)
-      toast(`成员「${name}」已创建`)
+      toast(`Member "${name}" created`)
       load()
     } catch (err) {
-      toast(err instanceof Error ? err.message : '创建成员失败', 'error')
+      toast(err instanceof Error ? err.message : 'Failed to create the member', 'error')
     }
   }
 
@@ -106,21 +112,22 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
     if (!name) return
     try {
       await api.renameProfile(renaming.id, name)
-      toast('成员已改名')
+      toast('Member renamed')
       load()
     } catch (err) {
-      toast(err instanceof Error ? err.message : '改名失败', 'error')
+      toast(err instanceof Error ? err.message : 'Rename failed', 'error')
     }
   }
 
   const removeProfile = async (profile: ProfileInfo) => {
-    if (!window.confirm(`删除成员「${profile.name}」?该成员的观看进度、评分与收藏将一并删除。`)) return
+    const ok = await confirm(`Delete member "${profile.name}"?\nThe member's watch progress, ratings and favorites are deleted with it.`)
+    if (!ok) return
     try {
       await api.deleteProfile(profile.id)
-      toast(`成员「${profile.name}」已删除`)
+      toast(`Member "${profile.name}" deleted`)
       load()
     } catch (err) {
-      toast(err instanceof Error ? err.message : '删除成员失败', 'error')
+      toast(err instanceof Error ? err.message : 'Failed to delete the member', 'error')
     }
   }
 
@@ -128,25 +135,32 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
     if (profile.hasPin) {
       try {
         await api.setProfilePin(profile.id, null)
-        toast(`已清除「${profile.name}」的 PIN`)
+        toast(`PIN removed from "${profile.name}"`)
         load()
       } catch (err) {
-        toast(err instanceof Error ? err.message : '清除 PIN 失败', 'error')
+        toast(err instanceof Error ? err.message : 'Failed to remove the PIN', 'error')
       }
       return
     }
-    const pin = window.prompt(`为「${profile.name}」设置 4-8 位数字 PIN(切换进入时需要),留空取消:`)
-    if (pin === null) return
+    setPinSetup(profile)
+    setPinSetupInput('')
+  }
+
+  const commitPinSetup = async () => {
+    const profile = pinSetup
+    if (!profile) return
+    const pin = pinSetupInput
     if (!/^\d{4,8}$/.test(pin)) {
-      toast('PIN 必须是 4-8 位数字', 'error')
+      toast('The PIN must be 4-8 digits', 'error')
       return
     }
+    setPinSetup(null)
     try {
       await api.setProfilePin(profile.id, pin)
-      toast(`「${profile.name}」已受 PIN 保护`)
+      toast(`"${profile.name}" is now PIN-protected`)
       load()
     } catch (err) {
-      toast(err instanceof Error ? err.message : '设置 PIN 失败', 'error')
+      toast(err instanceof Error ? err.message : 'Failed to set the PIN', 'error')
     }
   }
 
@@ -156,7 +170,7 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
         variant="outline"
         size="sm"
         className={cn('gap-1.5', compact && 'px-2')}
-        title="当前成员(观看进度、评分与收藏按成员分开)"
+        title="Current member (watch progress, ratings and favorites are kept per member)"
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen(value => !value)}
@@ -168,25 +182,49 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
         <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
       </Button>
 
-      {pendingPin && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onMouseDown={() => setPendingPin(null)}>
+      {(pendingPin || pinSetup) && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onMouseDown={() => { setPendingPin(null); setPinSetup(null) }}>
           <div className="w-72 rounded-lg border border-border bg-background p-4 shadow-lg" onMouseDown={event => event.stopPropagation()}>
-            <p className="mb-2 text-sm font-medium">输入「{pendingPin.name}」的 PIN</p>
-            <input
-              autoFocus
-              type="password"
-              inputMode="numeric"
-              value={pinInput}
-              onChange={event => setPinInput(event.target.value.replace(/\D/g, ''))}
-              onKeyDown={event => { if (event.key === 'Enter') void confirmPin() }}
-              className="w-full rounded-md border border-border bg-surface px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-primary"
-              placeholder="4-8 位数字"
-              aria-label="Profile PIN"
-            />
-            <div className="mt-3 flex justify-end gap-2">
-              <Button variant="ghost" size="sm" onClick={() => setPendingPin(null)}>取消</Button>
-              <Button size="sm" onClick={() => void confirmPin()}>进入</Button>
-            </div>
+            {pendingPin ? (
+              <>
+                <p className="mb-2 text-sm font-medium">Enter the PIN for &ldquo;{pendingPin.name}&rdquo;</p>
+                <input
+                  autoFocus
+                  type="password"
+                  inputMode="numeric"
+                  value={pinInput}
+                  onChange={event => setPinInput(event.target.value.replace(/\D/g, ''))}
+                  onKeyDown={event => { if (event.key === 'Enter') void confirmPin() }}
+                  className="w-full rounded-md border border-border bg-surface px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-primary"
+                  placeholder="4-8 digits"
+                  aria-label="Profile PIN"
+                />
+                <div className="mt-3 flex justify-end gap-2">
+                  <Button variant="ghost" size="sm" onClick={() => setPendingPin(null)}>Cancel</Button>
+                  <Button size="sm" onClick={() => void confirmPin()}>Enter</Button>
+                </div>
+              </>
+            ) : pinSetup ? (
+              <>
+                <p className="mb-2 text-sm font-medium">Set a PIN for &ldquo;{pinSetup.name}&rdquo;</p>
+                <input
+                  autoFocus
+                  type="password"
+                  inputMode="numeric"
+                  value={pinSetupInput}
+                  onChange={event => setPinSetupInput(event.target.value.replace(/\D/g, ''))}
+                  onKeyDown={event => { if (event.key === 'Enter') void commitPinSetup() }}
+                  className="w-full rounded-md border border-border bg-surface px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-primary"
+                  placeholder="4-8 digits"
+                  aria-label="New profile PIN"
+                />
+                <p className="mt-1.5 text-xs text-muted-foreground">Required when switching into this member. 4-8 digits.</p>
+                <div className="mt-3 flex justify-end gap-2">
+                  <Button variant="ghost" size="sm" onClick={() => setPinSetup(null)}>Cancel</Button>
+                  <Button size="sm" onClick={() => void commitPinSetup()}>Save</Button>
+                </div>
+              </>
+            ) : null}
           </div>
         </div>
       )}
@@ -208,21 +246,21 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
                 </span>
                 <span className="truncate">{profile.name}</span>
                 {profile.hasPin && <KeyRound className="h-3 w-3 shrink-0 text-muted-foreground" />}
-                {profile.id === state.current && <span className="ml-auto text-xs text-muted-foreground">当前</span>}
+                {profile.id === state.current && <span className="ml-auto text-xs text-muted-foreground">current</span>}
               </button>
               {isLocalClient && (
                 <div className="flex shrink-0 items-center pr-1 opacity-0 transition-opacity group-hover:opacity-100">
                   <button
-                    title={profile.hasPin ? '清除 PIN' : '设置 PIN'}
-                    aria-label={profile.hasPin ? '清除 PIN' : '设置 PIN'}
+                    title={profile.hasPin ? 'Remove PIN' : 'Set PIN'}
+                    aria-label={profile.hasPin ? 'Remove PIN' : 'Set PIN'}
                     className="rounded p-1 text-muted-foreground hover:text-foreground"
                     onClick={() => void togglePin(profile)}
                   >
                     <KeyRound className="h-3.5 w-3.5" />
                   </button>
                   <button
-                    title="改名"
-                    aria-label="改名成员"
+                    title="Rename"
+                    aria-label="Rename member"
                     className="rounded p-1 text-muted-foreground hover:text-foreground"
                     onClick={() => { setRenaming(profile); setRenameInput(profile.name) }}
                   >
@@ -230,8 +268,8 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
                   </button>
                   {profile.id !== 'default' && (
                     <button
-                      title="删除成员"
-                      aria-label="删除成员"
+                      title="Delete member"
+                      aria-label="Delete member"
                       className="rounded p-1 text-muted-foreground hover:text-destructive"
                       onClick={() => void removeProfile(profile)}
                     >
@@ -251,7 +289,7 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
                   onClick={() => setNewName('')}
                   className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
                 >
-                  <Plus className="h-3.5 w-3.5" /> 新建成员
+                  <Plus className="h-3.5 w-3.5" /> New member
                 </button>
               ) : (
                 <div className="flex items-center gap-1 px-1 py-1">
@@ -259,13 +297,13 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
                     autoFocus
                     value={newName}
                     maxLength={40}
-                    placeholder="成员昵称"
+                    placeholder="Member name"
                     onChange={event => setNewName(event.target.value)}
                     onKeyDown={event => { if (event.key === 'Enter') void createProfile(); if (event.key === 'Escape') setNewName(null) }}
                     className="min-w-0 flex-1 rounded-md border border-border bg-surface px-2 py-1 text-sm outline-none focus:ring-1 focus:ring-primary"
                   />
-                  <Button size="sm" variant="ghost" onClick={() => setNewName(null)}>取消</Button>
-                  <Button size="sm" onClick={() => void createProfile()}>添加</Button>
+                  <Button size="sm" variant="ghost" onClick={() => setNewName(null)}>Cancel</Button>
+                  <Button size="sm" onClick={() => void createProfile()}>Add</Button>
                 </div>
               )}
             </div>
@@ -276,7 +314,7 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
       {renaming && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onMouseDown={() => setRenaming(null)}>
           <div className="w-72 rounded-lg border border-border bg-background p-4 shadow-lg" onMouseDown={event => event.stopPropagation()}>
-            <p className="mb-2 text-sm font-medium">重命名成员</p>
+            <p className="mb-2 text-sm font-medium">Rename member</p>
             <input
               autoFocus
               value={renameInput}
@@ -284,15 +322,16 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
               onChange={event => setRenameInput(event.target.value)}
               onKeyDown={event => { if (event.key === 'Enter') void commitRename() }}
               className="w-full rounded-md border border-border bg-surface px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-primary"
-              aria-label="成员昵称"
+              aria-label="Member name"
             />
             <div className="mt-3 flex justify-end gap-2">
-              <Button variant="ghost" size="sm" onClick={() => setRenaming(null)}>取消</Button>
-              <Button size="sm" onClick={() => void commitRename()}>保存</Button>
+              <Button variant="ghost" size="sm" onClick={() => setRenaming(null)}>Cancel</Button>
+              <Button size="sm" onClick={() => void commitRename()}>Save</Button>
             </div>
           </div>
         </div>
       )}
+      {dialog}
     </div>
   )
 }

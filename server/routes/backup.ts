@@ -416,7 +416,7 @@ function validateImportedAppData(raw: unknown): { data: AppData; supplement?: Pa
     shotsCacheLimitBytes: Number.isInteger(value.shotsCacheLimitBytes)
       ? (value.shotsCacheLimitBytes as number)
       : DEFAULT_SHOTS_CACHE_LIMIT_BYTES,
-    dlnaEnabled: typeof value.dlnaEnabled === 'boolean' ? value.dlnaEnabled : true,
+    dlnaEnabled: typeof value.dlnaEnabled === 'boolean' ? value.dlnaEnabled : false,
     faceProcessed,
     faces,
     faceClusters,

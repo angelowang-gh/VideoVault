@@ -133,6 +133,10 @@ async function fixture(t) {
   assert.equal(scan.status, 200, scan.text)
   const warm = await server.request('GET', '/api/videos')
   assert.equal(warm.status, 200)
+  // DLNA defaults OFF since the hardening round (the protocol cannot
+  // authenticate): every DLNA test opts in explicitly.
+  const enable = await server.request('PUT', '/api/library/dlna', { body: { enabled: true } })
+  assert.equal(enable.status, 200, enable.text)
   return { root, server, library, clipId: generateVideoId(clipPath), nestedId: generateVideoId(nestedPath) }
 }
 

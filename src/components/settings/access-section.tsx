@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
-import { getAuthStatus, getAllowedHosts, setAccessPassword, setManagerPassword } from '@/lib/api'
-import { Lock, Loader2 } from 'lucide-react'
+import { getAuthStatus, getAllowedHosts, setAccessPassword, setManagerPassword, clientSecurity } from '@/lib/api'
+import { Lock, Loader2, ShieldCheck, Tv, Wifi, WifiOff } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Button } from '../ui/button'
 import { useConfirm } from '../ui/confirm'
@@ -101,6 +101,7 @@ export function AccessSection() {
         <Lock className="h-5 w-5 text-primary" />
         <h3 className="text-sm font-semibold text-foreground">Access Password</h3>
       </div>
+      <SecurityStatusCard passwordEnabled={enabled} />
       <p className="mb-3 text-xs text-muted-foreground">
         With a password set, every browser on the LAN must sign in once at <code className="rounded bg-surface-hover px-1">/auth</code> before it can browse, stream, or write metadata. The host machine stays trusted without signing in. Sessions last 30 days; changing the password signs all devices out. While protection is on, DLNA sharing is disabled.
       </p>
@@ -209,5 +210,60 @@ export function AccessSection() {
       )}
       {dialog}
     </section>
+  )
+}
+
+// Cross-dimension posture summary: password, DLNA and binding are three
+// different settings that together decide who can reach this server, but they
+// used to live on separate pages. One card answers "am I exposed?" at a
+// glance; the loud case is an open (password-less) instance listening on
+// every interface.
+function SecurityStatusCard({ passwordEnabled }: { passwordEnabled: boolean | null }) {
+  const dlnaOn = clientSecurity.dlnaEnabled
+  const loopback = clientSecurity.bindLoopback
+  const exposed = passwordEnabled === false && !loopback
+  return (
+    <div className={cn(
+      'mb-3 rounded-lg border p-3',
+      exposed ? 'border-amber-500/40 bg-amber-500/10' : 'border-border bg-surface',
+    )}>
+      <div className="flex items-center gap-2">
+        <ShieldCheck className={cn('h-4 w-4', exposed ? 'text-amber-400' : 'text-primary')} />
+        <h4 className="text-xs font-semibold text-foreground">Security status</h4>
+        {exposed && (
+          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-medium text-amber-400">open instance</span>
+        )}
+      </div>
+      <ul className="mt-2 space-y-1 text-xs">
+        <li className="flex items-center gap-2 text-muted-foreground">
+          <Lock className="h-3 w-3 shrink-0" />
+          <span>
+            Access password:{' '}
+            <span className={passwordEnabled ? 'text-foreground' : 'text-amber-400'}>
+              {passwordEnabled === null ? 'checking…' : passwordEnabled ? 'on' : 'off — LAN can browse and edit metadata'}
+            </span>
+          </span>
+        </li>
+        <li className="flex items-center gap-2 text-muted-foreground">
+          <Tv className="h-3 w-3 shrink-0" />
+          <span>
+            DLNA sharing:{' '}
+            <span className="text-foreground">{dlnaOn ? 'on — announced to the whole network (no password possible)' : 'off (default)'}</span>
+          </span>
+        </li>
+        <li className="flex items-center gap-2 text-muted-foreground">
+          {loopback ? <WifiOff className="h-3 w-3 shrink-0" /> : <Wifi className="h-3 w-3 shrink-0" />}
+          <span>
+            Listening:{' '}
+            <span className="text-foreground">{loopback ? 'loopback only — this machine only' : 'every network interface — the LAN can connect'}</span>
+          </span>
+        </li>
+      </ul>
+      {exposed && (
+        <p className="mt-2 text-[11px] text-amber-400">
+          Set an access password (below) or start with <code className="rounded bg-surface-hover px-1">VIDEOVAULT_BIND=loopback</code> if this network is shared.
+        </p>
+      )}
+    </div>
   )
 }

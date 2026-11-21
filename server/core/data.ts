@@ -70,7 +70,11 @@ function applyDataMigrations(data: AppData): AppData {
   if (!data.scanPathDefaults) data.scanPathDefaults = {}
   if (typeof data.cacheLimitBytes !== 'number') data.cacheLimitBytes = DEFAULT_CACHE_LIMIT_BYTES
   if (typeof data.shotsCacheLimitBytes !== 'number') data.shotsCacheLimitBytes = DEFAULT_SHOTS_CACHE_LIMIT_BYTES
-  if (typeof data.dlnaEnabled !== 'boolean') data.dlnaEnabled = true
+  // DLNA defaults OFF since the 2026-11 hardening round: the protocol cannot
+  // authenticate, so open-by-default meant every fresh install announced the
+  // whole library to the LAN without asking. Instances that ever wrote the
+  // setting keep their choice — only the never-touched default changes.
+  if (typeof data.dlnaEnabled !== 'boolean') data.dlnaEnabled = false
   // Profiles arrived after the composite watch keys. A legacy JSON payload
   // (or an old test seed) keys watch rows by the bare video id — those rows
   // belong to the default profile, and that stays true no matter how the
@@ -717,7 +721,7 @@ function loadAllData(): AppData {
     convertQuality: readSettingScalar('convertQuality', 19),
     cacheLimitBytes: readSettingScalar('cacheLimitBytes', DEFAULT_CACHE_LIMIT_BYTES),
     shotsCacheLimitBytes: readSettingScalar('shotsCacheLimitBytes', DEFAULT_SHOTS_CACHE_LIMIT_BYTES),
-    dlnaEnabled: readSettingScalar('dlnaEnabled', true),
+    dlnaEnabled: readSettingScalar('dlnaEnabled', false),
     faceProcessed,
     faces,
     faceClusters,
@@ -1326,6 +1330,10 @@ function persistSetting(key: 'scanPaths' | 'countries' | 'scenes' | 'persons' | 
 }
 
 function persistTags(): void {
+  // A rename changes search haystacks and facet labels: the query-order memo
+  // keys on the facet version, so without this bump the 2s result cache kept
+  // answering the old tag name after a rename.
+  noteFacetsChanged()
   const write = db.transaction(() => {
     db.prepare('DELETE FROM tags').run()
     const insert = db.prepare('INSERT INTO tags (id, name, color) VALUES (?, ?, ?)')

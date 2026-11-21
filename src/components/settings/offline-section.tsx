@@ -22,30 +22,30 @@ export function OfflineSection() {
   useEffect(() => { load() }, [])
 
   const remove = async (videoId: string, name: string) => {
-    const ok = await confirm(`移除「${name}」的离线副本?`)
+    const ok = await confirm(`Remove the offline copy of "${name}"?`)
     if (!ok) return
     setBusy(true)
     try {
       await removeOfflineVideo(videoId)
-      toast('离线副本已移除', 'success')
+      toast('Offline copy removed', 'success')
       load()
     } catch (err) {
-      toast(err instanceof Error ? err.message : '移除失败', 'error')
+      toast(err instanceof Error ? err.message : 'Removal failed', 'error')
     } finally {
       setBusy(false)
     }
   }
 
   const clearAll = async () => {
-    const ok = await confirm('移除全部离线副本?')
+    const ok = await confirm('Remove every offline copy on this device?')
     if (!ok) return
     setBusy(true)
     try {
       await clearOfflineVideos()
-      toast('全部离线副本已移除', 'success')
+      toast('All offline copies removed', 'success')
       load()
     } catch (err) {
-      toast(err instanceof Error ? err.message : '清空失败', 'error')
+      toast(err instanceof Error ? err.message : 'Clearing failed', 'error')
     } finally {
       setBusy(false)
     }
@@ -62,12 +62,15 @@ export function OfflineSection() {
       {dialog}
       <h3 className="mb-2 text-sm font-semibold text-foreground">Offline Content</h3>
       <p className="mb-3 text-xs text-muted-foreground">
-        每台设备自己保存的离线视频副本(整文件下载,可断网播放;离线字幕与章节时间一并缓存)。副本保存在**本机浏览器的 Cache API** 中,不占用服务器磁盘,且**本设备上的全体成员可见**(切换成员不会隔离开线列表)。
+        Offline video copies saved by this device (whole-file download, playable without the network; offline
+        subtitles and chapter times are cached too). Copies live in <strong>this browser's Cache API</strong> —
+        no server disk usage — and are <strong>visible to every member on this device</strong> (switching
+        members does not isolate the offline list).
       </p>
       {items === null ? (
-        <div className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 animate-spin" /> 读取中…</div>
+        <div className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading…</div>
       ) : items.length === 0 ? (
-        <p className="text-xs text-muted-foreground">暂无离线副本。在播放页点「保存离线」即可下载。</p>
+        <p className="text-xs text-muted-foreground">No offline copies yet. Use "Save offline" on the player page.</p>
       ) : (
         <>
           <ul className="divide-y divide-border rounded-md border border-border">
@@ -75,12 +78,12 @@ export function OfflineSection() {
               <li key={item.videoId} className="flex items-center gap-3 px-3 py-2 text-xs">
                 <span className="min-w-0 flex-1 truncate text-foreground" title={item.name}>{item.name}</span>
                 <span className="shrink-0 text-muted-foreground">{formatBytes(item.size)}</span>
-                {!item.present && <span className="shrink-0 text-destructive">缓存已失效</span>}
+                {!item.present && <span className="shrink-0 text-destructive">evicted</span>}
                 <button
                   onClick={() => void remove(item.videoId, item.name)}
                   disabled={busy}
-                  title="移除离线副本"
-                  aria-label={`移除 ${item.name}`}
+                  title="Remove the offline copy"
+                  aria-label={`Remove ${item.name}`}
                   className="shrink-0 rounded p-1 text-muted-foreground hover:text-destructive disabled:opacity-40"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -90,10 +93,10 @@ export function OfflineSection() {
           </ul>
           <div className="mt-3 flex items-center justify-between">
             <span className="text-xs text-muted-foreground">
-              {estimate ? `浏览器存储占用 ${formatBytes(estimate.usageBytes)} / 配额约 ${formatBytes(estimate.quotaBytes)}` : ''}
+              {estimate ? `Browser storage used ${formatBytes(estimate.usageBytes)} / quota ≈ ${formatBytes(estimate.quotaBytes)}` : ''}
             </span>
             <Button size="sm" variant="outline" disabled={busy} onClick={() => void clearAll()}>
-              全部移除
+              Remove all
             </Button>
           </div>
         </>

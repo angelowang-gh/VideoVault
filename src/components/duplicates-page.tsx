@@ -63,19 +63,21 @@ export function DuplicatesPage() {
   const resolveGroup = async (group: string[]) => {
     const [keep, ...rest] = group
     const keeper = resolveAt(byId.get(keep))
+    const merging = [
+      migrate.tags && 'tags', migrate.rating && 'ratings', migrate.favorite && 'favorites', migrate.watch && 'watch progress',
+    ].filter(Boolean).join(', ') || 'nothing'
     const ok = await confirm(
-      `保留「${keeper?.name ?? keep}」,把其余 ${rest.length} 个副本的${[
-        migrate.tags && '标签', migrate.rating && '评分', migrate.favorite && '收藏', migrate.watch && '进度',
-      ].filter(Boolean).join('、') || '无'}并入后移入回收站?(可在回收站还原)`
+      `Keep "${keeper?.name ?? keep}" and recycle the other ${rest.length} copy(ies)?\n`
+      + `Merge ${merging} into the keeper first. Recycled copies can be restored from the recycle bin.`
     )
     if (!ok) return
     setBusy(true)
     try {
       const result = await api.resolveDuplicates({ keepVideoId: keep, deleteVideoIds: rest, migrate })
-      toast(`已保留 1 个,移除 ${result.deleted.length} 个副本(可在回收站还原)`, 'success')
+      toast(`Kept 1, recycled ${result.deleted.length} copy(ies) — restorable from the recycle bin`, 'success')
       await checkAllDuplicates()
     } catch (err) {
-      toast(err instanceof Error ? err.message : '处置失败', 'error')
+      toast(err instanceof Error ? err.message : 'Resolve failed', 'error')
     } finally {
       setBusy(false)
     }
@@ -89,16 +91,16 @@ export function DuplicatesPage() {
       <div className="mx-auto max-w-5xl px-6 py-6">
         <div className="mb-4 flex items-center justify-between">
           <div>
-            <h2 className="text-base font-semibold text-foreground">重复项处置</h2>
+            <h2 className="text-base font-semibold text-foreground">Duplicates</h2>
             <p className="text-xs text-muted-foreground">
               {groups.length > 0
-                ? `已确认 ${groups.length} 组重复(完整 SHA-256 校验)。每组选一个保留副本,其余进回收站。`
-                : '尚无已确认的重复组。点「扫描重复」开始全库比对。'}
+                ? `${groups.length} confirmed group(s) (full SHA-256 verified). Keep one copy per group; the rest go to the recycle bin.`
+                : 'No confirmed duplicate groups yet. Click "Scan for duplicates" to compare the whole library.'}
             </p>
           </div>
           <Button variant="outline" size="sm" disabled={scanning} onClick={() => checkAllDuplicates()}>
             {scanning ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanSearch className="h-4 w-4" />}
-            {scanning ? '扫描中…' : '扫描重复'}
+            {scanning ? 'Scanning…' : 'Scan for duplicates'}
           </Button>
         </div>
         {duplicateError && (
@@ -107,16 +109,16 @@ export function DuplicatesPage() {
         {groups.length === 0 && !scanning ? (
           <div className="rounded-lg border border-dashed border-border p-10 text-center text-sm text-muted-foreground">
             <Equal className="mx-auto mb-2 h-6 w-6" />
-            没有发现完全相同的文件。
+            No identical files found.
           </div>
         ) : (
           <div className="space-y-6">
             {groups.map((group, index) => (
               <div key={group.join(',')} className="rounded-lg border border-border bg-surface">
                 <div className="flex items-center justify-between border-b border-border px-4 py-2">
-                  <span className="text-xs font-medium text-muted-foreground">第 {index + 1} 组 · {group.length} 个副本</span>
+                  <span className="text-xs font-medium text-muted-foreground">Group {index + 1} · {group.length} copies</span>
                   <Button size="sm" variant="destructive" disabled={busy || group.length < 2} onClick={() => void resolveGroup(group)}>
-                    <Trash2 className="mr-1 h-3.5 w-3.5" /> 保留首个并移除其余
+                    <Trash2 className="mr-1 h-3.5 w-3.5" /> Keep first, recycle the rest
                   </Button>
                 </div>
                 <div className="grid gap-3 p-3" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(240px, 1fr))` }}>
@@ -136,7 +138,7 @@ export function DuplicatesPage() {
                           type="button"
                           onClick={() => navigate(`/video/${video.id}`)}
                           className="block w-full"
-                          title="打开播放页"
+                          title="Open in the player"
                         >
                           <img
                             src={getThumbnailUrl(video.id, video.meta.cover?.version)}
@@ -161,8 +163,8 @@ export function DuplicatesPage() {
                   })}
                 </div>
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-border px-4 py-2 text-xs text-muted-foreground">
-                  <span>并入保留副本:</span>
-                  {([['tags', '标签'], ['rating', '评分'], ['favorite', '收藏'], ['watch', '观看进度']] as const).map(([key, label]) => (
+                  <span>Merge into the keeper:</span>
+                  {([['tags', 'tags'], ['rating', 'rating'], ['favorite', 'favorite'], ['watch', 'watch progress']] as const).map(([key, label]) => (
                     <label key={key} className="flex items-center gap-1 cursor-pointer">
                       <input
                         type="checkbox"

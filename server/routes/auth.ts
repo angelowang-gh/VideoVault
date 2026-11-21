@@ -9,6 +9,8 @@ import {
   requestAuthenticated, destroyRequestSession, sanitizeNext,
   loginRateLimited, noteLoginFailure, noteLoginSuccess,
 } from '../core/auth'
+import { clientKey } from '../core/access'
+import { logInfo, logWarn } from '../core/logger'
 
 // --- /auth: the password gate's own surface ---
 // Reachable without a session by design (the gate exempts the prefix). The
@@ -117,10 +119,14 @@ app.post('/auth/login', express.json({ limit: '8kb' }), (req, res) => {
     : null
   if (role === null) {
     noteLoginFailure(req)
+    // Audit trail: the file logger is the only durable record of who tried to
+    // get in (the in-memory throttle map resets on restart).
+    logWarn(`[auth] failed login from ${clientKey(req)}`)
     res.status(401).json({ success: false, error: 'Wrong password' })
     return
   }
   noteLoginSuccess(req)
+  logInfo(`[auth] login ok from ${clientKey(req)} as ${role}`)
   sessionCookieHeader(req, res, createSession(role))
   res.json({ success: true, data: { next: sanitizeNext((req.body ?? {}).next) ?? '/' } })
 })

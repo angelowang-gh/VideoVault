@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
-import { api, isLocalClient } from '@/lib/api'
+import { api, clientSecurity, isLocalClient } from '@/lib/api'
 import { Tv } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { toast } from '../ui/toast'
+import { useConfirm } from '../ui/confirm'
 
 // LAN DLNA sharing: one switch that gates the SSDP heartbeat and the whole
 // DLNA HTTP surface, taking effect immediately. The watch-state caveat is
@@ -10,6 +11,7 @@ import { toast } from '../ui/toast'
 export function DlnaSection() {
   const [enabled, setEnabled] = useState<boolean | null>(null)
   const [busy, setBusy] = useState(false)
+  const { confirm, dialog } = useConfirm()
 
   useEffect(() => {
     api.getDlnaSettings().then(data => setEnabled(data.enabled)).catch(() => {})
@@ -17,6 +19,13 @@ export function DlnaSection() {
 
   const toggle = async () => {
     if (enabled === null || busy) return
+    // DLNA cannot authenticate: without the access password the announcement
+    // is open to the whole network, so enabling it in open mode is an explicit
+    // choice, not a side effect of flipping a switch.
+    if (!enabled && !clientSecurity.hasPassword) {
+      const ok = await confirm('No access password is set — DLNA will announce this library to every device on the network, and the DLNA protocol cannot require a password.\nEnable sharing anyway?')
+      if (!ok) return
+    }
     setBusy(true)
     const next = !enabled
     try {
@@ -71,6 +80,7 @@ export function DlnaSection() {
           </span>
         )}
       </div>
+      {dialog}
     </section>
   )
 }

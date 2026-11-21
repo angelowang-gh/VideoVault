@@ -387,7 +387,7 @@ export function CollectionsPage({ onSelectCollection }: { onSelectCollection: (i
                       onClick={() => setRenderLimits(current => ({ ...current, [collection.id]: collection.items.length }))}
                       className="text-xs text-primary hover:underline"
                     >
-                      显示全部 {collection.items.length} 条(首屏只渲染前 200 条以保持流畅)
+                      Show all {collection.items.length} entries (the first 200 render first to keep scrolling smooth)
                     </button>
                   </li>
                 )}

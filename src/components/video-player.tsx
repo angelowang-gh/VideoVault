@@ -2,7 +2,8 @@ import { useApp } from '@/lib/store'
 import { api, ApiError, getSubtitleUrl, getVideoStreamUrl, isLocalClient } from '@/lib/api'
 import { formatDuration } from '@/lib/utils'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
-import { Cast, Download, FolderOpen, Maximize } from 'lucide-react'
+import { useMediaSession } from './player/use-media-session'
+import { Cast, Download, FolderOpen, Maximize, PictureInPicture2 } from 'lucide-react'
 import { Button } from './ui/button'
 import { toast } from './ui/toast'
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react'
@@ -343,6 +344,41 @@ export function VideoPlayerPage() {
   // and hls.js attachment. Every fatal path drops back to the decode-failure
   // panel via onUnplayable.
   const { hlsMode, hlsStatus, lastError: hlsLastError, quality: hlsQuality, audio: hlsAudio, start: startHls, stop: stopHls, setQuality: setHlsQuality, setAudio: setHlsAudio } = useHlsPlayback(videoId, videoRef, markDecodeFailed)
+  // Lock screen / headset / car-screen control (no-op on browsers without the
+  // API). The element key mirrors the <video> remount key below.
+  useMediaSession(
+    video ? { id: video.id, title: video.meta?.title ?? video.name } : null,
+    videoRef,
+    `${decodeRetry}:${hlsMode}:${isOfflinePlayback}`,
+  )
+  // Picture-in-picture: Chrome/Edge/Safari desktop and Android Chrome. The
+  // floating window plays even when the tab is hidden, so it is offered
+  // regardless of offline/online playback.
+  const [pipActive, setPipActive] = useState(false)
+  const pipSupported = typeof document !== 'undefined' && document.pictureInPictureEnabled === true
+  // React's types have no pictureinpicture event props; track the state with
+  // native listeners bound to the current element (same remount deps as the
+  // other element-bound effects).
+  useEffect(() => {
+    const el = videoRef.current
+    if (!el) return
+    const enter = () => setPipActive(true)
+    const leave = () => setPipActive(false)
+    el.addEventListener('enterpictureinpicture', enter)
+    el.addEventListener('leavepictureinpicture', leave)
+    return () => {
+      el.removeEventListener('enterpictureinpicture', enter)
+      el.removeEventListener('leavepictureinpicture', leave)
+    }
+  }, [videoId, decodeRetry, hlsMode, isOfflinePlayback])
+  const togglePip = async () => {
+    const el = videoRef.current
+    if (!el) return
+    try {
+      if (document.pictureInPictureElement) await document.exitPictureInPicture()
+      else await el.requestPictureInPicture()
+    } catch { /* the element may not have metadata yet; the native button still works */ }
+  }
   // Chromecast sender: the Cast button only appears in Chrome (the only
   // browser with the Cast SDK), and pushes the direct /video-stream URL to
   // the Default Media Receiver with a LAN-reachable absolute address.
@@ -1034,6 +1070,16 @@ export function VideoPlayerPage() {
             >
               <Maximize className="h-4 w-4" />
             </button>
+            {pipSupported && (
+              <button
+                onClick={() => void togglePip()}
+                title={pipActive ? 'Exit picture-in-picture' : 'Picture-in-picture'}
+                aria-pressed={pipActive}
+                className="rounded-md bg-background/70 px-1.5 py-1.5 text-muted-foreground transition-smooth hover:text-foreground"
+              >
+                <PictureInPicture2 className="h-4 w-4" />
+              </button>
+            )}
             <OfflineSaveButton video={video} />
             <SubtitleMenu
               tracks={playbackTracks?.subtitles ?? []}

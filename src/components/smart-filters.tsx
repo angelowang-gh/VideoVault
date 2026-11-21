@@ -6,6 +6,7 @@ import type { Filters } from '@/lib/store/types'
 import type { SortField, SortDirection } from '@/lib/types'
 import { useApp } from '@/lib/store'
 import { toast } from './ui/toast'
+import { useConfirm } from './ui/confirm'
 import { Bookmark, Plus, Trash2, Pencil } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
@@ -25,6 +26,9 @@ export function SmartFiltersSection({ onApply }: { onApply?: () => void }) {
   const { applyFilters } = useApp()
   const [items, setItems] = useState<SavedFilterInfo[] | null>(null)
   const [counts, setCounts] = useState<Record<string, number | '…'>>({})
+  const [renaming, setRenaming] = useState<SavedFilterInfo | null>(null)
+  const [renameInput, setRenameInput] = useState('')
+  const { confirm, dialog } = useConfirm()
 
   const load = useCallback((signal?: AbortSignal) => {
     api.getSavedFilters(signal)
@@ -64,23 +68,26 @@ export function SmartFiltersSection({ onApply }: { onApply?: () => void }) {
   }
 
   const remove = async (item: SavedFilterInfo) => {
-    if (!window.confirm(`删除智能片单「${item.name}」?(不会删除任何视频)`)) return
+    const ok = await confirm(`Delete the smart collection "${item.name}"?\nNo videos are deleted — only the saved search.`)
+    if (!ok) return
     try {
       await api.deleteSavedFilter(item.id)
       notifySavedFiltersChanged()
     } catch (err) {
-      toast(err instanceof Error ? err.message : '删除失败', 'error')
+      toast(err instanceof Error ? err.message : 'Delete failed', 'error')
     }
   }
 
-  const rename = async (item: SavedFilterInfo) => {
-    const name = window.prompt('新的片单名称:', item.name)
-    if (name === null || !name.trim()) return
+  const commitRename = async () => {
+    const item = renaming
+    const name = renameInput.trim()
+    setRenaming(null)
+    if (!item || !name) return
     try {
-      await api.updateSavedFilter(item.id, { name: name.trim() })
+      await api.updateSavedFilter(item.id, { name })
       notifySavedFiltersChanged()
     } catch (err) {
-      toast(err instanceof Error ? err.message : '改名失败', 'error')
+      toast(err instanceof Error ? err.message : 'Rename failed', 'error')
     }
   }
 
@@ -88,13 +95,13 @@ export function SmartFiltersSection({ onApply }: { onApply?: () => void }) {
 
   return (
     <div>
-      <p className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">智能片单</p>
+      <p className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Smart collections</p>
       {items.map(item => (
         <div key={item.id} className="group flex items-center pr-2">
           <button
             type="button"
             onClick={() => apply(item)}
-            title={`应用筛选:${Object.entries(item.criteria).map(([key, value]) => `${key}=${value}`).join(', ')}`}
+            title={`Apply filters: ${Object.entries(item.criteria).map(([key, value]) => `${key}=${value}`).join(', ')}`}
             className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-3 py-1.5 text-left text-sm text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
           >
             <Bookmark className="h-3.5 w-3.5 shrink-0" />
@@ -106,16 +113,16 @@ export function SmartFiltersSection({ onApply }: { onApply?: () => void }) {
           {canManage() && (
             <span className="flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100">
               <button
-                title="改名"
-                aria-label="重命名智能片单"
-                onClick={() => void rename(item)}
+                title="Rename"
+                aria-label="Rename smart collection"
+                onClick={() => { setRenaming(item); setRenameInput(item.name) }}
                 className="rounded p-1 text-muted-foreground hover:text-foreground"
               >
                 <Pencil className="h-3 w-3" />
               </button>
               <button
-                title="删除"
-                aria-label="删除智能片单"
+                title="Delete"
+                aria-label="Delete smart collection"
                 onClick={() => void remove(item)}
                 className="rounded p-1 text-muted-foreground hover:text-destructive"
               >
@@ -125,6 +132,35 @@ export function SmartFiltersSection({ onApply }: { onApply?: () => void }) {
           )}
         </div>
       ))}
+      {renaming && (
+        <div className="px-3 py-1.5">
+          <input
+            autoFocus
+            value={renameInput}
+            maxLength={60}
+            onKeyDown={event => { if (event.key === 'Enter') void commitRename(); if (event.key === 'Escape') setRenaming(null) }}
+            onChange={event => setRenameInput(event.target.value)}
+            className="h-7 w-full rounded-md border border-border bg-background px-2 text-xs outline-none focus:ring-1 focus:ring-primary"
+            aria-label="Smart collection name"
+          />
+          <div className="mt-1.5 flex justify-end gap-1.5">
+            <button
+              onClick={() => setRenaming(null)}
+              className="rounded-md px-1.5 py-1 text-xs text-muted-foreground hover:text-foreground"
+            >
+              Cancel
+            </button>
+            <button
+              onClick={() => void commitRename()}
+              disabled={!renameInput.trim()}
+              className="rounded-md bg-primary px-2 py-1 text-xs text-primary-foreground disabled:opacity-40"
+            >
+              Save
+            </button>
+          </div>
+        </div>
+      )}
+      {dialog}
     </div>
   )
 }
@@ -153,12 +189,12 @@ export function SaveSmartFilterButton() {
         shuffleSeed,
       )
       await api.createSavedFilter(trimmed, criteria)
-      toast(`智能片单「${trimmed}」已保存`, 'success')
+      toast(`Smart collection "${trimmed}" saved`, 'success')
       setNaming(false)
       setName('')
       notifySavedFiltersChanged()
     } catch (err) {
-      toast(err instanceof Error ? err.message : '保存失败', 'error')
+      toast(err instanceof Error ? err.message : 'Save failed', 'error')
     } finally {
       setBusy(false)
     }
@@ -168,7 +204,7 @@ export function SaveSmartFilterButton() {
     return (
       <button
         onClick={() => setNaming(true)}
-        title="把当前筛选保存为智能片单(动态成员,随时反映最新库)"
+        title="Save the current filters as a smart collection (dynamic membership, always reflects the latest library)"
         className="flex items-center gap-1 rounded-md px-1.5 py-1 text-xs text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
       >
         <Plus className="h-3.5 w-3.5" /> Save as smart list
@@ -182,27 +218,27 @@ export function SaveSmartFilterButton() {
         autoFocus
         value={name}
         maxLength={60}
-        placeholder="片单名称"
+        placeholder="Collection name"
         onChange={event => setName(event.target.value)}
         onKeyDown={event => {
           if (event.key === 'Enter') void save()
           if (event.key === 'Escape') setNaming(false)
         }}
         className="h-7 w-40 rounded-md border border-border bg-background px-2 text-xs outline-none focus:ring-1 focus:ring-primary"
-        aria-label="智能片单名称"
+        aria-label="Smart collection name"
       />
       <button
         onClick={() => void save()}
         disabled={busy || !name.trim()}
         className={cn('rounded-md bg-primary px-2 py-1 text-xs text-primary-foreground disabled:opacity-40')}
       >
-        保存
+        Save
       </button>
       <button
         onClick={() => setNaming(false)}
         className="rounded-md px-1.5 py-1 text-xs text-muted-foreground hover:text-foreground"
       >
-        取消
+        Cancel
       </button>
     </span>
   )

@@ -63,7 +63,8 @@ export function HistoryPage() {
     getItemKey: index => entries[index].id,
   })
 
-  // 最近播放预取:把最近 5 个播放过的视频依次下载为离线副本。
+  // Recent-plays prefetch: download the 5 most recently played videos as
+  // offline copies, one by one.
   const [savingOffline, setSavingOffline] = useState<{ done: number; total: number } | null>(null)
   const handleSaveRecent = async () => {
     if (savingOffline) return
@@ -72,8 +73,8 @@ export function HistoryPage() {
     setSavingOffline({ done: 0, total: recent.length })
     try {
       const result = await saveManyOffline(recent, (done, total) => setSavingOffline({ done, total }))
-      const summary = '已缓存 ' + result.saved + '/' + recent.length + ' 个最近播放'
-        + (result.failed.length > 0 ? ',失败 ' + result.failed.length + ' 个' : '')
+      const summary = 'Cached ' + result.saved + '/' + recent.length + ' recently played'
+        + (result.failed.length > 0 ? ', ' + result.failed.length + ' failed' : '')
       toast(summary, result.failed.length > 0 ? 'error' : 'success')
     } finally {
       setSavingOffline(null)
@@ -145,11 +146,11 @@ export function HistoryPage() {
             variant="ghost"
             size="sm"
             disabled={!!savingOffline || entries.length === 0}
-            title="把最近 5 个播放过的视频下载为离线副本"
+            title="Download the 5 most recently played videos as offline copies"
             onClick={() => void handleSaveRecent()}
           >
             {savingOffline ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Download className="mr-1 h-3.5 w-3.5" />}
-            {savingOffline ? `缓存最近播放 ${savingOffline.done}/${savingOffline.total}` : '缓存最近播放'}
+            {savingOffline ? `Caching recent plays ${savingOffline.done}/${savingOffline.total}` : 'Cache recent plays'}
           </Button>
           {isLocalClient && (
             <>

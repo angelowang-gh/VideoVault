@@ -466,3 +466,28 @@ test('scan snapshots persist to the database and purge with the scan path', asyn
   const afterState = f.server.state.select('SELECT COUNT(*) AS c FROM scan_path_state')
   assert.equal(afterState[0].c, 0)
 })
+
+test('the default page ships 200 rows, not the old 500', async t => {
+  const f = await fixture(t)
+  const bulk = path.join(f.root, 'bulk')
+  fs.mkdirSync(bulk)
+  for (let i = 0; i < 210; i++) {
+    fs.writeFileSync(path.join(bulk, `bulk-${String(i).padStart(3, '0')}.mp4`), Buffer.alloc(64, 1))
+  }
+  await f.api('POST', '/api/scan-paths', { path: bulk })
+
+  // The plain no-param GET is the legacy host-only full download; the DEFAULT
+  // limit applies to paginated and query-mode reads. Query mode without an
+  // explicit limit must ship 200 now.
+  const page = await f.api('GET', '/api/videos?searchQuery=bulk')
+  assert.equal(page.videos.length, 200)
+  assert.ok(page.nextCursor, 'a cursor must exist for the remaining rows')
+  assert.equal(page.total, 210)
+
+  const next = await f.api('GET', `/api/videos?searchQuery=bulk&cursor=${encodeURIComponent(page.nextCursor)}`)
+  assert.equal(next.videos.length, 10)
+  // An explicit limit still caps at the documented maximum.
+  const maxed = await f.server.request('GET', '/api/videos?limit=501')
+  assert.equal(maxed.status, 400)
+  assert.match(maxed.body.error, /limit must be an integer/)
+})

@@ -27,7 +27,7 @@ export function OfflineSaveButton({ video }: {
   const start = async () => {
     if (progress !== null) return
     if (video.size > OFFLINE_MAX_FILE_BYTES) {
-      toast(`文件超过离线上限(${Math.round(OFFLINE_MAX_FILE_BYTES / 1024 / 1024)} MB)`, 'error')
+      toast(`This file exceeds the offline limit (${Math.round(OFFLINE_MAX_FILE_BYTES / 1024 / 1024)} MB)`, 'error')
       return
     }
     setProgress(0)
@@ -36,16 +36,16 @@ export function OfflineSaveButton({ video }: {
         { id: video.id, name: video.name, size: video.size, meta: video.meta, extension: video.extension },
         {
           onProgress: downloaded => setProgress(progressFraction(downloaded, video.size)),
-          onTranscodeFallback: reason => toast(`转码失败,已保存原始文件(${reason})——设备可能无法直接播放`, 'error'),
+          onTranscodeFallback: reason => toast(`Transcode failed — the original file was saved instead (${reason}). This device may not play it directly.`, 'error'),
         },
       )
       // Best effort: subtitles and chapter times ride along when the server
       // is reachable at save time.
       await downloadOfflineExtras(video.id).catch(() => {})
       setSaved(true)
-      toast('已保存离线副本', 'success')
+      toast('Offline copy saved', 'success')
     } catch (err) {
-      toast(err instanceof Error ? err.message : '离线保存失败', 'error')
+      toast(err instanceof Error ? err.message : 'Saving the offline copy failed', 'error')
     } finally {
       setProgress(null)
     }
@@ -54,8 +54,8 @@ export function OfflineSaveButton({ video }: {
   if (saved) {
     return (
       <button
-        title="已保存离线副本(可在设置中管理)"
-        aria-label="已保存离线副本"
+        title="Offline copy saved (manage it in Settings)"
+        aria-label="Offline copy saved"
         className={cn('rounded-md bg-background/70 p-1.5 text-primary transition-smooth hover:text-foreground')}
       >
         <Check className="h-4 w-4" />
@@ -66,8 +66,8 @@ export function OfflineSaveButton({ video }: {
   if (progress !== null) {
     return (
       <span
-        title={`正在下载离线副本 ${Math.round(progress * 100)}%`}
-        aria-label="正在下载离线副本"
+        title={`Downloading the offline copy ${Math.round(progress * 100)}%`}
+        aria-label="Downloading the offline copy"
         className={cn('relative rounded-md bg-background/70 p-1.5 text-muted-foreground')}
       >
         <Download className="h-4 w-4" />
@@ -81,8 +81,8 @@ export function OfflineSaveButton({ video }: {
   return (
     <button
       onClick={() => void start()}
-      title="保存离线副本(下载整个文件,断网可播;本机缓存,本设备全体成员可见)"
-      aria-label="保存离线副本"
+      title="Save an offline copy (downloads the whole file, plays without the network; cached on this device, visible to every member here)"
+      aria-label="Save an offline copy"
       className={cn('rounded-md bg-background/70 p-1.5 text-muted-foreground transition-smooth hover:text-foreground')}
     >
       <Download className="h-4 w-4" />

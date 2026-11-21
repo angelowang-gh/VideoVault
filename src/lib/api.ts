@@ -115,7 +115,7 @@ export const api = {
   // collection / series chain without depending on the loaded window.
   getVideosByIds: (ids: string[]) =>
     request<VideoFile[]>(`/videos/ids?ids=${encodeURIComponent(ids.join(','))}`),
-  getLibraryVersion: (signal?: AbortSignal) => request<{ structureVersion: number; metaVersion: number; collectionsVersion: number; local: boolean; capability: ClientCapability; managerPasswordEnabled: boolean }>('/library-version', { signal }),
+  getLibraryVersion: (signal?: AbortSignal) => request<{ structureVersion: number; metaVersion: number; collectionsVersion: number; local: boolean; capability: ClientCapability; managerPasswordEnabled: boolean; hasPassword: boolean; dlnaEnabled: boolean; bindLoopback: boolean }>('/library-version', { signal }),
 
   // --- Household profiles (watch progress / rating / favorite per member) ---
   getProfiles: (signal?: AbortSignal) => request<{ profiles: ProfileInfo[]; current: string }>('/profiles', { signal }),
@@ -670,11 +670,25 @@ export function getHlsManifestUrl(videoId: string, quality?: HlsQuality, audio =
 // `capability` drives the viewer/manager matrix on top: read-only clients hide
 // every library-organizing control instead of tripping 403s.
 export type ClientCapability = 'viewer' | 'manager' | 'host'
+// Security posture as the server sees it: feeds the settings-page status card
+// and the first-run banner (an open instance on every interface is the one
+// configuration the UI must surface loudly).
+export interface ClientSecurity {
+  hasPassword: boolean
+  dlnaEnabled: boolean
+  bindLoopback: boolean
+}
 export let isLocalClient = false
 export let clientCapability: ClientCapability = 'viewer'
-export function applyClientContext(local: boolean, capability: ClientCapability = local ? 'host' : 'viewer'): void {
+export let clientSecurity: ClientSecurity = { hasPassword: false, dlnaEnabled: false, bindLoopback: false }
+export function applyClientContext(
+  local: boolean,
+  capability: ClientCapability = local ? 'host' : 'viewer',
+  security?: Partial<ClientSecurity>,
+): void {
   isLocalClient = local
   clientCapability = capability
+  clientSecurity = { ...clientSecurity, ...(security ?? {}) }
 }
 
 // Library-organizing controls (batch edits, collections, tags, duplicates,

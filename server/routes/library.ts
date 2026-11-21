@@ -16,7 +16,7 @@ import {
   getLibraryVersion, getScanFreshnessStamp, noteLibraryStructureChanged, syncLibraryWatchers, invalidateScanCache,
   scanDirectoryRaw, scanDirectory, scheduleScanRevalidate, isProductionListening,
   purgeVideoData, moveVideoFile, hlsHook, restoreScanSnapshots,
-  classifyDuration, findVideo, generateVideoId, pathFingerprint, scanPathsHealth, scanPathsHealthAsync, scanPathsHealthCached, isScanComplete,
+  classifyDuration, findVideo, generateVideoId, pathFingerprint, scanPathsHealthAsync, scanPathsHealthCached, isScanComplete,
   scanUnreadableDirPaths,
   seedScanPathDefaults, applyScanPathDefaults, lookupVideoRaw,
 } from '../core/scan'
@@ -29,6 +29,7 @@ import { clearJob, journalJob, readJob } from '../core/job-journal'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
 import { isLocalControlRequest } from '../core/access'
 import { hasPassword, hasManagerPassword } from '../core/auth'
+import { BIND_LOOPBACK } from '../core/server-config'
 import { requestCapability } from '../core/capability'
 import { resolveProfileId } from '../core/profiles'
 import { parseSearchQuery } from '../../src/lib/search-query'
@@ -52,7 +53,10 @@ app.get('/api/library-version', (req, res) => {
   // to guess it from window.location.hostname, which hid host-only controls from
   // the host itself whenever it browsed through its LAN address. `capability`
   // drives the wider viewer/manager matrix: read-only clients hide every
-  // library-organizing control instead of tripping 403s.
+  // library-organizing control instead of tripping 403s. The security fields
+  // feed the settings-page status card and the first-run banner: an open
+  // (password-less) instance listening on every interface is the one
+  // configuration the UI must surface loudly.
   res.json({
     success: true,
     data: {
@@ -60,6 +64,9 @@ app.get('/api/library-version', (req, res) => {
       local: isLocalControlRequest(req),
       capability: requestCapability(req),
       managerPasswordEnabled: hasManagerPassword(),
+      hasPassword: hasPassword(),
+      dlnaEnabled: loadData().dlnaEnabled !== false,
+      bindLoopback: BIND_LOOPBACK,
     },
   })
 })
@@ -165,7 +172,10 @@ app.post('/api/videos/:videoId/reveal', async (req, res) => {
 // same order — lastModified DESC, id ASC — so scrolling fetches one window at
 // a time and `nextCursor` points at the row after the page.
 const VIDEO_PAGE_MAX = 500
-const VIDEO_PAGE_DEFAULT = 500
+// 500 rows of projected metadata made the first page heavier than the whole
+// visible viewport needed; 200 halves the per-request JSON and projection cost
+// while the cursor keeps "load more" seamless.
+const VIDEO_PAGE_DEFAULT = 200
 
 // Library-wide counters for the sidebar facets and the overview panel. They
 // are derived from the full scan result, not from the page the client happens
@@ -599,9 +609,54 @@ export function parseVideoQuery(search: Record<string, unknown>): VideoQuery | n
 }
 
 // Same haystack as filterVideos: name, title, year, tag names, person,
-// country, scene, device. Pinyin conversion stays lazy per row and only runs
-// when the raw haystack missed — converting the whole library up front would
-// re-pay the client's old cold-start freeze on the server instead.
+// country, scene, device, cast, studio, synopsis. The haystack used to be
+// rebuilt for every row on every query (array spread + join + toLowerCase) —
+// on a 50k library that is tens of megabytes of transient strings per keystroke
+// round-trip. The rows array is memo-held, so both caches hang off the row
+// objects and live as long as the memo:
+// - `_search` re-derives when the meta version moved (title/synopsis/cast
+//   edits). Tag names stay OUT of the cached text and join in per query — a
+//   tag rename must change results instantly, without invalidating anything.
+// - `_pinyin` keys reuse by field-string identity: name/title/person rarely
+//   change, and the pinyin conversion is the expensive part.
+interface RowSearchCache { metaVersion: number; text: string }
+interface RowPinyinCache { name: string; title: string | null; person: string | null; keys: Array<{ full: string; initials: string }> }
+type SearchableRow = RawVideoEntry & { _search?: RowSearchCache; _pinyin?: RowPinyinCache }
+
+function rowSearchText(entry: SearchableRow, data: AppData, meta: VideoMeta, tagNamesById: Record<string, string>): string {
+  const metaVersion = getMetaVersion()
+  if (entry._search?.metaVersion !== metaVersion) {
+    entry._search = {
+      metaVersion,
+      text: [
+        entry.name,
+        meta.title ?? '',
+        meta.year ? String(meta.year) : '',
+        ...(meta.cast ?? []),
+        meta.studio ?? '',
+        meta.synopsis ?? '',
+        meta.person, meta.country, meta.scene, meta.device,
+      ].filter(Boolean).join('\n').toLowerCase(),
+    }
+  }
+  const tagNames = entryTagNames(data, entry, tagNamesById)
+  if (tagNames.length === 0) return entry._search.text
+  return `${entry._search.text}\n${tagNames.map(name => name.toLowerCase()).join('\n')}`
+}
+
+function rowPinyinKeys(entry: SearchableRow, meta: VideoMeta): Array<{ full: string; initials: string }> {
+  const name = entry.name
+  const title = meta.title ?? null
+  const person = meta.person || null
+  const cached = entry._pinyin
+  if (cached && cached.name === name && cached.title === title && cached.person === person) return cached.keys
+  const keys = [getPinyinKeys(name)]
+  if (person) keys.push(getPinyinKeys(person))
+  if (title) keys.push(getPinyinKeys(title))
+  entry._pinyin = { name, title, person, keys }
+  return keys
+}
+
 function filterRowsForQuery(rows: RawVideoEntry[], data: AppData, query: VideoQuery, activeIds: Set<string>): RawVideoEntry[] {
   const profileId = query.profileId ?? DEFAULT_PROFILE_ID
   const tagNamesById: Record<string, string> = {}
@@ -623,29 +678,16 @@ function filterRowsForQuery(rows: RawVideoEntry[], data: AppData, query: VideoQu
   }
 
   return rows.filter(entry => {
+    const row = entry as SearchableRow
     const meta = data.videoMeta[entry.id] || defaultMeta
     if (predicates) {
       const freeTerms = predicates.freeText
       if (freeTerms.length > 0) {
-        const haystack = [
-          entry.name,
-          meta.title ?? '',
-          meta.year ? String(meta.year) : '',
-          ...entryTagNames(data, entry, tagNamesById),
-          ...(meta.cast ?? []),
-          meta.studio ?? '',
-          meta.synopsis ?? '',
-          meta.person, meta.country, meta.scene, meta.device,
-        ].filter(Boolean).join('\n').toLowerCase()
+        const haystack = rowSearchText(row, data, meta, tagNamesById)
         const textHit = (term: string) => haystack.includes(term)
-        const pinyinHit = (term: string) => {
-          const nameKeys = getPinyinKeys(entry.name)
-          const personKeys = meta.person ? getPinyinKeys(meta.person) : null
-          const titleKeys = meta.title ? getPinyinKeys(meta.title) : null
-          return nameKeys.full.includes(term) || nameKeys.initials.includes(term)
-            || (!!personKeys && (personKeys.full.includes(term) || personKeys.initials.includes(term)))
-            || (!!titleKeys && (titleKeys.full.includes(term) || titleKeys.initials.includes(term)))
-        }
+        const pinyinKeys = rowPinyinKeys(row, meta)
+        const pinyinHit = (term: string) => pinyinKeys.some(keys =>
+          keys.full.includes(term) || keys.initials.includes(term))
         if (!freeTerms.every(term => textHit(term) || pinyinHit(term))) return false
       }
       if (predicates.resolutions.length > 0 && !predicates.resolutions.includes(meta.resolution ?? '')) return false

@@ -4,6 +4,7 @@ import { AppProvider, useApp } from '@/lib/store'
 import { Sidebar, TopBar, MainTabs, useSidebarNav, type MainTab } from '@/components/layout'
 import { VideoGrid } from '@/components/video-grid'
 import { ConvertQueueIndicator } from '@/components/convert-queue-indicator'
+import { SecurityBanner } from '@/components/security-banner'
 import { ToastContainer, toast } from '@/components/ui/toast'
 import { FilterUrlSync } from '@/components/filter-url-sync'
 
@@ -94,6 +95,7 @@ function MainPage() {
           {tab === 'videos' ? (
             <>
               <TopBar nav={nav} />
+              <SecurityBanner />
               <VideoGrid />
             </>
           ) : tab === 'people' ? (
