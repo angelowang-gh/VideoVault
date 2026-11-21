@@ -1,33 +1,38 @@
 import { cn } from '@/lib/utils'
+import { useI18n } from '@/lib/i18n'
 
 // Grouped navigation for the settings panel: the left rail (hidden on small
 // screens) tracks the scrolled section and click-scrolls to one. Groups are
-// purely presentational — ids stay flat for the observer.
-const SETTINGS_NAV: Array<{ group: string; items: Array<{ id: string; label: string }> }> = [
+// purely presentational — ids stay flat for the observer. Labels are dictionary
+// keys so switching the language re-renders the whole rail.
+const SETTINGS_NAV: Array<{ groupKey: string; items: Array<{ id: string; labelKey: string }> }> = [
   {
-    group: 'Overview',
-    items: [{ id: 'stats', label: 'Library Stats' }],
-  },
-  {
-    group: 'Data & Storage',
+    groupKey: 'settings.group.overview',
     items: [
-      { id: 'backup', label: 'Backup & Restore' },
-      { id: 'caches', label: 'Derived Caches' },
-      { id: 'dlna', label: 'LAN Sharing (DLNA)' },
-      { id: 'offline', label: 'Offline Content' },
-      { id: 'access', label: 'Access Password' },
-      { id: 'transcoding', label: 'Transcoding' },
-      { id: 'orphans', label: 'Orphaned Data' },
+      { id: 'stats', labelKey: 'settings.nav.stats' },
+      { id: 'appearance', labelKey: 'settings.nav.appearance' },
     ],
   },
   {
-    group: 'Library',
+    groupKey: 'settings.group.data',
     items: [
-      { id: 'folders', label: 'Video Folders' },
-      { id: 'faces', label: 'Face People' },
-      { id: 'countries', label: 'Countries' },
-      { id: 'scenes', label: 'Scenes' },
-      { id: 'persons', label: 'Persons' },
+      { id: 'backup', labelKey: 'settings.nav.backup' },
+      { id: 'caches', labelKey: 'settings.nav.caches' },
+      { id: 'dlna', labelKey: 'settings.nav.dlna' },
+      { id: 'offline', labelKey: 'settings.nav.offline' },
+      { id: 'access', labelKey: 'settings.nav.access' },
+      { id: 'transcoding', labelKey: 'settings.nav.transcoding' },
+      { id: 'orphans', labelKey: 'settings.nav.orphans' },
+    ],
+  },
+  {
+    groupKey: 'settings.group.library',
+    items: [
+      { id: 'folders', labelKey: 'settings.nav.folders' },
+      { id: 'faces', labelKey: 'settings.nav.faces' },
+      { id: 'countries', labelKey: 'settings.nav.countries' },
+      { id: 'scenes', labelKey: 'settings.nav.scenes' },
+      { id: 'persons', labelKey: 'settings.nav.persons' },
     ],
   },
 ]
@@ -35,11 +40,12 @@ const SETTINGS_NAV: Array<{ group: string; items: Array<{ id: string; label: str
 export const SETTINGS_SECTION_IDS = SETTINGS_NAV.flatMap(group => group.items.map(item => `settings-${item.id}`))
 
 export function SettingsNav({ active, onJump }: { active: string; onJump: (id: string) => void }) {
+  const { t } = useI18n()
   return (
     <nav className="hidden w-48 shrink-0 overflow-y-auto scrollbar-thin border-r border-border p-3 md:block">
       {SETTINGS_NAV.map(group => (
-        <div key={group.group} className="mb-3">
-          <p className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground/70">{group.group}</p>
+        <div key={group.groupKey} className="mb-3">
+          <p className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground/70">{t(group.groupKey)}</p>
           {group.items.map(item => (
             <button
               key={item.id}
@@ -49,7 +55,7 @@ export function SettingsNav({ active, onJump }: { active: string; onJump: (id: s
                 active === item.id ? 'bg-primary/10 font-medium text-primary' : 'text-muted-foreground hover:bg-surface-hover hover:text-foreground',
               )}
             >
-              {item.label}
+              {t(item.labelKey)}
             </button>
           ))}
         </div>

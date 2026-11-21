@@ -1,5 +1,5 @@
 import { enqueueOfflineProgress } from './offline-progress'
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo, SavedFilterInfo } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ScanJobState, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo, SavedFilterInfo } from './types'
 
 const BASE = '/api'
 
@@ -20,10 +20,19 @@ export interface AppDataImportResult {
   warning: string | null
 }
 
+// Read requests get a bounded lifetime: a dropped Wi-Fi link or a sleeping host
+// used to leave the UI on a spinner forever. Mutations keep their own lifetime —
+// restore/import/convert legitimately exceed any fixed cap — and a caller that
+// passes its own signal always wins.
+const DEFAULT_GET_TIMEOUT_MS = 15000
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const method = (options?.method ?? 'GET').toUpperCase()
+  const signal = options?.signal ?? (method === 'GET' ? AbortSignal.timeout(DEFAULT_GET_TIMEOUT_MS) : undefined)
   const res = await fetch(BASE + url, {
     headers: { 'Content-Type': 'application/json' },
     ...options,
+    ...(signal ? { signal } : {}),
   })
   // Session expired (or another device signed in): the gate wants a login.
   if (res.status === 401) redirectToSignIn()
@@ -221,6 +230,13 @@ export const api = {
     request<MetaBackfillStatus>('/library/meta-backfill/pause', {
       method: 'POST',
       body: JSON.stringify({ paused }),
+    }),
+  // Fills empty title/year/cast/studio/synopsis from Kodi-style NFO files and
+  // copies sibling poster art into the cover slot. Never overwrites a set field.
+  importLocalMetadata: () =>
+    request<{ scanned: number; updated: number; posters: number }>('/library/metadata/import-local', {
+      method: 'POST',
+      body: JSON.stringify({}),
     }),
 
   // Degraded still answers with the full payload (`success: true`, status 503),
@@ -508,6 +524,18 @@ export const api = {
     request<string[]>('/scan-paths', { method: 'POST', body: JSON.stringify({ path }) }),
   removeScanPath: (path: string) =>
     request<string[]>('/scan-paths', { method: 'DELETE', body: JSON.stringify({ path }) }),
+  getScanProgress: () =>
+    request<{ jobs: ScanJobState[] }>('/library/scan-progress'),
+  startScan: () =>
+    request<{ started: number; jobs: ScanJobState[] }>('/library/scan', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  cancelScan: (scanPath?: string) =>
+    request<{ cancelled: string[] }>('/library/scan/cancel', {
+      method: 'POST',
+      body: JSON.stringify(scanPath ? { scanPath } : {}),
+    }),
   getScanPathDefaults: () =>
     request<Record<string, ScanPathDefault>>('/scan-paths/defaults'),
   updateScanPathDefaults: (path: string, defaults: ScanPathDefault | null) =>

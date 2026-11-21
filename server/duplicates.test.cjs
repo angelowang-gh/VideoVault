@@ -2784,9 +2784,16 @@ test('reveal immediately invalidates a previously successful path after deletion
   await rejectReveal(f, id, 404)
 })
 
-test('non-Windows reveal returns 501 without attempting any process API', async t => {
+test('Linux reveal opens the containing folder instead of refusing', async t => {
   const f = await fixture(t, pair, { platform: 'linux' })
-  await rejectReveal(f, f.ids['library/first.mp4'], 501)
+  const id = f.ids['library/first.mp4']
+  await f.readOnly(async () => {
+    assert.equal(await f.api('POST', revealRoute(id), {}), null)
+  })
+  assert.equal(f.launches.length, 1)
+  assert.equal(f.launches[0].command, 'xdg-open', 'Linux uses the desktop opener, not Explorer')
+  assert.deepEqual(f.launches[0].args, [path.dirname(f.paths['library/first.mp4'])])
+  assert.equal(f.launches[0].options.detached, true)
 })
 
 test('foreign/null/malformed Origins and remote sockets return 403 even with spoofed local headers', async t => {

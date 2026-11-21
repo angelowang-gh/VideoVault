@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react'
-import { FolderPlus, FolderOpen, SlidersHorizontal, Trash2, Loader2, Wand2, ArrowRightLeft } from 'lucide-react'
+import { FolderPlus, FolderOpen, SlidersHorizontal, Trash2, Loader2, Wand2, ArrowRightLeft, RefreshCw, X } from 'lucide-react'
 import { api, isLocalClient } from '@/lib/api'
 import { Button } from '../ui/button'
 import { FolderPicker } from '../folder-picker'
 import { useConfirm } from '../ui/confirm'
 import { useNativeModal } from '@/lib/use-modal-a11y'
 import { toast } from '../ui/toast'
-import type { ScanPathHealth, ScanPathStatus, ScanPathDefault } from '@/lib/types'
+import type { ScanPathHealth, ScanPathStatus, ScanPathDefault, ScanJobState } from '@/lib/types'
 
 const STATUS_DOT: Record<ScanPathStatus, string> = {
   online: 'bg-green-500',
@@ -340,6 +340,27 @@ function RemapDialog({
   )
 }
 
+// ETA from the directories completed so far. The total is a pre-count, so the
+// estimate is stable for a whole folder (it does not jump as the walk
+// discovers more subfolders).
+function scanEta(job: ScanJobState): string | null {
+  if (job.state !== 'scanning' || !job.dirsTotal || job.dirsDone <= 0) return null
+  const remaining = Math.max(0, job.dirsTotal - job.dirsDone)
+  if (remaining === 0) return null
+  const perDir = Math.max(0, Date.now() - job.startedAt) / job.dirsDone
+  const ms = perDir * remaining
+  if (!Number.isFinite(ms) || ms <= 0) return null
+  const seconds = Math.max(1, Math.round(ms / 1000))
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.round(seconds / 60)
+  return minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+}
+
+function scanPercent(job: ScanJobState): number | null {
+  if (!job.dirsTotal || job.dirsTotal <= 0) return null
+  return Math.min(100, Math.round((job.dirsDone / job.dirsTotal) * 100))
+}
+
 export function ScanPathsSection({
   scanPaths,
   countries,
@@ -360,7 +381,11 @@ export function ScanPathsSection({
   const [defaultsMap, setDefaultsMap] = useState<Record<string, ScanPathDefault | null>>({})
   const [editing, setEditing] = useState<string | null>(null)
   const [remapping, setRemapping] = useState<string | null>(null)
+  const [scanJobs, setScanJobs] = useState<ScanJobState[]>([])
+  const [scanPoll, setScanPoll] = useState(0)
+  const [startingScan, setStartingScan] = useState(false)
   const { confirm, dialog } = useConfirm()
+  const scanning = scanJobs.some(job => job.state === 'scanning')
 
   // Removal is destructive: confirm first, then wait for the server before
   // claiming success (an unawaited rejection used to leave the list unchanged
@@ -393,6 +418,48 @@ export function ScanPathsSection({
     return () => { cancelled = true }
   }, [scanPaths])
 
+  // Poll the explicit scan jobs while any folder is walking; a committed scan
+  // bumps the library structure version and the store reloads on its own.
+  useEffect(() => {
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const poll = async () => {
+      try {
+        const { jobs } = await api.getScanProgress()
+        if (cancelled) return
+        setScanJobs(jobs)
+        if (jobs.some(job => job.state === 'scanning')) timer = setTimeout(() => void poll(), 800)
+      } catch { /* transient — the next tick retries while scanning */ }
+    }
+    void poll()
+    return () => { cancelled = true; if (timer) clearTimeout(timer) }
+  }, [scanPaths, scanPoll])
+
+  const startScan = async () => {
+    if (startingScan || scanning) return
+    setStartingScan(true)
+    try {
+      await api.startScan()
+      setScanPoll(value => value + 1)
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Failed to start the scan', 'error')
+    } finally {
+      setStartingScan(false)
+    }
+  }
+
+  const cancelScan = async (scanPath: string) => {
+    try {
+      await api.cancelScan(scanPath)
+      setScanPoll(value => value + 1)
+      toast('Scan cancelled — the library keeps what it had before', 'info')
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Failed to cancel the scan', 'error')
+    }
+  }
+
+  const jobsByPath = new Map(scanJobs.map(job => [job.scanPath, job]))
+
   const healthByPath = new Map(health.map(entry => [entry.path, entry]))
 
   const handleAdd = async () => {
@@ -401,7 +468,7 @@ export function ScanPathsSection({
     try {
       await onAdd(newPath.trim())
       setNewPath('')
-      toast('Folder added and scanned', 'success')
+      toast('Folder added — scanning in the background', 'success')
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Failed to add folder', 'error')
     }
@@ -413,6 +480,21 @@ export function ScanPathsSection({
       <div className="flex items-center gap-2 mb-4">
         <FolderOpen className="h-5 w-5 text-primary" />
         <h3 className="text-sm font-semibold text-foreground">Video Folders</h3>
+        {isLocalClient && scanPaths.length > 0 && (
+          <Button
+            variant="outline"
+            size="sm"
+            className="ml-auto h-8 px-3 text-xs"
+            onClick={() => void startScan()}
+            disabled={startingScan || scanning}
+            title="Walk every folder again and report progress"
+          >
+            {startingScan || scanning
+              ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+              : <RefreshCw className="mr-1 h-3.5 w-3.5" />}
+            {scanning ? 'Scanning…' : 'Scan now'}
+          </Button>
+        )}
       </div>
       <p className="text-xs text-muted-foreground mb-4">
         Add folders containing video files. All subdirectories will be scanned.
@@ -454,26 +536,56 @@ export function ScanPathsSection({
           const entry = healthByPath.get(p)
           const defaults = defaultsMap[p]
           const hasDefaults = !!defaults && Object.keys(defaults).length > 0
+          const job = jobsByPath.get(p)
+          const percent = job ? scanPercent(job) : null
+          const eta = job ? scanEta(job) : null
           return (
             <div key={p} className="flex items-center justify-between rounded-lg border border-border bg-surface px-4 py-2.5">
-              <div className="flex items-center gap-2 min-w-0">
-                <FolderOpen className="h-4 w-4 text-muted-foreground shrink-0" />
-                <span className="text-sm text-foreground truncate">{p}</span>
-                {entry && (
-                  <span className="ml-1 flex items-center gap-1.5 shrink-0" title={entry.status !== 'online'
-                    ? 'Videos in this folder are temporarily missing from the library'
-                    : entry.unreadableDirs > 0
-                      ? `${entry.unreadableDirs} subfolder(s) could not be read, so the listing is incomplete`
-                      : 'Folder is readable'}>
-                    <span className={`h-1.5 w-1.5 rounded-full ${STATUS_DOT[entry.status]}`} />
-                    <span className="text-[11px] text-muted-foreground">{STATUS_LABEL[entry.status]}</span>
-                    {entry.status === 'online' && entry.unreadableDirs > 0 && (
-                      <span className="text-[11px] text-amber-400">{entry.unreadableDirs} subfolder(s) unreadable</span>
+              <div className="flex min-w-0 flex-col gap-1">
+                <div className="flex items-center gap-2 min-w-0">
+                  <FolderOpen className="h-4 w-4 text-muted-foreground shrink-0" />
+                  <span className="text-sm text-foreground truncate">{p}</span>
+                  {entry && job?.state !== 'scanning' && (
+                    <span className="ml-1 flex items-center gap-1.5 shrink-0" title={entry.status !== 'online'
+                      ? 'Videos in this folder are temporarily missing from the library'
+                      : entry.unreadableDirs > 0
+                        ? `${entry.unreadableDirs} subfolder(s) could not be read, so the listing is incomplete`
+                        : 'Folder is readable'}>
+                      <span className={`h-1.5 w-1.5 rounded-full ${STATUS_DOT[entry.status]}`} />
+                      <span className="text-[11px] text-muted-foreground">{STATUS_LABEL[entry.status]}</span>
+                      {entry.status === 'online' && entry.unreadableDirs > 0 && (
+                        <span className="text-[11px] text-amber-400">{entry.unreadableDirs} subfolder(s) unreadable</span>
+                      )}
+                    </span>
+                  )}
+                </div>
+                {job?.state === 'scanning' && (
+                  <div className="max-w-sm" role="status" aria-live="polite">
+                    <p className="text-[11px] text-muted-foreground">
+                      Scanning {job.dirsDone}/{job.dirsTotal ?? '?'} folders · {job.filesFound} video(s)
+                      {eta ? ` · about ${eta} left` : ''}
+                    </p>
+                    {percent !== null && (
+                      <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-surface-foreground/10">
+                        <div className="h-full rounded-full bg-primary transition-[width] duration-500" style={{ width: `${percent}%` }} />
+                      </div>
                     )}
-                  </span>
+                  </div>
+                )}
+                {job?.state === 'failed' && (
+                  <p className="text-[11px] text-destructive">Scan failed: {job.error ?? 'unknown error'}</p>
                 )}
               </div>
               <div className="ml-2 flex shrink-0 items-center gap-1">
+                {isLocalClient && job?.state === 'scanning' && (
+                  <button
+                    onClick={() => void cancelScan(p)}
+                    title="Cancel this scan"
+                    className="rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                )}
                 {isLocalClient && (
                   <>
                     <button

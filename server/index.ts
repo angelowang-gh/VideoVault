@@ -10,7 +10,7 @@ import {
   registerBackgroundWriters, DB_FILE, DATA_DIR, collectCacheStats, resetCacheStatsMemo,
   waitForPendingAutoBackup, enableBackgroundBackupScrub,
 } from './core/data'
-import { syncLibraryWatchers, closeLibraryWatchers, markProductionListening, verifyCopiedFile } from './core/scan'
+import { syncLibraryWatchers, closeLibraryWatchers, markProductionListening, verifyCopiedFile, getScanFreshnessStamp } from './core/scan'
 import { HLS_DIR } from './core/paths'
 import { cleanupStaleHlsDirs, killAllHlsTranscodes, markShutdown, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, waitMediaJobsIdle, enforceDerivedCacheLimit, restoreConvertQueue, remuxToMp4, runTranscode } from './routes/stream'
 import { startDlna, stopDlna } from './routes/dlna'
@@ -39,6 +39,7 @@ import './routes/collections'
 import './routes/watch'
 import './routes/profiles'
 import './routes/saved-filters'
+import './routes/local-metadata'
 import './routes/trash'
 import './routes/people'
 import { __mergeSuggestionsTest } from './routes/people'
@@ -584,6 +585,9 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     exec: execSql,
     // Read escape hatch for tests that must verify persisted rows (hash cache).
     select: selectSql,
+    // Signature/freshness probe: lets a test assert that an unreadable nested
+    // folder does not thrash the scan cache between requests.
+    getScanFreshnessStamp,
     reload: reloadData,
     // Simulates time passing so a persist re-evaluates the daily backup gate,
     // then waits for the asynchronous snapshot it launches.

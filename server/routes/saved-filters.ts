@@ -1,5 +1,4 @@
 import crypto from 'crypto'
-import express from 'express'
 import { app } from '../app'
 import { withDbTransaction, execSql, selectSql } from '../core/data'
 import { isTrustedWriteRequest } from '../core/access'
@@ -33,7 +32,7 @@ function readRows(): SavedFilterRow[] {
 }
 
 function view(row: SavedFilterRow): { id: string; name: string; criteria: Record<string, string>; createdAt: number; position: number } {
-  let criteria: Record<string, string> = {}
+  const criteria: Record<string, string> = {}
   try {
     const parsed = JSON.parse(row.criteria) as unknown
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {

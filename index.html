@@ -19,9 +19,74 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="VideoVault" />
+    <!-- Theme/language before first paint: a stored light theme (or a system
+         that prefers light) must not flash the dark skeleton first. -->
+    <script>
+      try {
+        var pref = localStorage.getItem('videovault.theme') || 'system'
+        var dark = pref === 'dark' || (pref === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+        document.documentElement.classList.toggle('dark', dark)
+        document.documentElement.style.colorScheme = dark ? 'dark' : 'light'
+        var lang = localStorage.getItem('videovault.language') || 'system'
+        if (lang === 'system') lang = (navigator.language || 'en').toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en'
+        document.documentElement.lang = lang === 'zh' ? 'zh' : 'en'
+      } catch (e) {}
+    </script>
+    <!-- Static first paint: the bundle used to leave #root empty until the
+         startup status call settled, so a slow host showed a blank page. -->
+    <style>
+      #boot {
+        min-height: 100vh;
+        box-sizing: border-box;
+        padding: 24px;
+        background: #0b0d17;
+      }
+      html[data-theme="light"] #boot {
+        background: #f6f7fb;
+      }
+      #boot .boot-bar {
+        height: 40px;
+        margin-bottom: 20px;
+        border-radius: 10px;
+        background: #171a2b;
+      }
+      #boot .boot-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+        gap: 14px;
+      }
+      #boot .boot-card {
+        aspect-ratio: 16 / 10;
+        border-radius: 12px;
+        background: #171a2b;
+        animation: boot-pulse 1.4s ease-in-out infinite;
+      }
+      html[data-theme="light"] #boot .boot-bar,
+      html[data-theme="light"] #boot .boot-card {
+        background: #e6e8f0;
+      }
+      @keyframes boot-pulse {
+        0%, 100% { opacity: 0.45; }
+        50% { opacity: 0.8; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #boot .boot-card { animation: none; opacity: 0.6; }
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div id="boot" aria-hidden="true">
+        <div class="boot-bar"></div>
+        <div class="boot-grid">
+          <div class="boot-card"></div><div class="boot-card"></div>
+          <div class="boot-card"></div><div class="boot-card"></div>
+          <div class="boot-card"></div><div class="boot-card"></div>
+          <div class="boot-card"></div><div class="boot-card"></div>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

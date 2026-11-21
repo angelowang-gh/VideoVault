@@ -9,12 +9,15 @@ import './index.css'
 // Host-only capability comes from the server, not from the address the browser
 // happens to use: reaching the host through its LAN IP is still the host. The
 // verdict is applied before the first render so no host-only control flashes in
-// (or stays hidden) for the wrong client. A failed status call falls back to
-// the loopback-hostname guess rather than degrading the whole session.
+// (or stays hidden) for the wrong client. The wait is bounded: a stalled status
+// call used to keep the page blank forever, so after 1.5 s the hostname guess
+// takes over. The static skeleton in index.html paints immediately either way.
+const BOOT_TIMEOUT_MS = 1500
+
 async function start() {
   captureInstallPrompt()
   try {
-    const version = await api.getLibraryVersion()
+    const version = await api.getLibraryVersion(AbortSignal.timeout(BOOT_TIMEOUT_MS))
     applyClientContext(version.local, version.capability, {
       hasPassword: version.hasPassword,
       dlnaEnabled: version.dlnaEnabled,
@@ -23,6 +26,9 @@ async function start() {
   } catch {
     applyClientContext(guessLocalClient())
   }
+  // React clears the container on first render, but removing the skeleton
+  // explicitly keeps the hand-off deterministic across React versions.
+  document.getElementById('boot')?.remove()
   ReactDOM.createRoot(document.getElementById('root')!).render(
     <React.StrictMode>
       <ErrorBoundary>

@@ -11,11 +11,13 @@ import type { PlaybackTracks } from './types'
 const OFFLINE_CACHE_NAME = 'vv-offline-videos-v1'
 const REGISTRY_KEY = 'videovault-offline-registry'
 
-// Per-file and total caps. The 2 GiB total is the FALLBACK when the browser
-// does not expose a storage estimate; with one, admission is quota-based
-// (see decideOfflineQuota).
-export const OFFLINE_MAX_FILE_BYTES = 512 * 1024 * 1024
-export const OFFLINE_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+// Per-file and total caps. Modern browsers expose a storage estimate, and
+// admission is quota-based (see decideOfflineQuota) — these constants are the
+// fallback for engines without one. The per-file cap is 4 GiB: a 1080p feature
+// routinely exceeds the old 512 MiB, which made offline mode useless for
+// exactly the content people take on a trip.
+export const OFFLINE_MAX_FILE_BYTES = 4 * 1024 * 1024 * 1024
+export const OFFLINE_MAX_TOTAL_BYTES = 8 * 1024 * 1024 * 1024
 
 // Meta entries (tracks JSON, subtitle VTTs, chapter times) share the video
 // cache under namespaced keys, so offline playback gets its subtitles and
@@ -74,14 +76,13 @@ function removeFromRegistry(videoId: string): void {
 // Streams the download straight into the Cache API: chunks flow through a
 // ReadableStream into cache.put, so the browser spills them to its disk-backed
 // storage as they arrive instead of accumulating every ArrayBuffer on the JS
-// heap (a 512 MB offline copy used to peak at 512 MB of heap — exactly on the
-// low-memory phones offline mode is for). The old assembly also lost everything
-// when the page closed mid-download; a failed or aborted put now leaves no
-// partial entry behind to masquerade as a complete download.
+// heap (this is what makes a multi-GiB offline copy viable). The old assembly
+// also lost everything when the page closed mid-download; a failed or aborted
+// put now leaves no partial entry behind to masquerade as a complete download.
 //
 // Engines without a streaming cache.put reject the put; the error surfaces to
-// the user instead of silently buffering half a gigabyte — the offline limit
-// (512 MB) is above what any modern mobile browser should buffer in JS.
+// the user instead of silently buffering the whole file — the offline limit is
+// chosen so a modern browser streams it rather than holding it in JS memory.
 async function saveResponseToCache(
   cache: Cache,
   key: string,

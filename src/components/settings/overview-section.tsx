@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useApp } from '@/lib/store'
-import { api } from '@/lib/api'
+import { api, canManage } from '@/lib/api'
 import { usePoll } from '@/lib/use-poll'
 import { canInstall, onInstallAvailabilityChange, promptInstall } from '@/lib/pwa-install'
-import { BarChart3, Loader2, Pause, Play, Smartphone } from 'lucide-react'
+import { BarChart3, FileSearch, Loader2, Pause, Play, Smartphone } from 'lucide-react'
 import { formatFileSize } from '@/lib/utils'
 import { Button } from '../ui/button'
 import { toast } from '../ui/toast'
@@ -14,6 +14,7 @@ export function StatsSection() {
   const [backfill, setBackfill] = useState<MetaBackfillStatus | null>(null)
   const [health, setHealth] = useState<HealthStatus | null>(null)
   const [toggling, setToggling] = useState(false)
+  const [importing, setImporting] = useState(false)
 
   // The backfill strip and the health block are only interesting while
   // coverage is below 100%, a drain is running, or a dependency (database,
@@ -30,17 +31,17 @@ export function StatsSection() {
     // for the requesting profile, so switching members can never show a
     // stale mix of window data and another member's aggregates.
     const counts = libraryCounts
-    let totalDuration = counts ? counts.totalDuration : 0
-    let unknownDuration = counts ? counts.unknownDuration : 0
-    let totalSize = counts ? counts.totalBytes : 0
-    let watched = counts ? counts.watched : 0
-    let inProgress = counts ? counts.inProgress : 0
+    const totalDuration = counts ? counts.totalDuration : 0
+    const unknownDuration = counts ? counts.unknownDuration : 0
+    const totalSize = counts ? counts.totalBytes : 0
+    const watched = counts ? counts.watched : 0
+    const inProgress = counts ? counts.inProgress : 0
     const ratings: Record<number, number> = counts
       ? { ...counts.ratingCounts }
       : { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 }
-    let probedDuration = counts ? counts.probed.duration : 0
-    let probedResolution = counts ? counts.probed.resolution : 0
-    let probedCodec = counts ? counts.probed.codec : 0
+    const probedDuration = counts ? counts.probed.duration : 0
+    const probedResolution = counts ? counts.probed.resolution : 0
+    const probedCodec = counts ? counts.probed.codec : 0
     const total = counts?.total ?? 0
     const hours = Math.floor(totalDuration / 3600)
     const minutes = Math.round((totalDuration % 3600) / 60)
@@ -76,6 +77,20 @@ export function StatsSection() {
   }
 
   const coverageDone = stats.coverage.duration.pct === 100 && stats.coverage.codec.pct === 100
+
+  const runLocalImport = async () => {
+    if (importing) return
+    setImporting(true)
+    try {
+      const result = await api.importLocalMetadata()
+      toast(`Local metadata: ${result.updated} video(s) filled, ${result.posters} poster(s) imported`, 'success')
+      load()
+    } catch (err) {
+      toast(`Local metadata import failed: ${(err as Error).message}`, 'error')
+    } finally {
+      setImporting(false)
+    }
+  }
 
   return (
     <section>
@@ -176,6 +191,17 @@ export function StatsSection() {
             )
           })}
         </div>
+        {canManage() && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
+            <p className="text-[11px] text-muted-foreground">
+              Reads Kodi-style .nfo files and poster.jpg next to each video. Only empty fields are filled.
+            </p>
+            <Button variant="outline" size="sm" disabled={importing} onClick={() => void runLocalImport()}>
+              {importing ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <FileSearch className="mr-1 h-3.5 w-3.5" />}
+              {importing ? 'Importing…' : 'Import local metadata'}
+            </Button>
+          </div>
+        )}
       </div>
       <div className="mt-3 rounded-lg border border-border p-3">
         <p className="mb-2 text-xs text-muted-foreground">Rating distribution</p>

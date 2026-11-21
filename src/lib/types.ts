@@ -126,6 +126,21 @@ export interface ScanPathDefaultsResult {
   fields: { country: number; scene: number; year: number; rating: number }
 }
 
+// One folder's explicit scan. The total comes from a readdir-only pre-count, so
+// a progress bar and an ETA can be shown even on the very first walk.
+export interface ScanJobState {
+  scanPath: string
+  state: 'scanning' | 'done' | 'cancelled' | 'failed'
+  dirsDone: number
+  dirsTotal: number | null
+  filesFound: number
+  currentPath: string | null
+  startedAt: number
+  updatedAt: number
+  finishedAt: number | null
+  error: string | null
+}
+
 // Live state of the background transcode queue.
 export interface ConvertQueueStatus {
   running: boolean

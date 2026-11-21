@@ -2947,7 +2947,7 @@ let backgroundScrubEnabled = false
 export function enableBackgroundBackupScrub(): void { backgroundScrubEnabled = true }
 const pendingScrubs: string[][] = []
 let scrubPumpRunning = false
-let scrubStatus = { running: false, queued: 0, scrubbed: 0, lastError: null as string | null }
+const scrubStatus = { running: false, queued: 0, scrubbed: 0, lastError: null as string | null }
 export function getBackupScrubStatus(): { running: boolean; queued: number; scrubbed: number; lastError: string | null } {
   return { ...scrubStatus }
 }

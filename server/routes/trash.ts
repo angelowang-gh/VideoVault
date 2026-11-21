@@ -8,60 +8,12 @@ import { loadData, getRecentlyDeleted, setRecentlyDeleted, deleteDeletedRow, que
 import { purgeVideoData, invalidateScanCache } from '../core/scan'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
 import { isLocalControlRequest } from '../core/access'
+import { purgeFromRecycleBin, restoreFromRecycleBin } from '../core/recycle'
 
-// Permanently destroys a recycled file: locates the $I/$R metadata pair that
-// Windows stores for the original path and removes both, freeing the space and
-// making the file unrecoverable. Returns how many bin entries were purged
-// (0 when the user already emptied the recycle bin).
-function purgeFromRecycleBin(originalPath: string): Promise<number> {
-  const target = originalPath.replace(/'/g, "''")
-  const script = [
-    "$ErrorActionPreference = 'SilentlyContinue'",
-    `$target = '${target}'`,
-    `$binRoot = Join-Path ($target.Substring(0,2)) '$Recycle.Bin'`,
-    '$purged = 0',
-    `Get-ChildItem -LiteralPath $binRoot -Force -Recurse -Filter '$I*' | ForEach-Object {`,
-    '  $iPath = $_.FullName',
-    '  $bytes = [System.IO.File]::ReadAllBytes($iPath)',
-    '  if (-not $bytes -or $bytes.Length -lt 32) { return }',
-    '  $version = [BitConverter]::ToInt64($bytes, 0)',
-    '  if ($version -ge 2) {',
-    '    $nameLen = [BitConverter]::ToInt32($bytes, 24)',
-    '    if ($bytes.Length -lt 28 + $nameLen * 2) { return }',
-    '    $orig = [System.Text.Encoding]::Unicode.GetString($bytes, 28, $nameLen * 2).TrimEnd([char]0)',
-    '  } else {',
-    '    $orig = ([System.Text.Encoding]::ASCII.GetString($bytes, 24, $bytes.Length - 24)).TrimEnd([char]0)',
-    '  }',
-    '  if ($orig -ieq $target) {',
-    "    Remove-Item -LiteralPath $iPath.Replace('$I', '$R') -Force",
-    '    Remove-Item -LiteralPath $iPath -Force',
-    '    $script:purged++',
-    '  }',
-    '}',
-    "Write-Output ('PURGED ' + $purged)",
-  ].join('\r\n')
-  return new Promise((resolve, reject) => {
-    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true })
-    const timer = setTimeout(() => {
-      child.kill()
-      reject(new Error('recycle-bin purge timed out'))
-    }, 120000)
-    let stdout = ''
-    let stderr = ''
-    child.stdout?.on('data', (d: Buffer) => { stdout += d.toString() })
-    child.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
-    child.on('close', () => {
-      clearTimeout(timer)
-      if (stderr.trim()) console.error('[purge]', stderr.trim())
-      const match = stdout.match(/PURGED (\d+)/)
-      resolve(match ? Number(match[1]) : 0)
-    })
-    child.on('error', (err: Error) => {
-      clearTimeout(timer)
-      reject(err)
-    })
-  })
-}
+// Routes and the batch-delete compensation keep importing the restore helper
+// from this module; the platform dispatch lives in core/recycle.
+export { restoreFromRecycleBin }
+
 // Re-apply stashed metadata for a restored video (same path → same id). The
 // watch stash is per profile: every member's progress comes back, and a
 // profile deleted while the video sat in the trash is simply skipped (its
@@ -106,71 +58,6 @@ function reinstateDeletedVideo(data: AppData, record: DeletedVideoRecord): void 
   persistVideoMeta(record.videoId)
   persistVideoTags(record.videoId)
   persistCollections()
-}
-
-// Restore a recycled file by working directly with the recycle bin's
-// on-disk format: every deletion is a `$I<id>` metadata record (original name,
-// size, time) next to a `$R<id>` content file on the same volume. Matching by
-// name + size and moving the content file back is deterministic, synchronous
-// and language-neutral — no Shell COM dialogs involved.
-// Exported for the batch-delete compensation: an interrupted or rolled-back
-// batch leaves recycled files whose database side must be undone by moving
-// them back out of the recycle bin, exactly like a manual trash restore.
-export async function restoreFromRecycleBin(name: string, size: number, targetPath: string): Promise<boolean> {
-  const esc = (value: string) => value.replace(/'/g, "''")
-  const script = [
-    "$ErrorActionPreference = 'Stop'",
-    "$name = '" + esc(name) + "'",
-    "$size = [long]" + size,
-    "$target = '" + esc(targetPath) + "'",
-    "foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {",
-    "  if (-not $drive.IsReady) { continue }",
-    "  $binRoot = Join-Path $drive.RootDirectory.FullName '$Recycle.Bin'",
-    "  if (-not (Test-Path -LiteralPath $binRoot)) { continue }",
-    "  foreach ($sid in Get-ChildItem -Force -LiteralPath $binRoot -Directory -ErrorAction SilentlyContinue) {",
-    "    foreach ($metaFile in Get-ChildItem -Force -LiteralPath $sid.FullName -Filter '$I*' -File -ErrorAction SilentlyContinue) {",
-    "      try {",
-    "        $bytes = [System.IO.File]::ReadAllBytes($metaFile.FullName)",
-    "        if ($bytes.Length -lt 28) { continue }",
-    "        $nameLen = [BitConverter]::ToInt32($bytes, 24)",
-    "        if ($nameLen -le 0 -or $nameLen -gt 4096) { continue }",
-    "        if ($bytes.Length -lt 28 + $nameLen * 2) { continue }",
-    "        $origName = [System.Text.Encoding]::Unicode.GetString($bytes, 28, $nameLen * 2).TrimEnd([char]0)",
-    "        $origSize = [BitConverter]::ToInt64($bytes, 8)",
-    "        if ($origSize -ne $size) { continue }",
-    "        # v1 records carry the bare name, v2 records the full original path.",
-    "        if ($origName.Contains('')) { if ($origName -ine $target) { continue } } elseif ($origName -cne $name) { continue }",
-    "        $rPath = $metaFile.FullName.Replace('$I', '$R')",
-    "        if (-not (Test-Path -LiteralPath $rPath)) { continue }",
-    "        $targetDir = Split-Path -Parent $target",
-    "        if (-not (Test-Path -LiteralPath $targetDir)) { New-Item -ItemType Directory -Path $targetDir -Force | Out-Null }",
-    "        if (Test-Path -LiteralPath $target) { exit 4 }",
-    "        Move-Item -Force -LiteralPath $rPath -Destination $target",
-    "        Remove-Item -Force -LiteralPath $metaFile.FullName",
-    "        exit 0",
-    "      } catch { continue }",
-    "    }",
-    "  }",
-    "}",
-    "exit 3",
-  ].join('\r\n')
-  return new Promise((resolve, reject) => {
-    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true })
-    const timer = setTimeout(() => {
-      child.kill()
-      reject(new Error('recycle-bin restore timed out'))
-    }, 30000)
-    let stderr = ''
-    child.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
-    child.once('error', err => { clearTimeout(timer); reject(err) })
-    child.once('close', code => {
-      clearTimeout(timer)
-      if (code === 0) resolve(true)
-      else reject(new Error(code === 3 ? 'No matching file found in the recycle bin (matched by name and size — it may have been emptied or permanently deleted)'
-        : code === 4 ? 'A file with the same name already exists at the original location. Resolve the conflict or restore manually from the recycle bin.'
-        : `recycle-bin restore failed (${code}): ${stderr.trim().slice(0, 200)}`))
-    })
-  })
 }
 
 function waitForFile(filePath: string, timeoutMs = 10000): Promise<boolean> {
@@ -256,10 +143,18 @@ app.delete('/api/trash/:videoId', (req, res) => {
   res.json({ success: true })
 })
 
-// Opens the folder that held a recycled file in Windows Explorer — the file
-// itself lives in the recycle bin, so the parent folder is what remains to
+// Opens the folder that held a recycled file in the platform's file manager —
+// the file itself lives in the trash, so the parent folder is what remains to
 // inspect. Host-only by design.
-app.post('/api/trash/:videoId/reveal', (req, res) => {
+function spawnDetached(command: string, args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { shell: false, stdio: 'ignore', detached: true })
+    child.once('error', reject)
+    child.once('spawn', () => { child.unref(); resolve() })
+  })
+}
+
+app.post('/api/trash/:videoId/reveal', async (req, res) => {
   if (!isLocalControlRequest(req)) {
     res.status(403).json({ success: false, error: 'Reveal is only available to local clients' })
     return
@@ -274,23 +169,20 @@ app.post('/api/trash/:videoId/reveal', (req, res) => {
     res.status(404).json({ success: false, error: 'Trash record not found' })
     return
   }
-  if (process.platform !== 'win32') {
-    res.status(501).json({ success: false, error: 'Reveal is only supported on Windows' })
-    return
-  }
   const folder = path.dirname(path.resolve(record.path))
   if (!fs.existsSync(folder)) {
     res.status(404).json({ success: false, error: 'The folder no longer exists' })
     return
   }
-  const child = spawn('C:\\Windows\\explorer.exe', [folder], { shell: false, stdio: 'ignore', detached: true })
-  child.once('error', () => {
-    if (!res.headersSent) res.status(500).json({ success: false, error: 'Windows Explorer could not be started' })
-  })
-  child.once('spawn', () => {
-    child.unref()
+  const command = process.platform === 'darwin' ? 'open'
+    : process.platform === 'linux' ? 'xdg-open'
+    : 'C:\\Windows\\explorer.exe'
+  try {
+    await spawnDetached(command, [folder])
     res.json({ success: true, data: null })
-  })
+  } catch {
+    res.status(500).json({ success: false, error: `Could not open the folder (${command})` })
+  }
 })
 
 // The purge is the only operation that destroys the file at the filesystem

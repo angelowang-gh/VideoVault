@@ -27,6 +27,9 @@ jobs:
       # The server is type-checked by tsc (strict + noUnused*), which until now
       # only ran inside `npm run build` and therefore never gated a PR.
       - run: npm run typecheck
+      # ESLint is part of the gate: rules-of-hooks caught a conditional hook in
+      # add-to-collection.tsx that typecheck and tests both pass over.
+      - run: npm run lint
       - run: npm test
       # The client build is also part of the gate: a broken import or a
       # chunk-splitting regression should fail here, not on `npm start`.

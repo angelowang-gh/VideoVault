@@ -29,7 +29,35 @@ function makeFakeSpawn() {
   }
 }
 
-async function startServer(tempRoot) {
+// Simulates a subtree that cannot be enumerated (permissions, a dead mount)
+// without depending on chmod — Windows ignores it, and the fix must be
+// verifiable on both CI platforms.
+function makeFsOverlay(blockedDirs) {
+  const realFs = require('node:fs')
+  const realFsp = require('node:fs/promises')
+  const blocked = new Set(blockedDirs.map(dir => path.resolve(dir)))
+  const isBlocked = target => blocked.has(path.resolve(String(target)))
+  const denied = target => Object.assign(
+    new Error(`EACCES: permission denied, scandir '${target}'`), { code: 'EACCES' })
+  return {
+    fs: {
+      ...realFs,
+      readdirSync(target, options) {
+        if (isBlocked(target)) throw denied(target)
+        return realFs.readdirSync(target, options)
+      },
+    },
+    fsp: {
+      ...realFsp,
+      async readdir(target, options) {
+        if (isBlocked(target)) throw denied(target)
+        return realFsp.readdir(target, options)
+      },
+    },
+  }
+}
+
+async function startServer(tempRoot, fsOverlay) {
   let capturedApp
   const wrappedExpress = Object.assign(function (...args) {
     assert.equal(capturedApp, undefined)
@@ -42,6 +70,8 @@ async function startServer(tempRoot) {
   vm.runInNewContext(compiledServer, {
     require: id => {
       if (id === 'express') return wrappedExpress
+      if (fsOverlay && (id === 'fs' || id === 'node:fs')) return fsOverlay.fs
+      if (fsOverlay && (id === 'fs/promises' || id === 'node:fs/promises')) return fsOverlay.fsp
       if (id === 'child_process' || id === 'node:child_process') {
         return { ...projectRequire('child_process'), spawn: makeFakeSpawn() }
       }
@@ -178,4 +208,83 @@ test('folder health distinguishes online, offline and unreadable', async t => {
   assert.equal(byPath.get(f.dirA), 'online')
   assert.equal(byPath.get(f.dirB), 'offline')
   assert.equal(health.complete, false, 'an offline folder makes the scan incomplete')
+})
+
+test('an unreadable nested folder does not invalidate the scan cache every request', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-scanloop-'))
+  const dirA = path.join(root, 'library')
+  const locked = path.join(dirA, 'locked')
+  fs.mkdirSync(path.join(dirA, 'ok'), { recursive: true })
+  fs.mkdirSync(locked)
+  fs.writeFileSync(path.join(dirA, 'ok', 'keeper.mp4'), Buffer.alloc(64, 1))
+  fs.writeFileSync(path.join(locked, 'hidden.mp4'), Buffer.alloc(64, 2))
+  const server = await startServer(root, makeFsOverlay([locked]))
+  t.after(async () => {
+    try { await server.stop() } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+  const api = async (method, route, body, status = 200) => {
+    const response = await server.request(method, route, body)
+    assert.equal(response.status, status, `${method} ${route}: ${response.text}`)
+    return response.body.data
+  }
+
+  await api('POST', '/api/scan-paths', { path: dirA })
+  const first = await api('GET', '/api/videos')
+  // The unreadable subtree is skipped; its readable siblings still index.
+  assert.deepEqual(first.videos.map(video => video.name), ['keeper.mp4'])
+  const stampBefore = server.state.getScanFreshnessStamp([dirA])
+  const versionBefore = (await api('GET', '/api/library-version')).structureVersion
+
+  await api('GET', '/api/videos')
+  await api('GET', '/api/videos')
+
+  // The old signature returned null on any nested readdir failure, so every
+  // request dropped the cache and re-walked the whole tree.
+  assert.equal(server.state.getScanFreshnessStamp([dirA]), stampBefore,
+    'an unreadable subfolder must not change the freshness stamp between requests')
+  assert.equal((await api('GET', '/api/library-version')).structureVersion, versionBefore,
+    'a stable signature must not bump the structure version')
+})
+
+test('linked folders are indexed and a link cycle terminates', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-scanlink-'))
+  const dirA = path.join(root, 'library')
+  const outside = path.join(root, 'outside')
+  fs.mkdirSync(dirA)
+  fs.mkdirSync(outside)
+  fs.writeFileSync(path.join(dirA, 'local.mp4'), Buffer.alloc(32, 1))
+  fs.writeFileSync(path.join(outside, 'linked.mp4'), Buffer.alloc(48, 2))
+  // Junctions need no elevation on Windows and symlinks work on POSIX.
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+  fs.symlinkSync(outside, path.join(dirA, 'linked'), linkType)
+  // A link pointing back at an ancestor is the shape that used to recurse
+  // until the process died (directory links were skipped entirely before).
+  fs.symlinkSync(dirA, path.join(dirA, 'loop'), linkType)
+  const server = await startServer(root)
+  t.after(async () => {
+    try { await server.stop() } finally {
+      // Unlink the cycle before the recursive cleanup walks the fixture.
+      for (const link of ['loop', 'linked']) {
+        try { fs.rmSync(path.join(dirA, link), { force: true }) } catch { /* already gone */ }
+      }
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+  const api = async (method, route, body, status = 200) => {
+    const response = await server.request(method, route, body)
+    assert.equal(response.status, status, `${method} ${route}: ${response.text}`)
+    return response.body.data
+  }
+
+  await api('POST', '/api/scan-paths', { path: dirA })
+  const page = await api('GET', '/api/videos')
+  assert.deepEqual(page.videos.map(video => video.name).sort(), ['linked.mp4', 'local.mp4'])
+
+  // A second pass over the unchanged tree must be served from the cache: the
+  // cycle guard is deterministic, so the signature never flaps.
+  const stamp = server.state.getScanFreshnessStamp([dirA])
+  await api('GET', '/api/videos')
+  assert.equal(server.state.getScanFreshnessStamp([dirA]), stamp)
 })

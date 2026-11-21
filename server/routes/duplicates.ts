@@ -949,10 +949,6 @@ app.post('/api/video-duplicates/resolve', async (req, res) => {
 
   const videos: VideoInfo[] | null = resolveVideosForFileOps(res, [keepVideoId, ...deleteVideoIds as string[]])
   if (!videos) return
-  if (process.platform !== 'win32') {
-    res.status(501).json({ success: false, error: 'Recycle bin deletion is only supported on Windows' })
-    return
-  }
   const keeper = videos.find(video => video.id === keepVideoId)!
   const donors = videos.filter(video => video.id !== keepVideoId)
 
@@ -979,7 +975,7 @@ app.post('/api/video-duplicates/resolve', async (req, res) => {
   // purged without a trash entry.
   let verified: boolean[]
   try {
-    verified = await verifyInRecycleBinBatch(donors.map(donor => ({ name: donor.name, size: donor.size })))
+    verified = await verifyInRecycleBinBatch(donors.map(donor => ({ name: donor.name, size: donor.size, path: donor.path })))
   } catch {
     verified = donors.map(() => false)
   }

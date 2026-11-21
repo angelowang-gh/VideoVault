@@ -1,6 +1,7 @@
 import { captureProbeMeta, isDecodeFailureCached } from './media'
 import { loadData, getSettingValue, persistSettingScalar } from './data'
 import { scanDirectoryRaw, isProductionListening } from './scan'
+import { importLocalMetadataForVideo } from './local-metadata'
 
 // --- Background metadata backfill ---
 // Probing (duration / resolution / codec) used to be purely lazy: a video was
@@ -108,7 +109,7 @@ async function drainOnce(): Promise<void> {
     if (pendingQueue.length === 0) refreshQueue()
     if (pendingQueue.length === 0) return
     const chunk = pendingQueue.splice(0, CHUNK)
-    await Promise.all(chunk.map(entry => {
+    await Promise.all(chunk.map(async entry => {
       const tried = attempts.get(entry.id)
       // A parked video that came back after ATTEMPT_RETRY_MS gets a fresh
       // window instead of immediately re-saturating on its stale count.
@@ -116,7 +117,10 @@ async function drainOnce(): Promise<void> {
       attempts.set(entry.id, { count, lastAt: Date.now() })
       // Background priority: the probes hold at most half the ffmpeg pool,
       // so a first browse right after startup never queues behind them.
-      return captureProbeMeta(entry.id, entry.path, 'background')
+      await captureProbeMeta(entry.id, entry.path, 'background')
+      // A freshly discovered video also gets its local NFO/poster imported.
+      // This is a few stats and a JPEG copy, and it only fills empty fields.
+      importLocalMetadataForVideo(entry.id, entry.path)
     }))
     processedThisRun += chunk.length
     queueSnapshot.pending = pendingQueue.length

@@ -14,6 +14,7 @@ import { SmartFiltersSection, SaveSmartFilterButton } from './smart-filters'
 import { SidebarDirTree } from './sidebar-dir-tree'
 import { cn } from '@/lib/utils'
 import { isLocalClient, canManage } from '@/lib/api'
+import { useI18n } from '@/lib/i18n'
 
 // --- Sidebar navigation state (desktop collapse + mobile drawer) ---
 
@@ -810,36 +811,37 @@ export function MainTabs({ tab, onChange, showSettings, onCloseSettings, trashCo
   onCloseSettings: () => void
   trashCount: number
 }) {
+  const { t } = useI18n()
   return (
     <div className="flex h-11 shrink-0 items-center gap-3 border-b border-border bg-background px-3 [container-type:inline-size]">
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-        {(['videos', 'people', 'tags', 'collections', 'history', ...(isLocalClient && canManage() ? ['duplicates'] as const : []), ...(trashCount > 0 ? ['trash'] as const : [])] as const).map(t => (
+        {(['videos', 'people', 'tags', 'collections', 'history', ...(isLocalClient && canManage() ? ['duplicates'] as const : []), ...(trashCount > 0 ? ['trash'] as const : [])] as const).map(tabId => (
           <button
-            key={t}
-            title={t[0].toUpperCase() + t.slice(1)}
-            aria-label={t[0].toUpperCase() + t.slice(1)}
-            onClick={() => onChange(t)}
+            key={tabId}
+            title={t(`nav.${tabId}`)}
+            aria-label={t(`nav.${tabId}`)}
+            onClick={() => onChange(tabId)}
             className={cn(
               "flex min-w-0 items-center gap-1.5 rounded-md px-2 py-1.5 text-sm capitalize transition-smooth",
-              tab === t
+              tab === tabId
                 ? "bg-surface font-medium text-foreground"
                 : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
             )}
           >
-            {t === 'videos' ? <Film className="h-3.5 w-3.5 shrink-0" />
-              : t === 'people' ? <Users className="h-3.5 w-3.5 shrink-0" />
-              : t === 'tags' ? <Tag className="h-3.5 w-3.5 shrink-0" />
-              : t === 'collections' ? <ListVideo className="h-3.5 w-3.5 shrink-0" />
-              : t === 'trash' ? <Trash2 className="h-3.5 w-3.5 shrink-0" />
-              : t === 'duplicates' ? <Equal className="h-3.5 w-3.5 shrink-0" />
+            {tabId === 'videos' ? <Film className="h-3.5 w-3.5 shrink-0" />
+              : tabId === 'people' ? <Users className="h-3.5 w-3.5 shrink-0" />
+              : tabId === 'tags' ? <Tag className="h-3.5 w-3.5 shrink-0" />
+              : tabId === 'collections' ? <ListVideo className="h-3.5 w-3.5 shrink-0" />
+              : tabId === 'trash' ? <Trash2 className="h-3.5 w-3.5 shrink-0" />
+              : tabId === 'duplicates' ? <Equal className="h-3.5 w-3.5 shrink-0" />
               : <History className="h-3.5 w-3.5 shrink-0" />}
-            <span className="truncate [@container(max-width:480px)]:hidden">{t}</span>
+            <span className="truncate [@container(max-width:480px)]:hidden">{t(`nav.${tabId}`)}</span>
           </button>
         ))}
         {showSettings && (
           <button
-            aria-label="Settings"
-            title="Settings"
+            aria-label={t('nav.settings')}
+            title={t('nav.settings')}
             onClick={() => onChange('settings')}
             className={cn(
               "group flex min-w-0 items-center gap-1.5 rounded-md px-2 py-1.5 text-sm capitalize transition-smooth",
@@ -849,7 +851,7 @@ export function MainTabs({ tab, onChange, showSettings, onCloseSettings, trashCo
             )}
           >
             <Settings className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate [@container(max-width:480px)]:hidden">settings</span>
+            <span className="truncate [@container(max-width:480px)]:hidden">{t('nav.settings')}</span>
             <span
               role="button"
               title="Close settings"

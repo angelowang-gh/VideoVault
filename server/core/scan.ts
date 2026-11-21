@@ -219,32 +219,59 @@ let scanSnapshotsAllowed = true
 // snapshot size that broke move pairing). Kept a plain string: only compared,
 // never digested.
 function computeRootSignature(dirPath: string): string | null {
-  try {
-    let signature = ''
-    const visit = (dir: string, prefix: string) => {
-      const items = fs.readdirSync(dir, { withFileTypes: true })
-      for (const item of items) {
-        const full = path.join(dir, item.name)
-        let mtimeMs = 0
-        let size = 0
-        try {
-          const stat = fs.statSync(full)
-          size = stat.size
-          mtimeMs = stat.mtimeMs
-        } catch { /* unreadable or vanished: the name still distinguishes it */ }
-        if (item.isDirectory()) {
-          signature += `${prefix}${item.name}|d|${mtimeMs}\n`
-          visit(full, `${prefix}${item.name}/`)
+  let signature = ''
+  // Real paths of directory links already descended into. Folder symlinks and
+  // Windows junctions are followed, and this set is what stops a link cycle.
+  const visitedLinks = new Set<string>()
+  try { visitedLinks.add(fs.realpathSync(dirPath)) } catch { /* readdir reports it below */ }
+  // Only the root being unreadable means "no trustworthy signature" (the
+  // caller then treats the path as offline). A subtree that cannot be
+  // enumerated contributes a stable marker and the walk continues: returning
+  // null for any nested failure made every revalidation drop the cache and
+  // bump structureVersion, so one unreadable subfolder caused a full rescan
+  // every two seconds and clients reloading the list the whole time.
+  const visit = (dir: string, prefix: string, isRoot: boolean): boolean => {
+    let items: fs.Dirent[]
+    try {
+      items = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      if (isRoot) return false
+      signature += `${prefix}!unreadable|u|0\n`
+      return true
+    }
+    for (const item of items) {
+      const full = path.join(dir, item.name)
+      let stat: fs.Stats | null = null
+      try {
+        stat = fs.statSync(full)
+      } catch { /* unreadable or vanished: the name still distinguishes it */ }
+      const size = stat?.size ?? 0
+      const mtimeMs = stat?.mtimeMs ?? 0
+      if (item.isDirectory()) {
+        signature += `${prefix}${item.name}|d|${mtimeMs}\n`
+        visit(full, `${prefix}${item.name}/`, false)
+      } else if (item.isSymbolicLink()) {
+        if (stat?.isDirectory()) {
+          // A linked folder is content, not a leaf: recurse like a real folder.
+          // A real path already seen means a loop (or the same target twice),
+          // so record the link but do not descend — finite walk, stable output.
+          signature += `${prefix}${item.name}|l|${mtimeMs}\n`
+          let real: string | null = null
+          try { real = fs.realpathSync(full) } catch { /* unreadable target */ }
+          if (real !== null && !visitedLinks.has(real)) {
+            visitedLinks.add(real)
+            visit(full, `${prefix}${item.name}/`, false)
+          }
         } else {
-          signature += `${prefix}${item.name}|${item.isFile() ? 'f' : 'o'}|${size}|${mtimeMs}\n`
+          signature += `${prefix}${item.name}|o|${size}|${mtimeMs}\n`
         }
+      } else {
+        signature += `${prefix}${item.name}|${item.isFile() ? 'f' : 'o'}|${size}|${mtimeMs}\n`
       }
     }
-    visit(dirPath, '')
-    return signature
-  } catch {
-    return null
+    return true
   }
+  return visit(dirPath, '', true) ? signature : null
 }
 
 // Async twin of computeRootSignature — byte-identical output for an unchanged
@@ -253,74 +280,301 @@ function computeRootSignature(dirPath: string): string | null {
 // thread is the whole point: the sync version blocks the event loop for as
 // long as the tree has entries.
 async function computeRootSignatureAsync(dirPath: string): Promise<string | null> {
-  try {
-    let signature = ''
-    const visit = async (dir: string, prefix: string): Promise<void> => {
-      const items = await fsp.readdir(dir, { withFileTypes: true })
-      for (const item of items) {
-        const full = path.join(dir, item.name)
-        let mtimeMs = 0
-        let size = 0
-        try {
-          const stat = await fsp.stat(full)
-          size = stat.size
-          mtimeMs = stat.mtimeMs
-        } catch { /* unreadable or vanished: the name still distinguishes it */ }
-        if (item.isDirectory()) {
-          signature += `${prefix}${item.name}|d|${mtimeMs}\n`
-          await visit(full, `${prefix}${item.name}/`)
+  let signature = ''
+  // Byte-identical to computeRootSignature, including the unreadable-subtree
+  // marker and the linked-folder rules — cold and background signatures must
+  // stay comparable.
+  const visitedLinks = new Set<string>()
+  try { visitedLinks.add(await fsp.realpath(dirPath)) } catch { /* readdir reports it below */ }
+  const visit = async (dir: string, prefix: string, isRoot: boolean): Promise<boolean> => {
+    let items: fs.Dirent[]
+    try {
+      items = await fsp.readdir(dir, { withFileTypes: true })
+    } catch {
+      if (isRoot) return false
+      signature += `${prefix}!unreadable|u|0\n`
+      return true
+    }
+    for (const item of items) {
+      const full = path.join(dir, item.name)
+      let stat: fs.Stats | null = null
+      try {
+        stat = await fsp.stat(full)
+      } catch { /* unreadable or vanished: the name still distinguishes it */ }
+      const size = stat?.size ?? 0
+      const mtimeMs = stat?.mtimeMs ?? 0
+      if (item.isDirectory()) {
+        signature += `${prefix}${item.name}|d|${mtimeMs}\n`
+        await visit(full, `${prefix}${item.name}/`, false)
+      } else if (item.isSymbolicLink()) {
+        if (stat?.isDirectory()) {
+          signature += `${prefix}${item.name}|l|${mtimeMs}\n`
+          let real: string | null = null
+          try { real = await fsp.realpath(full) } catch { /* unreadable target */ }
+          if (real !== null && !visitedLinks.has(real)) {
+            visitedLinks.add(real)
+            await visit(full, `${prefix}${item.name}/`, false)
+          }
         } else {
-          signature += `${prefix}${item.name}|${item.isFile() ? 'f' : 'o'}|${size}|${mtimeMs}\n`
+          signature += `${prefix}${item.name}|o|${size}|${mtimeMs}\n`
         }
+      } else {
+        signature += `${prefix}${item.name}|${item.isFile() ? 'f' : 'o'}|${size}|${mtimeMs}\n`
       }
     }
-    await visit(dirPath, '')
-    return signature
-  } catch {
-    return null
+    return true
+  }
+  return await visit(dirPath, '', true) ? signature : null
+}
+
+// --- Scan progress ---
+// The first walk of a large folder used to show nothing but a spinner: the
+// synchronous cold path blocked the request and the background revalidation
+// was invisible. An explicit scan job walks asynchronously, reports
+// scanned/total directories (the total comes from a cheap readdir-only
+// pre-count), and can be cancelled — cancellation never writes the cache or
+// bumps the structure version, so the library keeps whatever it had before.
+
+export interface ScanJobState {
+  scanPath: string
+  state: 'scanning' | 'done' | 'cancelled' | 'failed'
+  dirsDone: number
+  dirsTotal: number | null
+  filesFound: number
+  currentPath: string | null
+  startedAt: number
+  updatedAt: number
+  finishedAt: number | null
+  error: string | null
+}
+
+class ScanCancelledError extends Error {
+  constructor() { super('scan cancelled'); this.name = 'ScanCancelledError' }
+}
+
+interface ScanWalkOptions {
+  onProgress?: (progress: { dirsDone: number; dirsTotal: number | null; filesFound: number; currentPath: string }) => void
+  isCancelled?: () => boolean
+}
+
+const scanJobs = new Map<string, ScanJobState>()
+const scanJobCancelled = new Set<string>()
+const SCAN_JOB_TTL_MS = 5 * 60 * 1000
+
+function pruneScanJobs(now = Date.now()): void {
+  for (const [key, job] of scanJobs) {
+    if (job.finishedAt !== null && now - job.finishedAt > SCAN_JOB_TTL_MS) scanJobs.delete(key)
   }
 }
 
-async function scanDirectoryRawAsync(dirPath: string): Promise<RawVideoEntry[]> {
+// readdir-only count (no per-entry stat): cheap enough to run before the real
+// walk and accurate enough for a progress bar. Mirrors the link-cycle rules.
+async function countDirectoriesAsync(dirPath: string): Promise<number> {
+  const visitedLinks = new Set<string>()
+  try { visitedLinks.add(await fsp.realpath(dirPath)) } catch { /* readdir reports it below */ }
+  let count = 0
+  const visit = async (dir: string): Promise<void> => {
+    let items: fs.Dirent[]
+    try {
+      items = await fsp.readdir(dir, { withFileTypes: true })
+    } catch { return }
+    count++
+    for (const item of items) {
+      const full = path.join(dir, item.name)
+      if (item.isDirectory()) { await visit(full); continue }
+      if (!item.isSymbolicLink()) continue
+      let stat: fs.Stats
+      try { stat = await fsp.stat(full) } catch { continue }
+      if (!stat.isDirectory()) continue
+      let real: string | null = null
+      try { real = await fsp.realpath(full) } catch { real = null }
+      if (real === null || visitedLinks.has(real)) continue
+      visitedLinks.add(real)
+      await visit(full)
+    }
+  }
+  await visit(dirPath)
+  return count
+}
+
+async function scanDirectoryRawAsync(dirPath: string, options: ScanWalkOptions = {}): Promise<RawVideoEntry[]> {
+  const { onProgress, isCancelled } = options
+  const checkCancelled = () => { if (isCancelled?.()) throw new ScanCancelledError() }
+  checkCancelled()
   const entries: RawVideoEntry[] = []
   const unreadable = new Set<string>()
+  let dirsDone = 0
+  const dirsTotal = onProgress ? await countDirectoriesAsync(dirPath) : null
+  // Mirrors the signature walk: linked folders are followed until a real path
+  // repeats, which is what keeps a link cycle from recursing forever.
+  const visitedLinks = new Set<string>()
+  try { visitedLinks.add(await fsp.realpath(dirPath)) } catch { /* readdir reports it below */ }
   async function walk(dir: string): Promise<void> {
+    checkCancelled()
     let items: fs.Dirent[]
     try {
       items = await fsp.readdir(dir, { withFileTypes: true })
     } catch {
       unreadable.add(dir)
+      dirsDone++
+      onProgress?.({ dirsDone, dirsTotal, filesFound: entries.length, currentPath: dir })
       return // skip directories we can't read, exactly like the sync walk
     }
+    dirsDone++
+    onProgress?.({ dirsDone, dirsTotal, filesFound: entries.length, currentPath: dir })
     for (const entry of items) {
+      checkCancelled()
       const fullPath = path.join(dir, entry.name)
       if (entry.isDirectory()) {
         await walk(fullPath)
-      } else if (entry.isFile() || entry.isSymbolicLink()) {
-        const ext = path.extname(entry.name).toLowerCase()
-        if (VIDEO_EXTENSIONS.has(ext)) {
-          try {
-            // Symlinks report neither isFile nor isDirectory; stat follows the
-            // link, and only files are accepted, so a link to a directory can
-            // never turn the walk into a cycle.
-            const stat = await fsp.stat(fullPath)
-            if (!stat.isFile()) continue
-            entries.push({
-              id: generateVideoId(fullPath),
-              name: entry.name,
-              path: fullPath,
-              size: stat.size,
-              extension: ext.slice(1),
-              lastModified: stat.mtimeMs,
-            })
-          } catch { /* vanished mid-walk or a broken link; the next revalidation drops it */ }
-        }
+        continue
       }
+      if (entry.isSymbolicLink()) {
+        // Symlinks report neither isFile nor isDirectory; stat follows the link.
+        let stat: fs.Stats
+        try {
+          stat = await fsp.stat(fullPath)
+        } catch { continue /* vanished mid-walk or a broken link */ }
+        if (stat.isDirectory()) {
+          let real: string | null = null
+          try { real = await fsp.realpath(fullPath) } catch { real = null }
+          if (real === null || visitedLinks.has(real)) continue
+          visitedLinks.add(real)
+          await walk(fullPath)
+          continue
+        }
+        if (!stat.isFile()) continue
+        const ext = path.extname(entry.name).toLowerCase()
+        if (!VIDEO_EXTENSIONS.has(ext)) continue
+        entries.push({
+          id: generateVideoId(fullPath),
+          name: entry.name,
+          path: fullPath,
+          size: stat.size,
+          extension: ext.slice(1),
+          lastModified: stat.mtimeMs,
+        })
+        continue
+      }
+      if (!entry.isFile()) continue
+      const ext = path.extname(entry.name).toLowerCase()
+      if (!VIDEO_EXTENSIONS.has(ext)) continue
+      try {
+        const stat = await fsp.stat(fullPath)
+        entries.push({
+          id: generateVideoId(fullPath),
+          name: entry.name,
+          path: fullPath,
+          size: stat.size,
+          extension: ext.slice(1),
+          lastModified: stat.mtimeMs,
+        })
+      } catch { /* vanished mid-walk; the next revalidation drops it */ }
     }
   }
   await walk(dirPath)
   scanUnreadableDirs.set(dirPath, unreadable)
   return disambiguateIds(entries)
+}
+
+// Starts (or returns the already running) explicit scan for one configured
+// folder. Unlike the background revalidation this one is observable through
+// getScanJobs() and cancellable; a cancelled run leaves the cache, the
+// snapshot and the structure version exactly as they were.
+export function startScanJob(scanPath: string): ScanJobState | null {
+  const target = path.resolve(scanPath)
+  const existing = scanJobs.get(target)
+  if (existing?.state === 'scanning') return existing
+  const configured = loadData().scanPaths.some(entry => path.resolve(entry) === target)
+  if (!configured) return null
+  pruneScanJobs()
+  const now = Date.now()
+  const job: ScanJobState = {
+    scanPath: target,
+    state: 'scanning',
+    dirsDone: 0,
+    dirsTotal: null,
+    filesFound: 0,
+    currentPath: target,
+    startedAt: now,
+    updatedAt: now,
+    finishedAt: null,
+    error: null,
+  }
+  scanJobs.set(target, job)
+  scanJobCancelled.delete(target)
+  void (async () => {
+    try {
+      const entries = await scanDirectoryRawAsync(target, {
+        onProgress: progress => {
+          if (scanJobs.get(target) !== job) return
+          job.dirsDone = progress.dirsDone
+          job.dirsTotal = progress.dirsTotal
+          job.filesFound = progress.filesFound
+          job.currentPath = progress.currentPath
+          job.updatedAt = Date.now()
+        },
+        isCancelled: () => scanJobs.get(target) === job && scanJobCancelled.has(target),
+      })
+      if (scanJobs.get(target) !== job || scanJobCancelled.has(target)) {
+        job.state = 'cancelled'
+        job.finishedAt = Date.now()
+        job.updatedAt = job.finishedAt
+        return
+      }
+      const signature = await computeRootSignatureAsync(target)
+      if (scanJobs.get(target) !== job || scanJobCancelled.has(target)) {
+        job.state = 'cancelled'
+        job.finishedAt = Date.now()
+        job.updatedAt = job.finishedAt
+        return
+      }
+      if (signature !== null) {
+        scanCache.set(target, { entries, rootSignature: signature })
+        scanCacheGeneration++
+        videoRawIndex = null
+        try { persistScanSnapshot(target, entries) } catch { /* the next scan persists again */ }
+        // Only a committed scan notifies clients; a cancelled one must not.
+        structureVersion++
+      }
+      job.state = 'done'
+      job.finishedAt = Date.now()
+      job.updatedAt = job.finishedAt
+      job.currentPath = null
+      job.filesFound = entries.length
+      job.dirsDone = job.dirsTotal ?? job.dirsDone
+    } catch (err) {
+      job.state = err instanceof ScanCancelledError ? 'cancelled' : 'failed'
+      job.error = err instanceof ScanCancelledError ? null : (err instanceof Error ? err.message : 'scan failed')
+      job.finishedAt = Date.now()
+      job.updatedAt = job.finishedAt
+    } finally {
+      scanJobCancelled.delete(target)
+    }
+  })()
+  return job
+}
+
+// Requests cancellation. The running walk stops at the next directory or
+// entry boundary, so a multi-hour network walk still costs one directory.
+export function cancelScanJob(scanPath?: string): string[] {
+  const targets = scanPath ? [path.resolve(scanPath)] : [...scanJobs.keys()]
+  const cancelled: string[] = []
+  for (const target of targets) {
+    const job = scanJobs.get(target)
+    if (!job || job.state !== 'scanning') continue
+    scanJobCancelled.add(target)
+    cancelled.push(target)
+  }
+  return cancelled
+}
+
+export function getScanJobs(scanPaths: string[]): ScanJobState[] {
+  pruneScanJobs()
+  const want = new Set(scanPaths.map(entry => path.resolve(entry)))
+  return [...scanJobs.values()]
+    .filter(job => want.has(job.scanPath))
+    .sort((a, b) => (a.scanPath < b.scanPath ? -1 : a.scanPath > b.scanPath ? 1 : 0))
 }
 
 // Revalidation bookkeeping: at most one background refresh per scan path, and
@@ -334,6 +588,9 @@ const forceScanRevalidate = new Set<string>()
 const SCAN_REVALIDATE_MIN_INTERVAL_MS = 2000
 
 function scheduleScanRevalidate(dirPath: string): void {
+  // An explicit scan job owns this path while it runs; the watcher will
+  // revalidate again after it commits.
+  if (scanJobs.get(dirPath)?.state === 'scanning') return
   const cached = scanCache.get(dirPath)
   // A cold path has no cache entry yet; it still needs the walk below. The
   // previous early return meant a watcher event on an uncached path (e.g. right
@@ -370,6 +627,9 @@ function scheduleScanRevalidate(dirPath: string): void {
 
 function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
   const cached = scanCache.get(dirPath)
+  // A running explicit scan serves whatever was cached before it; blocking the
+  // request on a second synchronous walk would defeat the progress/cancel UI.
+  if (scanJobs.get(dirPath)?.state === 'scanning') return cached?.entries ?? []
   if (cached && productionListening) {
     // Served without any tree walk: the signature used to readdir every
     // directory synchronously on every request, blocking the event loop on
@@ -408,6 +668,10 @@ function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
 
   const entries: RawVideoEntry[] = []
   const unreadable = new Set<string>()
+  // Same linked-folder rule as the signature and async walks: follow the link
+  // unless its real path already appeared, so a cycle costs a finite walk.
+  const visitedLinks = new Set<string>()
+  try { visitedLinks.add(fs.realpathSync(dirPath)) } catch { /* readdir reports it below */ }
 
   function walk(dir: string) {
     let items: fs.Dirent[]
@@ -421,20 +685,27 @@ function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
       const fullPath = path.join(dir, entry.name)
       if (entry.isDirectory()) {
         walk(fullPath)
-      } else if (entry.isFile() || entry.isSymbolicLink()) {
-        const ext = path.extname(entry.name).toLowerCase()
-        if (!VIDEO_EXTENSIONS.has(ext)) continue
-        // One unreadable/locked/vanished file must not drop the rest of this
-        // directory, so the stat gets its own guard (the directory readdir is
-        // the only all-or-nothing step). Symlinks are followed via stat, which
-        // also keeps directory links out: only files are accepted.
+        continue
+      }
+      if (entry.isSymbolicLink()) {
+        // Symlinks report neither isFile nor isDirectory; stat follows the link.
         let stat: fs.Stats
         try {
           stat = fs.statSync(fullPath)
         } catch {
           continue
         }
+        if (stat.isDirectory()) {
+          let real: string | null = null
+          try { real = fs.realpathSync(fullPath) } catch { real = null }
+          if (real === null || visitedLinks.has(real)) continue
+          visitedLinks.add(real)
+          walk(fullPath)
+          continue
+        }
         if (!stat.isFile()) continue
+        const ext = path.extname(entry.name).toLowerCase()
+        if (!VIDEO_EXTENSIONS.has(ext)) continue
         entries.push({
           id: generateVideoId(fullPath),
           name: entry.name,
@@ -443,19 +714,44 @@ function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
           extension: ext.slice(1),
           lastModified: stat.mtimeMs,
         })
+        continue
       }
+      if (!entry.isFile()) continue
+      const ext = path.extname(entry.name).toLowerCase()
+      if (!VIDEO_EXTENSIONS.has(ext)) continue
+      // One unreadable/locked/vanished file must not drop the rest of this
+      // directory, so the stat gets its own guard (the directory readdir is
+      // the only all-or-nothing step).
+      let stat: fs.Stats
+      try {
+        stat = fs.statSync(fullPath)
+      } catch {
+        continue
+      }
+      entries.push({
+        id: generateVideoId(fullPath),
+        name: entry.name,
+        path: fullPath,
+        size: stat.size,
+        extension: ext.slice(1),
+        lastModified: stat.mtimeMs,
+      })
     }
   }
 
   walk(dirPath)
   scanUnreadableDirs.set(dirPath, unreadable)
   const unique = disambiguateIds(entries)
-  scanCache.set(dirPath, {
-    entries: unique,
-    rootSignature: computeRootSignature(dirPath) ?? '',
-  })
-  scanCacheGeneration++
-  try { persistScanSnapshot(dirPath, unique) } catch { /* the next scan persists again */ }
+  const signature = computeRootSignature(dirPath)
+  // An unreadable root yields no stable signature and an empty walk; caching it
+  // (the old `?? ''`) hid the library behind an unmatchable signature and made
+  // every later request re-walk. Leave the cache empty instead — the path health
+  // check reports it as offline/unreadable.
+  if (signature !== null) {
+    scanCache.set(dirPath, { entries: unique, rootSignature: signature })
+    scanCacheGeneration++
+    try { persistScanSnapshot(dirPath, unique) } catch { /* the next scan persists again */ }
+  }
   return unique
 }
 
@@ -465,12 +761,17 @@ function invalidateScanCache(dirPath?: string): void {
     scanCache.delete(dirPath)
     scanUnreadableDirs.delete(dirPath)
     scanCacheInvalidatedPaths.add(dirPath)
+    // A removed folder must not pop back into the cache when its scan finishes.
+    if (scanJobs.get(dirPath)?.state === 'scanning') scanJobCancelled.add(dirPath)
   } else {
     scanCache.clear()
     scanUnreadableDirs.clear()
     scanCacheInvalidatedPaths.clear()
     forceScanRevalidate.clear()
     scanSnapshotsAllowed = false
+    for (const [key, job] of scanJobs) {
+      if (job.state === 'scanning') scanJobCancelled.add(key)
+    }
   }
   scanCacheGeneration++
   videoRawIndex = null

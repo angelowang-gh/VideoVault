@@ -11,6 +11,7 @@ import { OfflineSection } from './settings/offline-section'
 import { ConvertSection } from './settings/transcoding-section'
 import { OrphanDataSection } from './settings/orphans-section'
 import { ScanPathsSection } from './settings/scan-paths-section'
+import { AppearanceSection } from './settings/appearance-section'
 import { FaceManagementSection } from './settings/faces-section'
 import { ListManagementSection } from './settings/list-management-section'
 
@@ -54,6 +55,7 @@ export function SettingsPanel() {
       <SettingsNav active={activeSection} onJump={jumpToSection} />
       <div ref={contentRef} className="min-w-0 flex-1 overflow-y-auto scrollbar-thin p-6 space-y-8">
           <NavSection id="stats"><StatsSection /></NavSection>
+          <NavSection id="appearance"><AppearanceSection /></NavSection>
           <NavSection id="backup"><BackupSection /></NavSection>
           <NavSection id="caches"><CacheSection /></NavSection>
           <NavSection id="dlna"><DlnaSection /></NavSection>

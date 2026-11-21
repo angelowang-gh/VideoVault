@@ -59,6 +59,58 @@
     --tag-purple: 265 90% 65%;
     --tag-pink: 330 80% 60%;
   }
+
+  /* Light theme: same variable names, re-tuned for daylight and projectors.
+     The app defaults to dark; src/lib/theme.ts (and the inline boot script in
+     index.html) decides which block applies. */
+  :root[data-theme="light"] {
+    --background: 220 22% 98%;
+    --foreground: 224 32% 12%;
+    --card: 0 0% 100%;
+    --card-foreground: 224 32% 12%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 224 32% 12%;
+    --primary: 265 68% 50%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 220 18% 93%;
+    --secondary-foreground: 224 22% 24%;
+    --muted: 220 16% 92%;
+    --muted-foreground: 220 12% 42%;
+    --accent: 265 60% 52%;
+    --accent-foreground: 0 0% 100%;
+    --destructive: 0 68% 46%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 220 16% 86%;
+    --input: 220 16% 88%;
+    --ring: 265 68% 50%;
+    --radius: 0.75rem;
+
+    --sidebar: 220 20% 96%;
+    --sidebar-foreground: 220 12% 40%;
+
+    --surface: 0 0% 100%;
+    --surface-hover: 220 16% 94%;
+
+    --primary-glow: 265 80% 58%;
+    --gradient-primary: linear-gradient(135deg, hsl(265 68% 50%), hsl(290 62% 46%));
+    --gradient-surface: linear-gradient(180deg, hsl(0 0% 100%), hsl(220 20% 96%));
+    --gradient-card-hover: linear-gradient(135deg, hsl(265 90% 65% / 0.10), hsl(290 80% 55% / 0.06));
+    --shadow-glow: 0 0 40px hsl(265 90% 60% / 0.12);
+    --shadow-card: 0 4px 24px hsl(225 30% 40% / 0.12);
+    --shadow-card-hover: 0 8px 32px hsl(225 30% 40% / 0.18);
+    --transition-smooth: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+
+    /* Tag hues need more saturation to stay legible on white. */
+    --tag-red: 0 70% 48%;
+    --tag-orange: 25 90% 46%;
+    --tag-yellow: 38 92% 42%;
+    --tag-green: 142 62% 36%;
+    --tag-teal: 172 62% 34%;
+    --tag-blue: 210 82% 46%;
+    --tag-indigo: 240 60% 52%;
+    --tag-purple: 265 68% 50%;
+    --tag-pink: 330 72% 48%;
+  }
 }
 
 @layer base {

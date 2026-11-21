@@ -27,9 +27,6 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
   const buttonRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
 
-  // Collection membership is a shared write: the affordance is manager-only.
-  if (!canManage()) return null
-
   const openPanel = () => {
     const rect = buttonRef.current?.getBoundingClientRect()
     if (!rect) return
@@ -102,6 +99,10 @@ export function AddToCollectionButton({ videoIds, openUp = false }: {
       setBusyId(null)
     }
   }
+
+  // Collection membership is a shared write: the affordance is manager-only.
+  // The check sits after every hook so the hook order stays unconditional.
+  if (!canManage()) return null
 
   return (
     <div className="relative" onKeyDown={e => { if (e.key === 'Escape' && open) { e.stopPropagation(); setOpen(false) } }}>

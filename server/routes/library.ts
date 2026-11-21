@@ -19,6 +19,7 @@ import {
   classifyDuration, findVideo, generateVideoId, pathFingerprint, scanPathsHealthAsync, scanPathsHealthCached, isScanComplete,
   scanUnreadableDirPaths,
   seedScanPathDefaults, applyScanPathDefaults, lookupVideoRaw,
+  startScanJob, cancelScanJob, getScanJobs,
 } from '../core/scan'
 import type { RawVideoEntry, ScanPathHealth } from '../core/scan'
 import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs, getSubtitleDir, toExternalPath } from '../core/paths'
@@ -123,10 +124,6 @@ app.post('/api/videos/:videoId/reveal', async (req, res) => {
     res.status(400).json({ success: false, error: 'Provide a valid video id and an empty JSON object, not a file path' })
     return
   }
-  if (process.platform !== 'win32') {
-    res.status(501).json({ success: false, error: 'Reveal in Explorer is only supported on Windows' })
-    return
-  }
   try {
     const data = loadData(true)
     const video = findVideo(data, videoId)
@@ -147,23 +144,32 @@ app.post('/api/videos/:videoId/reveal', async (req, res) => {
     }
     // Explorer is not long-path aware: past MAX_PATH it silently fails to
     // locate the file, so say so instead of spawning a child that does nothing.
-    if (toExternalPath(absolutePath) !== absolutePath) {
+    if (process.platform === 'win32' && toExternalPath(absolutePath) !== absolutePath) {
       res.status(400).json({ success: false, error: 'The path is too long for Windows Explorer to locate' })
       return
     }
-    // Explorer needs literal quotes after /select, for filenames containing commas.
-    const child = spawn('C:\\Windows\\explorer.exe', [`/select,"${absolutePath}"`], {
-      shell: false, windowsVerbatimArguments: true, stdio: 'ignore', detached: true,
+    // Explorer needs literal quotes after /select, for filenames containing
+    // commas. Finder selects the file with -R; Linux file managers have no
+    // portable "select" verb, so the containing folder is the best we can do.
+    const windows = process.platform === 'win32'
+    const command = windows ? 'C:\\Windows\\explorer.exe'
+      : process.platform === 'darwin' ? 'open'
+      : 'xdg-open'
+    const args = windows ? [`/select,"${absolutePath}"`]
+      : process.platform === 'darwin' ? ['-R', absolutePath]
+      : [path.dirname(absolutePath)]
+    const child = spawn(command, args, {
+      shell: false, windowsVerbatimArguments: windows, stdio: 'ignore', detached: true,
     })
     child.once('error', () => {
-      if (!res.headersSent) res.status(500).json({ success: false, error: 'Windows Explorer could not be started' })
+      if (!res.headersSent) res.status(500).json({ success: false, error: 'The file manager could not be started' })
     })
     child.once('spawn', () => {
       child.unref()
       res.json({ success: true, data: null })
     })
   } catch {
-    res.status(500).json({ success: false, error: 'Windows Explorer could not be started' })
+    res.status(500).json({ success: false, error: 'The file manager could not be started' })
   }
 })
 
@@ -1344,13 +1350,47 @@ app.post('/api/scan-paths', (req, res) => {
     return
   }
   const data = loadData()
-  if (!data.scanPaths.some(existing => scanPathKey(existing) === scanPathKey(normalizedPath))) {
+  const alreadyPresent = data.scanPaths.some(existing => scanPathKey(existing) === scanPathKey(normalizedPath))
+  if (!alreadyPresent) {
     data.scanPaths.push(normalizedPath)
     persistSetting('scanPaths')
     syncDuplicatePaths(data.scanPaths)
     syncLibraryWatchers(data.scanPaths)
+    // First scan runs as an observable background job: the client polls the
+    // progress endpoint and can cancel instead of staring at a spinner while a
+    // large folder is walked synchronously inside the list request.
+    if (isProductionListening()) startScanJob(normalizedPath)
   }
   res.json({ success: true, data: data.scanPaths })
+})
+
+// --- Explicit, cancellable scan (progress + ETA for the first big folder) ---
+app.get('/api/library/scan-progress', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Scan progress is only available to local clients' })
+    return
+  }
+  res.json({ success: true, data: { jobs: getScanJobs(loadData().scanPaths) } })
+})
+
+app.post('/api/library/scan', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Scanning is only available to local clients' })
+    return
+  }
+  const scanPaths = loadData().scanPaths
+  const started = scanPaths.filter(scanPath => startScanJob(scanPath)?.state === 'scanning').length
+  res.json({ success: true, data: { started, jobs: getScanJobs(scanPaths) } })
+})
+
+app.post('/api/library/scan/cancel', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Scanning is only available to local clients' })
+    return
+  }
+  const body = req.body ?? {}
+  const scanPath = typeof body.scanPath === 'string' ? body.scanPath : undefined
+  res.json({ success: true, data: { cancelled: cancelScanJob(scanPath) } })
 })
 
 app.delete('/api/scan-paths', (req, res) => {
@@ -1762,10 +1802,6 @@ app.post('/api/videos/batch-delete', async (req, res) => {
   const body = req.body ?? {}
   const videos = resolveVideosForFileOps(res, body.videoIds)
   if (!videos) return
-  if (process.platform !== 'win32') {
-    res.status(501).json({ success: false, error: 'Recycle bin deletion is only supported on Windows' })
-    return
-  }
   const permanent = body.permanent === true
   // Recycle-bin quota precheck: a bin over its capacity makes Windows pop its
   // own "permanently delete?" dialog — up to two minutes of nothing on the
@@ -1841,7 +1877,7 @@ app.post('/api/videos/batch-delete', async (req, res) => {
   // were recoverable, and every later restore attempt failed for good.
   let verified: boolean[]
   try {
-    verified = await verifyInRecycleBinBatch(videos.map(video => ({ name: video.name, size: video.size })))
+    verified = await verifyInRecycleBinBatch(videos.map(video => ({ name: video.name, size: video.size, path: video.path })))
   } catch {
     // Verification unavailable: fail closed. The file is gone either way; the
     // difference is only whether a record claims recoverability it cannot

@@ -1,5 +1,188 @@
 import { spawn } from 'child_process'
-import { toExternalPath } from './paths'
+import { randomUUID } from 'crypto'
+import fs from 'fs'
+import fsp from 'fs/promises'
+import path from 'path'
+import { DATA_DIR, toExternalPath } from './paths'
+
+// `platform` and `trashRoot` are injectable so the non-Windows branch can be
+// exercised on any host (and so a future portable/Docker build can point the
+// app-owned trash somewhere else). Production callers pass nothing.
+export interface RecycleOptions {
+  platform?: NodeJS.Platform
+  trashRoot?: string
+}
+
+interface ResolvedOptions {
+  platform: NodeJS.Platform
+  trashRoot: string
+}
+
+function resolveOptions(options: RecycleOptions = {}): ResolvedOptions {
+  return {
+    platform: options.platform ?? process.platform,
+    trashRoot: options.trashRoot ?? path.join(DATA_DIR, 'trash'),
+  }
+}
+
+// --- App-owned trash (macOS / Linux) ---
+// Windows has a real per-volume recycle bin, but macOS and Linux do not expose
+// one portably (osascript is unreliable from a background server, gio is not
+// installed everywhere). Instead the app moves deleted files into its own trash
+// directory and keeps an index beside them, so restore and permanent delete
+// work the same way they do on Windows — without shelling out to a desktop
+// session.
+
+export interface AppTrashEntry {
+  id: string
+  storedName: string
+  originalPath: string
+  name: string
+  size: number
+  deletedAt: number
+}
+
+const APP_TRASH_INDEX = 'index.json'
+const APP_TRASH_TMP = 'index.json.tmp'
+
+function appTrashIndexPath(trashRoot: string): string {
+  return path.join(trashRoot, APP_TRASH_INDEX)
+}
+
+export function readAppTrashIndex(trashRoot: string): AppTrashEntry[] {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(appTrashIndexPath(trashRoot), 'utf8'))
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((entry): entry is AppTrashEntry => (
+      !!entry && typeof entry === 'object'
+      && typeof (entry as AppTrashEntry).id === 'string'
+      && typeof (entry as AppTrashEntry).storedName === 'string'
+      && typeof (entry as AppTrashEntry).originalPath === 'string'
+      && typeof (entry as AppTrashEntry).name === 'string'
+      && typeof (entry as AppTrashEntry).size === 'number'
+    ))
+  } catch {
+    return []
+  }
+}
+
+function writeAppTrashIndex(trashRoot: string, entries: AppTrashEntry[]): void {
+  fs.mkdirSync(trashRoot, { recursive: true })
+  const file = appTrashIndexPath(trashRoot)
+  const tmp = path.join(trashRoot, APP_TRASH_TMP)
+  fs.writeFileSync(tmp, JSON.stringify(entries))
+  fs.renameSync(tmp, file)
+}
+
+// rename() is atomic but fails with EXDEV when the source lives on another
+// volume than the app's data directory; fall back to copy + unlink so a movie
+// on an external drive can still be trashed.
+async function moveFile(source: string, destination: string): Promise<void> {
+  try {
+    await fsp.rename(source, destination)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err
+    await fsp.copyFile(source, destination)
+    try {
+      await fsp.unlink(source)
+    } catch (unlinkError) {
+      await fsp.rm(destination, { force: true }).catch(() => {})
+      throw unlinkError
+    }
+  }
+}
+
+async function moveIntoAppTrash(paths: string[], trashRoot: string): Promise<void> {
+  fs.mkdirSync(trashRoot, { recursive: true })
+  const entries = readAppTrashIndex(trashRoot)
+  for (const original of paths) {
+    const absolute = path.resolve(original)
+    let stat: fs.Stats
+    try {
+      stat = await fsp.lstat(absolute)
+    } catch {
+      // Already gone (a racing watcher, or the user deleted it by hand).
+      continue
+    }
+    if (!stat.isFile()) continue
+    const id = randomUUID()
+    const storedName = `${id}${path.extname(absolute)}`
+    await moveFile(absolute, path.join(trashRoot, storedName))
+    entries.push({
+      id,
+      storedName,
+      originalPath: absolute,
+      name: path.basename(absolute),
+      size: stat.size,
+      deletedAt: Date.now(),
+    })
+    // Persist after every file: a crash mid-batch must not leave moved files
+    // in the trash with no index entry pointing at them.
+    writeAppTrashIndex(trashRoot, entries)
+  }
+}
+
+function verifyInAppTrash(items: Array<{ name: string; size: number; path?: string }>, trashRoot: string): boolean[] {
+  const entries = readAppTrashIndex(trashRoot)
+  const claimed = new Set<string>()
+  return items.map(item => {
+    const target = item.path ? path.resolve(item.path) : null
+    const match = entries.find(entry => {
+      if (claimed.has(entry.id)) return false
+      if (entry.size !== item.size) return false
+      if (target && entry.originalPath !== target) return false
+      if (!target && entry.name !== item.name) return false
+      return fs.existsSync(path.join(trashRoot, entry.storedName))
+    })
+    if (!match) return false
+    claimed.add(match.id)
+    return true
+  })
+}
+
+async function restoreFromAppTrash(
+  name: string,
+  size: number,
+  targetPath: string,
+  trashRoot: string,
+): Promise<boolean> {
+  const target = path.resolve(targetPath)
+  const entries = readAppTrashIndex(trashRoot)
+  // Prefer the exact original path (two folders can hold equally sized files
+  // with the same name); name+size stays as the legacy fallback.
+  let matchIndex = entries.findIndex(entry => entry.originalPath === target && entry.size === size)
+  if (matchIndex < 0) matchIndex = entries.findIndex(entry => entry.name === name && entry.size === size)
+  if (matchIndex < 0) {
+    throw new Error('No matching file found in the recycle bin (matched by name and size — it may have been purged or deleted by hand)')
+  }
+  const entry = entries[matchIndex]
+  const stored = path.join(trashRoot, entry.storedName)
+  if (!fs.existsSync(stored)) {
+    entries.splice(matchIndex, 1)
+    writeAppTrashIndex(trashRoot, entries)
+    throw new Error('No matching file found in the recycle bin (the stored copy is missing)')
+  }
+  if (fs.existsSync(target)) {
+    throw new Error('A file with the same name already exists at the original location. Resolve the conflict or restore it manually.')
+  }
+  fs.mkdirSync(path.dirname(target), { recursive: true })
+  await moveFile(stored, target)
+  entries.splice(matchIndex, 1)
+  writeAppTrashIndex(trashRoot, entries)
+  return true
+}
+
+async function purgeFromAppTrash(originalPath: string, trashRoot: string): Promise<number> {
+  const target = path.resolve(originalPath)
+  const entries = readAppTrashIndex(trashRoot)
+  const match = entries.find(entry => entry.originalPath === target)
+  if (!match) return 0
+  await fsp.rm(path.join(trashRoot, match.storedName), { force: true }).catch(() => {})
+  writeAppTrashIndex(trashRoot, entries.filter(entry => entry.id !== match.id))
+  return 1
+}
+
+// --- Windows recycle bin ---
 
 function runPowerShell(script: string, what: string, timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -24,7 +207,7 @@ function runPowerShell(script: string, what: string, timeoutMs: number): Promise
 // PowerShell's VisualBasic FileIO is the only reliable per-file way into the
 // recycle bin; "in use" errors surface as dialogs the local user can dismiss.
 // Shared by the batch-delete pipeline and the duplicates resolver.
-export function deleteToRecycleBin(paths: string[]): Promise<void> {
+function deleteToWindowsRecycleBin(paths: string[]): Promise<void> {
   // The VisualBasic recycle-bin API cannot take a \\?\ path, and past MAX_PATH
   // it would fail file by file with no explanation. Refuse up front so the
   // caller can tell the user which file needs to be shortened or deleted by hand.
@@ -63,8 +246,7 @@ export interface RecycleBinQuota {
   maxBytes: number | null
 }
 
-// Per-volume bin usage (summed $I record sizes) plus the registry capacities.
-export async function getRecycleBinQuotas(): Promise<RecycleBinQuota[]> {
+async function getWindowsRecycleBinQuotas(): Promise<RecycleBinQuota[]> {
   const script = [
     "$ErrorActionPreference = 'SilentlyContinue'",
     "$caps = @{}",
@@ -112,7 +294,7 @@ export async function getRecycleBinQuotas(): Promise<RecycleBinQuota[]> {
 // file. A file without one was permanently deleted — the user answered the
 // "permanently delete?" prompt, or the bin auto-evicted — and must not get a
 // restorable record.
-export async function verifyInRecycleBinBatch(items: Array<{ name: string; size: number }>): Promise<boolean[]> {
+async function verifyInWindowsRecycleBin(items: Array<{ name: string; size: number }>): Promise<boolean[]> {
   if (items.length === 0) return []
   const esc = (value: string) => value.replace(/'/g, "''")
   const list = items.map(item => `@{n='${esc(item.name)}';s=[long]${Math.max(0, Math.floor(item.size))}}`).join(',')
@@ -152,4 +334,165 @@ export async function verifyInRecycleBinBatch(items: Array<{ name: string; size:
   const stdout = await runPowerShell(script, 'recycle-bin verification', 60000)
   const line = stdout.trim()
   return items.map((_, i) => line[i] === '1')
+}
+
+// --- Public API (platform-dispatched) ---
+
+export function deleteToRecycleBin(
+  paths: string[],
+  options: RecycleOptions = {},
+): Promise<void> {
+  const { platform, trashRoot } = resolveOptions(options)
+  if (platform === 'win32') return deleteToWindowsRecycleBin(paths)
+  return moveIntoAppTrash(paths, trashRoot)
+}
+
+export async function getRecycleBinQuotas(options: RecycleOptions = {}): Promise<RecycleBinQuota[]> {
+  const { platform } = resolveOptions(options)
+  // No portable per-volume bin capacity outside Windows; the precheck is a
+  // Windows-only safety net and the caller treats an empty list as "skip".
+  if (platform !== 'win32') return []
+  return getWindowsRecycleBinQuotas()
+}
+
+export async function verifyInRecycleBinBatch(
+  items: Array<{ name: string; size: number; path?: string }>,
+  options: RecycleOptions = {},
+): Promise<boolean[]> {
+  const { platform, trashRoot } = resolveOptions(options)
+  if (platform === 'win32') return verifyInWindowsRecycleBin(items)
+  return verifyInAppTrash(items, trashRoot)
+}
+
+// Restore a recycled file to its original path. Windows works directly with
+// the on-disk `$I`/`$R` pair format; macOS/Linux read the app-owned trash index.
+// Exported for the batch-delete compensation: an interrupted or rolled-back
+// batch leaves recycled files whose database side must be undone by moving
+// them back out of the trash, exactly like a manual trash restore.
+export async function restoreFromRecycleBin(
+  name: string,
+  size: number,
+  targetPath: string,
+  options: RecycleOptions = {},
+): Promise<boolean> {
+  const { platform, trashRoot } = resolveOptions(options)
+  if (platform === 'win32') return restoreFromWindowsRecycleBin(name, size, targetPath)
+  return restoreFromAppTrash(name, size, targetPath, trashRoot)
+}
+
+function restoreFromWindowsRecycleBin(name: string, size: number, targetPath: string): Promise<boolean> {
+  const esc = (value: string) => value.replace(/'/g, "''")
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$name = '" + esc(name) + "'",
+    "$size = [long]" + size,
+    "$target = '" + esc(targetPath) + "'",
+    "foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {",
+    "  if (-not $drive.IsReady) { continue }",
+    "  $binRoot = Join-Path $drive.RootDirectory.FullName '$Recycle.Bin'",
+    "  if (-not (Test-Path -LiteralPath $binRoot)) { continue }",
+    "  foreach ($sid in Get-ChildItem -Force -LiteralPath $binRoot -Directory -ErrorAction SilentlyContinue) {",
+    "    foreach ($metaFile in Get-ChildItem -Force -LiteralPath $sid.FullName -Filter '$I*' -File -ErrorAction SilentlyContinue) {",
+    "      try {",
+    "        $bytes = [System.IO.File]::ReadAllBytes($metaFile.FullName)",
+    "        if ($bytes.Length -lt 28) { continue }",
+    "        $nameLen = [BitConverter]::ToInt32($bytes, 24)",
+    "        if ($nameLen -le 0 -or $nameLen -gt 4096) { continue }",
+    "        if ($bytes.Length -lt 28 + $nameLen * 2) { continue }",
+    "        $origName = [System.Text.Encoding]::Unicode.GetString($bytes, 28, $nameLen * 2).TrimEnd([char]0)",
+    "        $origSize = [BitConverter]::ToInt64($bytes, 8)",
+    "        if ($origSize -ne $size) { continue }",
+    "        # v1 records carry the bare name, v2 records the full original path.",
+    "        if ($origName.Contains('')) { if ($origName -ine $target) { continue } } elseif ($origName -cne $name) { continue }",
+    "        $rPath = $metaFile.FullName.Replace('$I', '$R')",
+    "        if (-not (Test-Path -LiteralPath $rPath)) { continue }",
+    "        $targetDir = Split-Path -Parent $target",
+    "        if (-not (Test-Path -LiteralPath $targetDir)) { New-Item -ItemType Directory -Path $targetDir -Force | Out-Null }",
+    "        if (Test-Path -LiteralPath $target) { exit 4 }",
+    "        Move-Item -Force -LiteralPath $rPath -Destination $target",
+    "        Remove-Item -Force -LiteralPath $metaFile.FullName",
+    "        exit 0",
+    "      } catch { continue }",
+    "    }",
+    "  }",
+    "}",
+    "exit 3",
+  ].join('\r\n')
+  return new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true })
+    const timer = setTimeout(() => {
+      child.kill()
+      reject(new Error('recycle-bin restore timed out'))
+    }, 30000)
+    let stderr = ''
+    child.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
+    child.once('error', err => { clearTimeout(timer); reject(err) })
+    child.once('close', code => {
+      clearTimeout(timer)
+      if (code === 0) resolve(true)
+      else reject(new Error(code === 3 ? 'No matching file found in the recycle bin (matched by name and size — it may have been emptied or permanently deleted)'
+        : code === 4 ? 'A file with the same name already exists at the original location. Resolve the conflict or restore manually from the recycle bin.'
+        : `recycle-bin restore failed (${code}): ${stderr.trim().slice(0, 200)}`))
+    })
+  })
+}
+
+// Permanently destroys a recycled file. Returns how many bin entries were
+// purged (0 when the user already emptied the trash or it was restored).
+export async function purgeFromRecycleBin(originalPath: string, options: RecycleOptions = {}): Promise<number> {
+  const { platform, trashRoot } = resolveOptions(options)
+  if (platform !== 'win32') return purgeFromAppTrash(originalPath, trashRoot)
+  return purgeFromWindowsRecycleBin(originalPath)
+}
+
+// Locates the $I/$R metadata pair Windows stores for the original path and
+// removes both, freeing the space and making the file unrecoverable.
+function purgeFromWindowsRecycleBin(originalPath: string): Promise<number> {
+  const target = originalPath.replace(/'/g, "''")
+  const script = [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    `$target = '${target}'`,
+    `$binRoot = Join-Path ($target.Substring(0,2)) '$Recycle.Bin'`,
+    '$purged = 0',
+    `Get-ChildItem -LiteralPath $binRoot -Force -Recurse -Filter '$I*' | ForEach-Object {`,
+    '  $iPath = $_.FullName',
+    '  $bytes = [System.IO.File]::ReadAllBytes($iPath)',
+    '  if (-not $bytes -or $bytes.Length -lt 32) { return }',
+    '  $version = [BitConverter]::ToInt64($bytes, 0)',
+    '  if ($version -ge 2) {',
+    '    $nameLen = [BitConverter]::ToInt32($bytes, 24)',
+    '    if ($bytes.Length -lt 28 + $nameLen * 2) { return }',
+    '    $orig = [System.Text.Encoding]::Unicode.GetString($bytes, 28, $nameLen * 2).TrimEnd([char]0)',
+    '  } else {',
+    '    $orig = ([System.Text.Encoding]::ASCII.GetString($bytes, 24, $bytes.Length - 24)).TrimEnd([char]0)',
+    '  }',
+    '  if ($orig -ieq $target) {',
+    "    Remove-Item -LiteralPath $iPath.Replace('$I', '$R') -Force",
+    '    Remove-Item -LiteralPath $iPath -Force',
+    '    $script:purged++',
+    '  }',
+    '}',
+    "Write-Output ('PURGED ' + $purged)",
+  ].join('\r\n')
+  return new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true })
+    const timer = setTimeout(() => {
+      child.kill()
+      reject(new Error('recycle-bin purge timed out'))
+    }, 120000)
+    let stdout = ''
+    let stderr = ''
+    child.stdout?.on('data', (d: Buffer) => { stdout += d.toString() })
+    child.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
+    child.on('close', () => {
+      clearTimeout(timer)
+      if (stderr.trim()) console.error('[purge]', stderr.trim())
+      const match = stdout.match(/PURGED (\d+)/)
+      resolve(match ? Number(match[1]) : 0)
+    })
+    child.on('error', (err: Error) => {
+      clearTimeout(timer)
+      reject(err)
+    })
+  })
 }

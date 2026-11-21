@@ -1,0 +1,124 @@
+import { useSyncExternalStore } from 'react'
+
+// A deliberately small dictionary instead of a full i18n framework: the UI is
+// already English-only, so this adds a second language and a persisted choice
+// without pulling in i18next or a message compiler. Keys that are not in the
+// table fall back to the key itself, which keeps an untranslated string visible
+// instead of blank.
+export type LanguagePreference = 'system' | 'en' | 'zh'
+export type ResolvedLanguage = 'en' | 'zh'
+
+const STORAGE_KEY = 'videovault.language'
+
+interface Entry { en: string; zh: string }
+
+const STRINGS: Record<string, Entry> = {
+  'nav.videos': { en: 'Videos', zh: '视频' },
+  'nav.people': { en: 'People', zh: '人物' },
+  'nav.tags': { en: 'Tags', zh: '标签' },
+  'nav.collections': { en: 'Collections', zh: '片单' },
+  'nav.history': { en: 'History', zh: '历史' },
+  'nav.duplicates': { en: 'Duplicates', zh: '重复项' },
+  'nav.trash': { en: 'Trash', zh: '回收站' },
+  'nav.settings': { en: 'Settings', zh: '设置' },
+
+  'settings.group.overview': { en: 'Overview', zh: '概览' },
+  'settings.group.data': { en: 'Data & Storage', zh: '数据与存储' },
+  'settings.group.library': { en: 'Library', zh: '媒体库' },
+  'settings.nav.stats': { en: 'Library Stats', zh: '媒体库统计' },
+  'settings.nav.appearance': { en: 'Appearance & Language', zh: '外观与语言' },
+  'settings.nav.backup': { en: 'Backup & Restore', zh: '备份与恢复' },
+  'settings.nav.caches': { en: 'Derived Caches', zh: '派生缓存' },
+  'settings.nav.dlna': { en: 'LAN Sharing (DLNA)', zh: '局域网共享 (DLNA)' },
+  'settings.nav.offline': { en: 'Offline Content', zh: '离线内容' },
+  'settings.nav.access': { en: 'Access Password', zh: '访问密码' },
+  'settings.nav.transcoding': { en: 'Transcoding', zh: '转码' },
+  'settings.nav.orphans': { en: 'Orphaned Data', zh: '孤立数据' },
+  'settings.nav.folders': { en: 'Video Folders', zh: '视频文件夹' },
+  'settings.nav.faces': { en: 'Face People', zh: '人脸人物' },
+  'settings.nav.countries': { en: 'Countries', zh: '国家' },
+  'settings.nav.scenes': { en: 'Scenes', zh: '场景' },
+  'settings.nav.persons': { en: 'Persons', zh: '人物' },
+
+  'appearance.title': { en: 'Appearance & Language', zh: '外观与语言' },
+  'appearance.description': {
+    en: 'Theme and interface language are stored in this browser.',
+    zh: '主题与界面语言保存在当前浏览器中。',
+  },
+  'appearance.theme': { en: 'Theme', zh: '主题' },
+  'appearance.language': { en: 'Language', zh: '语言' },
+  'appearance.system': { en: 'Follow system', zh: '跟随系统' },
+  'appearance.dark': { en: 'Dark', zh: '暗色' },
+  'appearance.light': { en: 'Light', zh: '亮色' },
+  'appearance.english': { en: 'English', zh: 'English' },
+  'appearance.chinese': { en: '中文', zh: '中文' },
+}
+
+const listeners = new Set<() => void>()
+let preference: LanguagePreference = readPreference()
+
+function readPreference(): LanguagePreference {
+  try {
+    const stored = localStorage.getItem(STORAGE_KEY)
+    if (stored === 'en' || stored === 'zh' || stored === 'system') return stored
+  } catch { /* private mode */ }
+  return 'system'
+}
+
+function systemLanguage(): ResolvedLanguage {
+  try {
+    return (navigator.language || 'en').toLowerCase().startsWith('zh') ? 'zh' : 'en'
+  } catch { return 'en' }
+}
+
+export function resolveLanguage(): ResolvedLanguage {
+  return preference === 'system' ? systemLanguage() : preference
+}
+
+function applyDocumentLanguage(): void {
+  try { document.documentElement.lang = resolveLanguage() } catch { /* non-browser */ }
+}
+
+export function getLanguagePreference(): LanguagePreference {
+  return preference
+}
+
+export function setLanguagePreference(next: LanguagePreference): void {
+  preference = next
+  try { localStorage.setItem(STORAGE_KEY, next) } catch { /* private mode */ }
+  applyDocumentLanguage()
+  for (const listener of listeners) listener()
+}
+
+export function t(key: string, vars?: Record<string, string | number>): string {
+  const entry = STRINGS[key]
+  let text = entry ? entry[resolveLanguage()] : key
+  if (vars) {
+    for (const [name, value] of Object.entries(vars)) {
+      text = text.replace(new RegExp(`\\{${name}\\}`, 'g'), String(value))
+    }
+  }
+  return text
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
+}
+
+// The hook re-renders every consumer when the language changes; components do
+// not need a provider, which keeps the i18n layer out of the app shell wiring.
+export function useI18n() {
+  const language = useSyncExternalStore(subscribe, resolveLanguage, () => 'en' as const)
+  const pref = useSyncExternalStore(subscribe, getLanguagePreference, () => 'system' as const)
+  return {
+    language,
+    preference: pref,
+    setPreference: setLanguagePreference,
+    t,
+  }
+}
+
+// Before the first render (and before React hydrates anything), line the
+// document language up with the stored preference.
+applyDocumentLanguage()
