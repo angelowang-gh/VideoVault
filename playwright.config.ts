@@ -1,0 +1,39 @@
+import { defineConfig } from '@playwright/test'
+
+// The suite drives the production build (dist/) on a fixed loopback port; see
+// scripts/e2e-server.mjs for the throwaway data directory and sample clips.
+// Windows-only capabilities (Explorer reveal, recycle bin) are out of scope
+// here, so the specs assert only cross-platform UI paths.
+const port = Number(process.env.E2E_PORT ?? 3179)
+const baseURL = `http://127.0.0.1:${port}`
+
+export default defineConfig({
+  testDir: './e2e',
+  // One worker keeps the shared library state predictable: a spec may create a
+  // tag or share link that another spec would otherwise see mid-flight.
+  fullyParallel: false,
+  workers: 1,
+  retries: process.env.CI ? 1 : 0,
+  timeout: 90_000,
+  expect: { timeout: 20_000 },
+  reporter: [
+    ['list'],
+    ['html', { open: 'never', outputFolder: 'playwright-report' }],
+  ],
+  use: {
+    baseURL,
+    // The UI copy is English by default; pin the locale so `system` does not
+    // resolve to Chinese on a localized machine and break role names.
+    locale: 'en-US',
+    trace: 'retain-on-failure',
+    screenshot: 'only-on-failure',
+  },
+  webServer: {
+    command: 'node scripts/e2e-server.mjs',
+    url: baseURL,
+    reuseExistingServer: false,
+    timeout: 180_000,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  },
+})

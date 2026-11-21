@@ -34,3 +34,32 @@ jobs:
       # The client build is also part of the gate: a broken import or a
       # chunk-splitting regression should fail here, not on `npm start`.
       - run: npx vite build
+
+  e2e:
+    # The app ships on Windows (Explorer reveal, the PowerShell recycle bin,
+    # ffmpeg-static's Windows binary), so the browser suite runs there too. It is
+    # a separate job because it installs Chromium and processes sample clips,
+    # which would double the matrix time on the unit-test job above.
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # Playwright's bundled Chromium has no system dependencies on Windows, so
+      # no --with-deps is needed here.
+      - run: npx playwright install chromium
+      # The specs drive the production build (dist/), not the Vite dev server.
+      - run: npm run build
+      - run: npm run test:e2e
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7

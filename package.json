@@ -21,7 +21,8 @@
     "preview": "vite preview",
     "test": "npm run test:unit && npm run test:integration",
     "test:unit": "node --test --test-concurrency=4 --test-timeout=120000 \"src/**/*.test.mjs\" \"src/**/*.test.cjs\" \"server/*.test.cjs\" \"server/core/*.test.cjs\"",
-    "test:integration": "node --test --test-concurrency=1 --test-timeout=300000 \"server/integration/*.test.cjs\""
+    "test:integration": "node --test --test-concurrency=1 --test-timeout=300000 \"server/integration/*.test.cjs\"",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "@tanstack/react-virtual": "^3.14.13",
@@ -48,6 +49,7 @@
     "uuid": "^11.0.3"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.1",
     "@types/better-sqlite3": "^9.6.0",
     "@types/compression": "^1.8.1",
     "@types/express": "^4.17.25",

@@ -28,6 +28,11 @@ vibe_images/
 # Build cache
 *.tsbuildinfo
 
+# Playwright artifacts
+playwright-report/
+test-results/
+blob-report/
+
 # Local test / debug scratch
 test-*.log
 build.log
