@@ -1,0 +1,45 @@
+# Changelog
+
+## [0.2.0] - 2026-11-21
+
+First tagged release. The notes group the work that landed since the project
+started being packaged and shared.
+
+### Added
+
+- **Online metadata (optional)**: TMDB provider behind `VIDEOVAULT_TMDB_API_KEY`,
+  batch match/apply with a preview table, poster cache at 320/1280 px, and a
+  "only fill empty fields" rule so hand-written values always win.
+- **Delivery**: multi-stage `Dockerfile` + `docker-compose.yml` (`/data` and
+  `/media` volumes, `/api/health` healthcheck), a systemd unit template, and a
+  Windows portable package with a bundled `node.exe` and a `build-info.json`
+  fingerprint that refuses a mismatched `dist/`.
+- **First-play smoke check**: `npm run smoke` generates a clip with the bundled
+  FFmpeg and times health, first scan, thumbnail and first ranged playback.
+- **Default security**: a fresh install listens on 127.0.0.1 until a password is
+  set or the network is explicitly trusted; DLNA is off by default; login and
+  write actions are audited.
+- **About panel and metrics**: Settings → About shows version, build commit and
+  runtime; `GET /api/metrics` serves Prometheus text (host or signed-in client
+  only); the manual update check is behind the same panel.
+- **Cross-platform trash**: app-owned trash on macOS/Linux with restore and
+  permanent delete, matching the Windows recycle bin workflow.
+- **Scan progress**: live scanned/total counts, ETA and cancel for the first big
+  folder.
+- **Interface**: English/Chinese switch and a light theme that follows the
+  system preference.
+- `LICENSE` (MIT) and a 3-minute quick start in both READMEs.
+
+### Changed
+
+- Version bumped to 0.2.0.
+- A packaged install now refuses to start when `dist/` does not match
+  `build-info.json`, instead of silently serving stale service-worker assets.
+
+### Known limitations
+
+- The Docker image is not built in CI; run `docker compose up -d --build` on
+  the target host (or a build machine) once after upgrading.
+- On Docker/NAS, deleting a video whose media lives on a different filesystem
+  copies it into `/data/trash` first, so the data volume needs that much free
+  space.

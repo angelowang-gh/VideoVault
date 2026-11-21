@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react'
 import { Info } from 'lucide-react'
 import { api } from '@/lib/api'
 import { useI18n } from '@/lib/i18n'
-import type { AboutInfo } from '@/lib/types'
+import { Button } from '@/components/ui/button'
+import type { AboutInfo, UpdateCheckResult } from '@/lib/types'
 
 // Read-only identity of the running build. Operators use it to answer "which
 // version is this?" without opening a terminal; nothing here is editable and
@@ -20,10 +21,29 @@ export function AboutSection() {
   const { t } = useI18n()
   const [about, setAbout] = useState<AboutInfo | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [checking, setChecking] = useState(false)
+  const [update, setUpdate] = useState<UpdateCheckResult | null>(null)
 
   useEffect(() => {
     api.getAbout().then(setAbout).catch(err => setError((err as Error).message))
   }, [])
+
+  // Manual only: the About panel never polls, so a machine without outbound
+  // access (or a user who prefers it) is not contacted unless the button is
+  // pressed.
+  const runUpdateCheck = async () => {
+    setChecking(true)
+    try {
+      setUpdate(await api.checkForUpdate())
+    } catch (err) {
+      setUpdate({
+        enabled: true, current: about?.version ?? '', latest: null,
+        updateAvailable: false, url: null, checkedAt: null, error: (err as Error).message,
+      })
+    } finally {
+      setChecking(false)
+    }
+  }
 
   const rows: Array<{ label: string; value: string }> = []
   if (about) {
@@ -62,6 +82,32 @@ export function AboutSection() {
             </div>
           ))}
         </dl>
+      )}
+
+      {about?.updateCheck && (
+        <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">
+          <Button variant="outline" size="sm" onClick={runUpdateCheck} disabled={checking}>
+            {checking ? t('about.checking') : t('about.checkForUpdates')}
+          </Button>
+          {update && !update.error && (update.updateAvailable ? (
+            <span className="text-foreground">
+              {t('about.updateAvailable')} v{update.latest}
+              {update.url && (
+                <a
+                  className="ml-1 text-primary underline-offset-4 hover:underline"
+                  href={update.url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {t('about.openRelease')}
+                </a>
+              )}
+            </span>
+          ) : (
+            <span className="text-muted-foreground">{t('about.upToDate')}</span>
+          ))}
+          {update?.error && <span className="text-muted-foreground">{t('about.updateUnavailable')}</span>}
+        </div>
       )}
     </section>
   )

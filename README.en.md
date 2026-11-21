@@ -96,7 +96,8 @@ The server does **not** read `.env` automatically; export variables in the shell
 | `VIDEOVAULT_DUPLICATES_PAUSED` | not paused | `1` starts with on-demand duplicate checks paused |
 | `VIDEOVAULT_TMDB_API_KEY` | unset | TMDB API key; enables online matching and poster downloads (feature hidden when empty) |
 | `VIDEOVAULT_TMDB_LANGUAGE` | `zh-CN` | TMDB response language (e.g. `en-US`); affects titles and overviews |
-| `HTTPS_PROXY` / `NO_PROXY` | unset | The face model download honours the standard proxy variables |
+| `HTTPS_PROXY` / `NO_PROXY` | unset | The face model download and the update check honour the standard proxy variables |
+| `VIDEOVAULT_UPDATE_CHECK` | on | `0` hides the manual update button in Settings → About (which only calls the Gitee release API when clicked) |
 
 
 ## LAN access

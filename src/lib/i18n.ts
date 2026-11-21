@@ -66,6 +66,15 @@ const STRINGS: Record<string, Entry> = {
   'about.sourceCheckout': { en: 'source checkout (no build manifest)', zh: '源码检出（无构建清单）' },
   'about.loading': { en: 'Loading…', zh: '加载中…' },
   'about.failed': { en: 'Could not read the build information.', zh: '无法读取构建信息。' },
+  'about.checkForUpdates': { en: 'Check for updates', zh: '检查更新' },
+  'about.checking': { en: 'Checking…', zh: '检查中…' },
+  'about.upToDate': { en: 'You are on the latest release.', zh: '当前已是最新版本。' },
+  'about.updateAvailable': { en: 'New release available:', zh: '有新版本可用：' },
+  'about.openRelease': { en: 'Open release page', zh: '打开发布页' },
+  'about.updateUnavailable': {
+    en: 'Could not reach the release server. Try again later.',
+    zh: '无法连接发布服务器，请稍后再试。',
+  },
 }
 
 const listeners = new Set<() => void>()

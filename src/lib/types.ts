@@ -272,6 +272,19 @@ export interface AboutInfo {
   build: { version: string; commit: string; builtAt: string } | null
   runtime: { node: string; platform: string; arch: string }
   uptimeSeconds: number
+  // False when VIDEOVAULT_UPDATE_CHECK=0: the button is hidden entirely.
+  updateCheck: boolean
+}
+
+// Manual release check behind Settings → About.
+export interface UpdateCheckResult {
+  enabled: boolean
+  current: string
+  latest: string | null
+  updateAvailable: boolean
+  url: string | null
+  checkedAt: number | null
+  error?: string
 }
 
 export interface HealthStatus {

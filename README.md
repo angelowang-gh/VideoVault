@@ -195,7 +195,8 @@ FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里
 | `VIDEOVAULT_DUPLICATES_PAUSED` | 未暂停 | 设为 `1` 启动时暂停按需查重 |
 | `VIDEOVAULT_TMDB_API_KEY` | 未设置 | TMDB API Key；设置后启用在线元数据与海报下载，留空则功能隐藏 |
 | `VIDEOVAULT_TMDB_LANGUAGE` | `zh-CN` | TMDB 返回语言（如 `en-US`），影响标题与简介 |
-| `HTTPS_PROXY` / `NO_PROXY` | 未设置 | 人脸模型下载遵循标准代理变量 |
+| `HTTPS_PROXY` / `NO_PROXY` | 未设置 | 人脸模型与更新检查遵循标准代理变量 |
+| `VIDEOVAULT_UPDATE_CHECK` | 启用 | 设为 `0` 关闭设置 →「关于」的手动检查更新（只在点击时请求 Gitee 发布接口） |
 
 #### 使用说明
 

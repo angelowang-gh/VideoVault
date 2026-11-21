@@ -8,6 +8,7 @@ import { getBackupHealth, getDatabaseHealth, loadData, readLibrarySnapshotRows }
 import { scanPathsHealthCached } from '../core/scan'
 import { FFMPEG_BACKGROUND_LIMIT, FFMPEG_MAX_CONCURRENT, activeFfmpegCount } from '../core/media'
 import { requestCounters } from '../core/metrics'
+import { compareVersions, fetchLatestRelease, updateCheckEnabled } from '../core/update-check'
 
 // Public identity of the running build. Nothing here is secret: an operator
 // deciding whether to upgrade needs the version, and the same numbers are in
@@ -33,8 +34,74 @@ app.get('/api/about', (_req, res) => {
       build,
       runtime: { node: process.version, platform: process.platform, arch: process.arch },
       uptimeSeconds: Math.round(process.uptime()),
+      updateCheck: updateCheckEnabled(),
     },
   })
+})
+
+// Manual update check. Cache the answer for an hour (a minute on failure) so a
+// repeat click cannot turn into a request loop against Gitee, and share one
+// in-flight request between concurrent clicks.
+interface UpdateCheckData {
+  enabled: boolean
+  current: string
+  latest: string | null
+  updateAvailable: boolean
+  url: string | null
+  checkedAt: number | null
+  error?: string
+}
+
+let updateCache: { current: string; at: number; data: UpdateCheckData } | null = null
+let updateInFlight: Promise<UpdateCheckData> | null = null
+
+app.get('/api/update-check', async (_req, res) => {
+  const current = readPackageVersion()
+  res.setHeader('Cache-Control', 'no-store')
+  if (!updateCheckEnabled()) {
+    res.json({ success: true, data: {
+      enabled: false, current, latest: null, updateAvailable: false, url: null, checkedAt: null,
+    } })
+    return
+  }
+  if (updateCache && updateCache.current === current && Date.now() - updateCache.at < (updateCache.data.error ? 60_000 : 3_600_000)) {
+    res.json({ success: true, data: updateCache.data })
+    return
+  }
+  try {
+    if (!updateInFlight) {
+      updateInFlight = fetchLatestRelease(globalThis.fetch).then(release => {
+        const data: UpdateCheckData = {
+          enabled: true,
+          current,
+          latest: release.version,
+          updateAvailable: compareVersions(release.version, current) > 0,
+          url: release.url,
+          checkedAt: Date.now(),
+        }
+        updateCache = { current, at: Date.now(), data }
+        return data
+      }).catch((err: Error) => {
+        const data: UpdateCheckData = {
+          enabled: true,
+          current,
+          latest: null,
+          updateAvailable: false,
+          url: null,
+          checkedAt: Date.now(),
+          error: err.message || 'update check failed',
+        }
+        updateCache = { current, at: Date.now(), data }
+        return data
+      }).finally(() => { updateInFlight = null })
+    }
+    res.json({ success: true, data: await updateInFlight })
+  } catch (err) {
+    res.json({ success: true, data: {
+      enabled: true, current, latest: null, updateAvailable: false, url: null, checkedAt: Date.now(),
+      error: (err as Error).message || 'update check failed',
+    } })
+  }
 })
 
 // Prometheus text format. A monitor polling /api/health gets one JSON blob;

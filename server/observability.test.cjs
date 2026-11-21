@@ -140,7 +140,21 @@ test('/api/about reports the package version and a source-checkout build', async
   assert.equal(body.data.version, '9.9.9')
   assert.equal(body.data.build, null, 'no build-info.json means an unpackaged checkout')
   assert.equal(typeof body.data.runtime.node, 'string')
+  assert.equal(body.data.updateCheck, true, 'the manual check is enabled unless explicitly disabled')
   assert.equal(response.headers['cache-control'], 'no-store')
+})
+
+test('/api/update-check reports an unreachable release server without failing', async t => {
+  const f = await fixture(t)
+  // The VM sandbox has no fetch, which is the same shape as an offline host:
+  // the route must answer success:false-free JSON with an error string.
+  const response = await f.server.request('GET', '/api/update-check')
+  assert.equal(response.status, 200, response.text)
+  const body = JSON.parse(response.text)
+  assert.equal(body.success, true)
+  assert.equal(body.data.current, '9.9.9')
+  assert.equal(body.data.latest, null)
+  assert.equal(typeof body.data.error, 'string')
 })
 
 test('/api/metrics serves Prometheus text to the host', async t => {
