@@ -35,3 +35,4 @@ tmp-*.mjs
 tmp-*.txt
 vv-*.mjs
 vv-*.json
+.workbuddy/
