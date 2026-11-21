@@ -1,0 +1,66 @@
+# Remote access template: VideoVault + Caddy TLS reverse proxy.
+#
+#   VIDEOVAULT_PUBLIC_HOST=media.example.net \
+#   VIDEOVAULT_PASSWORD='change-me' \
+#   VIDEOVAULT_MEDIA_DIR=/volume1/video \
+#   docker compose -f deploy/compose.remote.yml up -d --build
+#
+# Differences from ../docker-compose.yml:
+#   - the app port is published on 127.0.0.1 only; Caddy is the entrance
+#   - VIDEOVAULT_TRUST_PROXY makes the app trust Caddy's X-Forwarded-For
+#   - VIDEOVAULT_ALLOWED_HOSTS carries the public name Caddy preserves
+# See docs/远程访问方案.md for the security checklist and troubleshooting.
+# Keep this file in sync with ../docker-compose.yml when the app definition changes.
+
+services:
+  videovault:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: videovault:0.2.0
+    container_name: videovault
+    restart: unless-stopped
+    # Loopback-only: LAN clients must come through Caddy on 443.
+    ports:
+      - "127.0.0.1:3001:3001"
+    environment:
+      VIDEOVAULT_DATA_DIR: /data
+      # Required: without a password every client that can reach the proxy can
+      # read and edit the library.
+      VIDEOVAULT_PASSWORD: ${VIDEOVAULT_PASSWORD:?set VIDEOVAULT_PASSWORD}
+      # Required: Caddy runs on loopback inside the compose network; without
+      # this every remote request would look like the host machine.
+      VIDEOVAULT_TRUST_PROXY: "1"
+      # Required: Caddy preserves the original Host; the host gate must know it.
+      VIDEOVAULT_ALLOWED_HOSTS: ${VIDEOVAULT_PUBLIC_HOST:?set VIDEOVAULT_PUBLIC_HOST}
+    volumes:
+      - ../data:/data
+      - ${VIDEOVAULT_MEDIA_DIR:-../media}:/media
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    stop_grace_period: 30s
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: videovault-caddy
+    restart: unless-stopped
+    depends_on:
+      videovault:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      VIDEOVAULT_PUBLIC_HOST: ${VIDEOVAULT_PUBLIC_HOST:?set VIDEOVAULT_PUBLIC_HOST}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

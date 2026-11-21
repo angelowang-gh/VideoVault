@@ -37,6 +37,13 @@
   twin. The public page and `/api/share/*` bypass the access-password gate
   (the token is the credential), while `/api/shares` management stays
   manager-only.
+- Remote-access guide and templates: [docs/远程访问方案.md](docs/远程访问方案.md)
+  covers Tailscale (direct tailnet address or `tailscale serve` HTTPS) and a
+  Caddy/Nginx TLS reverse proxy, with the required `VIDEOVAULT_TRUST_PROXY` /
+  `VIDEOVAULT_ALLOWED_HOSTS` settings, a security checklist and a
+  troubleshooting table. [deploy/compose.remote.yml](deploy/compose.remote.yml)
+  and [deploy/Caddyfile](deploy/Caddyfile) are ready to edit; the app port is
+  published on loopback only.
 - Diagnostics bundle from Settings → About: log tail, health, version, settings
   presence and library counts in one JSON, with home/data/media paths replaced
   by placeholders and credential-like pairs redacted. Host-only.

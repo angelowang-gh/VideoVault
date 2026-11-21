@@ -165,6 +165,10 @@ FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里
 4.  unit 默认 `ProtectHome=true`，媒体目录在 `/home` 下时服务看不到它：改这一行为 `ProtectHome=false`，或把库放到 `/srv`、`/mnt` 等路径。媒体目录必须对 `videovault` 用户可读写（删除、字幕上传、转码副本都要写源文件旁边）。
 5.  删除与容器一致：`/var/lib/videovault/trash` 与媒体盘不在同一设备时会先复制再删源文件，需为其预留空间。
 
+**远程访问（可选）**
+
+不在路由器上做端口映射。两条路线：**Tailscale 私有网络**（直接用 `100.x` 地址，或 `tailscale serve` 提供 `*.ts.net` HTTPS）与 **Caddy/Nginx TLS 反代**（保留原始 Host、写入 `X-Forwarded-For`）。两种方式都必须先设访问密码；反代/`tailscale serve` 还必须设 `VIDEOVAULT_TRUST_PROXY=1` 与 `VIDEOVAULT_ALLOWED_HOSTS`，否则远端会被误判为主机本机。完整步骤、安全清单与排错表见 [docs/远程访问方案.md](docs/远程访问方案.md)，模板为 [deploy/compose.remote.yml](deploy/compose.remote.yml) 与 [deploy/Caddyfile](deploy/Caddyfile)。
+
 **Windows 便携包**
 
 1.  在装有 Node 22+ 的 Windows 上执行 `npm run package:win`，产物在 `release/VideoVault-<版本>-win-x64/`。

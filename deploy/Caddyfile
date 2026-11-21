@@ -1,0 +1,20 @@
+# Caddy reverse proxy for VideoVault (used by compose.remote.yml).
+#
+# The public host name comes from VIDEOVAULT_PUBLIC_HOST and must also be in
+# the app's VIDEOVAULT_ALLOWED_HOSTS. Caddy preserves the incoming Host and
+# appends X-Forwarded-For by default, which is exactly what the app expects
+# when VIDEOVAULT_TRUST_PROXY=1.
+
+{$VIDEOVAULT_PUBLIC_HOST} {
+	encode zstd gzip
+
+	# Private/LAN name: Caddy's internal CA. Devices must trust its root
+	# certificate, otherwise browsers warn. Remove this line when the name has
+	# a public DNS record and you intend to use ACME.
+	tls internal
+
+	reverse_proxy videovault:3001 {
+		# Media Range requests and long transcodes: do not buffer, do not cut.
+		flush_interval -1
+	}
+}
