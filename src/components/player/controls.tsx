@@ -1,7 +1,7 @@
 import { useState } from 'react'
-import { Captions, Languages, Layers, Milestone, Scaling, Upload, Loader2 } from 'lucide-react'
+import { Captions, Languages, Layers, Milestone, Scaling, Upload, Loader2, Search, CloudDownload } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import type { AudioTrackInfo, HlsQuality, SubtitleTrack } from '@/lib/types'
+import type { AudioTrackInfo, HlsQuality, OnlineSubtitleCandidate, OnlineSubtitleLanguageOption, SubtitleTrack } from '@/lib/types'
 
 export type FitMode = 'contain' | 'cover' | 'fill'
 export type RatioOption = 'auto' | '16:9' | '4:3' | '3:2' | '1:1' | '2.35:1'
@@ -251,7 +251,20 @@ const MENU_ITEM_CLS = (active: boolean) =>
 // Subtitle picker: off plus every sidecar/embedded track the server found.
 // Selecting one flips the corresponding <track>'s mode; the choice is persisted
 // per video by the player, so the same subtitle comes back on the next open.
-export function SubtitleMenu({ tracks, value, onPick, offset, onNudgeOffset, onResetOffset, setSize, onSetSize, backgroundOn, onToggleBackground, defaultLanguage, onRememberLanguage, canUpload, onUpload, uploading }: {
+export interface OnlineSubtitleMenuState {
+  languages: OnlineSubtitleLanguageOption[]
+  language: string
+  onLanguage: (code: string) => void
+  searching: boolean
+  results: OnlineSubtitleCandidate[] | null
+  error: string | null
+  downloadingFileId: number | null
+  canDownload: boolean
+  onSearch: () => void
+  onDownload: (candidate: OnlineSubtitleCandidate) => void
+}
+
+export function SubtitleMenu({ tracks, value, onPick, offset, onNudgeOffset, onResetOffset, setSize, onSetSize, backgroundOn, onToggleBackground, defaultLanguage, onRememberLanguage, canUpload, onUpload, uploading, online }: {
   tracks: SubtitleTrack[]
   value: string | null
   onPick: (trackId: string | null) => void
@@ -267,9 +280,12 @@ export function SubtitleMenu({ tracks, value, onPick, offset, onNudgeOffset, onR
   canUpload?: boolean
   onUpload?: () => void
   uploading?: boolean
+  online?: OnlineSubtitleMenuState
 }) {
   const [open, setOpen] = useState(false)
-  if (tracks.length === 0) return null
+  // A video with no subtitle is exactly when online search matters most, so
+  // the menu stays reachable as soon as either action exists.
+  if (tracks.length === 0 && !canUpload && !online) return null
   return (
     <div className="relative" onKeyDown={e => { if (e.key === 'Escape' && open) { e.stopPropagation(); setOpen(false) } }}>
       <button
@@ -289,29 +305,95 @@ export function SubtitleMenu({ tracks, value, onPick, offset, onNudgeOffset, onR
           <div className="fixed inset-0 z-40" aria-hidden="true" onClick={() => setOpen(false)} />
           <div className="absolute right-0 top-full z-50 mt-1 max-h-72 w-52 overflow-y-auto scrollbar-thin rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
             <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Subtitles</p>
-            <button onClick={() => { onPick(null); setOpen(false) }} className={MENU_ITEM_CLS(value === null)}>
-              Off
-            </button>
-            {tracks.map(track => (
-              <button
-                key={track.id}
-                onClick={() => { onPick(track.id); setOpen(false) }}
-                className={MENU_ITEM_CLS(value === track.id)}
-                title={track.source === 'sidecar' ? `Sidecar file (${track.format})` : `Embedded stream (${track.format})`}
-              >
-                <span className="truncate">{track.label}{defaultLanguage && track.language === defaultLanguage ? ' · default' : ''}</span>
-                <span className="ml-auto shrink-0 text-[10px] uppercase text-muted-foreground">{track.format}</span>
-              </button>
-            ))}
-            {tracks.some(track => track.language) && (
-              <button
-                onClick={() => { onRememberLanguage(tracks.find(track => track.id === value)?.language ?? null); setOpen(false) }}
-                disabled={!value || !tracks.find(track => track.id === value)?.language}
-                className={MENU_ITEM_CLS(false)}
-                title="Reopen future videos with this language selected automatically"
-              >
-                <span className="truncate">Remember language as default</span>
-              </button>
+            {tracks.length > 0 ? (
+              <>
+                <button onClick={() => { onPick(null); setOpen(false) }} className={MENU_ITEM_CLS(value === null)}>
+                  Off
+                </button>
+                {tracks.map(track => (
+                  <button
+                    key={track.id}
+                    onClick={() => { onPick(track.id); setOpen(false) }}
+                    className={MENU_ITEM_CLS(value === track.id)}
+                    title={track.source === 'sidecar' ? `Sidecar file (${track.format})` : `Embedded stream (${track.format})`}
+                  >
+                    <span className="truncate">{track.label}{defaultLanguage && track.language === defaultLanguage ? ' · default' : ''}</span>
+                    <span className="ml-auto shrink-0 text-[10px] uppercase text-muted-foreground">{track.format}</span>
+                  </button>
+                ))}
+                {tracks.some(track => track.language) && (
+                  <button
+                    onClick={() => { onRememberLanguage(tracks.find(track => track.id === value)?.language ?? null); setOpen(false) }}
+                    disabled={!value || !tracks.find(track => track.id === value)?.language}
+                    className={MENU_ITEM_CLS(false)}
+                    title="Reopen future videos with this language selected automatically"
+                  >
+                    <span className="truncate">Remember language as default</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              <p className="px-2 py-1 text-[10px] text-muted-foreground">No subtitles yet</p>
+            )}
+            {online && (
+              <div className="mt-1 border-t border-border/60 pt-1">
+                <div className="flex items-center justify-between gap-1 px-2 py-1">
+                  <span className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                    <CloudDownload className="h-3 w-3" />
+                    Online
+                  </span>
+                  <select
+                    value={online.language}
+                    onChange={event => online.onLanguage(event.target.value)}
+                    className="rounded bg-surface-hover px-1 py-0.5 text-[10px] text-foreground outline-none"
+                    aria-label="Online subtitle language"
+                  >
+                    {online.languages.map(option => (
+                      <option key={option.code} value={option.code}>{option.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <button
+                  onClick={online.onSearch}
+                  disabled={online.searching}
+                  className={cn(MENU_ITEM_CLS(false), 'w-full justify-center')}
+                >
+                  {online.searching
+                    ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    : <Search className="h-3.5 w-3.5" />}
+                  <span className="truncate">{online.searching ? 'Searching…' : 'Search OpenSubtitles'}</span>
+                </button>
+                {online.error && <p className="px-2 py-1 text-[10px] leading-snug text-destructive">{online.error}</p>}
+                {online.results && online.results.length === 0 && !online.error && (
+                  <p className="px-2 py-1 text-[10px] text-muted-foreground">No matches for this title.</p>
+                )}
+                {online.results && online.results.length > 0 && (
+                  <div className="mt-0.5 max-h-32 overflow-y-auto scrollbar-thin">
+                    {online.results.map(candidate => (
+                      <button
+                        key={candidate.fileId}
+                        onClick={() => online.onDownload(candidate)}
+                        disabled={!online.canDownload || online.downloadingFileId !== null}
+                        className={cn(MENU_ITEM_CLS(false), 'items-start py-1')}
+                        title={online.canDownload ? candidate.release || 'Download this subtitle' : 'Sign in as manager to download'}
+                      >
+                        <span className="flex min-w-0 flex-col">
+                          <span className="truncate text-[11px]">{candidate.release || `Subtitle ${candidate.fileId}`}</span>
+                          <span className="text-[10px] text-muted-foreground">
+                            {candidate.language}{candidate.hearingImpaired ? ' · SDH' : ''} · {candidate.downloads} downloads
+                          </span>
+                        </span>
+                        {online.downloadingFileId === candidate.fileId
+                          ? <Loader2 className="ml-auto mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" />
+                          : <CloudDownload className="ml-auto mt-0.5 h-3.5 w-3.5 shrink-0" />}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {online.results && online.results.length > 0 && !online.canDownload && (
+                  <p className="px-2 py-1 text-[10px] text-muted-foreground">Sign in as manager to download.</p>
+                )}
+              </div>
             )}
           </div>
           <div className="mt-1 border-t border-border/60 p-1.5 text-xs">

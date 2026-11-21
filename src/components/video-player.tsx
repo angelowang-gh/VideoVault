@@ -15,6 +15,7 @@ import { OfflineSaveButton } from './player/offline-button'
 import { loadOfflinePlaybackUrl, loadOfflineMeta, registryHas, type OfflinePlaybackMeta } from '@/lib/offline'
 import { canManage } from '@/lib/api'
 import type { FitMode, RatioOption, QualityChoice } from './player/controls'
+import type { OnlineSubtitleCandidate, OnlineSubtitleLanguageOption } from '@/lib/types'
 import { pickRecommendations, ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, RecommendationsOverlay } from './player/overlays'
 import { useHlsPlayback } from './player/use-hls'
 import { subscribeRemuxProgress } from '@/lib/remux-progress'
@@ -40,6 +41,15 @@ function usesSoftwareEncoder(settings: ConvertSettings | null): boolean {
 
 const AUTO_NEXT_SECONDS = 10
 const SUBTITLE_STORAGE_PREFIX = 'videovault-subtitle:'
+// Mirrors the server's OpenSubtitles language list so the picker is usable
+// before the first search response arrives.
+const DEFAULT_ONLINE_LANGUAGES: OnlineSubtitleLanguageOption[] = [
+  { code: 'zh-cn', label: '简体中文' },
+  { code: 'zh-tw', label: '繁體中文' },
+  { code: 'en', label: 'English' },
+  { code: 'ja', label: '日本語' },
+  { code: 'ko', label: '한국어' },
+]
 
 /* ── Video Player Page ── */
 export function VideoPlayerPage() {
@@ -281,6 +291,11 @@ export function VideoPlayerPage() {
   const subtitlePrefs = useSubtitleSettings()
   const [uploadingSubtitle, setUploadingSubtitle] = useState(false)
   const subtitleUploadRef = useRef<HTMLInputElement>(null)
+  const [onlineLanguage, setOnlineLanguage] = useState('zh-cn')
+  const [onlineResults, setOnlineResults] = useState<OnlineSubtitleCandidate[] | null>(null)
+  const [onlineSearching, setOnlineSearching] = useState(false)
+  const [onlineError, setOnlineError] = useState<string | null>(null)
+  const [onlineDownloading, setOnlineDownloading] = useState<number | null>(null)
   const videoEl = videoRef.current
   useSubtitlePreferenceEffects(videoEl, subtitlePrefs.offset, subtitlePrefs.setSize, subtitlePrefs.backgroundOn)
   // When the video has no remembered track choice, pick one by preference:
@@ -310,6 +325,52 @@ export function VideoPlayerPage() {
       toast(err instanceof Error ? err.message : 'Subtitle upload failed', 'error')
     } finally {
       setUploadingSubtitle(false)
+    }
+  }
+
+  // Online search is opt-in on the server (VIDEOVAULT_OPENSUBTITLES_API_KEY);
+  // "not configured" is a normal answer, shown inside the menu rather than as
+  // a failure toast. A downloaded file becomes an ordinary sidecar, so the
+  // existing track list and persistence pick it up right away.
+  const searchOnlineSubtitles = async () => {
+    if (!videoId) return
+    setOnlineSearching(true)
+    setOnlineError(null)
+    setOnlineResults(null)
+    try {
+      const data = await api.searchOnlineSubtitles(videoId, onlineLanguage)
+      if (!data.configured) {
+        setOnlineError('Online subtitles are not configured. Set VIDEOVAULT_OPENSUBTITLES_API_KEY and restart the server.')
+        setOnlineResults([])
+        return
+      }
+      setOnlineResults(data.results)
+    } catch (err) {
+      setOnlineError(err instanceof Error ? err.message : 'Online subtitle search failed')
+    } finally {
+      setOnlineSearching(false)
+    }
+  }
+
+  const downloadOnlineSubtitle = async (candidate: OnlineSubtitleCandidate) => {
+    if (!videoId) return
+    setOnlineDownloading(candidate.fileId)
+    setOnlineError(null)
+    try {
+      const saved = await api.downloadOnlineSubtitle(videoId, candidate.fileId, onlineLanguage)
+      const tracks = await api.getPlaybackTracks(videoId)
+      setPlaybackTracks(tracks)
+      const target = tracks.subtitles.find(track =>
+        track.source === 'sidecar' && track.language?.toLowerCase() === saved.language.toLowerCase())
+      if (target) selectSubtitle(target.id)
+      toast(`Subtitle saved as ${saved.filename}`)
+      setOnlineResults(null)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Subtitle download failed'
+      setOnlineError(message)
+      toast(message, 'error')
+    } finally {
+      setOnlineDownloading(null)
     }
   }
 
@@ -1097,6 +1158,18 @@ export function VideoPlayerPage() {
               canUpload={canManage()}
               onUpload={() => subtitleUploadRef.current?.click()}
               uploading={uploadingSubtitle}
+              online={isOfflinePlayback ? undefined : {
+                languages: DEFAULT_ONLINE_LANGUAGES,
+                language: onlineLanguage,
+                onLanguage: setOnlineLanguage,
+                searching: onlineSearching,
+                results: onlineResults,
+                error: onlineError,
+                downloadingFileId: onlineDownloading,
+                canDownload: canManage(),
+                onSearch: () => void searchOnlineSubtitles(),
+                onDownload: candidate => void downloadOnlineSubtitle(candidate),
+              }}
             />
             <input
               ref={subtitleUploadRef}

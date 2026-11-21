@@ -331,6 +331,27 @@ export interface SubtitleTrack {
   default: boolean
 }
 
+// One OpenSubtitles search hit. fileId is what the download endpoint spends
+// quota on; the release name is shown to help pick the right sync.
+export interface OnlineSubtitleCandidate {
+  fileId: number
+  language: string
+  release: string
+  downloads: number
+  hearingImpaired: boolean
+}
+
+export interface OnlineSubtitleLanguageOption {
+  code: string
+  label: string
+}
+
+export interface OnlineSubtitleSearch {
+  configured: boolean
+  results: OnlineSubtitleCandidate[]
+  languages: OnlineSubtitleLanguageOption[]
+}
+
 // An embedded audio stream; `index` is the ordinal the HLS transcode maps.
 export interface AudioTrackInfo {
   index: number

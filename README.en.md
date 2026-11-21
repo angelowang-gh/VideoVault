@@ -10,6 +10,7 @@ VideoVault is a local-first video library manager that runs in the browser. Poin
 - **Unsupported codecs**: on-the-fly HLS transcode (first segment plays immediately, cached for later), plus a lossless MP4 remux for FLV/MKV/AVI containers.
 - **Web-copy transcode**: one-click H.264/AAC copy next to the source, with a serial background queue, hardware encoder detection and per-job progress.
 - **Online metadata (TMDB, optional)**: with `VIDEOVAULT_TMDB_API_KEY` set, the settings page bulk-matches empty title/year/cast, shows a preview-and-confirm table, fills only empty fields (hand-typed values always win) and downloads posters in two tiers into `data/metadata/<video id>/`. Cards use the local poster and fall back to screenshots offline. Douban is linked, never scraped.
+- **Online subtitles (OpenSubtitles, optional)**: with `VIDEOVAULT_OPENSUBTITLES_API_KEY` set, the player's subtitle menu gains an Online section: search by title/year/season/episode in Simplified Chinese, Traditional Chinese, English, Japanese or Korean, pick by release name and download count, and a manager download saves `<video>.<language>.srt` beside the media and selects it. Hidden during offline playback.
 - **Faces**: server-side detection and clustering, manual merge review, filename/subtitle name suggestions. It never infers a real identity from a face.
 - **Organisation**: tags, ratings, country/scene/person facets, collections, batch edits, duplicate detection (size groups + full SHA-256) over the current filter.
 - **Trash**: files move to the OS recycle bin, and the app keeps a restorable record including tags, rating, progress and playlists.
@@ -96,6 +97,8 @@ The server does **not** read `.env` automatically; export variables in the shell
 | `VIDEOVAULT_DUPLICATES_PAUSED` | not paused | `1` starts with on-demand duplicate checks paused |
 | `VIDEOVAULT_TMDB_API_KEY` | unset | TMDB API key; enables online matching and poster downloads (feature hidden when empty) |
 | `VIDEOVAULT_TMDB_LANGUAGE` | `zh-CN` | TMDB response language (e.g. `en-US`); affects titles and overviews |
+| `VIDEOVAULT_OPENSUBTITLES_API_KEY` | unset | OpenSubtitles API key; enables online subtitle search/download in the player (hidden when empty) |
+| `VIDEOVAULT_OPENSUBTITLES_USER_AGENT` | `VideoVault` | User-Agent sent to OpenSubtitles (their API requires an identifying one) |
 | `HTTPS_PROXY` / `NO_PROXY` | unset | The face model download and the update check honour the standard proxy variables |
 | `VIDEOVAULT_UPDATE_CHECK` | on | `0` hides the manual update button in Settings → About (which only calls the Gitee release API when clicked) |
 

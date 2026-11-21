@@ -13,6 +13,10 @@
 - In-app restore of an encrypted copy: pick a `.enc` file under Encrypted
   copies, enter its passphrase, and the server decrypts, verifies and restores
   it (with the usual safety backup first); the plaintext temporary is removed.
+- Optional OpenSubtitles integration: the player's subtitle menu searches by
+  title/year/season/episode, shows release and download count, and a manager
+  download saves a normal sidecar (`<video>.<language>.srt`) and selects it.
+  Enabled by `VIDEOVAULT_OPENSUBTITLES_API_KEY`; hidden otherwise.
 - Diagnostics bundle from Settings → About: log tail, health, version, settings
   presence and library counts in one JSON, with home/data/media paths replaced
   by placeholders and credential-like pairs redacted. Host-only.

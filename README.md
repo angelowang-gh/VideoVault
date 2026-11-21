@@ -195,6 +195,8 @@ FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里
 | `VIDEOVAULT_DUPLICATES_PAUSED` | 未暂停 | 设为 `1` 启动时暂停按需查重 |
 | `VIDEOVAULT_TMDB_API_KEY` | 未设置 | TMDB API Key；设置后启用在线元数据与海报下载，留空则功能隐藏 |
 | `VIDEOVAULT_TMDB_LANGUAGE` | `zh-CN` | TMDB 返回语言（如 `en-US`），影响标题与简介 |
+| `VIDEOVAULT_OPENSUBTITLES_API_KEY` | 未设置 | OpenSubtitles API Key；设置后在播放器字幕菜单启用在线搜索/下载，留空则隐藏 |
+| `VIDEOVAULT_OPENSUBTITLES_USER_AGENT` | `VideoVault` | 请求 OpenSubtitles 时发送的 User-Agent（其 API 要求可识别标识） |
 | `HTTPS_PROXY` / `NO_PROXY` | 未设置 | 人脸模型与更新检查遵循标准代理变量 |
 | `VIDEOVAULT_UPDATE_CHECK` | 启用 | 设为 `0` 关闭设置 →「关于」的手动检查更新（只在点击时请求 Gitee 发布接口） |
 
@@ -304,6 +306,7 @@ npm run test:integration
 
 - **源文件默认只读**：除用户主动使用的批量移动/删除（以及迁移、缓存与元数据）外，原视频不会被应用修改或移动。标签、评分、扫描路径及人物记录保存在 `data/videovault.db`（SQLite 单文件，WAL 模式，每次写入只更新受影响的行并按天自动备份为 `videovault.db.bak-*`；备份默认写在 `data/` 内，可在设置页备份面板把输出目录指到另一块盘或网络共享——列表/恢复/保留策略/擦洗跨目录合并，配置镜像到 `data/backup-dir.txt` 以便库文件损坏时启动恢复仍能找到外部备份，目录失效自动回落 `data/` 并在日志告警），图片保存在对应缓存目录；每个每日备份旁会写入 `<备份名>.manifest.json`，记录备份时各派生缓存目录（缩略图/截图/人脸/重封装/HLS/字幕/模型）的文件数与字节数，便于核对缓存是否丢失；若备份时存在未完成的后台任务，`<备份名>.job-journal.json` 会一并留存，恢复后可从断点续跑。备份副本在落盘前会经过 fsync 与完整性校验（quick_check），失败即放弃本次备份、绝不在半途覆盖已有的完好备份；最近一次备份与校验时间可在 `/api/health` 的 `backups` 字段查看（设为访问密码后，未登录的局域网请求只会拿到存活位，完整报告需要登录或在本机查看）。首次启动会自动把旧版 `app-data.json` 一次性迁入数据库并改名为 `*.imported-*` 保留。设置页提供各缓存的实时统计，以及「重建缺失的缩略图与截图」一键操作——缓存丢失后不必等浏览时逐张慢速重算（仅主机可用）。**注意自动备份只包含数据库文件、缓存清单与任务日志**：缩略图、截图、人脸、重封装、HLS 与字幕都按可重建缓存处理，不在备份内；**`data/models/` 里的 ONNX 人脸模型不是可重建缓存**（约 191MB，离线机器无法重新下载），必须单独保管。完整灾备的做法是：先停止服务（或确认没有写入），再整体复制 `data/` 目录——包括 `videovault.db`、`videovault.db-wal`、`videovault.db-shm`、`models/`、`subtitles/` 与 `job-journal.json`（把备份输出目录指到另一块盘后，数据库本身的容灾不再依赖 `data/` 所在盘是否存活，模型与缓存目录仍需单独保管）。运行中只复制 `videovault.db` 单文件是不安全的：WAL 里可能还有未合并的已提交数据，三个文件也不是原子快照。**换盘符/换机/改文件夹名**：视频 id 由完整绝对路径哈希而来，直接重扫会让全部元数据断链——先在设置页对应文件夹上用「重映射」把旧前缀迁移到新位置（host-only，`POST /api/scan-paths/remap`），再让扫描接管新位置；孤儿清理会连带擦洗每日备份，重映射是比清理安全的恢复手段。
 - **备份加密与恢复演练**：设置页「数据库备份」面板可对最新快照生成 AES-256-GCM 加密副本（`.enc`，口令至少 8 位，仅用于本次加密、服务端不保存），适合放到 U 盘或网盘；「Verify latest backup」只读打开快照并运行 `quick_check`，不触碰在线库，也可以带口令校验加密副本；把 `.enc` 放回备份目录后，列表里的「Encrypted copies」可直接输入口令还原（先解密并 `quick_check`，通过后才替换在线库，且会先自动备份当前状态）。命令行：`VIDEOVAULT_BACKUP_PASSPHRASE=... npm run backup:tool -- encrypt <备份文件>`，`decrypt` 同理，`drill [名称或路径]` 校验快照（默认最新一个）。
+- **在线字幕（OpenSubtitles，可选）**：设置 `VIDEOVAULT_OPENSUBTITLES_API_KEY` 后，播放器字幕菜单出现「Online」：按标题/年份/季集搜索（简中、繁中、英、日、韩），显示发布名与下载量，管理员可直接下载并自动选中；文件保存为视频旁的 `<视频名>.<语言>.srt`，与手动上传走同一条链路，离线播放时不显示该入口
 - **缓存封面优先**：有手选封面时优先显示；否则使用 FFmpeg 自动封面。自动截帧会根据已知时长选择位置，并在部分情况下尝试回退，不保证固定取视频 25% 处。
 - **格式支持有区别**：能被目录扫描识别或由 FFmpeg 生成截图，不代表浏览器一定能够播放或提取人脸；实际播放取决于浏览器支持的容器和编解码器。
 - **流式播放**：后端支持 HTTP Range 请求，以便大文件起播和拖动进度条。
