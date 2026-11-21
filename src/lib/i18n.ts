@@ -71,6 +71,10 @@ const STRINGS: Record<string, Entry> = {
   'about.upToDate': { en: 'You are on the latest release.', zh: '当前已是最新版本。' },
   'about.updateAvailable': { en: 'New release available:', zh: '有新版本可用：' },
   'about.openRelease': { en: 'Open release page', zh: '打开发布页' },
+  'about.diagnostics': { en: 'Download diagnostics', zh: '导出诊断包' },
+  'about.diagnosticsBusy': { en: 'Preparing…', zh: '正在打包…' },
+  'about.diagnosticsSaved': { en: 'Diagnostics file saved.', zh: '诊断包已保存。' },
+  'about.diagnosticsFailed': { en: 'Could not export diagnostics.', zh: '诊断包导出失败。' },
   'about.updateUnavailable': {
     en: 'Could not reach the release server. Try again later.',
     zh: '无法连接发布服务器，请稍后再试。',

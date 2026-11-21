@@ -1,9 +1,7 @@
-import fs from 'fs'
-import path from 'path'
 import { app } from '../app'
 import { hasPassword, requestAuthenticated } from '../core/auth'
 import { isLocalControlRequest } from '../core/access'
-import { readBuildSummary } from '../core/build-info'
+import { readBuildSummary, readPackageVersion } from '../core/build-info'
 import { getBackupHealth, getDatabaseHealth, loadData, readLibrarySnapshotRows } from '../core/data'
 import { scanPathsHealthCached } from '../core/scan'
 import { FFMPEG_BACKGROUND_LIMIT, FFMPEG_MAX_CONCURRENT, activeFfmpegCount } from '../core/media'
@@ -14,15 +12,6 @@ import { compareVersions, fetchLatestRelease, updateCheckEnabled } from '../core
 // deciding whether to upgrade needs the version, and the same numbers are in
 // the startup log. build-info.json only exists in packaged installs, so a
 // source checkout reports the manifest as null.
-function readPackageVersion(): string {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')) as { version?: unknown }
-    return typeof parsed.version === 'string' ? parsed.version : 'unknown'
-  } catch {
-    return 'unknown'
-  }
-}
-
 app.get('/api/about', (_req, res) => {
   const build = readBuildSummary()
   res.setHeader('Cache-Control', 'no-store')

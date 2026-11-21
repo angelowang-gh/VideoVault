@@ -442,6 +442,23 @@ export const api = {
     return { filename: anchor.download, size: blob.size }
   },
 
+  // Host-only support bundle: logs + health + version, paths and credentials
+  // already redacted server-side.
+  exportDiagnostics: async (): Promise<{ filename: string; size: number }> => {
+    const res = await fetch(`${BASE}/diagnostics/export`, { method: 'POST' })
+    if (!res.ok) throw new ApiError(`Diagnostics export failed (HTTP ${res.status})`, res.status)
+    const disposition = res.headers.get('Content-Disposition') || ''
+    const match = /filename="([^"]+)"/.exec(disposition)
+    const blob = await res.blob()
+    const url = URL.createObjectURL(blob)
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = match?.[1] ?? 'videovault-diagnostics.json'
+    anchor.click()
+    URL.revokeObjectURL(url)
+    return { filename: anchor.download, size: blob.size }
+  },
+
   // Client-side JSON sanity only; the server validates the structure before replacing.
   importAppData: async (file: File): Promise<AppDataImportResult> => {
     let payload: unknown

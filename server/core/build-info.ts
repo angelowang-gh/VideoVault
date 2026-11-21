@@ -88,6 +88,19 @@ export function verifyBuildFingerprint(root: string = process.cwd()): BuildFinge
   return { ok: true }
 }
 
+// Version of the running package. Read from the working directory because a
+// packaged install ships package.json beside server/; a source checkout has it
+// at the repository root. "unknown" keeps the About panel and diagnostics
+// useful even when the file is missing.
+export function readPackageVersion(root: string = process.cwd()): string {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')) as { version?: unknown }
+    return typeof parsed.version === 'string' ? parsed.version : 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
+
 export interface BuildSummary {
   version: string
   commit: string

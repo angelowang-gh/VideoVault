@@ -39,7 +39,7 @@ Quick start (3 minutes):
 3. Click a card once the scan finishes; thumbnails and chapter shots are generated on demand.
 4. For other devices, set an access password or click "Trust this network" in Settings first, then open `http://<host-ip>:3001`.
 
-Settings → About shows the version and build commit. `/api/metrics` serves Prometheus text for monitoring (host machine or a signed-in client only).
+Settings → About shows the version and build commit. `/api/metrics` serves Prometheus text for monitoring (host machine or a signed-in client only). The same panel can **Download diagnostics**: one JSON with the log tail, health, version and library counts, with home/data/media paths replaced by placeholders and credential-like key/value pairs redacted — host-only, made for attaching to a bug report.
 
 Production:
 

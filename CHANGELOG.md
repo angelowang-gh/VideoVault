@@ -10,6 +10,9 @@
 - Restore drill: `quick_check` and row counts against a snapshot (plain or
   encrypted) without touching the live database, in the same settings panel or
   via `npm run backup:tool -- drill`.
+- Diagnostics bundle from Settings → About: log tail, health, version, settings
+  presence and library counts in one JSON, with home/data/media paths replaced
+  by placeholders and credential-like pairs redacted. Host-only.
 
 ## [0.2.0] - 2026-11-21
 

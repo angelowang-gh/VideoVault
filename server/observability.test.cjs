@@ -89,13 +89,20 @@ async function startServer(tempRoot) {
         server.closeAllConnections()
       })
     },
-    request(method, route, { headers, remoteAddress } = {}) {
+    request(method, route, { headers, remoteAddress, body } = {}) {
       return new Promise((resolve, reject) => {
         const key = String(++requestNumber)
         if (remoteAddress) remotes.set(key, remoteAddress)
+        const payload = body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body))
         const req = http.request({
           hostname: '127.0.0.1', port: server.address().port, path: route, method, agent: false,
-          headers: { ...headers, 'x-fixture-request': key },
+          headers: {
+            ...headers,
+            ...(payload === undefined ? {} : {
+              'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload),
+            }),
+            'x-fixture-request': key,
+          },
         }, res => {
           const chunks = []
           res.on('data', chunk => chunks.push(chunk))
@@ -108,7 +115,7 @@ async function startServer(tempRoot) {
         })
         req.on('error', reject)
         req.setTimeout(15000, () => req.destroy(new Error(`${method} ${route} timed out`)))
-        req.end()
+        req.end(payload)
       })
     },
   }
@@ -170,6 +177,46 @@ test('/api/metrics serves Prometheus text to the host', async t => {
   // The scrape itself is the first finished request only after it is sent, so
   // assert the counter exists rather than a specific value.
   assert.match(response.text, /^videovault_http_requests_total \d+$/m)
+})
+
+test('the diagnostics bundle redacts paths and credentials and stays host-only', async t => {
+  const f = await fixture(t)
+  const media = path.join(f.root, 'media-private')
+  fs.mkdirSync(media, { recursive: true })
+  await f.server.request('POST', '/api/scan-paths', { body: { path: media } })
+
+  const logDir = path.join(f.root, 'data', 'logs')
+  fs.mkdirSync(logDir, { recursive: true })
+  fs.appendFileSync(path.join(logDir, 'server.log'), [
+    `2026-01-01T00:00:00.000Z [error] probe failed for ${path.join(media, 'private-movie.mp4')}`,
+    `2026-01-01T00:00:00.000Z [info] data dir is ${path.join(f.root, 'data')}`,
+    '2026-01-01T00:00:00.000Z [info] login password=hunter2',
+    '2026-01-01T00:00:00.000Z [info] Authorization: Bearer abc.def.ghi',
+    '2026-01-01T00:00:00.000Z [info] VIDEOVAULT_PASSWORD=supersecret',
+    '',
+  ].join('\n'))
+
+  const response = await f.server.request('POST', '/api/diagnostics/export')
+  assert.equal(response.status, 200, response.text)
+  assert.match(response.headers['content-type'], /application\/json/)
+  assert.match(response.headers['content-disposition'], /videovault-diagnostics-.*\.json/)
+
+  const report = JSON.parse(response.text)
+  assert.equal(report.app.name, 'VideoVault')
+  assert.equal(report.app.version, '9.9.9')
+  assert.equal(typeof report.library.videos, 'number')
+  assert.equal(report.health.scanPaths[0].path, '<media-1>')
+  assert.equal(report.settings.passwordConfigured, false)
+
+  const log = report.logs.lines.join('\n')
+  assert.match(log, /<media-1>/)
+  assert.match(log, /<data>/)
+  assert.doesNotMatch(log, /hunter2|supersecret|abc\.def\.ghi/)
+  assert.doesNotMatch(log, /media-private/, 'the folder name must not survive')
+  assert.match(log, /<redacted>/)
+
+  const lan = await f.server.request('POST', '/api/diagnostics/export', { remoteAddress: '192.168.1.50' })
+  assert.equal(lan.status, 403, lan.text)
 })
 
 test('/api/metrics stays host-only for an unauthenticated LAN caller', async t => {

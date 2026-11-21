@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
-import { Info } from 'lucide-react'
-import { api } from '@/lib/api'
+import { Download, Info, Loader2 } from 'lucide-react'
+import { api, isLocalClient } from '@/lib/api'
 import { useI18n } from '@/lib/i18n'
 import { Button } from '@/components/ui/button'
+import { toast } from '@/components/ui/toast'
 import type { AboutInfo, UpdateCheckResult } from '@/lib/types'
 
 // Read-only identity of the running build. Operators use it to answer "which
@@ -23,6 +24,7 @@ export function AboutSection() {
   const [error, setError] = useState<string | null>(null)
   const [checking, setChecking] = useState(false)
   const [update, setUpdate] = useState<UpdateCheckResult | null>(null)
+  const [diagnosticsBusy, setDiagnosticsBusy] = useState(false)
 
   useEffect(() => {
     api.getAbout().then(setAbout).catch(err => setError((err as Error).message))
@@ -42,6 +44,20 @@ export function AboutSection() {
       })
     } finally {
       setChecking(false)
+    }
+  }
+
+  // Host-only on the server; the button is hidden on a LAN session so it does
+  // not turn into a guaranteed 403.
+  const downloadDiagnostics = async () => {
+    setDiagnosticsBusy(true)
+    try {
+      await api.exportDiagnostics()
+      toast(t('about.diagnosticsSaved'), 'success')
+    } catch {
+      toast(t('about.diagnosticsFailed'), 'error')
+    } finally {
+      setDiagnosticsBusy(false)
     }
   }
 
@@ -84,29 +100,39 @@ export function AboutSection() {
         </dl>
       )}
 
-      {about?.updateCheck && (
+      {about && (isLocalClient || about.updateCheck) && (
         <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">
-          <Button variant="outline" size="sm" onClick={runUpdateCheck} disabled={checking}>
-            {checking ? t('about.checking') : t('about.checkForUpdates')}
-          </Button>
-          {update && !update.error && (update.updateAvailable ? (
-            <span className="text-foreground">
-              {t('about.updateAvailable')} v{update.latest}
-              {update.url && (
-                <a
-                  className="ml-1 text-primary underline-offset-4 hover:underline"
-                  href={update.url}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  {t('about.openRelease')}
-                </a>
-              )}
-            </span>
-          ) : (
-            <span className="text-muted-foreground">{t('about.upToDate')}</span>
-          ))}
-          {update?.error && <span className="text-muted-foreground">{t('about.updateUnavailable')}</span>}
+          {isLocalClient && (
+            <Button variant="outline" size="sm" disabled={diagnosticsBusy} onClick={() => void downloadDiagnostics()}>
+              {diagnosticsBusy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Download className="mr-1 h-3.5 w-3.5" />}
+              {diagnosticsBusy ? t('about.diagnosticsBusy') : t('about.diagnostics')}
+            </Button>
+          )}
+          {about.updateCheck && (
+            <>
+              <Button variant="outline" size="sm" onClick={runUpdateCheck} disabled={checking}>
+                {checking ? t('about.checking') : t('about.checkForUpdates')}
+              </Button>
+              {update && !update.error && (update.updateAvailable ? (
+                <span className="text-foreground">
+                  {t('about.updateAvailable')} v{update.latest}
+                  {update.url && (
+                    <a
+                      className="ml-1 text-primary underline-offset-4 hover:underline"
+                      href={update.url}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {t('about.openRelease')}
+                    </a>
+                  )}
+                </span>
+              ) : (
+                <span className="text-muted-foreground">{t('about.upToDate')}</span>
+              ))}
+              {update?.error && <span className="text-muted-foreground">{t('about.updateUnavailable')}</span>}
+            </>
+          )}
         </div>
       )}
     </section>
