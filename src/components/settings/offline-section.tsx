@@ -62,10 +62,10 @@ export function OfflineSection() {
       {dialog}
       <h3 className="mb-2 text-sm font-semibold text-foreground">Offline Content</h3>
       <p className="mb-3 text-xs text-muted-foreground">
-        Offline video copies saved by this device (whole-file download, playable without the network; offline
-        subtitles and chapter times are cached too). Copies live in <strong>this browser's Cache API</strong> —
-        no server disk usage — and are <strong>visible to every member on this device</strong> (switching
-        members does not isolate the offline list).
+        Offline video copies saved by this device (downloaded in chunks, playable without the network and
+        seekable offline; offline subtitles and chapter times are cached too). Copies live in <strong>this
+        browser's Cache API</strong> — no server disk usage — and are <strong>visible to every member on this
+        device</strong> (switching members does not isolate the offline list).
       </p>
       {items === null ? (
         <div className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading…</div>

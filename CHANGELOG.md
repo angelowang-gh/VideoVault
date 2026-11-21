@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Offline copies are stored in 8 MB chunks instead of one Cache API entry: the
+  download asks the server for each range, skips chunks already present so an
+  interrupted save resumes, checks every chunk length, and keeps an index that
+  only flips to complete after the last byte. Playback goes through a new
+  service worker `/offline-stream/<id>` handler that answers Range requests
+  (200/206/416) from those chunks, so seeking a large copy no longer needs the
+  whole file in memory. Whole-file copies from older builds still play, and the
+  service worker now keeps `vv-offline-videos-v1` across its own updates.
+
 ### Added
 
 - Passphrase-encrypted copies of the newest database snapshot (AES-256-GCM,

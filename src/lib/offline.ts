@@ -33,6 +33,67 @@ export function offlineUrlFor(videoId: string): string {
   return `/video-stream/${encodeURIComponent(videoId)}?offline=1`
 }
 
+// --- Chunked offline storage ---
+// New downloads split the file into fixed chunks under /offline-stream/<id>,
+// with a small JSON index (`?index=1`) holding the geometry. Two reasons:
+// a multi-GiB Cache API entry can fail to commit as one put, and playback
+// through the service worker can answer Range requests by reading only the
+// chunks that overlap the requested window. The legacy whole-file key above
+// stays readable so copies saved by older builds keep playing.
+export const OFFLINE_CHUNK_BYTES = 8 * 1024 * 1024
+
+// The player points <video> at this URL when a chunked copy exists; the
+// service worker (public/sw.js) answers it from the cache, including 206s.
+export function offlineStreamUrlFor(videoId: string): string {
+  return `/offline-stream/${encodeURIComponent(videoId)}`
+}
+
+export function offlineChunkUrl(videoId: string, index: number): string {
+  return `${offlineStreamUrlFor(videoId)}?chunk=${index}`
+}
+
+export function offlineIndexUrl(videoId: string): string {
+  return `${offlineStreamUrlFor(videoId)}?index=1`
+}
+
+export interface OfflineChunkIndex {
+  videoId: string
+  name: string
+  totalBytes: number
+  chunkSize: number
+  chunkCount: number
+  contentType: string
+  /** False while a download is incomplete (chunks are kept for resume). */
+  complete: boolean
+  savedAt: number
+}
+
+// Chunk geometry. The last chunk is short (or zero-length for an empty file,
+// which never reaches here — a video always has bytes).
+export function offlineChunkCount(totalBytes: number, chunkSize = OFFLINE_CHUNK_BYTES): number {
+  if (totalBytes <= 0) return 0
+  return Math.ceil(totalBytes / chunkSize)
+}
+
+export function offlineChunkRange(index: number, totalBytes: number, chunkSize = OFFLINE_CHUNK_BYTES): { start: number; end: number } {
+  const start = index * chunkSize
+  return { start, end: Math.min(totalBytes - 1, start + chunkSize - 1) }
+}
+
+// Parses the single-range `Content-Range: bytes a-b/total` the server emits.
+// Multi-range and `*` totals are not produced by our own endpoints.
+export function parseContentRange(header: string | null): { start: number; end: number; total: number } | null {
+  if (!header) return null
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(header.trim())
+  if (!match) return null
+  const start = Number(match[1])
+  const end = Number(match[2])
+  const total = Number(match[3])
+  if (![start, end, total].every(Number.isSafeInteger)) return null
+  if (start > end || total <= 0 || end >= total) return null
+  return { start, end, total }
+}
+
 export interface OfflineRegistryEntry {
   videoId: string
   name: string
@@ -71,6 +132,33 @@ function upsertRegistry(entry: OfflineRegistryEntry): void {
 
 function removeFromRegistry(videoId: string): void {
   writeRegistry(readRegistry().filter(row => row.videoId !== videoId))
+}
+
+async function readChunkIndex(videoId: string, cache?: Cache): Promise<OfflineChunkIndex | null> {
+  if (!cache && typeof caches === 'undefined') return null
+  try {
+    const opened = cache ?? await caches.open(OFFLINE_CACHE_NAME)
+    const match = await opened.match(offlineIndexUrl(videoId))
+    if (!match) return null
+    const parsed = JSON.parse(await match.text()) as OfflineChunkIndex
+    if (!parsed || typeof parsed !== 'object') return null
+    if (typeof parsed.totalBytes !== 'number' || typeof parsed.chunkSize !== 'number'
+      || typeof parsed.chunkCount !== 'number' || parsed.chunkSize <= 0) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+async function writeChunkIndex(cache: Cache, index: OfflineChunkIndex): Promise<void> {
+  await cache.put(offlineIndexUrl(index.videoId),
+    new Response(JSON.stringify(index), { headers: { 'Content-Type': 'application/json' } }))
+}
+
+async function writeChunk(cache: Cache, videoId: string, index: number, bytes: Uint8Array): Promise<void> {
+  await cache.put(offlineChunkUrl(videoId, index), new Response(bytes, {
+    headers: { 'Content-Type': 'application/octet-stream', 'X-VV-Bytes': String(bytes.byteLength) },
+  }))
 }
 
 // Streams the download straight into the Cache API: chunks flow through a
@@ -197,17 +285,190 @@ export async function downloadVideoOffline(
   }
   const cache = await caches.open(OFFLINE_CACHE_NAME)
   const url = offlineUrlFor(video.id)
-  // Streaming fetch with the session cookie (same-origin default). The server
-  // answers a plain 200 with the whole file when no Range header is present.
-  const response = await fetch(url, { credentials: 'same-origin' })
-  if (!response.ok) throw new Error(`Download failed (HTTP ${response.status})`)
-  if (response.status !== 200) throw new Error('The server answered a range request instead of the full file')
-  const size = await saveResponseToCache(cache, url, response, {
-    contentType: 'application/octet-stream',
+  // Ask for the first chunk. A 206 means the server honours Range and the
+  // file is stored chunk by chunk (resumable, memory-bounded); a 200 means an
+  // engine/proxy ignored the header, so fall back to the whole-file put.
+  const first = await fetch(url, {
+    credentials: 'same-origin',
+    headers: { Range: `bytes=0-${OFFLINE_CHUNK_BYTES - 1}` },
+  })
+  if (!first.ok) throw new Error(`Download failed (HTTP ${first.status})`)
+  if (first.status === 206) {
+    await downloadOriginalChunked(cache, video, url, first, events)
+    return
+  }
+  if (first.status !== 200) throw new Error('The server answered an unexpected status for a range request')
+  const size = await saveResponseToCache(cache, url, first, {
+    contentType: first.headers.get('Content-Type') ?? 'application/octet-stream',
     name: video.name,
     onProgress: downloaded => events.onProgress?.(downloaded, video.size),
   })
   upsertRegistry({ videoId: video.id, name: video.name, size, savedAt: Date.now() })
+}
+
+// Downloads the original file one Range request at a time. Chunks already in
+// the cache with the expected length are skipped, so an interrupted download
+// resumes instead of restarting; each chunk is length-checked before it is
+// stored, and the index only flips to complete after the final byte.
+async function downloadOriginalChunked(
+  cache: Cache,
+  video: { id: string; name: string },
+  url: string,
+  first: Response,
+  events: OfflineDownloadEvents,
+): Promise<void> {
+  const firstRange = parseContentRange(first.headers.get('Content-Range'))
+  if (!firstRange || firstRange.start !== 0) throw new Error('The server did not report the file size')
+  const totalBytes = firstRange.total
+  if (totalBytes > OFFLINE_MAX_FILE_BYTES) {
+    await first.body?.cancel().catch(() => { /* nothing stored */ })
+    throw new Error(`This file (${Math.round(totalBytes / 1024 / 1024)} MB) exceeds the offline limit (${Math.round(OFFLINE_MAX_FILE_BYTES / 1024 / 1024)} MB)`)
+  }
+  const chunkCount = offlineChunkCount(totalBytes)
+  const previous = await readChunkIndex(video.id, cache)
+  const resumable = previous !== null && previous.totalBytes === totalBytes
+    && previous.chunkSize === OFFLINE_CHUNK_BYTES && previous.chunkCount === chunkCount
+  if (previous && !resumable) {
+    for (let chunk = 0; chunk < previous.chunkCount; chunk++) {
+      await cache.delete(offlineChunkUrl(video.id, chunk))
+    }
+  }
+  const index: OfflineChunkIndex = {
+    videoId: video.id,
+    name: video.name,
+    totalBytes,
+    chunkSize: OFFLINE_CHUNK_BYTES,
+    chunkCount,
+    contentType: first.headers.get('Content-Type') ?? 'video/mp4',
+    complete: false,
+    savedAt: Date.now(),
+  }
+  await writeChunkIndex(cache, index)
+
+  let downloaded = 0
+  let firstUsed = false
+  for (let chunk = 0; chunk < chunkCount; chunk++) {
+    const { start, end } = offlineChunkRange(chunk, totalBytes)
+    const expected = end - start + 1
+    if (resumable) {
+      const existing = await cache.match(offlineChunkUrl(video.id, chunk))
+      if (existing && (await existing.blob()).size === expected) {
+        downloaded += expected
+        events.onProgress?.(downloaded, totalBytes)
+        continue
+      }
+    }
+    let bytes: Uint8Array
+    if (chunk === 0 && !firstUsed) {
+      firstUsed = true
+      bytes = new Uint8Array(await first.arrayBuffer())
+    } else {
+      const response = await fetch(url, {
+        credentials: 'same-origin',
+        headers: { Range: `bytes=${start}-${end}` },
+      })
+      if (response.status !== 206) throw new Error(`Chunk ${chunk} download failed (HTTP ${response.status})`)
+      const range = parseContentRange(response.headers.get('Content-Range'))
+      if (!range || range.start !== start) throw new Error(`Chunk ${chunk} came back out of range`)
+      bytes = new Uint8Array(await response.arrayBuffer())
+    }
+    if (bytes.byteLength !== expected) {
+      throw new Error(`Chunk ${chunk} is ${bytes.byteLength} bytes, expected ${expected}`)
+    }
+    await writeChunk(cache, video.id, chunk, bytes)
+    downloaded += expected
+    events.onProgress?.(downloaded, totalBytes)
+  }
+  // Chunk 0 was already cached: the initial response body is never read.
+  if (!firstUsed) await first.body?.cancel().catch(() => { /* the cache copy wins */ })
+
+  index.complete = true
+  index.savedAt = Date.now()
+  await writeChunkIndex(cache, index)
+  upsertRegistry({ videoId: video.id, name: video.name, size: totalBytes, savedAt: Date.now() })
+}
+
+// Chunks an already-streaming response (the server-side prepared transcode,
+// which is served whole). Resume is not possible on this path, so a failure
+// removes every chunk it wrote instead of leaving a half copy behind.
+async function saveResponseAsChunks(
+  cache: Cache,
+  videoId: string,
+  name: string,
+  response: Response,
+  contentType: string,
+  options: { maxBytes?: number; onProgress?: (downloaded: number) => void },
+): Promise<number> {
+  let written = 0
+  let pending: Uint8Array[] = []
+  let pendingBytes = 0
+  let chunkCount = 0
+  const flush = async () => {
+    const merged = new Uint8Array(pendingBytes)
+    let offset = 0
+    for (const part of pending) {
+      merged.set(part, offset)
+      offset += part.byteLength
+    }
+    pending = []
+    pendingBytes = 0
+    await writeChunk(cache, videoId, chunkCount++, merged)
+  }
+  const reader = response.body?.getReader()
+  if (!reader) {
+    const buffer = new Uint8Array(await response.arrayBuffer())
+    if (options.maxBytes !== undefined && buffer.byteLength > options.maxBytes) {
+      throw new Error(`The copy (${Math.round(buffer.byteLength / 1024 / 1024)} MB) exceeds the offline limit (${Math.round(options.maxBytes / 1024 / 1024)} MB)`)
+    }
+    const count = offlineChunkCount(buffer.byteLength)
+    for (let chunk = 0; chunk < count; chunk++) {
+      const { start, end } = offlineChunkRange(chunk, buffer.byteLength)
+      await writeChunk(cache, videoId, chunk, buffer.subarray(start, end + 1))
+      written += end - start + 1
+      options.onProgress?.(written)
+    }
+    chunkCount = count
+  } else {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value) continue
+        written += value.byteLength
+        if (options.maxBytes !== undefined && written > options.maxBytes) {
+          throw new Error(`The copy (${Math.round(written / 1024 / 1024)} MB) exceeds the offline limit (${Math.round(options.maxBytes / 1024 / 1024)} MB)`)
+        }
+        options.onProgress?.(written)
+        let view = value
+        while (view.byteLength > 0) {
+          const take = Math.min(OFFLINE_CHUNK_BYTES - pendingBytes, view.byteLength)
+          pending.push(view.subarray(0, take))
+          view = view.subarray(take)
+          pendingBytes += take
+          if (pendingBytes === OFFLINE_CHUNK_BYTES) await flush()
+        }
+      }
+      if (pendingBytes > 0) await flush()
+    } catch (err) {
+      await reader.cancel().catch(() => { /* the download is gone either way */ })
+      for (let chunk = 0; chunk < chunkCount; chunk++) {
+        await cache.delete(offlineChunkUrl(videoId, chunk))
+      }
+      throw err
+    }
+  }
+  await writeChunkIndex(cache, {
+    videoId,
+    name,
+    totalBytes: written,
+    chunkSize: OFFLINE_CHUNK_BYTES,
+    chunkCount,
+    contentType,
+    complete: true,
+    savedAt: Date.now(),
+  })
+  upsertRegistry({ videoId, name, size: written, savedAt: Date.now() })
+  return written
 }
 
 export interface OfflineListEntry extends OfflineRegistryEntry {
@@ -215,16 +476,18 @@ export interface OfflineListEntry extends OfflineRegistryEntry {
 }
 
 // Registry joined with the actual cache contents: a registry row whose cache
-// entry was evicted (quota pressure) reports present=false.
+// entry was evicted (quota pressure) reports present=false. Chunked copies
+// are present when the index says complete; legacy copies when the whole-file
+// key still exists.
 export async function listOfflineVideos(): Promise<OfflineListEntry[]> {
   const entries = readRegistry()
   if (typeof caches === 'undefined') return entries.map(entry => ({ ...entry, present: false }))
   const cache = await caches.open(OFFLINE_CACHE_NAME)
   const present: OfflineListEntry[] = []
   for (const entry of entries) {
-    const match = await cache.match(offlineUrlFor(entry.videoId))
-    if (match) present.push({ ...entry, present: true })
-    else present.push({ ...entry, present: false })
+    const index = await readChunkIndex(entry.videoId, cache)
+    const available = index?.complete === true || Boolean(await cache.match(offlineUrlFor(entry.videoId)))
+    present.push({ ...entry, present: available })
   }
   return present
 }
@@ -232,6 +495,13 @@ export async function listOfflineVideos(): Promise<OfflineListEntry[]> {
 export async function removeOfflineVideo(videoId: string): Promise<void> {
   if (typeof caches !== 'undefined') {
     const cache = await caches.open(OFFLINE_CACHE_NAME)
+    const index = await readChunkIndex(videoId, cache)
+    // The index knows how many chunks exist; without one (legacy entry) the
+    // loop is a no-op and only the whole-file key is deleted below.
+    for (let chunk = 0; chunk < (index?.chunkCount ?? 0); chunk++) {
+      await cache.delete(offlineChunkUrl(videoId, chunk))
+    }
+    await cache.delete(offlineIndexUrl(videoId))
     await cache.delete(offlineUrlFor(videoId))
   }
   removeFromRegistry(videoId)
@@ -242,11 +512,19 @@ export async function clearOfflineVideos(): Promise<void> {
   writeRegistry([])
 }
 
-// A saved copy plays back as a blob URL — fully local, seekable, no network.
+// A saved copy plays back through the service worker's Range handler when the
+// page is controlled, so seeking reads only the chunks it needs. Without a
+// controller (first visit, no SW yet) a chunked copy is assembled into a blob;
+// legacy whole-file copies always play as blobs.
 export async function loadOfflinePlaybackUrl(videoId: string): Promise<string | null> {
   if (typeof caches === 'undefined') return null
   try {
     const cache = await caches.open(OFFLINE_CACHE_NAME)
+    const index = await readChunkIndex(videoId, cache)
+    if (index?.complete) {
+      const controlled = typeof navigator !== 'undefined' && Boolean(navigator.serviceWorker?.controller)
+      return controlled ? offlineStreamUrlFor(videoId) : await assembleChunkedBlobUrl(cache, index)
+    }
     const match = await cache.match(offlineUrlFor(videoId))
     if (!match) return null
     const blob = await match.blob()
@@ -254,6 +532,19 @@ export async function loadOfflinePlaybackUrl(videoId: string): Promise<string | 
   } catch {
     return null
   }
+}
+
+// Fallback only: joining every chunk into one Blob defeats the memory bound,
+// so larger copies refuse rather than risk killing the tab.
+async function assembleChunkedBlobUrl(cache: Cache, index: OfflineChunkIndex): Promise<string | null> {
+  if (index.totalBytes > 1024 * 1024 * 1024) return null
+  const parts: BlobPart[] = []
+  for (let chunk = 0; chunk < index.chunkCount; chunk++) {
+    const stored = await cache.match(offlineChunkUrl(index.videoId, chunk))
+    if (!stored) return null
+    parts.push(await stored.blob())
+  }
+  return URL.createObjectURL(new Blob(parts, { type: index.contentType }))
 }
 
 export async function offlineStorageEstimate(): Promise<{ usageBytes: number; quotaBytes: number } | null> {
@@ -397,14 +688,13 @@ async function downloadPreparedTranscode(
   const response = await fetch(`/api/videos/${id}/offline-file`, { credentials: 'same-origin' })
   if (!response.ok) throw new Error(`Offline copy download failed (HTTP ${response.status})`)
   // The size cap is enforced while streaming: an over-limit copy errors the
-  // stream, so cache.put rejects and stores nothing.
-  const size = await saveResponseToCache(cache, offlineUrlFor(video.id), response, {
-    contentType: 'video/mp4',
-    name: video.name,
-    maxBytes: OFFLINE_MAX_FILE_BYTES,
-    onProgress: downloaded => events.onProgress?.(downloaded, Math.max(1, video.size)),
-  })
-  upsertRegistry({ videoId: video.id, name: video.name, size, savedAt: Date.now() })
+  // stream, so nothing stays behind. The prepared file is served whole, so it
+  // is chunked on arrival rather than fetched by Range.
+  await saveResponseAsChunks(cache, video.id, video.name, response,
+    response.headers.get('Content-Type') ?? 'video/mp4', {
+      maxBytes: OFFLINE_MAX_FILE_BYTES,
+      onProgress: downloaded => events.onProgress?.(downloaded, Math.max(1, video.size)),
+    })
   // The server-side copy served its purpose once downloaded.
   await fetch(`/api/videos/${id}/offline-file`, { method: 'DELETE', credentials: 'same-origin' }).catch(() => {})
 }

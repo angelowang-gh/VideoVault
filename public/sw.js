@@ -16,6 +16,11 @@
 //   /video-stream (Range requests — a cached response would break seeking),
 //   /dlna (renderers are not SW clients), /auth (must always hit the server),
 //   cross-origin requests, and every non-GET method.
+//
+// The one exception is /offline-stream/<videoId>: it is not a server route at
+// all. It is served from the offline cache written by the page (see
+// src/lib/offline.ts), including 206 responses for Range requests, so a saved
+// copy stays seekable without the network.
 
 const CACHE_VERSION = 'v2'
 const SHELL_CACHE = `vv-shell-${CACHE_VERSION}`
@@ -23,6 +28,12 @@ const STATIC_CACHE = `vv-static-${CACHE_VERSION}`
 // Timestamps live in a separate cache: rewriting the response to carry a
 // header would buffer the body (the face model is ~280MB) in the worker.
 const META_CACHE = `vv-meta-${CACHE_VERSION}`
+// Written by the page, read here for /offline-stream replies. It must survive
+// worker updates, so activate() keeps it alongside the three caches above.
+const OFFLINE_CACHE = 'vv-offline-videos-v1'
+const OFFLINE_STREAM_PREFIX = '/offline-stream/'
+// Must match OFFLINE_CHUNK_BYTES in src/lib/offline.ts.
+const OFFLINE_CHUNK_BYTES = 8 * 1024 * 1024
 
 const IMMUTABLE_PREFIXES = ['/assets/']
 const REVALIDATING_PREFIXES = ['/icons/', '/images/', '/models/']
@@ -88,7 +99,7 @@ self.addEventListener('install', event => {
 
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
-    const keep = new Set([SHELL_CACHE, STATIC_CACHE, META_CACHE])
+    const keep = new Set([SHELL_CACHE, STATIC_CACHE, META_CACHE, OFFLINE_CACHE])
     for (const name of await caches.keys()) {
       if (!keep.has(name)) await caches.delete(name)
     }
@@ -96,11 +107,114 @@ self.addEventListener('activate', event => {
   })())
 })
 
+// --- Offline copy playback (/offline-stream/<videoId>) ---
+// Mirrors the server's Range semantics (server/core/media.ts): one range,
+// suffix ranges, and 416 for unsatisfiable windows. Chunks are read one at a
+// time from the offline cache, so seeking a 4GB copy never materialises it.
+
+function parseByteRange(header, total) {
+  if (!header) return null
+  const match = /^bytes=(.*)$/.exec(header.trim())
+  if (!match) return null
+  const spec = match[1].trim()
+  // Multi-range is not implemented; ignoring the header is allowed.
+  if (spec.includes(',')) return null
+  const dash = spec.indexOf('-')
+  if (dash < 0) return 'unsatisfiable'
+  const rawStart = spec.slice(0, dash).trim()
+  const rawEnd = spec.slice(dash + 1).trim()
+  if (!rawStart && !rawEnd) return 'unsatisfiable'
+  if (rawStart && !/^\d+$/.test(rawStart)) return 'unsatisfiable'
+  if (rawEnd && !/^\d+$/.test(rawEnd)) return 'unsatisfiable'
+  let start
+  let end
+  if (!rawStart) {
+    const suffix = Number(rawEnd)
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return 'unsatisfiable'
+    start = Math.max(0, total - suffix)
+    end = total - 1
+  } else {
+    start = Number(rawStart)
+    end = rawEnd ? Math.min(Number(rawEnd), total - 1) : total - 1
+  }
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return 'unsatisfiable'
+  if (start > end || start >= total) return 'unsatisfiable'
+  return { start, end }
+}
+
+async function respondOfflineStream(request) {
+  const url = new URL(request.url)
+  const keyBase = `${OFFLINE_STREAM_PREFIX}${url.pathname.slice(OFFLINE_STREAM_PREFIX.length)}`
+  const cache = await caches.open(OFFLINE_CACHE)
+  let index
+  try {
+    const stored = await cache.match(`${keyBase}?index=1`)
+    if (!stored) return new Response('', { status: 404 })
+    index = await stored.json()
+  } catch {
+    return new Response('', { status: 404 })
+  }
+  if (!index || index.complete !== true || !Number.isFinite(index.totalBytes) || index.totalBytes <= 0) {
+    return new Response('', { status: 404 })
+  }
+  const total = index.totalBytes
+  const chunkSize = index.chunkSize > 0 ? index.chunkSize : OFFLINE_CHUNK_BYTES
+  const headers = {
+    'Content-Type': index.contentType || 'video/mp4',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
+  }
+  const range = parseByteRange(request.headers.get('range'), total)
+  if (range === 'unsatisfiable') {
+    return new Response('', { status: 416, headers: { ...headers, 'Content-Range': `bytes */${total}` } })
+  }
+  const start = range ? range.start : 0
+  const end = range ? range.end : total - 1
+  let position = start
+  const body = new ReadableStream({
+    async pull(controller) {
+      if (position > end) {
+        controller.close()
+        return
+      }
+      const chunkIndex = Math.floor(position / chunkSize)
+      const stored = await cache.match(`${keyBase}?chunk=${chunkIndex}`)
+      if (!stored) {
+        controller.error(new Error(`Offline chunk ${chunkIndex} is missing`))
+        return
+      }
+      const bytes = new Uint8Array(await stored.arrayBuffer())
+      const chunkStart = chunkIndex * chunkSize
+      const from = position - chunkStart
+      const to = Math.min(bytes.byteLength, end - chunkStart + 1)
+      if (to <= from) {
+        controller.error(new Error('The offline chunk is shorter than the index says'))
+        return
+      }
+      controller.enqueue(bytes.subarray(from, to))
+      position = chunkStart + to
+    },
+  })
+  if (range) {
+    headers['Content-Range'] = `bytes ${start}-${end}/${total}`
+    headers['Content-Length'] = String(end - start + 1)
+    return new Response(body, { status: 206, headers })
+  }
+  headers['Content-Length'] = String(total)
+  return new Response(body, { status: 200, headers })
+}
+
 self.addEventListener('fetch', event => {
   const request = event.request
   if (request.method !== 'GET') return
   const url = new URL(request.url)
   if (url.origin !== self.location.origin) return
+
+  if (url.pathname.startsWith(OFFLINE_STREAM_PREFIX)) {
+    event.respondWith(respondOfflineStream(request))
+    return
+  }
+
   if (NEVER_CACHE_PREFIXES.some(prefix => url.pathname.startsWith(prefix))) return
 
   if (IMMUTABLE_PREFIXES.some(prefix => url.pathname.startsWith(prefix))) {

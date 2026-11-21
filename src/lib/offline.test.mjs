@@ -185,3 +185,241 @@ test('decideOfflineStrategy: undecodable sources transcode, friendly ones downlo
   assert.equal(offline.decideOfflineStrategy({ undecodable: true, codec: 'h264' }, 'mp4'), 'transcode')
   assert.equal(offline.decideOfflineStrategy({ codec: '' }, 'mp4'), 'original', 'an unprobed codec is trusted')
 })
+
+// --- Chunked storage ---
+
+test('chunk geometry, keys and Content-Range parsing', () => {
+  assert.equal(offline.OFFLINE_CHUNK_BYTES, 8 * 1024 * 1024)
+  assert.equal(offline.offlineChunkCount(0), 0)
+  assert.equal(offline.offlineChunkCount(1), 1)
+  assert.equal(offline.offlineChunkCount(offline.OFFLINE_CHUNK_BYTES), 1)
+  assert.equal(offline.offlineChunkCount(offline.OFFLINE_CHUNK_BYTES + 1), 2)
+  assert.deepEqual(offline.offlineChunkRange(0, 10, 4), { start: 0, end: 3 })
+  assert.deepEqual(offline.offlineChunkRange(2, 10, 4), { start: 8, end: 9 })
+  assert.equal(offline.offlineStreamUrlFor('v_abc'), '/offline-stream/v_abc')
+  assert.equal(offline.offlineChunkUrl('v_abc', 3), '/offline-stream/v_abc?chunk=3')
+  assert.equal(offline.offlineIndexUrl('v_abc'), '/offline-stream/v_abc?index=1')
+  assert.deepEqual(offline.parseContentRange('bytes 0-7/100'), { start: 0, end: 7, total: 100 })
+  assert.equal(offline.parseContentRange('bytes */100'), null)
+  assert.equal(offline.parseContentRange('bytes 0-7/*'), null)
+  assert.equal(offline.parseContentRange('bytes 9-8/100'), null)
+  assert.equal(offline.parseContentRange(null), null)
+})
+
+function memoryCacheDouble() {
+  const entries = new Map()
+  return {
+    entries,
+    async put(key, response) {
+      entries.set(key, new Response(await response.arrayBuffer()))
+    },
+    async match(key) {
+      const hit = entries.get(key)
+      // Real Cache API matches return a fresh response each time.
+      return hit ? hit.clone() : undefined
+    },
+    async delete(key) { return entries.delete(key) },
+  }
+}
+
+function memoryStorageDouble() {
+  return {
+    store: new Map(),
+    getItem(key) { return this.store.get(key) ?? null },
+    setItem(key, value) { this.store.set(key, String(value)) },
+    removeItem(key) { this.store.delete(key) },
+  }
+}
+
+test('a Range-capable server stores the copy chunk by chunk', async () => {
+  const chunk = offline.OFFLINE_CHUNK_BYTES
+  const total = chunk + 1000
+  const file = new Uint8Array(total)
+  for (let i = 0; i < total; i++) file[i] = i % 251
+  const calls = []
+  const fetchDouble = async (url, init = {}) => {
+    const header = init.headers?.Range
+    const match = /^bytes=(\d+)-(\d+)$/.exec(header ?? '')
+    assert.ok(match, 'an explicit Range header is sent')
+    const start = Number(match[1])
+    const end = Math.min(Number(match[2]), total - 1)
+    calls.push([start, end])
+    return new Response(file.subarray(start, end + 1), {
+      status: 206,
+      headers: { 'Content-Range': `bytes ${start}-${end}/${total}`, 'Content-Type': 'video/mp4' },
+    })
+  }
+  const cache = memoryCacheDouble()
+  const localStorageDouble = memoryStorageDouble()
+  const offline2 = loadOfflineWith({
+    cachesDouble: { open: async () => cache },
+    localStorageDouble,
+    fetchDouble,
+  })
+  const progress = []
+  await offline2.downloadVideoOffline(
+    { id: 'v_chunks', name: 'c.mp4', size: total },
+    { onProgress: done => progress.push(done) },
+  )
+  assert.equal(calls.length, 2, 'one request per chunk')
+  assert.deepEqual(calls[0], [0, chunk - 1])
+
+  const index = JSON.parse(await cache.entries.get('/offline-stream/v_chunks?index=1').text())
+  assert.equal(index.complete, true)
+  assert.equal(index.totalBytes, total)
+  assert.equal(index.chunkSize, chunk)
+  assert.equal(index.chunkCount, 2)
+
+  const first = new Uint8Array(await cache.entries.get('/offline-stream/v_chunks?chunk=0').arrayBuffer())
+  const last = new Uint8Array(await cache.entries.get('/offline-stream/v_chunks?chunk=1').arrayBuffer())
+  assert.equal(first.length, chunk)
+  assert.equal(last.length, 1000)
+  assert.equal(first[0], 0)
+  assert.equal(first[250], 250)
+  assert.equal(first[251], 0)
+  assert.equal(last[0], chunk % 251)
+  assert.equal(progress.at(-1), total)
+  assert.ok(localStorageDouble.store.get('videovault-offline-registry')?.includes('v_chunks'))
+})
+
+test('an interrupted chunked download resumes without refetching stored chunks', async () => {
+  const chunk = offline.OFFLINE_CHUNK_BYTES
+  const total = chunk + 1000
+  const file = new Uint8Array(total)
+  const cache = memoryCacheDouble()
+  const partial = {
+    videoId: 'v_resume', name: 'r.mp4', totalBytes: total, chunkSize: chunk,
+    chunkCount: 2, contentType: 'video/mp4', complete: false, savedAt: 0,
+  }
+  await cache.put('/offline-stream/v_resume?index=1', new Response(JSON.stringify(partial)))
+  await cache.put('/offline-stream/v_resume?chunk=0', new Response(file.subarray(0, chunk)))
+  await cache.put('/offline-stream/v_resume?chunk=1', new Response(file.subarray(chunk, total)))
+
+  let fetches = 0
+  const fetchDouble = async () => {
+    fetches++
+    // The initial probe is answered; the cached chunks must not be re-requested.
+    return new Response(file.subarray(0, chunk), {
+      status: 206,
+      headers: { 'Content-Range': `bytes 0-${chunk - 1}/${total}`, 'Content-Type': 'video/mp4' },
+    })
+  }
+  const offline2 = loadOfflineWith({
+    cachesDouble: { open: async () => cache },
+    localStorageDouble: memoryStorageDouble(),
+    fetchDouble,
+  })
+  await offline2.downloadVideoOffline({ id: 'v_resume', name: 'r.mp4', size: total }, {})
+  assert.equal(fetches, 1, 'only the probe hit the network')
+  const index = JSON.parse(await cache.entries.get('/offline-stream/v_resume?index=1').text())
+  assert.equal(index.complete, true)
+  assert.equal(index.totalBytes, total)
+})
+
+// --- Service worker range replay ---
+
+function loadServiceWorker() {
+  const listeners = new Map()
+  const removed = []
+  const cacheEntries = new Map()
+  const cache = {
+    async match(key) {
+      const hit = cacheEntries.get(String(key))
+      return hit ? hit.clone() : undefined
+    },
+    async put() { /* the SW only reads the offline cache */ },
+    async add() { /* shell precache is irrelevant here */ },
+    async delete(key) { return cacheEntries.delete(String(key)) },
+  }
+  const cachesDouble = {
+    open: async () => cache,
+    keys: async () => ['vv-shell-v2', 'vv-static-v2', 'vv-meta-v2', 'vv-offline-videos-v1', 'vv-stale-v0'],
+    delete: async name => { removed.push(name); return true },
+    match: async () => undefined,
+  }
+  const selfDouble = {
+    location: { origin: 'https://app.test' },
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    skipWaiting: async () => {},
+    clients: { claim: async () => {} },
+  }
+  new Function('self', 'caches', 'fetch', fs.readFileSync(path.join(projectRoot, 'public/sw.js'), 'utf8'))(
+    selfDouble,
+    cachesDouble,
+    async () => { throw new Error('the offline stream must never hit the network') },
+  )
+  return { listeners, removed, cacheEntries }
+}
+
+async function dispatchFetch(env, url, range) {
+  let responsePromise = null
+  const event = {
+    request: new Request(url, { headers: range ? { Range: range } : {} }),
+    respondWith(promise) { responsePromise = promise },
+    waitUntil() {},
+  }
+  env.listeners.get('fetch')(event)
+  assert.ok(responsePromise, 'the worker must handle /offline-stream')
+  return responsePromise
+}
+
+function seedOfflineCopy(env, videoId, payload, chunkSize) {
+  const chunkCount = Math.ceil(payload.length / chunkSize)
+  const index = {
+    videoId, name: 'x.mp4', totalBytes: payload.length, chunkSize,
+    chunkCount, contentType: 'video/mp4', complete: true, savedAt: 0,
+  }
+  env.cacheEntries.set(`/offline-stream/${videoId}?index=1`, new Response(JSON.stringify(index)))
+  for (let chunk = 0; chunk < chunkCount; chunk++) {
+    const start = chunk * chunkSize
+    env.cacheEntries.set(
+      `/offline-stream/${videoId}?chunk=${chunk}`,
+      new Response(payload.subarray(start, Math.min(payload.length, start + chunkSize))),
+    )
+  }
+}
+
+test('the service worker answers /offline-stream with 200 and 206 range responses', async () => {
+  const env = loadServiceWorker()
+  const payload = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+  seedOfflineCopy(env, 'v_sw', payload, 4)
+
+  const ranged = await dispatchFetch(env, 'https://app.test/offline-stream/v_sw', 'bytes=3-8')
+  assert.equal(ranged.status, 206)
+  assert.equal(ranged.headers.get('Content-Range'), 'bytes 3-8/10')
+  assert.equal(ranged.headers.get('Content-Length'), '6')
+  assert.equal(ranged.headers.get('Accept-Ranges'), 'bytes')
+  assert.deepEqual([...new Uint8Array(await ranged.arrayBuffer())], [3, 4, 5, 6, 7, 8])
+
+  const full = await dispatchFetch(env, 'https://app.test/offline-stream/v_sw')
+  assert.equal(full.status, 200)
+  assert.equal(full.headers.get('Content-Length'), '10')
+  assert.deepEqual([...new Uint8Array(await full.arrayBuffer())], [...payload])
+
+  const suffix = await dispatchFetch(env, 'https://app.test/offline-stream/v_sw', 'bytes=-2')
+  assert.equal(suffix.status, 206)
+  assert.equal(suffix.headers.get('Content-Range'), 'bytes 8-9/10')
+  assert.deepEqual([...new Uint8Array(await suffix.arrayBuffer())], [8, 9])
+
+  const unsatisfiable = await dispatchFetch(env, 'https://app.test/offline-stream/v_sw', 'bytes=20-30')
+  assert.equal(unsatisfiable.status, 416)
+  assert.equal(unsatisfiable.headers.get('Content-Range'), 'bytes */10')
+
+  const missing = await dispatchFetch(env, 'https://app.test/offline-stream/v_none')
+  assert.equal(missing.status, 404)
+})
+
+test('an incomplete index is not served and updates keep the offline cache', async () => {
+  const env = loadServiceWorker()
+  env.cacheEntries.set('/offline-stream/v_part?index=1', new Response(JSON.stringify({
+    videoId: 'v_part', totalBytes: 10, chunkSize: 4, chunkCount: 3, contentType: 'video/mp4', complete: false,
+  })))
+  const partial = await dispatchFetch(env, 'https://app.test/offline-stream/v_part')
+  assert.equal(partial.status, 404)
+
+  let work = null
+  env.listeners.get('activate')({ waitUntil: promise => { work = promise } })
+  await work
+  assert.ok(!env.removed.includes('vv-offline-videos-v1'), 'offline copies survive a worker update')
+  assert.ok(env.removed.includes('vv-stale-v0'))
+})

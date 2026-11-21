@@ -81,7 +81,7 @@ export function OfflineSaveButton({ video }: {
   return (
     <button
       onClick={() => void start()}
-      title="Save an offline copy (downloads the whole file, plays without the network; cached on this device, visible to every member here)"
+      title="Save an offline copy (downloads in chunks, seekable without the network; cached on this device, visible to every member here)"
       aria-label="Save an offline copy"
       className={cn('rounded-md bg-background/70 p-1.5 text-muted-foreground transition-smooth hover:text-foreground')}
     >
