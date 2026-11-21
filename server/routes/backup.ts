@@ -561,12 +561,53 @@ app.post('/api/app-data/import', (req, res) => {
 // the payout path: list them, restore one against the live database, and see
 // which derived caches the backup remembers that no longer survive.
 
+// Encrypted copies live beside the snapshots but are not restorable without a
+// passphrase, so they are listed separately instead of being mixed into the
+// one-click restore list.
+function backupStampFromName(name: string): number {
+  const match = /^videovault\.db\.bak-(\d{4})-(\d{2})-(\d{2})-(\d{2})-(\d{2})-(\d{2})(?:-(\d{3}))?/.exec(name)
+  if (!match) return 0
+  const [, year, month, day, hour, minute, second, millisecond] = match
+  return Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second),
+    millisecond ? Number(millisecond) : 0)
+}
+
+export interface EncryptedBackupEntry {
+  name: string
+  createdAtMs: number
+  sizeBytes: number
+}
+
+function listEncryptedBackups(): EncryptedBackupEntry[] {
+  const configured = resolveDbBackupDir()
+  const dirs = configured === DATA_DIR ? [DATA_DIR] : [configured, DATA_DIR]
+  const byName = new Map<string, EncryptedBackupEntry>()
+  for (const dir of dirs) {
+    let entries: string[] = []
+    try { entries = fs.readdirSync(dir) } catch { continue }
+    for (const name of entries) {
+      if (!ENCRYPTED_BACKUP_NAME_RE.test(name) || byName.has(name)) continue
+      let sizeBytes = 0
+      try { sizeBytes = fs.statSync(path.join(dir, name)).size } catch { /* vanished mid-listing */ }
+      byName.set(name, { name, createdAtMs: backupStampFromName(name), sizeBytes })
+    }
+  }
+  return [...byName.values()].sort((left, right) => left.createdAtMs - right.createdAtMs)
+}
+
 app.get('/api/library/db-backups', (req, res) => {
   if (!isLocalControlRequest(req)) {
     res.status(403).json({ success: false, error: 'Backup management is only available to local clients' })
     return
   }
-  res.json({ success: true, data: { backups: listDatabaseBackupsDetailed(), backupDir: resolveDbBackupDir() } })
+  res.json({
+    success: true,
+    data: {
+      backups: listDatabaseBackupsDetailed(),
+      encryptedBackups: listEncryptedBackups(),
+      backupDir: resolveDbBackupDir(),
+    },
+  })
 })
 
 // The backup output directory. Snapshots written next to the library's own
@@ -750,5 +791,73 @@ app.post('/api/library/db-backups/restore', async (req, res) => {
       : message.startsWith('Unknown backup') ? 404
       : 500
     res.status(status).json({ success: false, error: message })
+  }
+})
+
+// Restoring an off-site copy: decrypt into the backup directory under a valid
+// snapshot name (the restore path only trusts that shape), run the same
+// quick_check the drill uses, then hand it to the normal restore. The
+// plaintext temporary is removed even when the restore fails; the safety
+// backup the restore itself makes is what protects the previous state.
+app.post('/api/library/db-backups/restore-encrypted', async (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Backup restore is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const body = req.body ?? {}
+  if (typeof body.name !== 'string' || !ENCRYPTED_BACKUP_NAME_RE.test(body.name)) {
+    res.status(400).json({ success: false, error: 'name must be an encrypted backup file name' })
+    return
+  }
+  if (!isValidPassphrase(body.passphrase)) {
+    res.status(400).json({ success: false, error: `The passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters` })
+    return
+  }
+  const basePath = resolveDbBackupPath(body.name.slice(0, -ENCRYPTED_SUFFIX.length))
+  const encryptedPath = basePath ? `${basePath}${ENCRYPTED_SUFFIX}` : null
+  if (!encryptedPath || !fs.existsSync(encryptedPath)) {
+    res.status(404).json({ success: false, error: 'No encrypted backup found for that name' })
+    return
+  }
+
+  const directory = path.dirname(encryptedPath)
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+  let temporary: string | null = null
+  for (let attempt = 0; attempt < 100 && !temporary; attempt += 1) {
+    const millisecond = String((Date.now() + attempt) % 1000).padStart(3, '0')
+    const candidate = path.join(directory, `videovault.db.bak-${stamp}-${millisecond}`)
+    if (!fs.existsSync(candidate)) temporary = candidate
+    else await new Promise(resolve => setTimeout(resolve, 2))
+  }
+  if (!temporary) {
+    res.status(500).json({ success: false, error: 'Could not allocate a temporary backup name' })
+    return
+  }
+
+  try {
+    decryptBackupFile(encryptedPath, temporary, body.passphrase)
+    const check = drillBackupFile(temporary)
+    if (!check.ok) {
+      res.status(422).json({
+        success: false,
+        error: `quick_check failed: ${check.quickCheck}`,
+        data: { ...check, file: body.name, encrypted: true },
+      })
+      return
+    }
+    const result = await restoreDatabaseBackup(path.basename(temporary))
+    syncLibraryWatchers(loadData().scanPaths)
+    res.json({ success: true, data: { ...result, encryptedSource: body.name } })
+  } catch (err) {
+    const message = (err as Error).message
+    // A wrong passphrase is user input, not a server fault.
+    const status = /Wrong passphrase|not a VideoVault encrypted backup/.test(message) ? 400 : 500
+    res.status(status).json({ success: false, error: message })
+  } finally {
+    try { fs.rmSync(temporary, { force: true }) } catch { /* best effort */ }
   }
 })

@@ -10,6 +10,9 @@
 - Restore drill: `quick_check` and row counts against a snapshot (plain or
   encrypted) without touching the live database, in the same settings panel or
   via `npm run backup:tool -- drill`.
+- In-app restore of an encrypted copy: pick a `.enc` file under Encrypted
+  copies, enter its passphrase, and the server decrypts, verifies and restores
+  it (with the usual safety backup first); the plaintext temporary is removed.
 - Diagnostics bundle from Settings → About: log tail, health, version, settings
   presence and library counts in one JSON, with home/data/media paths replaced
   by placeholders and credential-like pairs redacted. Host-only.

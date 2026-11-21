@@ -530,6 +530,13 @@ export interface EncryptedBackupResult {
 }
 
 // Read-only restore drill: open the snapshot and run SQLite quick_check.
+// A passphrase-protected snapshot waiting beside the plain ones.
+export interface EncryptedBackupEntry {
+  name: string
+  createdAtMs: number
+  sizeBytes: number
+}
+
 export interface BackupDrillResult {
   file: string
   ok: boolean
@@ -558,6 +565,8 @@ export interface CacheTierDiff {
 
 export interface DatabaseRestoreResult {
   restoredFrom: string
+  // Present when the restore came from an encrypted copy.
+  encryptedSource?: string
   safetyBackup: string | null
   counts: Record<string, number>
   cacheDiff: Record<string, CacheTierDiff>

@@ -255,3 +255,35 @@ test('the newest snapshot can be encrypted and both copies pass a drill', async 
   assert.equal(short.status, 400)
   assert.match(short.body.error, /at least 8/)
 })
+
+test('an encrypted copy restores in place and cleans up its temporary', async t => {
+  const f = await fixture(t)
+  const passphrase = 'correct horse battery'
+  const created = await f.api('POST', '/api/library/db-backups/encrypted', { passphrase })
+
+  const listing = await f.api('GET', '/api/library/db-backups')
+  assert.ok(listing.encryptedBackups.some(entry => entry.name === created.encrypted),
+    'the encrypted copy is listed separately from restorable snapshots')
+  assert.equal(listing.backups.some(entry => entry.name.endsWith('.enc')), false)
+
+  const wrong = await f.server.request('POST', '/api/library/db-backups/restore-encrypted', {
+    name: created.encrypted, passphrase: 'not the passphrase',
+  })
+  assert.equal(wrong.status, 400)
+  assert.match(wrong.body.error, /Wrong passphrase/)
+
+  // Manifests and job journals travel with a snapshot; count only the database
+  // copies themselves so the temporary shows up if it was not removed.
+  const snapshotName = /^videovault\.db\.bak-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}(-\d{3})?$/
+  const before = fs.readdirSync(f.dataDir).filter(name => snapshotName.test(name)).length
+  const restored = await f.api('POST', '/api/library/db-backups/restore-encrypted', {
+    name: created.encrypted, passphrase,
+  })
+  assert.equal(restored.encryptedSource, created.encrypted)
+  assert.equal(typeof restored.counts.videos, 'number')
+
+  // Restore writes one safety backup; the decrypted temporary must be gone,
+  // otherwise there would be one more snapshot in the directory.
+  const after = fs.readdirSync(f.dataDir).filter(name => snapshotName.test(name)).length
+  assert.equal(after, before + 1, 'only the safety backup remains after an encrypted restore')
+})

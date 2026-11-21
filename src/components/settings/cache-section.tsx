@@ -8,7 +8,7 @@ import { formatFileSize } from '@/lib/utils'
 import { toast } from '../ui/toast'
 import { useConfirm } from '../ui/confirm'
 import { cn } from '@/lib/utils'
-import type { BackupDrillResult, CacheRebuildProgress, DatabaseBackupEntry, DatabaseRestoreResult } from '@/lib/types'
+import type { BackupDrillResult, CacheRebuildProgress, DatabaseBackupEntry, DatabaseRestoreResult, EncryptedBackupEntry } from '@/lib/types'
 
 // Derived-cache census + per-tier capacity limits (LRU eviction) + one-click
 // rebuild of missing thumbnails and shots. Thumbnails are census-only: they
@@ -207,6 +207,7 @@ export function CacheSection() {
 function DatabaseBackupsPanel() {
   const { confirm, dialog } = useConfirm()
   const [backups, setBackups] = useState<DatabaseBackupEntry[] | null>(null)
+  const [encryptedBackups, setEncryptedBackups] = useState<EncryptedBackupEntry[]>([])
   const [backupDir, setBackupDir] = useState<string | null>(null)
   const [result, setResult] = useState<DatabaseRestoreResult | null>(null)
   const [restoring, setRestoring] = useState<string | null>(null)
@@ -219,12 +220,16 @@ function DatabaseBackupsPanel() {
   const [passphrase, setPassphrase] = useState('')
   const [passphraseConfirm, setPassphraseConfirm] = useState('')
   const [encryptBusy, setEncryptBusy] = useState(false)
+  const [encryptedTarget, setEncryptedTarget] = useState<EncryptedBackupEntry | null>(null)
+  const [encryptedPassphrase, setEncryptedPassphrase] = useState('')
+  const [encryptedRestoreBusy, setEncryptedRestoreBusy] = useState(false)
 
   const load = () => {
     setLoading(true)
     api.getDbBackups()
       .then(data => {
         setBackups(data.backups)
+        setEncryptedBackups(data.encryptedBackups ?? [])
         setBackupDir(data.backupDir)
       })
       .catch(err => toast(`Could not load backups: ${(err as Error).message}`, 'error'))
@@ -303,6 +308,33 @@ function DatabaseBackupsPanel() {
       setEncryptBusy(false)
       setPassphrase('')
       setPassphraseConfirm('')
+    }
+  }
+
+  // Decrypting an off-site copy goes through the same restore path as a plain
+  // snapshot: the server verifies quick_check first, so a damaged or
+  // wrong-passphrase file never replaces the live database.
+  const restoreEncrypted = async (entry: EncryptedBackupEntry) => {
+    if (encryptedPassphrase.length < 8) {
+      toast('The passphrase must be at least 8 characters', 'error')
+      return
+    }
+    const ok = await confirm(
+      `Restore the database from the encrypted copy "${entry.name}"?\nThe passphrase is only used for this request. The current state is backed up first, and the server reloads immediately.`
+    )
+    if (!ok) return
+    setEncryptedRestoreBusy(true)
+    try {
+      const restored = await api.restoreEncryptedDbBackup(entry.name, encryptedPassphrase)
+      setResult(restored)
+      toast(`Database restored from encrypted copy ${entry.name}`, 'success')
+      setEncryptedTarget(null)
+      setEncryptedPassphrase('')
+      load()
+    } catch (err) {
+      toast(`Restore failed: ${(err as Error).message}`, 'error')
+    } finally {
+      setEncryptedRestoreBusy(false)
     }
   }
 
@@ -416,6 +448,60 @@ function DatabaseBackupsPanel() {
           ))}
         </ul>
       )}
+      {encryptedBackups.length > 0 && (
+        <div className="mt-3 rounded-md border border-border p-2.5">
+          <p className="flex items-center gap-1.5 text-[11px] font-medium text-foreground">
+            <Lock className="h-3.5 w-3.5 text-primary" />
+            Encrypted copies
+          </p>
+          <ul className="mt-1.5 space-y-1.5">
+            {encryptedBackups.map(entry => (
+              <li key={entry.name} className="flex items-center justify-between gap-2 rounded-md border border-border bg-background/50 px-2.5 py-1.5">
+                <div className="min-w-0 text-xs">
+                  <p className="truncate font-mono text-[11px] font-medium text-foreground" title={entry.name}>{entry.name}</p>
+                  <p className="tabular-nums text-[11px] text-muted-foreground">
+                    {new Date(entry.createdAtMs).toLocaleString()} · {formatFileSize(entry.sizeBytes)}
+                  </p>
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={encryptedRestoreBusy}
+                  onClick={() => { setEncryptedTarget(entry); setEncryptedPassphrase('') }}
+                >
+                  <Undo2 className="mr-1 h-3.5 w-3.5" />
+                  Restore
+                </Button>
+              </li>
+            ))}
+          </ul>
+          {encryptedTarget && (
+            <div className="mt-2 rounded-md border border-border bg-background/50 p-2.5">
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                Restoring <span className="font-mono text-foreground">{encryptedTarget.name}</span>. The server decrypts, runs
+                quick_check and only then swaps the database; the current state is backed up first.
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <input
+                  type="password"
+                  value={encryptedPassphrase}
+                  onChange={event => setEncryptedPassphrase(event.target.value)}
+                  placeholder="Passphrase"
+                  autoComplete="off"
+                  className="h-8 w-52 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none"
+                />
+                <Button size="sm" disabled={encryptedRestoreBusy} onClick={() => void restoreEncrypted(encryptedTarget)}>
+                  {encryptedRestoreBusy && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}
+                  Restore
+                </Button>
+                <Button variant="ghost" size="sm" disabled={encryptedRestoreBusy} onClick={() => setEncryptedTarget(null)}>
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
       {drill && (
         <p className={cn(
           'mt-2 rounded-md border p-2 text-[11px] tabular-nums',
@@ -429,7 +515,7 @@ function DatabaseBackupsPanel() {
       {result && (
         <div className="mt-3 rounded-md border border-primary/30 bg-primary/5 p-2.5 text-xs">
           <p className="font-medium text-foreground">
-            Restored from {result.restoredFrom}
+            Restored from {result.encryptedSource ?? result.restoredFrom}{result.encryptedSource ? ' (encrypted copy)' : ''}
             {result.safetyBackup ? ` — the previous state is saved as ${result.safetyBackup}` : ''}
           </p>
           <p className="mt-1 tabular-nums text-muted-foreground">
