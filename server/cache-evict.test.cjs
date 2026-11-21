@@ -350,3 +350,23 @@ test('cache stats include the database, the derived total and data-disk space', 
     assert.ok(stats.disk.freeBytes >= 0 && stats.disk.freeBytes <= stats.disk.totalBytes)
   }
 })
+
+test('legacy JSON files are reported and removable without touching the database', async t => {
+  const f = await fixture(t)
+  const legacy = ['app-data.json', 'app-data.json.imported-2024-01-01-00-00-00', 'library-snapshot.json.bak']
+  for (const name of legacy) fs.writeFileSync(path.join(f.dataDir, name), '{"videos":{}}')
+  fs.writeFileSync(path.join(f.dataDir, 'encoder-probe.json'), '{}')
+
+  const stats = JSON.parse((await f.server.request('GET', '/api/library/cache-stats')).text).data
+  assert.deepEqual(stats.legacy.map(entry => entry.name).sort(), [...legacy].sort())
+
+  const cleanup = JSON.parse((await f.server.request('POST', '/api/library/legacy-cleanup', {})).text).data
+  assert.equal(cleanup.removed.length, legacy.length)
+  assert.ok(cleanup.freedBytes > 0)
+  for (const name of legacy) assert.equal(fs.existsSync(path.join(f.dataDir, name)), false, `${name} is gone`)
+  assert.equal(fs.existsSync(path.join(f.dataDir, 'encoder-probe.json')), true, 'unrelated data files survive')
+  assert.equal(fs.existsSync(path.join(f.dataDir, 'videovault.db')), true, 'the database survives')
+
+  const again = JSON.parse((await f.server.request('POST', '/api/library/legacy-cleanup', {})).text).data
+  assert.equal(again.removed.length, 0, 'a second pass is a no-op')
+})

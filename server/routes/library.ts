@@ -12,6 +12,7 @@ import {
   getWatchState, getProfileMeta, effectiveMeta, watchKey, parseWatchKey,
   hasProfileRowsForVideo, DEFAULT_PROFILE_ID, DB_FILE, DATA_DIR,
 } from '../core/data'
+import { LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE } from '../core/paths'
 import {
   getLibraryVersion, getScanFreshnessStamp, noteLibraryStructureChanged, syncLibraryWatchers, invalidateScanCache,
   scanDirectoryRaw, scanDirectory, scheduleScanRevalidate, isProductionListening,
@@ -28,7 +29,7 @@ import { getVideoMetaDeltaSince, getMetaVersion, getFacetVersion, getCollections
 import { getMetaBackfillStatus, setMetaBackfillPaused } from '../core/meta-backfill'
 import { clearJob, journalJob, readJob } from '../core/job-journal'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
-import { isLocalControlRequest } from '../core/access'
+import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { hasPassword, hasManagerPassword } from '../core/auth'
 import { shouldBindLoopback, isLanTrusted } from '../core/exposure'
 import { requestCapability } from '../core/capability'
@@ -2832,6 +2833,28 @@ function diskSpace(): { freeBytes: number; totalBytes: number } | null {
   }
 }
 
+// JSON-era data files. SQLite superseded them and migration never deletes the
+// originals (they are the last resort if a database restore goes wrong), so
+// they linger forever. This allowlist is exact names under DATA_DIR — no glob,
+// no recursion — and cleanup only runs once the database itself exists.
+const LEGACY_SUFFIXES = ['', '.bak', '.tmp', '.old']
+function listLegacyFiles(): Array<{ name: string; bytes: number }> {
+  const bases = [path.basename(LEGACY_DATA_FILE), path.basename(LEGACY_SNAPSHOT_FILE)]
+  // Migration renames the originals to `<name>.imported-<timestamp>` rather
+  // than deleting them, so those copies count as legacy too.
+  const isLegacy = (name: string) => bases.some(base =>
+    LEGACY_SUFFIXES.some(suffix => name === base + suffix) || name.startsWith(`${base}.imported-`))
+  const found: Array<{ name: string; bytes: number }> = []
+  for (const name of fs.readdirSync(DATA_DIR)) {
+    if (!isLegacy(name)) continue
+    try {
+      const stat = fs.statSync(path.join(DATA_DIR, name))
+      if (stat.isFile()) found.push({ name, bytes: stat.size })
+    } catch { /* raced with another cleanup */ }
+  }
+  return found
+}
+
 app.get('/api/library/cache-stats', (_req, res) => {
   const caches = collectCacheStats()
   const data = loadData()
@@ -2846,7 +2869,32 @@ app.get('/api/library/cache-stats', (_req, res) => {
       databaseBytes: databaseFileBytes(),
       derivedBytes,
       disk: diskSpace(),
+      legacy: listLegacyFiles(),
     },
+  })
+})
+
+app.post('/api/library/legacy-cleanup', (req, res) => {
+  // Deleting the pre-SQLite originals cannot be undone, so this stays host-only
+  // and requires the same same-origin proof as every other destructive write.
+  if (!isLocalControlRequest(req) || !isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Only the host machine may remove legacy files' })
+    return
+  }
+  if (!fs.existsSync(DB_FILE) || fs.statSync(DB_FILE).size === 0) {
+    res.status(409).json({ success: false, error: 'The database is not initialized; refusing to delete the last copy of the data' })
+    return
+  }
+  const removed = listLegacyFiles()
+  for (const entry of removed) {
+    try { fs.rmSync(path.join(DATA_DIR, entry.name), { force: true }) } catch { /* report what remains */ }
+  }
+  const remaining = listLegacyFiles()
+  const removedNames = new Set(remaining.map(entry => entry.name))
+  const deleted = removed.filter(entry => !removedNames.has(entry.name))
+  res.json({
+    success: true,
+    data: { removed: deleted, freedBytes: deleted.reduce((sum, entry) => sum + entry.bytes, 0) },
   })
 })
 

@@ -214,6 +214,9 @@ export interface CacheStats {
   databaseBytes: number
   derivedBytes: number
   disk: { freeBytes: number; totalBytes: number } | null
+  // Pre-SQLite JSON files (app-data.json / library-snapshot.json, including the
+  // `.imported-*` copies migration leaves behind). Removal is host-only.
+  legacy: Array<{ name: string; bytes: number }>
 }
 
 export interface CacheEvictionResult {

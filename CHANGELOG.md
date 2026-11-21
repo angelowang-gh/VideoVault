@@ -22,6 +22,10 @@
   Serving resolves either extension, so existing `.jpg` caches keep working
   until regenerated; choosing a WebP shot as a cover re-encodes it to JPEG
   (covers and thumbnails remain JPEG).
+- Settings → Derived caches lists the pre-SQLite leftovers (`app-data.json*`,
+  `library-snapshot.json*`, including the `.imported-*` copies migration
+  renames), reports their total size, and offers a host-only one-click removal
+  that refuses to run unless the database exists.
 
 ### Added
 

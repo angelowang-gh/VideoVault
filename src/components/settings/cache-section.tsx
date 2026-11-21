@@ -43,6 +43,8 @@ export function CacheSection() {
   const [progress, setProgress] = useState<CacheRebuildProgress | null>(null)
   const [starting, setStarting] = useState(false)
   const [evicting, setEvicting] = useState(false)
+  const [cleaningLegacy, setCleaningLegacy] = useState(false)
+  const { confirm, dialog } = useConfirm()
 
   const loadStats = () => api.getCacheStats().then(data => setStats(data)).catch(() => {})
   const pollProgress = () => api.getCacheRebuildProgress().then(data => {
@@ -111,8 +113,26 @@ export function CacheSection() {
       + (stats.shotsCacheLimitBytes > 0 ? Math.max(0, shotsBytes - stats.shotsCacheLimitBytes) : 0)
     : 0
 
+  const cleanLegacy = async () => {
+    const ok = await confirm('Delete the pre-SQLite JSON data files? The database and its backups are untouched, but these are the last copy of the old format.')
+    if (!ok) return
+    setCleaningLegacy(true)
+    try {
+      const result = await api.cleanupLegacyFiles()
+      toast(result.removed.length > 0
+        ? `Removed ${result.removed.length} legacy file${result.removed.length === 1 ? '' : 's'}, freeing ${formatFileSize(result.freedBytes)}`
+        : 'No legacy files were left to remove', 'success')
+      loadStats()
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Removing legacy files failed', 'error')
+    } finally {
+      setCleaningLegacy(false)
+    }
+  }
+
   return (
     <section>
+      {dialog}
       <div className="mb-4 flex items-center gap-2">
         <Image className="h-5 w-5 text-primary" />
         <h3 className="text-sm font-semibold text-foreground">Derived caches</h3>
@@ -132,6 +152,24 @@ export function CacheSection() {
           )}
           {cleanableBytes > 0 && (
             <span className="text-destructive">Cleanable now: {formatFileSize(cleanableBytes)}</span>
+          )}
+        </div>
+      )}
+      {stats && stats.legacy.length > 0 && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground">
+          <span>
+            Legacy JSON files (pre-SQLite):{' '}
+            <strong className="font-medium tabular-nums text-foreground">
+              {formatFileSize(stats.legacy.reduce((sum, entry) => sum + entry.bytes, 0))}
+            </strong>{' '}
+            in {stats.legacy.length} file{stats.legacy.length === 1 ? '' : 's'}
+            {!isLocalClient && ' — removal is available on the host machine'}
+          </span>
+          {isLocalClient && (
+            <Button variant="outline" size="sm" disabled={cleaningLegacy} onClick={() => void cleanLegacy()}>
+              {cleaningLegacy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1 h-3.5 w-3.5" />}
+              Remove
+            </Button>
           )}
         </div>
       )}

@@ -255,6 +255,11 @@ export const api = {
       body: JSON.stringify(settings),
     }),
   getCacheStats: () => request<CacheStats>('/library/cache-stats'),
+  cleanupLegacyFiles: () =>
+    request<{ removed: Array<{ name: string; bytes: number }>; freedBytes: number }>('/library/legacy-cleanup', {
+      method: 'POST',
+      body: '{}',
+    }),
   getDbBackups: () => request<{ backups: DatabaseBackupEntry[]; encryptedBackups: EncryptedBackupEntry[]; backupDir: string }>('/library/db-backups'),
   createEncryptedDbBackup: (passphrase: string): Promise<EncryptedBackupResult> =>
     request<EncryptedBackupResult>('/library/db-backups/encrypted', { method: 'POST', body: JSON.stringify({ passphrase }) }),
