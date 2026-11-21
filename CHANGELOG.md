@@ -17,6 +17,11 @@
   write guard requires `Origin` to match `Host`. `VIDEOVAULT_TRUST_PROXY=1`
   no longer implies that the app loses track of local versus remote clients;
   the password gate still applies, and a regression test pins the contract.
+- Chapter screenshots are encoded as WebP (`libwebp`, quality 80) instead of
+  JPEG, cutting the shots cache by roughly a third at the same 1280 px width.
+  Serving resolves either extension, so existing `.jpg` caches keep working
+  until regenerated; choosing a WebP shot as a cover re-encodes it to JPEG
+  (covers and thumbnails remain JPEG).
 
 ### Added
 

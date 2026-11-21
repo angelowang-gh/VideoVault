@@ -1323,9 +1323,12 @@ async function requestHlsManifest(res: express.Response, videoId: string, qualit
     job.manifestWaiters -= 1
   }
 }
-async function writeThumbnailFrame(videoPath: string, seekPos: number | null, outPath: string, width = THUMB_WIDTH, priority: FfmpegPriority = 'foreground'): Promise<boolean> {
+async function writeThumbnailFrame(videoPath: string, seekPos: number | null, outPath: string, width = THUMB_WIDTH, priority: FfmpegPriority = 'foreground', encode: 'jpeg' | 'webp' = 'jpeg'): Promise<boolean> {
   const args = seekPos !== null ? ['-ss', seekPos.toFixed(1)] : []
-  args.push('-i', videoPath, '-frames:v', '1', '-vf', `scale=${width}:-2`, '-q:v', '4', outPath)
+  args.push('-i', videoPath, '-frames:v', '1', '-vf', `scale=${width}:-2`)
+  if (encode === 'webp') args.push('-c:v', 'libwebp', '-quality', '80', '-compression_level', '4')
+  else args.push('-q:v', '4')
+  args.push(outPath)
   const ok = await runFfmpeg(args, 60000, priority)
   return ok && fs.existsSync(outPath) && fs.statSync(outPath).size > 0
 }
@@ -1391,6 +1394,22 @@ function getShotsDir(videoId: string): string {
 
 function getShotMetaPath(videoId: string): string {
   return path.join(getShotsDir(videoId), 'meta.json')
+}
+
+// Screenshots are WebP (~30% smaller than the JPEGs older builds wrote).
+// Both extensions are resolved on read so an existing jpg cache keeps working
+// until the next regeneration, and a mixed cache can never 404.
+function shotFileName(index: number): string {
+  return `${index}.webp`
+}
+
+function findShotFile(videoId: string, index: number): string | null {
+  const dir = getShotsDir(videoId)
+  for (const name of [shotFileName(index), `${index}.jpg`]) {
+    const candidate = path.join(dir, name)
+    if (fs.existsSync(candidate)) return candidate
+  }
+  return null
 }
 
 function randomShotTimes(duration: number): number[] {
@@ -1472,7 +1491,7 @@ async function generateShots(video: VideoInfo, options: { scene: boolean }, prio
     // Fail fast on sources ffmpeg cannot decode: probe a few spread positions
     // first — if every probe capture comes back empty, the remaining ~33 would
     // too, and each is a pooled ffmpeg process.
-    const shotPath = (i: number) => path.join(dir, `${i + 1}.jpg`)
+    const shotPath = (i: number) => path.join(dir, shotFileName(i + 1))
     const probeIndexes = [0, Math.floor((times.length - 1) / 2), times.length - 1]
     const probeOk = await Promise.all(probeIndexes.map(i => captureShot(video.path, times[i], shotPath(i), priority)))
     if (probeOk.every(ok => !ok)) {
@@ -1483,7 +1502,7 @@ async function generateShots(video: VideoInfo, options: { scene: boolean }, prio
     await Promise.all(times.map((t, i) => (
       probeIndexes.includes(i) || fs.existsSync(shotPath(i)) ? null : captureShot(video.path, t, shotPath(i), priority)
     )))
-    if (!times.some((_, i) => fs.existsSync(path.join(dir, `${i + 1}.jpg`)))) {
+    if (!times.some((_, i) => findShotFile(video.id, i + 1))) {
       recordDecodeFailure(video.id)
       return null
     }
@@ -1511,9 +1530,10 @@ function capShotTimes(times: number[]): number[] {
 }
 
 async function captureShot(videoPath: string, seekPos: number, outPath: string, priority: FfmpegPriority = 'foreground'): Promise<boolean> {
-  const tmpPath = outPath.replace(/\.jpg$/, '.tmp.jpg')
+  // Keep the extension: ffmpeg infers the image encoder from it.
+  const tmpPath = outPath.replace(/(\.\w+)$/, '.tmp$1')
   try {
-    if (await writeThumbnailFrame(videoPath, seekPos, tmpPath, SHOT_WIDTH, priority)) {
+    if (await writeThumbnailFrame(videoPath, seekPos, tmpPath, SHOT_WIDTH, priority, 'webp')) {
       fs.renameSync(tmpPath, outPath)
       return true
     }
@@ -1624,10 +1644,9 @@ function runSceneUpgrades(): void {
 }
 
 function listShots(videoId: string, times: number[]): Array<{ index: number; url: string; time: number }> {
-  const dir = getShotsDir(videoId)
   const shots: Array<{ index: number; url: string; time: number }> = []
   times.forEach((time, i) => {
-    if (fs.existsSync(path.join(dir, `${i + 1}.jpg`))) {
+    if (findShotFile(videoId, i + 1)) {
       shots.push({ index: i + 1, url: `/api/shots/${videoId}/${i + 1}`, time })
     }
   })
@@ -1643,7 +1662,7 @@ function readShotsVersion(videoId: string): number {
   }
 }
 
-app.put('/api/videos/:videoId/cover', (req, res) => {
+app.put('/api/videos/:videoId/cover', async (req, res) => {
   // Same guard as every other metadata write: a foreign page cannot make a
   // visitor's browser overwrite a cover, and in password-less deployments the
   // trusted-write rule is what separates the LAN SPA from arbitrary scripts.
@@ -1682,8 +1701,8 @@ app.put('/api/videos/:videoId/cover', (req, res) => {
       res.status(409).json({ success: false, error: 'Screenshots have changed or are being generated' })
       return
     }
-    const shotPath = path.join(getShotsDir(videoId), `${shotIndex}.jpg`)
-    if (!fs.existsSync(shotPath)) {
+    const shotPath = findShotFile(videoId, shotIndex)
+    if (!shotPath) {
       res.status(404).json({ success: false, error: 'Screenshot not found' })
       return
     }
@@ -1692,8 +1711,17 @@ app.put('/api/videos/:videoId/cover', (req, res) => {
     const cover = { version: Math.max(Date.now(), (previousCover?.version || 0) + 1), shotIndex, shotVersion }
     fs.mkdirSync(THUMB_DIR, { recursive: true })
     tmpPath = path.join(THUMB_DIR, `${videoId}.cover.${uuidv4()}.tmp.jpg`)
-    // Keep the chosen bytes independent of screenshot regeneration and auto thumbnails.
-    fs.copyFileSync(shotPath, tmpPath)
+    // Covers and thumbnails are always JPEG, so a WebP screenshot is decoded
+    // and re-encoded here rather than copied under a misleading extension.
+    if (shotPath.endsWith('.webp')) {
+      const converted = await runFfmpeg(['-i', shotPath, '-frames:v', '1', '-q:v', '2', tmpPath], 30000, 'foreground')
+      if (!converted || !fs.existsSync(tmpPath) || fs.statSync(tmpPath).size === 0) {
+        throw new Error('cover conversion failed')
+      }
+    } else {
+      // Keep the chosen bytes independent of screenshot regeneration and auto thumbnails.
+      fs.copyFileSync(shotPath, tmpPath)
+    }
     fs.renameSync(tmpPath, getCoverPath(videoId))
     data.videoMeta[videoId] = { ...(data.videoMeta[videoId] || { ...defaultMeta }), cover }
     persistVideoMeta(videoId)
@@ -2569,15 +2597,15 @@ app.get('/api/shots/:videoId/:index', (req, res) => {
     res.status(400).json({ success: false, error: 'Invalid shot index' })
     return
   }
-  const shotPath = path.join(SHOTS_DIR, videoId, `${idx}.jpg`)
-  if (!fs.existsSync(shotPath)) {
+  const shotPath = findShotFile(videoId, idx)
+  if (!shotPath) {
     res.status(404).json({ success: false, error: 'Screenshot not found' })
     return
   }
   // Serving counts as cache access for the whole shot directory, like an HLS
   // segment does for its tier dir.
   bumpCacheAccess(path.join(SHOTS_DIR, videoId))
-  res.setHeader('Content-Type', 'image/jpeg')
+  res.setHeader('Content-Type', shotPath.endsWith('.webp') ? 'image/webp' : 'image/jpeg')
   res.setHeader('Cache-Control', 'public, max-age=604800')
   streamFile(shotPath, res)
 })

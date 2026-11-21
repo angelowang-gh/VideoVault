@@ -209,6 +209,44 @@ function jpegSize(bytes) {
   assert.fail('JPEG has no SOF dimensions')
 }
 
+// Screenshots are WebP now; covers and thumbnails are still JPEG. Both need
+// their dimensions read without adding an image library to the toolchain.
+function webpSize(bytes) {
+  assert.ok(Buffer.isBuffer(bytes) && bytes.length > 30, 'nonempty WebP bytes')
+  assert.equal(bytes.toString('ascii', 0, 4), 'RIFF', 'WebP RIFF header')
+  assert.equal(bytes.toString('ascii', 8, 12), 'WEBP', 'WebP signature')
+  const chunk = bytes.toString('ascii', 12, 16)
+  if (chunk === 'VP8X') {
+    return { width: 1 + bytes.readUIntLE(24, 3), height: 1 + bytes.readUIntLE(27, 3) }
+  }
+  if (chunk === 'VP8 ') {
+    assert.deepEqual([...bytes.subarray(23, 26)], [0x9d, 0x01, 0x2a], 'VP8 keyframe start code')
+    return { width: bytes.readUInt16LE(26) & 0x3fff, height: bytes.readUInt16LE(28) & 0x3fff }
+  }
+  if (chunk === 'VP8L') {
+    const b1 = bytes[21], b2 = bytes[22], b3 = bytes[23], b4 = bytes[24]
+    return {
+      width: 1 + (b1 | ((b2 & 0x3f) << 8)),
+      height: 1 + (((b2 >> 6) & 0x03) | (b3 << 2) | ((b4 & 0x0f) << 10)),
+    }
+  }
+  assert.fail(`unknown WebP chunk ${chunk}`)
+}
+
+function imageSize(bytes) {
+  return bytes.toString('ascii', 0, 4) === 'RIFF' ? webpSize(bytes) : jpegSize(bytes)
+}
+
+// Older caches hold `<n>.jpg`, fresh generations write `<n>.webp`; tests should
+// not care which one a given case produced.
+function shotFile(video, index) {
+  for (const extension of ['webp', 'jpg']) {
+    const file = path.join(video.dir, `${index}.${extension}`)
+    if (fs.existsSync(file)) return file
+  }
+  assert.fail(`screenshot ${index} is missing from ${video.dir}`)
+}
+
 async function fixture(t) {
   assert.ok(ffmpegPath && fs.existsSync(ffmpegPath), 'ffmpeg-static must be installed')
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-shots-'))
@@ -304,8 +342,8 @@ async function assertGenerated(f, video, result, previousVersion) {
   assert.equal(meta.generatedAt, result.version, 'API version matches persisted metadata')
   assert.deepEqual(meta.times, result.shots.map(shot => shot.time))
   assert.deepEqual(fs.readdirSync(video.dir).sort(),
-    [...Array.from({ length: result.shots.length }, (_, i) => `${i + 1}.jpg`), 'meta.json'].sort(),
-    'complete generation, without leftover temporary files')
+    [...Array.from({ length: result.shots.length }, (_, i) => `${i + 1}.webp`), 'meta.json'].sort(),
+    'complete WebP generation, without leftover temporary files')
   for (const [i, shot] of result.shots.entries()) {
     assert.equal(shot.index, i + 1, 'physical screenshot index is a number')
     assert.equal(shot.url, `/api/shots/${video.id}/${i + 1}`, 'numeric rather than lexical index order')
@@ -314,9 +352,9 @@ async function assertGenerated(f, video, result, previousVersion) {
     if (i) assert.ok(shot.time >= result.shots[i - 1].time, 'timestamps are ascending')
     const response = await f.request('GET', shot.url)
     assert.equal(response.status, 200, shot.url)
-    assert.match(response.headers['content-type'], /^image\/jpeg\b/)
-    const size = jpegSize(response.body)
-    assert.equal(size.width, 1280, `shot ${i + 1} has real 1280px JPEG width`)
+    assert.match(response.headers['content-type'], /^image\/webp\b/)
+    const size = webpSize(response.body)
+    assert.equal(size.width, 1280, `shot ${i + 1} has real 1280px WebP width`)
     if (i === 0) {
       assert.equal(size.height, video.shotHeight, 'preserve landscape/portrait aspect ratio with even rounding')
       assert.ok(Math.abs(size.height - size.width * video.height / video.width) <= 1)
@@ -368,7 +406,9 @@ async function assertThumbnail(f, video, bytes) {
 async function selectCover(f, video, index, version = shotVersion(video)) {
   const before = readData(f)
   const files = fileTree(f.tempRoot, [f.dataPath, video.coverPath])
-  const bytes = fs.readFileSync(path.join(video.dir, `${index}.jpg`))
+  const shotPath = shotFile(video, index)
+  const isWebp = shotPath.endsWith('.webp')
+  const shotBytes = fs.readFileSync(shotPath)
   const start = f.spawnCalls.length
   const earliest = f.clock.now ?? Date.now()
   const cover = await f.api('PUT', video.coverRoute, { shotIndex: index, shotVersion: version })
@@ -377,13 +417,21 @@ async function selectCover(f, video, index, version = shotVersion(video)) {
   assert.ok(cover.version > (before.videoMeta[video.id]?.cover?.version ?? 0), 'every selection advances the cover version')
   before.videoMeta[video.id] = { ...before.videoMeta[video.id], cover }
   assert.deepEqual(readData(f), before, 'only VideoMeta.cover changes in app data')
-  assert.deepEqual(fs.readFileSync(video.coverPath), bytes, 'saved cover is an exact JPEG copy')
+  const coverBytes = fs.readFileSync(video.coverPath)
+  if (isWebp) {
+    // Covers stay JPEG: a WebP screenshot is re-encoded (one decode, no copy).
+    assert.equal(coverBytes.readUInt16BE(0), 0xffd8, 'saved cover is JPEG sourced from the WebP shot')
+    assert.equal(jpegSize(coverBytes).width, 1280)
+  } else {
+    assert.deepEqual(coverBytes, shotBytes, 'saved cover is an exact JPEG copy')
+  }
   assert.ok(fs.lstatSync(video.coverPath).isFile(), 'cover is a file, not a symlink')
   assert.equal(fs.statSync(video.coverPath).nlink, 1, 'cover is not a hard link to the screenshot')
-  await assertThumbnail(f, video, bytes)
+  await assertThumbnail(f, video, coverBytes)
   const catalog = await f.api('GET', '/api/videos')
   assert.deepEqual(catalog.videos.find(item => item.id === video.id).meta.cover, cover)
-  assert.equal(f.spawnCalls.length, start, 'selection and manual thumbnail reads never invoke FFmpeg')
+  assert.equal(f.spawnCalls.length, start + (isWebp ? 1 : 0),
+    isWebp ? 'WebP cover selection decodes exactly once' : 'JPEG copy never invokes FFmpeg')
   assert.deepEqual(fileTree(f.tempRoot, [f.dataPath, video.coverPath]), files,
     'screenshots, source videos, auto thumbnails and all other files remain unchanged; no temporary files remain')
   return cover
@@ -455,18 +503,18 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 90
     assert.equal(f.spawnCalls.length, afterGeneration)
   })
 
-  await t.test('image index 36 is valid but 37 is rejected even if its JPEG exists', async () => {
+  await t.test('image index 36 is valid but 37 is rejected even if an extra file exists', async () => {
     const extraFile = path.join(landscape.dir, '37.jpg')
-    const lastFile = path.join(landscape.dir, '36.jpg')
+    const lastFile = shotFile(landscape, 36)
     fs.copyFileSync(lastFile, extraFile)
     try {
       const before = diskState(landscape)
       const start = f.spawnCalls.length
       const last = await f.request('GET', `/api/shots/${landscape.id}/36`)
       assert.equal(last.status, 200)
-      assert.match(last.headers['content-type'], /^image\/jpeg\b/)
+      assert.match(last.headers['content-type'], /^image\/webp\b/)
       assert.deepEqual(last.body, fs.readFileSync(lastFile))
-      assert.equal(jpegSize(last.body).width, 1280)
+      assert.equal(imageSize(last.body).width, 1280)
       const invalid = await f.request('GET', `/api/shots/${landscape.id}/37`)
       assert.equal(invalid.status, 400)
       assert.deepEqual(invalid.body, { success: false, error: 'Invalid shot index' })
@@ -509,8 +557,8 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 90
   })
 
   await t.test('selects first and 36th screenshots and advances versions on same-timestamp reselection', async () => {
-    assert.notDeepEqual(fs.readFileSync(path.join(landscape.dir, '1.jpg')),
-      fs.readFileSync(path.join(landscape.dir, '36.jpg')), 'fixture endpoints have different JPEG bytes')
+    assert.notDeepEqual(fs.readFileSync(shotFile(landscape, 1)),
+      fs.readFileSync(shotFile(landscape, 36)), 'fixture endpoints have different screenshot bytes')
     f.clock.now = Date.now()
     try {
       for (const index of [1, 36, 36, 1]) await selectCover(f, landscape, index)
@@ -572,7 +620,7 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 90
   })
 
   await t.test('missing earlier images retain physical indices and selection uses that index', async () => {
-    const firstFile = path.join(portrait.dir, '1.jpg')
+    const firstFile = shotFile(portrait, 1)
     const firstBytes = fs.readFileSync(firstFile)
     fs.rmSync(firstFile)
     try {

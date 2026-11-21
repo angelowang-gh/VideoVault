@@ -5,7 +5,7 @@ VideoVault is a local-first video library manager that runs in the browser. Poin
 ## Features
 
 - **Multi-folder scanning** with incremental refresh, move detection (size + filename similarity) and an orphan report for records whose files are gone.
-- **Thumbnails and chapters**: FFmpeg thumbnails, instant random preview shots, then background scene-detection chapters (up to 36 per video, 1280 px wide). Each cut is a real chapter; continuous shots keep the random set.
+- **Thumbnails and chapters**: FFmpeg thumbnails, instant random preview shots, then background scene-detection chapters (up to 36 per video, 1280 px wide). Each cut is a real chapter; continuous shots keep the random set. Screenshots are stored as WebP (~30% smaller than JPEG); `.jpg` caches from older builds keep serving as-is until regenerated, and selecting one as a cover re-encodes it to JPEG.
 - **Playback**: resume positions, watch history and stats, next-episode autoplay for `S01E02`-style series, playlists, shuffle over the whole filtered scope.
 - **Unsupported codecs**: on-the-fly HLS transcode (first segment plays immediately, cached for later), plus a lossless MP4 remux for FLV/MKV/AVI containers.
 - **Web-copy transcode**: one-click H.264/AAC copy next to the source, with a serial background queue, hardware encoder detection and per-job progress.
