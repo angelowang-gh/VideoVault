@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import { canManage } from '@/lib/api'
-import { Tag, Star, Heart, Globe, Clapperboard, Users, Film, Circle, CircleCheck } from 'lucide-react'
+import { Tag, Star, Heart, Globe, Clapperboard, Users, Film, Circle, CircleCheck, ExternalLink } from 'lucide-react'
 import { useApp } from '@/lib/store'
 import type { Rating, VideoFile, VideoMeta } from '@/lib/types'
 import { TagBadge } from '../tag-badge'
@@ -192,6 +192,19 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
           <div className="flex items-center gap-2">
             <span className="text-xs text-muted-foreground">Cast:</span>
             <CastField cast={video.meta.cast ?? []} onChange={cast => void saveMeta({ cast })} />
+          </div>
+
+          {/* Douban is a jump-out only: its pages are never scraped. */}
+          <div className="flex items-center gap-2">
+            <ExternalLink className="h-3.5 w-3.5 text-muted-foreground" />
+            <a
+              href={`https://search.douban.com/movie/subject_search?search_text=${encodeURIComponent(video.meta.title || video.name.replace(/\.[^.]+$/, ''))}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+            >
+              Search on Douban
+            </a>
           </div>
           </>
           ) : null}
