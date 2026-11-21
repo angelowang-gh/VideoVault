@@ -12,6 +12,7 @@ import { cn } from '@/lib/utils'
 import { RatioMenu, SpeedMenu, ChapterMenu, QualityMenu, SubtitleMenu, AudioMenu, RATIO_VALUES, SPEED_OPTIONS, PLAYBACK_RATE_STORAGE_KEY } from './player/controls'
 import { useSubtitleSettings, useSubtitlePreferenceEffects, pickDefaultTrack } from './player/use-subtitle-settings'
 import { OfflineSaveButton } from './player/offline-button'
+import { ShareButton } from './player/share-dialog'
 import { loadOfflinePlaybackUrl, loadOfflineMeta, registryHas, type OfflinePlaybackMeta } from '@/lib/offline'
 import { canManage } from '@/lib/api'
 import type { FitMode, RatioOption, QualityChoice } from './player/controls'
@@ -1142,6 +1143,7 @@ export function VideoPlayerPage() {
               </button>
             )}
             <OfflineSaveButton video={video} />
+            {canManage() && <ShareButton video={video} />}
             <SubtitleMenu
               tracks={playbackTracks?.subtitles ?? []}
               value={subtitleId}

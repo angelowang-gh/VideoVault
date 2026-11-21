@@ -28,6 +28,15 @@
   title/year/season/episode, shows release and download count, and a manager
   download saves a normal sidecar (`<video>.<language>.srt`) and selects it.
   Enabled by `VIDEOVAULT_OPENSUBTITLES_API_KEY`; hidden otherwise.
+- Read-only, revocable share links for a single video. A manager mints one
+  from the player (1, 7 or 30 days); `/s/<token>` is a standalone minimal
+  player that needs no account, cannot browse the library and cannot modify
+  anything. Tokens are 256-bit and stored only as SHA-256 hashes, the raw link
+  is returned once, and revocation or expiry takes effect immediately. The
+  stream supports Range, is served uncached and prefers an existing MP4 remux
+  twin. The public page and `/api/share/*` bypass the access-password gate
+  (the token is the credential), while `/api/shares` management stays
+  manager-only.
 - Diagnostics bundle from Settings → About: log tail, health, version, settings
   presence and library counts in one JSON, with home/data/media paths replaced
   by placeholders and credential-like pairs redacted. Host-only.

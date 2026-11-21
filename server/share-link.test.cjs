@@ -1,0 +1,249 @@
+'use strict'
+
+// Read-only share links: a manager mints one, the recipient watches without an
+// account, and the management endpoints stay manager-only. The public surface
+// must also bypass the access-password gate (the token is the credential) while
+// /api/shares stays gated.
+
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const http = require('node:http')
+const { createRequire } = require('node:module')
+const os = require('node:os')
+const path = require('node:path')
+const { test } = require('node:test')
+const { makeIsolatedProcess } = require('./test-process.cjs')
+const vm = require('node:vm')
+
+const projectRoot = path.resolve(__dirname, '..')
+const projectRequire = createRequire(path.join(projectRoot, 'package.json'))
+const express = projectRequire('express')
+const sourcePath = path.join(__dirname, 'index.ts')
+const compiledServer = require('./server-bundle.cjs')
+
+function generateVideoId(filePath) {
+  let hash = 0
+  for (let i = 0; i < filePath.length; i++) {
+    const char = filePath.charCodeAt(i)
+    hash = ((hash << 5) - hash) + char
+    hash = hash & hash
+  }
+  return 'v_' + Math.abs(hash).toString(36)
+}
+
+async function startServer(tempRoot, extraEnv = {}) {
+  let capturedApp
+  const remotes = new Map()
+  let requestNumber = 0
+  const wrappedExpress = Object.assign(function (...args) {
+    assert.equal(capturedApp, undefined)
+    capturedApp = express(...args)
+    capturedApp.listen = () => capturedApp
+    return capturedApp
+  }, express)
+  const isolatedProcess = makeIsolatedProcess({
+    cwd: { value: () => tempRoot },
+    env: { value: { ...process.env, ...extraEnv } },
+  })
+  const module = { exports: {} }
+  vm.runInNewContext(compiledServer, {
+    require: id => {
+      if (id === 'express') return wrappedExpress
+      return projectRequire(id)
+    },
+    module,
+    exports: module.exports,
+    __filename: sourcePath,
+    __dirname,
+    process: isolatedProcess,
+    Buffer,
+    TextDecoder,
+    TextEncoder,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    setImmediate,
+    clearImmediate,
+  }, { filename: sourcePath, timeout: 10000 })
+  assert.equal(typeof capturedApp, 'function')
+  const closeDatabase = typeof module.exports.__closeDatabase === 'function'
+    ? module.exports.__closeDatabase
+    : null
+  const server = http.createServer((req, res) => {
+    const remote = remotes.get(req.headers['x-fixture-request'])
+    remotes.delete(req.headers['x-fixture-request'])
+    delete req.headers['x-fixture-request']
+    if (remote) Object.defineProperty(req.socket, 'remoteAddress', { value: remote })
+    capturedApp(req, res)
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  return {
+    async stop() {
+      if (typeof closeDatabase === 'function') closeDatabase()
+      if (!server.listening) return
+      await new Promise((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve())
+        server.closeAllConnections()
+      })
+    },
+    request(method, route, { headers, remoteAddress, body } = {}) {
+      return new Promise((resolve, reject) => {
+        const key = String(++requestNumber)
+        if (remoteAddress) remotes.set(key, remoteAddress)
+        const payload = body === undefined ? undefined : JSON.stringify(body)
+        const req = http.request({
+          hostname: '127.0.0.1', port: server.address().port, path: route, method, agent: false,
+          headers: {
+            ...headers,
+            ...(payload === undefined ? {} : {
+              'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload),
+            }),
+            'x-fixture-request': key,
+          },
+        }, res => {
+          const chunks = []
+          res.on('data', chunk => chunks.push(chunk))
+          res.on('error', reject)
+          res.on('end', () => resolve({
+            status: res.statusCode,
+            text: Buffer.concat(chunks).toString('utf8'),
+            buffer: Buffer.concat(chunks),
+            headers: res.headers,
+          }))
+        })
+        req.on('error', reject)
+        req.setTimeout(15000, () => req.destroy(new Error(`${method} ${route} timed out`)))
+        req.end(payload)
+      })
+    },
+  }
+}
+
+async function fixture(t, extraEnv = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-share-'))
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'video-manager', version: '9.9.9' }))
+  let server
+  t.after(async () => {
+    try { await server?.stop() } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    }
+  })
+  const library = path.join(root, 'library')
+  fs.mkdirSync(library)
+  const videoPath = path.join(library, 'clip & sample.mp4')
+  const bytes = Buffer.alloc(256 * 1024)
+  for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251
+  fs.writeFileSync(videoPath, bytes)
+  const id = generateVideoId(videoPath)
+  server = await startServer(root, extraEnv)
+  const scan = await server.request('POST', '/api/scan-paths', { body: { path: library } })
+  assert.equal(scan.status, 200, scan.text)
+  return { root, id, bytes, server, library }
+}
+
+test('a share link streams the video, then revocation closes every surface', async t => {
+  const f = await fixture(t)
+  const created = await f.server.request('POST', '/api/shares', {
+    body: { videoId: f.id, expiresInDays: 7 },
+  })
+  assert.equal(created.status, 200, created.text)
+  const share = JSON.parse(created.text).data
+  assert.match(share.token, /^[A-Za-z0-9_-]{43}$/)
+  assert.equal(share.url, `/s/${share.token}`)
+  assert.equal(share.name, 'clip & sample.mp4')
+  assert.ok(share.expiresAt > Date.now() + 6 * 24 * 60 * 60 * 1000)
+
+  // The raw token is returned once; the listing only carries identifiers.
+  const list = await f.server.request('GET', '/api/shares')
+  assert.equal(list.status, 200, list.text)
+  const rows = JSON.parse(list.text).data
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].id, share.id)
+  assert.equal(rows[0].videoId, f.id)
+  assert.equal(list.text.includes(share.token), false)
+
+  const meta = await f.server.request('GET', `/api/share/${share.token}`)
+  assert.equal(meta.status, 200, meta.text)
+  assert.equal(JSON.parse(meta.text).data.name, 'clip & sample.mp4')
+  assert.equal(JSON.parse(meta.text).data.poster, false)
+
+  const full = await f.server.request('GET', `/api/share/${share.token}/stream`)
+  assert.equal(full.status, 200)
+  assert.equal(full.headers['content-type'], 'video/mp4')
+  assert.equal(full.headers['accept-ranges'], 'bytes')
+  assert.deepEqual(full.buffer, f.bytes)
+
+  const part = await f.server.request('GET', `/api/share/${share.token}/stream`, {
+    headers: { Range: 'bytes=1000-1999' },
+  })
+  assert.equal(part.status, 206)
+  assert.equal(part.headers['content-range'], `bytes 1000-1999/${f.bytes.length}`)
+  assert.deepEqual(part.buffer, f.bytes.subarray(1000, 2000))
+
+  const page = await f.server.request('GET', share.url)
+  assert.equal(page.status, 200)
+  assert.match(page.text, /clip &amp; sample\.mp4/, 'the title is HTML-escaped')
+  assert.match(page.text, new RegExp(`/api/share/${share.token}/stream`))
+  assert.match(page.text, /noindex/)
+
+  // A poster that exists is advertised and served, without exposing its path.
+  fs.mkdirSync(path.join(f.root, 'data', 'thumbnails'), { recursive: true })
+  const posterBytes = Buffer.from([0xff, 0xd8, 0xff, 0xd9])
+  fs.writeFileSync(path.join(f.root, 'data', 'thumbnails', `${f.id}.jpg`), posterBytes)
+  const withPoster = await f.server.request('GET', `/api/share/${share.token}`)
+  assert.equal(JSON.parse(withPoster.text).data.poster, true)
+  const poster = await f.server.request('GET', `/api/share/${share.token}/poster`)
+  assert.equal(poster.status, 200)
+  assert.equal(poster.headers['content-type'], 'image/jpeg')
+  assert.deepEqual(poster.buffer, posterBytes)
+
+  const revoked = await f.server.request('DELETE', `/api/shares/${share.id}`)
+  assert.equal(revoked.status, 200, revoked.text)
+  assert.equal((await f.server.request('GET', `/api/share/${share.token}`)).status, 404)
+  assert.equal((await f.server.request('GET', `/api/share/${share.token}/stream`)).status, 404)
+  assert.equal((await f.server.request('GET', share.url)).status, 404)
+  assert.equal(JSON.parse((await f.server.request('GET', '/api/shares')).text).data.length, 0)
+})
+
+test('share links bypass the access password; management stays gated', async t => {
+  const f = await fixture(t, { VIDEOVAULT_PASSWORD: 'correct horse' })
+  const created = await f.server.request('POST', '/api/shares', {
+    body: { videoId: f.id, expiresInDays: 1 },
+  })
+  assert.equal(created.status, 200, created.text)
+  const share = JSON.parse(created.text).data
+  const lan = '192.168.1.50'
+
+  // The recipient has no session: the token alone opens the page, metadata,
+  // poster lookup and the range stream.
+  assert.equal((await f.server.request('GET', share.url, { remoteAddress: lan })).status, 200)
+  assert.equal((await f.server.request('GET', `/api/share/${share.token}`, { remoteAddress: lan })).status, 200)
+  const part = await f.server.request('GET', `/api/share/${share.token}/stream`, {
+    remoteAddress: lan, headers: { Range: 'bytes=0-99' },
+  })
+  assert.equal(part.status, 206)
+  assert.deepEqual(part.buffer, f.bytes.subarray(0, 100))
+
+  // Management never opens up: listing/creating/revoking still needs a manager.
+  assert.equal((await f.server.request('GET', '/api/shares', { remoteAddress: lan })).status, 401)
+  const create = await f.server.request('POST', '/api/shares', {
+    remoteAddress: lan, body: { videoId: f.id },
+  })
+  assert.equal(create.status, 401)
+  const revoke = await f.server.request('DELETE', `/api/shares/${share.id}`, { remoteAddress: lan })
+  assert.equal(revoke.status, 401)
+  assert.equal((await f.server.request('GET', `/api/share/${share.token}`, { remoteAddress: lan })).status, 200)
+})
+
+test('invalid links answer 404 everywhere', async t => {
+  const f = await fixture(t)
+  const bogus = 'A'.repeat(43)
+  assert.equal((await f.server.request('GET', `/api/share/${bogus}`)).status, 404)
+  assert.equal((await f.server.request('GET', `/api/share/${bogus}/stream`)).status, 404)
+  assert.equal((await f.server.request('GET', `/s/${bogus}`)).status, 404)
+})

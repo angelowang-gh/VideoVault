@@ -1,5 +1,5 @@
 import { enqueueOfflineProgress } from './offline-progress'
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ScanJobState, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, OnlineMetadataProposal, OnlineMetadataStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, AboutInfo, UpdateCheckResult, EncryptedBackupResult, EncryptedBackupEntry, BackupDrillResult, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo, SavedFilterInfo, OnlineSubtitleSearch } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ScanJobState, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, OnlineMetadataProposal, OnlineMetadataStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, AboutInfo, UpdateCheckResult, EncryptedBackupResult, EncryptedBackupEntry, BackupDrillResult, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo, SavedFilterInfo, OnlineSubtitleSearch, ShareLink, CreatedShareLink } from './types'
 
 const BASE = '/api'
 
@@ -142,6 +142,15 @@ export const api = {
   getVideosByIds: (ids: string[]) =>
     request<VideoFile[]>(`/videos/ids?ids=${encodeURIComponent(ids.join(','))}`),
   getLibraryVersion: (signal?: AbortSignal) => request<{ structureVersion: number; metaVersion: number; collectionsVersion: number; local: boolean; capability: ClientCapability; managerPasswordEnabled: boolean; hasPassword: boolean; dlnaEnabled: boolean; bindLoopback: boolean; lanTrusted: boolean }>('/library-version', { signal }),
+
+  // --- Read-only share links (manager only) ---
+  // The raw token comes back from createShareLink exactly once; the list only
+  // carries ids/counters so settings can revoke without re-exposing the link.
+  listShareLinks: (signal?: AbortSignal) => request<ShareLink[]>('/shares', { signal }),
+  createShareLink: (videoId: string, expiresInDays: number) =>
+    request<CreatedShareLink>('/shares', { method: 'POST', body: JSON.stringify({ videoId, expiresInDays }) }),
+  revokeShareLink: (id: string) =>
+    request<{ id: string }>(`/shares/${encodeURIComponent(id)}`, { method: 'DELETE', body: '{}' }),
 
   // --- Household profiles (watch progress / rating / favorite per member) ---
   getProfiles: (signal?: AbortSignal) => request<{ profiles: ProfileInfo[]; current: string }>('/profiles', { signal }),

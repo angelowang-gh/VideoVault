@@ -40,6 +40,22 @@ export interface WatchHistoryEntry {
   watch: WatchState
 }
 
+// A manager-minted read-only link. The raw token is returned only by the
+// creation call; the listing carries identifiers so it can be revoked later.
+export interface ShareLink {
+  id: string
+  videoId: string
+  name: string
+  title: string
+  createdAt: number
+  expiresAt: number
+}
+
+export interface CreatedShareLink extends ShareLink {
+  token: string
+  url: string
+}
+
 export interface VideoMeta {
   cover?: VideoCover
   width?: number

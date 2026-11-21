@@ -64,6 +64,7 @@ import './routes/health'
 import './routes/observability'
 import './routes/diagnostics'
 import './routes/online-subtitles'
+import './routes/share'
 
 // The packaged app is normally launched without a terminal, so stdout-only
 // logs vanish exactly when an overnight failure needs them. File logging is

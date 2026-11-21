@@ -269,6 +269,12 @@ function authGate(req: express.Request, res: express.Response, next: express.Nex
   // Health is the one API a monitor must reach without credentials; it exposes
   // no library data, only whether the service is alive and its dependencies are.
   if (req.path === '/api/health') { next(); return }
+  // A share link is itself the credential: the manager mints it deliberately,
+  // and the recipient has no account. Only the public read-only surfaces are
+  // exempt — /api/shares (create/list/revoke) stays behind the gate.
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    if (req.path.startsWith('/api/share/') || req.path === '/s' || req.path.startsWith('/s/')) { next(); return }
+  }
   if (requestAuthenticated(req)) { next(); return }
 
   const apiSurface = req.path.startsWith('/api') || req.path.startsWith('/video-stream')
