@@ -145,12 +145,16 @@ FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里
 4.  媒体卷默认**读写**挂载：删除到回收站、转码网页副本、上传字幕都要写源文件旁边。只有确定不需要这些操作时才改成 `:ro`。
 5.  healthcheck 请求容器内 `/api/health`，`docker compose ps` 显示 healthy 后再打开 <http://NAS-IP:3001>。宿主机端口用 `VIDEOVAULT_HOST_PORT` 覆盖。
 6.  **不要**在容器里设 `VIDEOVAULT_BIND=loopback`：容器内绑定 127.0.0.1 后，映射出去的端口不会有任何响应。群晖/威联通在「项目」里导入本仓库或先 `docker compose build` 均可；首次启动会下载人脸模型（约 190MB），不需要人脸功能可忽略。
+7.  NAS 上 `/media` 与 `/data` 通常不是同一个文件系统：应用内删除要先把文件复制进 `/data/trash`（跨设备无法原子重命名），所以删除大文件前确认数据卷剩余空间不小于该文件；条目仍可在「回收站」页还原或彻底删除。容器默认以 root 运行，新增的字幕/回收站文件会归 root；需要与媒体目录所有者一致时，在 compose 里加 `user: "1000:1000"`（改成实际 uid:gid），并确保 `/data` 对该用户可写。
+8.  部署后可运行 `npm run smoke` 做一次端到端自检：用内置 FFmpeg 生成 2 秒样片，临时实例依次验证 `/api/health`、扫描、缩略图与首个 Range 播放请求，并打印本机「下载→首次播放」耗时。它验证的是同一套服务端代码，容器与便携包也可用同样顺序手工核对。
 
 **Linux 服务（systemd）**
 
 1.  按 [deploy/videovault.service](deploy/videovault.service) 顶部注释安装到 `/opt/videovault`，创建 `videovault` 用户与 `/var/lib/videovault` 数据目录。
 2.  把 unit 复制到 `/etc/systemd/system/`，按需修改路径，然后 `systemctl daemon-reload && systemctl enable --now videovault`。
 3.  可选变量写进 `/etc/videovault.env`（权限 0600），格式参考 [.env.example](.env.example)。服务以 `node --import tsx server/index.ts` 直接运行已构建产物，不重复构建。
+4.  unit 默认 `ProtectHome=true`，媒体目录在 `/home` 下时服务看不到它：改这一行为 `ProtectHome=false`，或把库放到 `/srv`、`/mnt` 等路径。媒体目录必须对 `videovault` 用户可读写（删除、字幕上传、转码副本都要写源文件旁边）。
+5.  删除与容器一致：`/var/lib/videovault/trash` 与媒体盘不在同一设备时会先复制再删源文件，需为其预留空间。
 
 **Windows 便携包**
 

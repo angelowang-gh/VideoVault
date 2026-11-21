@@ -45,6 +45,9 @@ TimeoutStopSec=30
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
+# A library under /home is invisible while this is true. Set it to false (or
+# keep media in /srv, /mnt, ...) when the scan paths point into a home
+# directory — the service user still needs read-write access to the files.
 ProtectHome=true
 
 [Install]

@@ -52,9 +52,13 @@ VIDEOVAULT_MEDIA_DIR=/volume1/video docker compose up -d --build
 
 The multi-stage `Dockerfile` compiles the native dependencies inside the image, so the host needs nothing but Docker. Runtime data is bind-mounted at `./data` (container `/data`), the media directory at `/media` (add it under Settings → Scan paths). The media mount is read-write because trash, "convert to web copy" and subtitle upload all write next to the source. Do not set `VIDEOVAULT_BIND=loopback` inside the container: the published port would answer nothing. The healthcheck polls `/api/health`; override the host port with `VIDEOVAULT_HOST_PORT`.
 
+On a NAS `/media` and `/data` are usually separate filesystems: deleting a video first copies it into `/data/trash` (a cross-device rename is impossible), so leave at least one file's worth of free space on the data volume. Entries stay restorable/permanently deletable from the Trash page. The container runs as root, so new subtitle/trash files are root-owned; add `user: "1000:1000"` (your actual uid:gid) to the compose service and make `/data` writable for it if that matters on your share.
+
+`npm run smoke` is the end-to-end check: it generates a 2-second clip with the bundled FFmpeg, boots a throwaway instance and verifies `/api/health`, the first scan, the thumbnail and the first ranged playback request, printing the local download-to-first-playback time. It exercises the same server code a container or portable package runs.
+
 **systemd**
 
-Install the app under `/opt/videovault`, create the `videovault` user and `/var/lib/videovault`, then use the template [deploy/videovault.service](deploy/videovault.service). It runs `node --import tsx server/index.ts` against the pre-built frontend and reads optional overrides from `/etc/videovault.env` (see [.env.example](.env.example)).
+Install the app under `/opt/videovault`, create the `videovault` user and `/var/lib/videovault`, then use the template [deploy/videovault.service](deploy/videovault.service). It runs `node --import tsx server/index.ts` against the pre-built frontend and reads optional overrides from `/etc/videovault.env` (see [.env.example](.env.example)). The unit ships with `ProtectHome=true`: a library under `/home` is invisible to the service — set it to `false` or keep media in `/srv`, `/mnt`, etc. The media directory must be read-write for the `videovault` user, and the trash directory needs room for one file when it lives on a different filesystem than the media.
 
 **Windows portable package**
 

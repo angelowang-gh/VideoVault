@@ -25,6 +25,11 @@ services:
       # loopback-only default. Drop this line and set an access password in the
       # app instead if every device should sign in.
       VIDEOVAULT_TRUST_LAN: "1"
+    # Deleting a video moves it to /data/trash. /media and /data are separate
+    # filesystems on a NAS, so the move becomes a full copy: keep at least one
+    # file's worth of free space on the data volume. To avoid root-owned files
+    # on the share, set `user: "1000:1000"` (your uid:gid) and make /data
+    # writable for it.
     volumes:
       - ./data:/data
       - ${VIDEOVAULT_MEDIA_DIR:-./media}:/media
