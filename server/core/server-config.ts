@@ -13,10 +13,11 @@ export const BIND_LOOPBACK = process.env.VIDEOVAULT_BIND === 'loopback'
 // forgeable by any direct client, so honoring it would let a LAN device
 // masquerade as 127.0.0.1 and walk through every local-only gate. Setting
 // VIDEOVAULT_TRUST_PROXY=1 declares that this deployment actually sits behind
-// a reverse proxy: req.ip starts honoring X-Forwarded-For, and the
-// authentication duty shifts onto that proxy — behind it the app can no
-// longer tell an external client from a local one, so the proxy must enforce
-// access control itself and must not forward arbitrary client headers.
+// a reverse proxy: req.ip starts honoring the hop-counted X-Forwarded-For, so
+// proxied remote clients stay distinguishable from local ones and the app's
+// own password gate still applies. The proxy must overwrite the header with the
+// real peer (not append a client-supplied chain) and must preserve the
+// browser's Host — rewriting it breaks the Origin check on every write.
 export const TRUST_PROXY = process.env.VIDEOVAULT_TRUST_PROXY === '1'
   || process.env.VIDEOVAULT_TRUST_PROXY === 'true'
 

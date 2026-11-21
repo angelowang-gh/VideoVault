@@ -94,7 +94,7 @@ The server does **not** read `.env` automatically; export variables in the shell
 | `VIDEOVAULT_TRUST_LAN` | off | `1` / `true` explicitly trusts the LAN without a password (containers/services) |
 | `VIDEOVAULT_PASSWORD` | unset | Startup access password, overriding the settings panel |
 | `VIDEOVAULT_ALLOWED_HOSTS` | empty | Extra allowed Host values, comma separated, `*.example.com` matches subdomains |
-| `VIDEOVAULT_TRUST_PROXY` | off | `1` / `true` trusts `X-Forwarded-*`; the proxy then owns access control |
+| `VIDEOVAULT_TRUST_PROXY` | off | `1` / `true` trusts the proxy's `X-Forwarded-For`; the proxy must preserve the browser's `Host` (rewriting it breaks the Origin write check) and the app password still applies |
 | `VIDEOVAULT_TRUST_PROXY_HOPS` | `1` | Trusted proxy hops (1–10), counted from the connecting side |
 | `VIDEOVAULT_SHUTDOWN_DRAIN_MS` | `3500` | Milliseconds to wait for in-flight requests after SIGINT/SIGTERM |
 | `VIDEOVAULT_FACE_THREADS` | half the CPU cores | Face inference threads; the settings panel wins |

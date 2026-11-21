@@ -12,6 +12,11 @@
   (200/206/416) from those chunks, so seeking a large copy no longer needs the
   whole file in memory. Whole-file copies from older builds still play, and the
   service worker now keeps `vv-offline-videos-v1` across its own updates.
+- Reverse-proxy guidance corrected: the proxy must **preserve the browser's
+  Host** (not rewrite it to `localhost`) and whitelist that name, because the
+  write guard requires `Origin` to match `Host`. `VIDEOVAULT_TRUST_PROXY=1`
+  no longer implies that the app loses track of local versus remote clients;
+  the password gate still applies, and a regression test pins the contract.
 
 ### Added
 

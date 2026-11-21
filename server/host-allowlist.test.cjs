@@ -264,6 +264,28 @@ test('a prepended X-Forwarded-For entry cannot impersonate the host through a tr
   assert.equal(spoofed.status, 401, 'a forged header must not grant the host bypass')
 })
 
+test('a reverse proxy keeps writes working by preserving Host, not rewriting it', async t => {
+  // This is the deployment contract documented in docs/远程访问方案.md: the
+  // proxy forwards the public name unchanged and writes the real client IP.
+  const f = await fixture(t, { VIDEOVAULT_TRUST_PROXY: '1', VIDEOVAULT_ALLOWED_HOSTS: 'media.example.net' })
+  const preserved = await f.server.request('POST', '/api/tags', {
+    body: { name: 'Proxy OK' },
+    remoteAddress: '192.168.1.50',
+    headers: { Host: 'media.example.net', Origin: 'https://media.example.net', 'X-Forwarded-For': '192.168.1.50' },
+  })
+  assert.equal(preserved.status, 200, 'preserved Host + matching Origin passes the host gate and the write guard')
+
+  // Rewriting Host to the loopback name (an older suggestion) leaves the
+  // browser's Origin pointing at the public name, so saving is refused. The
+  // docs must therefore say "preserve", never "rewrite".
+  const rewritten = await f.server.request('POST', '/api/tags', {
+    body: { name: 'Rewritten' },
+    remoteAddress: '192.168.1.50',
+    headers: { Host: 'localhost:3001', Origin: 'https://media.example.net', 'X-Forwarded-For': '192.168.1.50' },
+  })
+  assert.equal(rewritten.status, 403, 'a rewritten Host no longer matches the Origin')
+})
+
 test('session cookies gain the Secure flag when the request arrived over TLS', async t => {
   // Password on, trust proxy on, X-Forwarded-Proto: https — the login sets
   // Secure. The same login without the TLS signal must stay untagged (the
