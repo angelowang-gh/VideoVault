@@ -85,7 +85,7 @@ if (!fs.existsSync(path.join(root, 'dist', 'index.html'))) {
 fs.rmSync(outDir, { recursive: true, force: true })
 fs.mkdirSync(outDir, { recursive: true })
 
-for (const file of ['package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.app.json', 'tsconfig.server.json']) {
+for (const file of ['package.json', 'package-lock.json', 'LICENSE', 'tsconfig.json', 'tsconfig.app.json', 'tsconfig.server.json']) {
   fs.copyFileSync(path.join(root, file), path.join(outDir, file))
 }
 copyTree(path.join(root, 'dist'), path.join(outDir, 'dist'))

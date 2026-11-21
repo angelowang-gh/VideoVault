@@ -3,6 +3,7 @@ import compression from 'compression'
 import { isLocalControlRequest, hostAllowed, clientKey } from './core/access'
 import { authGate } from './core/auth'
 import { logInfo } from './core/logger'
+import { recordRequest } from './core/metrics'
 import { TRUST_PROXY, TRUST_PROXY_HOPS } from './core/server-config'
 
 const app = express()
@@ -117,6 +118,7 @@ app.use((req, res, next) => {
   if (!req.path.startsWith('/api') && !req.path.startsWith('/video-stream')) { next(); return }
   const startedAt = Date.now()
   res.on('finish', () => {
+    recordRequest(res.statusCode)
     logInfo(`${req.method} ${req.originalUrl} ${res.statusCode} ${Date.now() - startedAt}ms`)
     // Durable audit line for every mutation: who (client address), from where
     // (host or LAN), what and the outcome. The plain request line above stays

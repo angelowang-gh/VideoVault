@@ -1,5 +1,5 @@
 import { enqueueOfflineProgress } from './offline-progress'
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ScanJobState, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, OnlineMetadataProposal, OnlineMetadataStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo, SavedFilterInfo } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ScanJobState, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, OnlineMetadataProposal, OnlineMetadataStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, AboutInfo, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo, SavedFilterInfo } from './types'
 
 const BASE = '/api'
 
@@ -280,6 +280,8 @@ export const api = {
   // Degraded still answers with the full payload (`success: true`, status 503),
   // so this bypasses request(), which throws on any non-OK response before the
   // caller could read the actual health signals.
+  getAbout: () => request<AboutInfo>('/about'),
+
   getHealth: async (): Promise<HealthStatus> => {
     const res = await fetch(`${BASE}/health`, { headers: { 'Content-Type': 'application/json' } })
     if (res.status === 401) redirectToSignIn()

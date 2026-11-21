@@ -11,6 +11,7 @@ const SETTINGS_NAV: Array<{ groupKey: string; items: Array<{ id: string; labelKe
     items: [
       { id: 'stats', labelKey: 'settings.nav.stats' },
       { id: 'appearance', labelKey: 'settings.nav.appearance' },
+      { id: 'about', labelKey: 'settings.nav.about' },
     ],
   },
   {

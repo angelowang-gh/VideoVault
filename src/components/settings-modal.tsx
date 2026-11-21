@@ -14,6 +14,7 @@ import { ScanPathsSection } from './settings/scan-paths-section'
 import { AppearanceSection } from './settings/appearance-section'
 import { FaceManagementSection } from './settings/faces-section'
 import { ListManagementSection } from './settings/list-management-section'
+import { AboutSection } from './settings/about-section'
 
 // Orchestration only: composes the nav rail with the section modules living
 // in ./settings/, owns the scroll container and the active-section tracking.
@@ -56,6 +57,7 @@ export function SettingsPanel() {
       <div ref={contentRef} className="min-w-0 flex-1 overflow-y-auto scrollbar-thin p-6 space-y-8">
           <NavSection id="stats"><StatsSection /></NavSection>
           <NavSection id="appearance"><AppearanceSection /></NavSection>
+          <NavSection id="about"><AboutSection /></NavSection>
           <NavSection id="backup"><BackupSection /></NavSection>
           <NavSection id="caches"><CacheSection /></NavSection>
           <NavSection id="dlna"><DlnaSection /></NavSection>

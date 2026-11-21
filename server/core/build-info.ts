@@ -88,16 +88,30 @@ export function verifyBuildFingerprint(root: string = process.cwd()): BuildFinge
   return { ok: true }
 }
 
-// Small summary line for the startup log, so an operator can tell which build
-// is running without opening build-info.json.
-export function describeBuild(root: string = process.cwd()): string | null {
+export interface BuildSummary {
+  version: string
+  commit: string
+  builtAt: string
+}
+
+// Structured form of the manifest for the in-app "About" panel; null when the
+// install has no build-info.json (a source checkout).
+export function readBuildSummary(root: string = process.cwd()): BuildSummary | null {
   try {
     const parsed = JSON.parse(fs.readFileSync(path.join(root, BUILD_INFO_FILE), 'utf8')) as BuildInfoManifest
-    const version = typeof parsed.version === 'string' ? parsed.version : 'unknown'
-    const commit = typeof parsed.commit === 'string' ? parsed.commit.slice(0, 12) : 'unknown'
-    const builtAt = typeof parsed.builtAt === 'string' ? parsed.builtAt : 'unknown'
-    return `v${version} (${commit}, built ${builtAt})`
+    return {
+      version: typeof parsed.version === 'string' ? parsed.version : 'unknown',
+      commit: typeof parsed.commit === 'string' ? parsed.commit.slice(0, 12) : 'unknown',
+      builtAt: typeof parsed.builtAt === 'string' ? parsed.builtAt : 'unknown',
+    }
   } catch {
     return null
   }
+}
+
+// Small summary line for the startup log, so an operator can tell which build
+// is running without opening build-info.json.
+export function describeBuild(root: string = process.cwd()): string | null {
+  const summary = readBuildSummary(root)
+  return summary ? `v${summary.version} (${summary.commit}, built ${summary.builtAt})` : null
 }

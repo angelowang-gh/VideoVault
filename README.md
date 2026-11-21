@@ -106,6 +106,15 @@ VideoVault 是一个基于 Web 的本地视频库管理应用。它扫描你指�
 └── data/                          # 运行时数据（已 gitignore）
 ```
 
+#### 3 分钟快速开始
+
+1.  安装 Node.js 22+，在项目根目录执行 `npm install && npm start`。
+2.  打开 <http://localhost:3001>，进入 设置 →「视频文件夹」添加一个媒体目录。
+3.  扫描完成后直接点卡片播放；首次播放会按需生成缩略图与截图。
+4.  其他设备要访问时，先在 设置 →「访问密码」设密码或点「Trust this network」，再用 `http://<主机 IP>:3001` 打开。
+
+版本与构建信息见 设置 →「关于」；需要接监控时抓取 `/api/metrics`（Prometheus 文本，仅本机或已登录客户端可读）。
+
 #### 安装教程
 
 1.  环境要求：建议使用 Node.js 22 或 24 的 LTS 版本。当前 React Router 7 依赖要求 Node.js 20 及以上，不再支持 Node.js 18；文件定位功能面向 Windows 资源管理器。

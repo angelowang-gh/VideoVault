@@ -264,6 +264,16 @@ export interface OnlineMetadataStatus {
 // GET /api/health. The endpoint answers 503 (with this full payload) while
 // degraded, so clients read it through a wrapper that tolerates non-OK
 // responses instead of the throwing request helper.
+// Running build identity shown in Settings → About. `build` is null on a
+// source checkout (only packaged installs ship build-info.json).
+export interface AboutInfo {
+  name: string
+  version: string
+  build: { version: string; commit: string; builtAt: string } | null
+  runtime: { node: string; platform: string; arch: string }
+  uptimeSeconds: number
+}
+
 export interface HealthStatus {
   status: 'ok' | 'degraded'
   uptimeSeconds: number

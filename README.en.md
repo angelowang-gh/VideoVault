@@ -32,6 +32,15 @@ npm run dev      # Vite on :5173, API on :3001 with a dev proxy
 
 Open <http://localhost:5173>.
 
+Quick start (3 minutes):
+
+1. Install Node.js 22+, then run `npm install && npm start` in the project root.
+2. Open <http://localhost:3001> and add a media folder under Settings → Video Folders.
+3. Click a card once the scan finishes; thumbnails and chapter shots are generated on demand.
+4. For other devices, set an access password or click "Trust this network" in Settings first, then open `http://<host-ip>:3001`.
+
+Settings → About shows the version and build commit. `/api/metrics` serves Prometheus text for monitoring (host machine or a signed-in client only).
+
 Production:
 
 ```bash

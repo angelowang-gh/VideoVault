@@ -61,6 +61,7 @@ import './routes/backup'
 import './routes/dlna'
 import './routes/auth'
 import './routes/health'
+import './routes/observability'
 
 // The packaged app is normally launched without a terminal, so stdout-only
 // logs vanish exactly when an overnight failure needs them. File logging is

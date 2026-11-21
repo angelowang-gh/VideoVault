@@ -27,6 +27,7 @@ const STRINGS: Record<string, Entry> = {
   'settings.group.library': { en: 'Library', zh: '媒体库' },
   'settings.nav.stats': { en: 'Library Stats', zh: '媒体库统计' },
   'settings.nav.appearance': { en: 'Appearance & Language', zh: '外观与语言' },
+  'settings.nav.about': { en: 'About', zh: '关于' },
   'settings.nav.backup': { en: 'Backup & Restore', zh: '备份与恢复' },
   'settings.nav.caches': { en: 'Derived Caches', zh: '派生缓存' },
   'settings.nav.dlna': { en: 'LAN Sharing (DLNA)', zh: '局域网共享 (DLNA)' },
@@ -52,6 +53,19 @@ const STRINGS: Record<string, Entry> = {
   'appearance.light': { en: 'Light', zh: '亮色' },
   'appearance.english': { en: 'English', zh: 'English' },
   'appearance.chinese': { en: '中文', zh: '中文' },
+
+  'about.title': { en: 'About', zh: '关于' },
+  'about.description': {
+    en: 'Version and runtime of this install. The same numbers appear in the startup log; nothing is sent anywhere.',
+    zh: '当前安装的版本与运行环境。相同信息也会出现在启动日志里，不会上传到任何地方。',
+  },
+  'about.version': { en: 'Version', zh: '版本' },
+  'about.build': { en: 'Build', zh: '构建' },
+  'about.runtime': { en: 'Runtime', zh: '运行环境' },
+  'about.uptime': { en: 'Uptime', zh: '已运行' },
+  'about.sourceCheckout': { en: 'source checkout (no build manifest)', zh: '源码检出（无构建清单）' },
+  'about.loading': { en: 'Loading…', zh: '加载中…' },
+  'about.failed': { en: 'Could not read the build information.', zh: '无法读取构建信息。' },
 }
 
 const listeners = new Set<() => void>()

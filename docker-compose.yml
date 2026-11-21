@@ -10,7 +10,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: videovault:0.1.0
+    image: videovault:0.2.0
     container_name: videovault
     restart: unless-stopped
     # The container always listens on 3001; PORT only changes the host side.
