@@ -188,6 +188,11 @@ export interface CacheStats {
   cacheLimitBytes: number
   // Capacity cap for the chapter-shot caches in bytes; 0 = unlimited.
   shotsCacheLimitBytes: number
+  // Storage overview: the SQLite files (main + WAL/SHM), the sum of every
+  // derived tier, and the data volume's free/total space when statfs works.
+  databaseBytes: number
+  derivedBytes: number
+  disk: { freeBytes: number; totalBytes: number } | null
 }
 
 export interface CacheEvictionResult {

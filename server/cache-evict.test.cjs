@@ -335,3 +335,18 @@ test('serving a shot refreshes the directory access stamp; thumbnails stay untou
   assert.equal(thumb.status, 200, thumb.text)
   assert.ok(fs.statSync(path.join(thumbs, `${f.id}.jpg`)).mtimeMs < Date.now() - 60_000, 'serving a thumbnail never rewrites it')
 })
+
+test('cache stats include the database, the derived total and data-disk space', async t => {
+  const f = await fixture(t)
+  const stats = JSON.parse((await f.server.request('GET', '/api/library/cache-stats')).text).data
+  // The database is the one part that cannot be rebuilt; the overview must
+  // count the main file plus any WAL/SHM sidecars.
+  assert.ok(stats.databaseBytes > 0, 'the SQLite files are measured')
+  assert.ok(stats.databaseBytes >= fs.statSync(path.join(f.dataDir, 'videovault.db')).size)
+  const sum = Object.values(stats.caches).reduce((total, entry) => total + entry.bytes, 0)
+  assert.equal(stats.derivedBytes, sum, 'the derived total matches the per-tier census')
+  if (stats.disk !== null) {
+    assert.ok(stats.disk.totalBytes > 0)
+    assert.ok(stats.disk.freeBytes >= 0 && stats.disk.freeBytes <= stats.disk.totalBytes)
+  }
+})

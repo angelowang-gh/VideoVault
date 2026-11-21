@@ -10,7 +10,7 @@ import {
   persistVideoMigration, defaultMeta, collectCacheStats, persistSettingScalar, withDbTransaction, purgeScanSnapshot,
   reloadData, resetCacheStatsMemo,
   getWatchState, getProfileMeta, effectiveMeta, watchKey, parseWatchKey,
-  hasProfileRowsForVideo, DEFAULT_PROFILE_ID,
+  hasProfileRowsForVideo, DEFAULT_PROFILE_ID, DB_FILE, DATA_DIR,
 } from '../core/data'
 import {
   getLibraryVersion, getScanFreshnessStamp, noteLibraryStructureChanged, syncLibraryWatchers, invalidateScanCache,
@@ -2812,10 +2812,42 @@ let cacheRebuild: CacheRebuildState | null = null
 const CACHE_REBUILD_KIND = 'cache-rebuild'
 const CACHE_REBUILD_CHECKPOINT_EVERY = 25
 
+// Storage overview beside the per-tier census. The database is the one part
+// that cannot be rebuilt, and a full disk explains both failed writes and
+// failed transcodes — reporting both saves a trip to the diagnostics bundle.
+function databaseFileBytes(): number {
+  let total = 0
+  for (const suffix of ['', '-wal', '-shm']) {
+    try { total += fs.statSync(DB_FILE + suffix).size } catch { /* sidecar not present */ }
+  }
+  return total
+}
+
+function diskSpace(): { freeBytes: number; totalBytes: number } | null {
+  try {
+    const info = fs.statfsSync(DATA_DIR)
+    return { freeBytes: info.bavail * info.bsize, totalBytes: info.blocks * info.bsize }
+  } catch {
+    return null
+  }
+}
+
 app.get('/api/library/cache-stats', (_req, res) => {
   const caches = collectCacheStats()
   const data = loadData()
-  res.json({ success: true, data: { caches, videos: Object.keys(readLibrarySnapshotRows()).length, cacheLimitBytes: data.cacheLimitBytes ?? 0, shotsCacheLimitBytes: data.shotsCacheLimitBytes ?? 0 } })
+  const derivedBytes = Object.values(caches).reduce((sum, entry) => sum + entry.bytes, 0)
+  res.json({
+    success: true,
+    data: {
+      caches,
+      videos: Object.keys(readLibrarySnapshotRows()).length,
+      cacheLimitBytes: data.cacheLimitBytes ?? 0,
+      shotsCacheLimitBytes: data.shotsCacheLimitBytes ?? 0,
+      databaseBytes: databaseFileBytes(),
+      derivedBytes,
+      disk: diskSpace(),
+    },
+  })
 })
 
 // Capacity caps per derived-cache tier; 0 on a tier disables its eviction.

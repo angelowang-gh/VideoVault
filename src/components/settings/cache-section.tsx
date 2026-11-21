@@ -104,6 +104,12 @@ export function CacheSection() {
   const shotsBytes = stats ? (stats.caches.shots?.bytes ?? 0) : 0
   const overTranscode = !!stats && stats.cacheLimitBytes > 0 && transcodeBytes > stats.cacheLimitBytes
   const overShots = !!stats && stats.shotsCacheLimitBytes > 0 && shotsBytes > stats.shotsCacheLimitBytes
+  // Bytes a "clean now" pass could free right away: only the two capped tiers
+  // participate, and 0 means that tier is unlimited.
+  const cleanableBytes = stats
+    ? (stats.cacheLimitBytes > 0 ? Math.max(0, transcodeBytes - stats.cacheLimitBytes) : 0)
+      + (stats.shotsCacheLimitBytes > 0 ? Math.max(0, shotsBytes - stats.shotsCacheLimitBytes) : 0)
+    : 0
 
   return (
     <section>
@@ -114,6 +120,21 @@ export function CacheSection() {
       <p className="mb-3 text-xs text-muted-foreground">
         Thumbnails, screenshots, remux twins, HLS streams and face crops regenerate automatically when missing. The database backup carries a manifest of what existed when it was taken.
       </p>
+      {stats && (
+        <div className="mb-3 flex flex-wrap gap-x-4 gap-y-1 rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground">
+          <span>Database <strong className="font-medium tabular-nums text-foreground">{formatFileSize(stats.databaseBytes)}</strong></span>
+          <span>Derived caches <strong className="font-medium tabular-nums text-foreground">{formatFileSize(stats.derivedBytes)}</strong></span>
+          {stats.disk && (
+            <span>
+              Data disk free <strong className="font-medium tabular-nums text-foreground">{formatFileSize(stats.disk.freeBytes)}</strong>
+              {' '}of {formatFileSize(stats.disk.totalBytes)}
+            </span>
+          )}
+          {cleanableBytes > 0 && (
+            <span className="text-destructive">Cleanable now: {formatFileSize(cleanableBytes)}</span>
+          )}
+        </div>
+      )}
       {stats && (
         <div className="mb-3 grid grid-cols-2 gap-2 lg:grid-cols-5">
           {entries.map(([name, entry]) => (

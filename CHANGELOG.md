@@ -44,6 +44,10 @@
   troubleshooting table. [deploy/compose.remote.yml](deploy/compose.remote.yml)
   and [deploy/Caddyfile](deploy/Caddyfile) are ready to edit; the app port is
   published on loopback only.
+- Storage overview in Settings → Derived caches: the cache-stats endpoint now
+  also reports the SQLite files (main + WAL/SHM), the summed derived-cache
+  bytes and the data volume's free/total space, and the panel shows how much a
+  cleanup pass could free under the current per-tier limits.
 - Diagnostics bundle from Settings → About: log tail, health, version, settings
   presence and library counts in one JSON, with home/data/media paths replaced
   by placeholders and credential-like pairs redacted. Host-only.
