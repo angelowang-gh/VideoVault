@@ -3,16 +3,20 @@ import { useApp } from '@/lib/store'
 import { api, canManage } from '@/lib/api'
 import { usePoll } from '@/lib/use-poll'
 import { canInstall, onInstallAvailabilityChange, promptInstall } from '@/lib/pwa-install'
-import { BarChart3, FileSearch, Loader2, Pause, Play, Smartphone } from 'lucide-react'
+import { BarChart3, FileSearch, Globe2, Loader2, Pause, Play, Smartphone } from 'lucide-react'
 import { formatFileSize } from '@/lib/utils'
 import { Button } from '../ui/button'
 import { toast } from '../ui/toast'
-import type { HealthStatus, MetaBackfillStatus } from '@/lib/types'
+import { OnlineMetadataDialog } from '../online-metadata-dialog'
+import type { HealthStatus, MetaBackfillStatus, OnlineMetadataStatus } from '@/lib/types'
 
 export function StatsSection() {
   const { libraryCounts } = useApp()
   const [backfill, setBackfill] = useState<MetaBackfillStatus | null>(null)
   const [health, setHealth] = useState<HealthStatus | null>(null)
+  const [online, setOnline] = useState<OnlineMetadataStatus | null>(null)
+  const [showOnline, setShowOnline] = useState(false)
+  const [onlineBusy, setOnlineBusy] = useState(false)
   const [toggling, setToggling] = useState(false)
   const [importing, setImporting] = useState(false)
 
@@ -22,6 +26,7 @@ export function StatsSection() {
   const load = () => {
     api.getMetaBackfillStatus().then(data => setBackfill(data)).catch(() => {})
     api.getHealth().then(data => setHealth(data)).catch(() => {})
+    api.getOnlineMetadataStatus().then(data => setOnline(data)).catch(() => {})
   }
   usePoll(load, 5000)
 
@@ -92,6 +97,46 @@ export function StatsSection() {
     }
   }
 
+
+  const startOnlineMatch = async () => {
+    if (onlineBusy) return
+    setOnlineBusy(true)
+    try {
+      const result = await api.startOnlineMetadataMatch()
+      if (!result.started) toast('Another metadata job is already running', 'error')
+      load()
+    } catch (err) {
+      toast(`Online match failed to start: ${(err as Error).message}`, 'error')
+    } finally {
+      setOnlineBusy(false)
+    }
+  }
+
+  const cancelOnlineJob = async () => {
+    try {
+      await api.cancelOnlineMetadataJob()
+      load()
+    } catch (err) {
+      toast(`Could not cancel the metadata job: ${(err as Error).message}`, 'error')
+    }
+  }
+
+  const onlineLine = (() => {
+    if (!online) return 'Checking the provider status…'
+    if (!online.configured) {
+      return 'Set VIDEOVAULT_TMDB_API_KEY on the server to enable the TMDB provider. Douban is never scraped — open its page from the detail view instead.'
+    }
+    if (online.phase === 'matching') {
+      return `Matching… ${online.match.processed}/${online.match.total} searched · ${online.match.matched} matched${online.match.failed > 0 ? ` · ${online.match.failed} failed` : ''}`
+    }
+    if (online.phase === 'applying') {
+      return `Applying… ${online.apply.processed}/${online.apply.total} · ${online.apply.applied} updated · ${online.apply.posters} poster(s)`
+    }
+    if (online.match.total > 0) {
+      return `Last match: ${online.match.matched} of ${online.match.total} matched${online.match.failed > 0 ? ` · ${online.match.failed} failed` : ''}`
+    }
+    return 'Searches TMDB for empty title/year/cast and downloads posters. Offline .nfo files always win.'
+  })()
   return (
     <section>
       <div className="flex items-center gap-2 mb-4">
@@ -203,6 +248,51 @@ export function StatsSection() {
           </div>
         )}
       </div>
+      {canManage() && (
+        <div className="mt-3 rounded-lg border border-border p-3">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0">
+              <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <Globe2 className="h-3.5 w-3.5" />
+                Online metadata (TMDB)
+              </p>
+              <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{onlineLine}</p>
+              {online && online.match.failures.length > 0 && (
+                <ul className="mt-1 space-y-0.5">
+                  {online.match.failures.slice(0, 3).map(failure => (
+                    <li key={`${failure.videoId}:${failure.error}`} className="break-words text-[11px] text-destructive">
+                      {failure.name}: {failure.error}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <div className="flex shrink-0 flex-wrap gap-2">
+              {online?.phase === 'matching' || online?.phase === 'applying' ? (
+                <Button variant="outline" size="sm" onClick={() => void cancelOnlineJob()}>Cancel</Button>
+              ) : (
+                <>
+                  {online && online.match.proposals > 0 && (
+                    <Button size="sm" onClick={() => setShowOnline(true)}>
+                      Review {online.match.proposals} match(es)
+                    </Button>
+                  )}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={!online?.configured || onlineBusy}
+                    title={online?.configured ? 'Search TMDB for every video with incomplete metadata' : 'Set VIDEOVAULT_TMDB_API_KEY to enable online metadata'}
+                    onClick={() => void startOnlineMatch()}
+                  >
+                    {onlineBusy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Globe2 className="mr-1 h-3.5 w-3.5" />}
+                    Match library online
+                  </Button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
       <div className="mt-3 rounded-lg border border-border p-3">
         <p className="mb-2 text-xs text-muted-foreground">Rating distribution</p>
         <div className="space-y-1.5">
@@ -228,6 +318,9 @@ export function StatsSection() {
           })}
         </div>
       </div>
+      {showOnline && (
+        <OnlineMetadataDialog onClose={() => { setShowOnline(false); load() }} />
+      )}
     </section>
   )
 }

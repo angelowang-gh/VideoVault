@@ -22,7 +22,7 @@ import {
   startScanJob, cancelScanJob, getScanJobs,
 } from '../core/scan'
 import type { RawVideoEntry, ScanPathHealth } from '../core/scan'
-import { THUMB_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs, getSubtitleDir, toExternalPath } from '../core/paths'
+import { THUMB_DIR, METADATA_DIR, REMUX_DIR, SHOTS_DIR, HLS_DIR, getThumbPath, getRemuxPath, getAllHlsDirs, getSubtitleDir, toExternalPath } from '../core/paths'
 import { captureProbeMeta, probeVideoInfoCached, isDecodeFailureCached } from '../core/media'
 import { getVideoMetaDeltaSince, getMetaVersion, getFacetVersion, getCollectionsVersion, getFaceVersion } from '../core/library-version'
 import { getMetaBackfillStatus, setMetaBackfillPaused } from '../core/meta-backfill'
@@ -1726,6 +1726,11 @@ function listOrphanEntries(): Array<{ id: string; name: string; path: string | n
       if (dir.isDirectory()) add(dir.name, 'shots')
     }
   } catch { /* no cache dir yet */ }
+  try {
+    for (const dir of fs.readdirSync(METADATA_DIR, { withFileTypes: true })) {
+      if (dir.isDirectory()) add(dir.name, 'poster')
+    }
+  } catch { /* no poster cache yet */ }
   try {
     for (const dir of fs.readdirSync(HLS_DIR, { withFileTypes: true })) {
       if (dir.isDirectory()) add(dir.name, 'hls')

@@ -203,6 +203,63 @@ export interface MetaBackfillStatus {
   lastError: string | null
 }
 
+// One candidate the online (TMDB) matcher proposes for a video. Nothing in
+// this row has been written yet — the settings dialog is the confirmation step.
+export interface OnlineMetadataProposal {
+  videoId: string
+  name: string
+  currentTitle: string | null
+  currentYear: number | null
+  candidateTitle: string
+  candidateYear: number | null
+  candidateOriginalTitle: string | null
+  providerId: string
+  score: number
+  reasons: string[]
+  hasPoster: boolean
+  durationSeconds: number | null
+}
+
+export interface OnlineMetadataFailure {
+  videoId: string
+  name: string
+  error: string
+}
+
+// Pollable state of the two online-metadata jobs (match, then apply).
+export interface OnlineMetadataStatus {
+  configured: boolean
+  phase: 'idle' | 'matching' | 'applying'
+  match: {
+    running: boolean
+    cancelled: boolean
+    total: number
+    processed: number
+    matched: number
+    unmatched: number
+    skipped: number
+    failed: number
+    startedAt: number
+    finishedAt: number | null
+    lastError: string | null
+    failures: OnlineMetadataFailure[]
+    proposals: number
+  }
+  apply: {
+    running: boolean
+    cancelled: boolean
+    total: number
+    processed: number
+    applied: number
+    skipped: number
+    posters: number
+    failed: number
+    startedAt: number
+    finishedAt: number | null
+    failures: OnlineMetadataFailure[]
+  }
+}
+
 // One snapshot of everything the server can actually fail on — the payload of
 // GET /api/health. The endpoint answers 503 (with this full payload) while
 // degraded, so clients read it through a wrapper that tolerates non-OK

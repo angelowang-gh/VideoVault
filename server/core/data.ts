@@ -3,7 +3,7 @@ import path from 'path'
 import Database from 'better-sqlite3'
 import type { AppData, PlayStats, ProfileVideoMeta, ScanPathDefault, SuppressedFace, VideoInfo, VideoMeta, WatchState } from './types'
 import { v4 as uuidv4 } from 'uuid'
-import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, SUBTITLE_DIR, MODELS_DIR, ensureDataDir } from './paths'
+import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, THUMB_DIR, METADATA_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, SUBTITLE_DIR, MODELS_DIR, ensureDataDir } from './paths'
 import { FACE_ENGINE_ID } from './face-engine'
 import { journalFilePath } from './job-journal'
 import { noteVideoMetaChanged, noteFacetsChanged, noteFacesChanged, noteCollectionsChanged, resetLibraryVersions } from './library-version'
@@ -3069,7 +3069,7 @@ export function collectCacheStats(): Record<string, { files: number; bytes: numb
   // Shots live one directory per video; HLS one directory per video; subtitles
   // one directory per video as well.
   for (const [name, dir] of [
-    ['shots', SHOTS_DIR], ['hls', HLS_DIR], ['subtitles', SUBTITLE_DIR],
+    ['shots', SHOTS_DIR], ['hls', HLS_DIR], ['subtitles', SUBTITLE_DIR], ['metadata', METADATA_DIR],
   ] as Array<[string, string]>) {
     stats[name] = { files: 0, bytes: 0 }
     try {

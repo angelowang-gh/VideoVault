@@ -1,5 +1,5 @@
 import { enqueueOfflineProgress } from './offline-progress'
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ScanJobState, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo, SavedFilterInfo } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ScanJobState, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, OnlineMetadataProposal, OnlineMetadataStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo, SavedFilterInfo } from './types'
 
 const BASE = '/api'
 
@@ -254,6 +254,27 @@ export const api = {
     request<{ scanned: number; updated: number; posters: number }>('/library/metadata/import-local', {
       method: 'POST',
       body: JSON.stringify({}),
+    }),
+
+  // Online enhancement (TMDB). Matching is a background job producing previews;
+  // applying writes only empty fields and downloads the poster tiers.
+  getOnlineMetadataStatus: () => request<OnlineMetadataStatus>('/library/metadata/online/status'),
+  getOnlineMetadataProposals: () =>
+    request<{ proposals: OnlineMetadataProposal[] }>('/library/metadata/online/proposals'),
+  startOnlineMetadataMatch: () =>
+    request<{ started: boolean; total?: number }>('/library/metadata/online/match', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  cancelOnlineMetadataJob: () =>
+    request<{ cancelled: boolean }>('/library/metadata/online/cancel', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  applyOnlineMetadata: (videoIds: string[]) =>
+    request<{ started: boolean; total?: number }>('/library/metadata/online/apply', {
+      method: 'POST',
+      body: JSON.stringify({ videoIds }),
     }),
 
   // Degraded still answers with the full payload (`success: true`, status 503),

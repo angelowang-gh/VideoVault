@@ -7,7 +7,7 @@ import type { AppData, VideoInfo } from '../core/types'
 import { v4 as uuidv4 } from 'uuid'
 import { app } from '../app'
 import { defaultMeta, loadData, persistVideoMeta, persistSettingScalar, resetCacheStatsMemo, readLibrarySnapshotRows, getRecentlyDeleted } from '../core/data'
-import { DATA_DIR, REMUX_DIR, HLS_DIR, SHOTS_DIR, THUMB_DIR, FACES_DIR, ensureDataDir, getThumbPath, getCoverPath, getRemuxPath, getHlsTierDir, toExternalPath } from '../core/paths'
+import { DATA_DIR, REMUX_DIR, HLS_DIR, SHOTS_DIR, THUMB_DIR, FACES_DIR, ensureDataDir, getThumbPath, getCoverPath, getPosterPath, getRemuxPath, getHlsTierDir, toExternalPath } from '../core/paths'
 import {
   lookupVideoRaw, findVideo, moveVideoFile, noteLibraryStructureChanged, hlsHook,
 } from '../core/scan'
@@ -1718,8 +1718,15 @@ app.get('/api/thumbnails/:videoId', (req, res) => {
   const coverPath = getCoverPath(videoId)
   const thumbPath = getThumbPath(videoId)
   // A cover selected while automatic generation was awaiting must still win.
-  const imagePath = fs.existsSync(coverPath) ? coverPath : thumbPath
-  if (!fs.existsSync(imagePath)) {
+  // Downloaded online artwork sits behind it: an explicit cover is a user
+  // decision, the poster is a convenience, and an evicted poster falls back to
+  // the generated thumbnail exactly like before.
+  const wantLarge = req.query.size === '1280'
+  const candidates = wantLarge
+    ? [getPosterPath(videoId, 1280), coverPath, getPosterPath(videoId, 320), thumbPath]
+    : [coverPath, getPosterPath(videoId, 320), thumbPath]
+  const imagePath = candidates.find(candidate => fs.existsSync(candidate))
+  if (!imagePath) {
     res.status(404).json({ success: false, error: 'Thumbnail has not been generated yet' })
     return
   }

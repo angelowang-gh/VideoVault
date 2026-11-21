@@ -25,6 +25,15 @@ import { shouldBindLoopback, exposureMode, registerLanBindingListener } from './
 import { verifyBuildFingerprint, describeBuild } from './core/build-info'
 import { startFacePipeline, stopFacePipeline, drainFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, configureFacePipeline, isWithinNightWindow, getNightWindow, reanalyzeFaces, isAcceptableFaceDetection, resumeInterruptedFaceJob } from './core/face-pipeline'
 import { startMetaBackfill, stopMetaBackfill, drainMetaBackfill, getMetaBackfillStatus, __drainMetaBackfillForTests, __resetMetaBackfillForTests } from './core/meta-backfill'
+import {
+  startOnlineMetadataMatch, applyOnlineMetadataMatch, getOnlineMetadataStatus, getOnlineMetadataProposals,
+  __runOnlineMetadataMatchForTests, __runOnlineMetadataApplyForTests, __resetOnlineMetadataForTests,
+  __onlineMetadataTestState, __setPosterFetcherForTests, deriveMetadataQuery, mergeCandidateFields,
+} from './core/metadata-online'
+import {
+  __setMetadataProviderForTests, __resetMetadataProviderForTests, scoreCandidate, rankCandidates,
+  createTmdbProvider,
+} from './core/metadata-provider'
 import { facePoseMetrics, alignedSharpness } from './core/face-engine'
 import { isUserNamedCluster, planClusterMerges, nextPersonName } from './core/face-recluster'
 import { logError, logInfo, installLogFile } from './core/logger'
@@ -42,6 +51,7 @@ import './routes/watch'
 import './routes/profiles'
 import './routes/saved-filters'
 import './routes/local-metadata'
+import './routes/metadata-online'
 import './routes/trash'
 import './routes/people'
 import { __mergeSuggestionsTest } from './routes/people'
@@ -695,6 +705,26 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
       drainOnce: __drainMetaBackfillForTests,
       reset: __resetMetaBackfillForTests,
       status: getMetaBackfillStatus,
+    },
+    // Online metadata hooks: install a scripted provider (no network), run the
+    // match/apply jobs to completion, and inspect the previews they produced.
+    metadataOnlineTest: {
+      start: startOnlineMetadataMatch,
+      apply: applyOnlineMetadataMatch,
+      runMatch: __runOnlineMetadataMatchForTests,
+      runApply: __runOnlineMetadataApplyForTests,
+      status: getOnlineMetadataStatus,
+      proposals: getOnlineMetadataProposals,
+      state: __onlineMetadataTestState,
+      reset: __resetOnlineMetadataForTests,
+      setProvider: __setMetadataProviderForTests,
+      resetProvider: __resetMetadataProviderForTests,
+      setPosterFetcher: __setPosterFetcherForTests,
+      deriveQuery: deriveMetadataQuery,
+      mergeFields: mergeCandidateFields,
+      score: scoreCandidate,
+      rank: rankCandidates,
+      createProvider: createTmdbProvider,
     },
     mergeSuggestionsTest: __mergeSuggestionsTest(),
     // Encoder-probe test hooks: drive/reset the cache and read its settled

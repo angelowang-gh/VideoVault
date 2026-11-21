@@ -3,7 +3,7 @@ import fsp from 'fs/promises'
 import path from 'path'
 import chokidar, { type FSWatcher } from 'chokidar'
 import type { AppData, ScanPathDefault, VideoInfo, VideoMeta, WatchState } from './types'
-import { VIDEO_EXTENSIONS, SHOTS_DIR, THUMB_DIR, getFaceThumbPath, getRemuxPath, getAllHlsDirs, getSubtitleDir } from './paths'
+import { VIDEO_EXTENSIONS, SHOTS_DIR, THUMB_DIR, getFaceThumbPath, getMetadataDir, getRemuxPath, getAllHlsDirs, getSubtitleDir } from './paths'
 import { defaultMeta, loadData, persistVideoPurge, persistScanSnapshot, loadScanSnapshot, persistVideoMetas, purgeVideoProfileRows } from './data'
 import { getMetaVersion, getCollectionsVersion } from './library-version'
 
@@ -1132,6 +1132,8 @@ function purgeVideoData(data: AppData, videoId: string) {
   for (const suffix of ['.jpg', '.cover.jpg']) {
     try { fs.rmSync(path.join(THUMB_DIR, `${videoId}${suffix}`), { force: true }) } catch { /* best effort */ }
   }
+  // Downloaded online posters belong to this video only.
+  try { fs.rmSync(getMetadataDir(videoId), { recursive: true, force: true }) } catch { /* best effort */ }
   try { fs.rmSync(path.join(SHOTS_DIR, videoId), { recursive: true, force: true }) } catch { /* best effort */ }
   try { fs.rmSync(getSubtitleDir(videoId), { recursive: true, force: true }) } catch { /* best effort */ }
   try { fs.rmSync(getRemuxPath(videoId), { force: true }) } catch { /* best effort */ }

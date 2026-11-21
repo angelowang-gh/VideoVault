@@ -20,6 +20,10 @@ const ENCODER_PROBE_FILE = path.join(DATA_DIR, 'encoder-probe.json')
 const LEGACY_DATA_FILE = path.join(DATA_DIR, 'app-data.json')
 const LEGACY_SNAPSHOT_FILE = path.join(DATA_DIR, 'library-snapshot.json')
 const THUMB_DIR = path.join(DATA_DIR, 'thumbnails')
+// Downloaded online artwork (posters). Kept beside the other derived caches so
+// a backup/restore manifest can see them, but in its own tree: the two size
+// tiers are written once and are never evicted by the transcode LRU.
+const METADATA_DIR = path.join(DATA_DIR, 'metadata')
 const FACES_DIR = path.join(DATA_DIR, 'faces')
 const SHOTS_DIR = path.join(DATA_DIR, 'shots')
 const REMUX_DIR = path.join(DATA_DIR, 'remuxed')
@@ -76,6 +80,13 @@ function getThumbPath(videoId: string): string {
 
 function getCoverPath(videoId: string): string {
   return path.join(THUMB_DIR, `${videoId}.cover.jpg`)
+}
+// Card tier (320px) and detail tier (1280px) of a downloaded poster.
+function getPosterPath(videoId: string, size: 320 | 1280): string {
+  return path.join(METADATA_DIR, videoId, `poster-${size}.jpg`)
+}
+function getMetadataDir(videoId: string): string {
+  return path.join(METADATA_DIR, videoId)
 }
 function getRemuxPath(videoId: string): string {
   return path.join(REMUX_DIR, `${videoId}.mp4`)
@@ -136,9 +147,9 @@ function toExternalArgs(args: string[]): string[] {
 
 export {
   DATA_DIR, DB_FILE, ENCODER_PROBE_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE,
-  THUMB_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, SUBTITLE_DIR, MODELS_DIR, FACE_FRAMES_DIR,
+  THUMB_DIR, METADATA_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, SUBTITLE_DIR, MODELS_DIR, FACE_FRAMES_DIR,
   VIDEO_EXTENSIONS, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS,
-  ensureDataDir, getFaceThumbPath, saveFaceThumb, getThumbPath, getCoverPath,
+  ensureDataDir, getFaceThumbPath, saveFaceThumb, getThumbPath, getCoverPath, getPosterPath, getMetadataDir,
   toExternalPath, toExternalArgs,
   getRemuxPath, getHlsDir, getHlsTierDir, getAllHlsDirs, getSubtitleDir,
 }
