@@ -13,6 +13,7 @@
     "build": "tsc -b && vite build",
     "package:win": "node scripts/package-windows.mjs",
     "smoke": "node scripts/smoke-first-play.mjs",
+    "backup:tool": "node --import tsx scripts/backup-tool.ts",
     "typecheck": "tsc -b --pretty false",
     "lint": "eslint src server vite.config.ts",
     "serve": "npm run build && tsx server/index.ts",

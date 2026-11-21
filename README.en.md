@@ -113,6 +113,8 @@ Everything lives under `data/` beside the project: `videovault.db` (SQLite, WAL 
 
 The automatic backup contains only the database plus the cache manifest and job journal. Thumbnails, shots, faces, remuxed files, HLS and subtitles are rebuildable caches; **`models/` is not** — it is a ~191 MB download an offline machine cannot fetch again, so keep a copy of it.
 
+The Settings → Database backups panel can write an AES-256-GCM copy (`.enc`) of the newest snapshot. The passphrase is used once and never stored, so the file is safe to carry on a USB stick or upload; **Verify latest backup** opens a snapshot read-only and runs `quick_check` without touching the live database, and can also verify an encrypted copy with its passphrase. The same is available without the UI: `VIDEOVAULT_BACKUP_PASSPHRASE=... npm run backup:tool -- encrypt <file>`, `decrypt <file.enc>`, and `drill [name-or-file]` (newest snapshot by default).
+
 For a full disaster recovery, stop the server first (or make sure nothing is writing), then copy the whole `data/` directory. Copying `videovault.db` alone while the server runs is unsafe: committed rows may still live in `-wal`, and the three database files are not an atomic snapshot.
 
 ## Development

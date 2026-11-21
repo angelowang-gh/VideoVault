@@ -1,14 +1,14 @@
 import { useEffect, useState } from 'react'
 import { api, isLocalClient } from '@/lib/api'
 import { usePoll } from '@/lib/use-poll'
-import { Trash2, Image, RefreshCw, Loader2, DatabaseBackup, Undo2, FolderOpen, HardDriveDownload } from 'lucide-react'
+import { Trash2, Image, RefreshCw, Loader2, DatabaseBackup, Undo2, FolderOpen, HardDriveDownload, ShieldCheck, Lock } from 'lucide-react'
 import { Button } from '../ui/button'
 import { FolderPicker } from '../folder-picker'
 import { formatFileSize } from '@/lib/utils'
 import { toast } from '../ui/toast'
 import { useConfirm } from '../ui/confirm'
 import { cn } from '@/lib/utils'
-import type { CacheRebuildProgress, DatabaseBackupEntry, DatabaseRestoreResult } from '@/lib/types'
+import type { BackupDrillResult, CacheRebuildProgress, DatabaseBackupEntry, DatabaseRestoreResult } from '@/lib/types'
 
 // Derived-cache census + per-tier capacity limits (LRU eviction) + one-click
 // rebuild of missing thumbnails and shots. Thumbnails are census-only: they
@@ -213,6 +213,12 @@ function DatabaseBackupsPanel() {
   const [loading, setLoading] = useState(false)
   const [pickingDir, setPickingDir] = useState(false)
   const [dirBusy, setDirBusy] = useState(false)
+  const [drilling, setDrilling] = useState(false)
+  const [drill, setDrill] = useState<BackupDrillResult | null>(null)
+  const [showEncrypt, setShowEncrypt] = useState(false)
+  const [passphrase, setPassphrase] = useState('')
+  const [passphraseConfirm, setPassphraseConfirm] = useState('')
+  const [encryptBusy, setEncryptBusy] = useState(false)
 
   const load = () => {
     setLoading(true)
@@ -262,6 +268,44 @@ function DatabaseBackupsPanel() {
     }
   }
 
+  // The drill is read-only: opening the snapshot and running quick_check is
+  // exactly what a real restore does first, so a pass here is meaningful.
+  const verifyLatest = async () => {
+    setDrilling(true)
+    try {
+      const data = await api.drillDbBackup({})
+      setDrill(data)
+      toast(`Backup verified: quick_check ${data.quickCheck}`, 'success')
+    } catch (err) {
+      toast(`Verification failed: ${(err as Error).message}`, 'error')
+    } finally {
+      setDrilling(false)
+    }
+  }
+
+  const createEncrypted = async () => {
+    if (passphrase.length < 8) {
+      toast('The passphrase must be at least 8 characters', 'error')
+      return
+    }
+    if (passphrase !== passphraseConfirm) {
+      toast('The passphrases do not match', 'error')
+      return
+    }
+    setEncryptBusy(true)
+    try {
+      const data = await api.createEncryptedDbBackup(passphrase)
+      toast(`Encrypted copy written: ${data.encrypted} (${formatFileSize(data.sizeBytes)})`, 'success')
+      setShowEncrypt(false)
+    } catch (err) {
+      toast(`Encryption failed: ${(err as Error).message}`, 'error')
+    } finally {
+      setEncryptBusy(false)
+      setPassphrase('')
+      setPassphraseConfirm('')
+    }
+  }
+
   return (
     <div className="mt-4 rounded-lg border border-border p-3">
       <div className="flex items-center justify-between gap-2">
@@ -277,6 +321,49 @@ function DatabaseBackupsPanel() {
       <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
         The server snapshots the database daily and keeps a 7-day tier. Restoring swaps the live database for the chosen snapshot — the current state is backed up first, so a wrong restore can be undone by restoring again.
       </p>
+      <div className="mt-2 flex flex-wrap gap-2">
+        <Button variant="outline" size="sm" disabled={drilling || !backups?.length} onClick={() => void verifyLatest()}>
+          {drilling ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="mr-1 h-3.5 w-3.5" />}
+          Verify latest backup
+        </Button>
+        <Button variant="outline" size="sm" disabled={encryptBusy} onClick={() => setShowEncrypt(value => !value)}>
+          <Lock className="mr-1 h-3.5 w-3.5" />
+          Create encrypted copy…
+        </Button>
+      </div>
+      {showEncrypt && (
+        <div className="mt-2 rounded-md border border-border bg-background/50 p-2.5">
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            An AES-256-GCM copy (<span className="font-mono">.enc</span>) is written next to the newest snapshot.
+            The passphrase is used once and never stored — keep it separate from the file, or the copy cannot be restored.
+          </p>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <input
+              type="password"
+              value={passphrase}
+              onChange={event => setPassphrase(event.target.value)}
+              placeholder="Passphrase (min 8 characters)"
+              autoComplete="new-password"
+              className="h-8 w-52 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none"
+            />
+            <input
+              type="password"
+              value={passphraseConfirm}
+              onChange={event => setPassphraseConfirm(event.target.value)}
+              placeholder="Repeat passphrase"
+              autoComplete="new-password"
+              className="h-8 w-44 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none"
+            />
+            <Button size="sm" disabled={encryptBusy} onClick={() => void createEncrypted()}>
+              {encryptBusy && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}
+              Create
+            </Button>
+            <Button variant="ghost" size="sm" disabled={encryptBusy} onClick={() => setShowEncrypt(false)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
       {backupDir && (
         <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-border bg-background/50 px-2.5 py-1.5">
           <HardDriveDownload className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
@@ -328,6 +415,16 @@ function DatabaseBackupsPanel() {
             </li>
           ))}
         </ul>
+      )}
+      {drill && (
+        <p className={cn(
+          'mt-2 rounded-md border p-2 text-[11px] tabular-nums',
+          drill.ok ? 'border-primary/30 bg-primary/5 text-foreground' : 'border-destructive/40 bg-destructive/5 text-destructive',
+        )}>
+          {drill.file}: quick_check {drill.quickCheck}
+          {drill.ok && ` · ${Object.entries(drill.counts).slice(0, 3).map(([table, count]) => `${table} ${count}`).join(' · ')}`}
+          {drill.encrypted ? ' · decrypted for verification' : ''}
+        </p>
       )}
       {result && (
         <div className="mt-3 rounded-md border border-primary/30 bg-primary/5 p-2.5 text-xs">

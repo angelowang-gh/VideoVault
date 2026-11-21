@@ -1,8 +1,11 @@
 import path from 'path'
 import fs from 'fs'
+import os from 'os'
 import type { AppData, Profile } from '../core/types'
 import { app } from '../app'
-import { loadData, persistAllData, replaceState, backupDatabaseFile, DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_SHOTS_CACHE_LIMIT_BYTES, listDatabaseBackupsDetailed, restoreDatabaseBackup, readSupplementalExport, readEngineSettings, ENGINE_SETTING_KEYS, defaultMeta, setDbBackupDir, resolveDbBackupDir } from '../core/data'
+import { loadData, persistAllData, replaceState, backupDatabaseFile, DEFAULT_CACHE_LIMIT_BYTES, DEFAULT_SHOTS_CACHE_LIMIT_BYTES, listDatabaseBackupsDetailed, restoreDatabaseBackup, resolveDbBackupPath, readSupplementalExport, readEngineSettings, ENGINE_SETTING_KEYS, defaultMeta, setDbBackupDir, resolveDbBackupDir } from '../core/data'
+import { ENCRYPTED_BACKUP_NAME_RE, ENCRYPTED_SUFFIX, decryptBackupFile, encryptBackupFile, encryptedOutputPath, isValidPassphrase, MIN_PASSPHRASE_LENGTH } from '../core/backup-crypto'
+import { drillBackupFile } from '../core/backup-drill'
 import type { SupplementalExport, DeletedVideoRecord } from '../core/data'
 import { DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, DATA_DIR } from '../core/paths'
 import { isLocalControlRequest } from '../core/access'
@@ -608,6 +611,115 @@ app.put('/api/library/db-backup-dir', (req, res) => {
   }
   const backupDir = setDbBackupDir(resolved)
   res.json({ success: true, data: { backupDir } })
+})
+
+// An encrypted copy of the newest snapshot, for carrying off-site. The
+// passphrase is used once and never written: the server keeps no key, so a
+// stolen backup directory stays useless without the phrase the user remembers.
+// The plaintext snapshot stays in place for unattended restore.
+app.post('/api/library/db-backups/encrypted', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Backup encryption is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const passphrase = (req.body ?? {}).passphrase
+  if (!isValidPassphrase(passphrase)) {
+    res.status(400).json({ success: false, error: `The passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters` })
+    return
+  }
+  const source = backupDatabaseFile()
+  if (!source) {
+    res.status(500).json({ success: false, error: 'Could not create a database snapshot to encrypt' })
+    return
+  }
+  const output = encryptedOutputPath(source)
+  try {
+    const written = encryptBackupFile(source, output, passphrase)
+    res.json({
+      success: true,
+      data: {
+        source: path.basename(source),
+        encrypted: path.basename(written.path),
+        dir: path.dirname(written.path),
+        sizeBytes: written.sizeBytes,
+      },
+    })
+  } catch (err) {
+    res.status(500).json({ success: false, error: `Encryption failed: ${(err as Error).message}` })
+  }
+})
+
+// Prove a snapshot (or an encrypted one, with its passphrase) still opens and
+// passes quick_check. Read-only and side-effect free: this is the quarterly
+// drill, not a restore.
+app.post('/api/library/db-backups/drill', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Backup verification is only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const body = req.body ?? {}
+  if (body.name !== undefined && typeof body.name !== 'string') {
+    res.status(400).json({ success: false, error: 'name must be a backup file name when present' })
+    return
+  }
+
+  const encrypted = typeof body.name === 'string' && body.name.endsWith(ENCRYPTED_SUFFIX)
+  let target: string | null = null
+  if (typeof body.name === 'string') {
+    if (encrypted) {
+      if (!ENCRYPTED_BACKUP_NAME_RE.test(body.name)) {
+        res.status(400).json({ success: false, error: 'Not an encrypted backup file name' })
+        return
+      }
+      const plain = resolveDbBackupPath(body.name.slice(0, -ENCRYPTED_SUFFIX.length))
+      target = plain ? `${plain}${ENCRYPTED_SUFFIX}` : null
+    } else {
+      target = resolveDbBackupPath(body.name)
+    }
+  } else {
+    const backups = listDatabaseBackupsDetailed()
+    const newest = backups[backups.length - 1]
+    target = newest ? resolveDbBackupPath(newest.name) : null
+  }
+  if (!target) {
+    res.status(404).json({ success: false, error: 'No database backup found to verify' })
+    return
+  }
+
+  let temporary: string | null = null
+  try {
+    let drillPath = target
+    if (encrypted) {
+      if (!isValidPassphrase(body.passphrase)) {
+        res.status(400).json({ success: false, error: `The passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters` })
+        return
+      }
+      temporary = path.join(os.tmpdir(), `videovault-drill-${process.pid}-${Date.now().toString(36)}.db`)
+      decryptBackupFile(target, temporary, body.passphrase)
+      drillPath = temporary
+    }
+    const result = drillBackupFile(drillPath)
+    const data = { ...result, file: path.basename(target), encrypted }
+    if (!result.ok) {
+      res.status(422).json({ success: false, error: `quick_check failed: ${result.quickCheck}`, data })
+      return
+    }
+    res.json({ success: true, data })
+  } catch (err) {
+    res.status(400).json({ success: false, error: (err as Error).message })
+  } finally {
+    if (temporary) {
+      try { fs.rmSync(temporary, { force: true }) } catch { /* best effort */ }
+    }
+  }
 })
 
 app.post('/api/library/db-backups/restore', async (req, res) => {

@@ -1,5 +1,5 @@
 import { enqueueOfflineProgress } from './offline-progress'
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ScanJobState, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, OnlineMetadataProposal, OnlineMetadataStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, AboutInfo, UpdateCheckResult, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo, SavedFilterInfo } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ScanJobState, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, OnlineMetadataProposal, OnlineMetadataStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, AboutInfo, UpdateCheckResult, EncryptedBackupResult, BackupDrillResult, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo, SavedFilterInfo } from './types'
 
 const BASE = '/api'
 
@@ -231,6 +231,10 @@ export const api = {
     }),
   getCacheStats: () => request<CacheStats>('/library/cache-stats'),
   getDbBackups: () => request<{ backups: DatabaseBackupEntry[]; backupDir: string }>('/library/db-backups'),
+  createEncryptedDbBackup: (passphrase: string): Promise<EncryptedBackupResult> =>
+    request<EncryptedBackupResult>('/library/db-backups/encrypted', { method: 'POST', body: JSON.stringify({ passphrase }) }),
+  drillDbBackup: (payload: { name?: string; passphrase?: string } = {}): Promise<BackupDrillResult> =>
+    request<BackupDrillResult>('/library/db-backups/drill', { method: 'POST', body: JSON.stringify(payload) }),
   restoreDbBackup: (name?: string) =>
     request<DatabaseRestoreResult>('/library/db-backups/restore', { method: 'POST', body: JSON.stringify(name ? { name } : {}) }),
   // The backup output directory: null reverts to the default data/ location.

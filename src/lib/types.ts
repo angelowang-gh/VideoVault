@@ -521,6 +521,24 @@ export interface LibraryCounts {
   seriesCounts: Array<{ key: string; name: string; count: number }>
 }
 
+// Passphrase-encrypted copy of the newest snapshot (off-site carry).
+export interface EncryptedBackupResult {
+  source: string
+  encrypted: string
+  dir: string
+  sizeBytes: number
+}
+
+// Read-only restore drill: open the snapshot and run SQLite quick_check.
+export interface BackupDrillResult {
+  file: string
+  ok: boolean
+  quickCheck: string
+  counts: Record<string, number>
+  sizeBytes: number
+  encrypted: boolean
+}
+
 // Database backup list entry + restore report (disaster recovery).
 export interface DatabaseBackupEntry {
   name: string

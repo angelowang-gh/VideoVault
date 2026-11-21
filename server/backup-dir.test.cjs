@@ -218,3 +218,40 @@ test('the endpoint validates its input', async t => {
   assert.equal(missing.status, 400)
   assert.match(missing.body.error, /directory path is required/i)
 })
+
+test('the newest snapshot can be encrypted and both copies pass a drill', async t => {
+  const f = await fixture(t)
+  const passphrase = 'correct horse battery'
+
+  const created = await f.api('POST', '/api/library/db-backups/encrypted', { passphrase })
+  assert.ok(created.encrypted.endsWith('.enc'))
+  assert.equal(created.source.endsWith('.enc'), false)
+  const encryptedPath = path.join(created.dir, created.encrypted)
+  assert.ok(fs.existsSync(encryptedPath), 'the encrypted copy exists next to the snapshot')
+  // Header is the format version; a readable plaintext database would start
+  // with "SQLite format 3".
+  assert.equal(fs.readFileSync(encryptedPath).subarray(0, 7).toString('ascii'), 'VVBAK1\n')
+  assert.ok(created.sizeBytes > 0)
+
+  const latest = await f.api('POST', '/api/library/db-backups/drill', {})
+  assert.equal(latest.ok, true, latest.quickCheck)
+  assert.equal(latest.quickCheck, 'ok')
+  assert.equal(typeof latest.counts.videos, 'number')
+  assert.equal(latest.encrypted, false)
+
+  const decrypted = await f.api('POST', '/api/library/db-backups/drill', {
+    name: created.encrypted, passphrase,
+  })
+  assert.equal(decrypted.ok, true, decrypted.quickCheck)
+  assert.equal(decrypted.encrypted, true)
+
+  const wrong = await f.server.request('POST', '/api/library/db-backups/drill', {
+    name: created.encrypted, passphrase: 'not the passphrase',
+  })
+  assert.equal(wrong.status, 400)
+  assert.match(wrong.body.error, /Wrong passphrase/)
+
+  const short = await f.server.request('POST', '/api/library/db-backups/encrypted', { passphrase: 'short' })
+  assert.equal(short.status, 400)
+  assert.match(short.body.error, /at least 8/)
+})

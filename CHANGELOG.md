@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Passphrase-encrypted copies of the newest database snapshot (AES-256-GCM,
+  scrypt, passphrase never stored) from Settings → Database backups or
+  `npm run backup:tool -- encrypt/decrypt`.
+- Restore drill: `quick_check` and row counts against a snapshot (plain or
+  encrypted) without touching the live database, in the same settings panel or
+  via `npm run backup:tool -- drill`.
+
 ## [0.2.0] - 2026-11-21
 
 First tagged release. The notes group the work that landed since the project
