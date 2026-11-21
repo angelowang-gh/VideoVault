@@ -1,5 +1,5 @@
 import { enqueueOfflineProgress } from './offline-progress'
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ScanJobState, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, OnlineMetadataProposal, OnlineMetadataStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, AboutInfo, UpdateCheckResult, EncryptedBackupResult, EncryptedBackupEntry, BackupDrillResult, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo, SavedFilterInfo, OnlineSubtitleSearch, ShareLink, CreatedShareLink } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ScanJobState, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, OnlineMetadataProposal, OnlineMetadataStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, AboutInfo, UpdateCheckResult, EncryptedBackupResult, EncryptedBackupEntry, BackupDrillResult, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo, SavedFilterInfo, OnlineSubtitleSearch, ShareLink, CreatedShareLink, TagSuggestionResult, TagSuggestionApplyResult } from './types'
 
 const BASE = '/api'
 
@@ -151,6 +151,16 @@ export const api = {
     request<CreatedShareLink>('/shares', { method: 'POST', body: JSON.stringify({ videoId, expiresInDays }) }),
   revokeShareLink: (id: string) =>
     request<{ id: string }>(`/shares/${encodeURIComponent(id)}`, { method: 'DELETE', body: '{}' }),
+
+  // Rule-based tag suggestions. The preview is aggregate-only; apply recomputes
+  // server-side and rejects names that no longer have a suggestion.
+  getTagSuggestions: (signal?: AbortSignal) =>
+    request<TagSuggestionResult>('/tags/suggestions', { signal }),
+  applyTagSuggestions: (tags: string[]) =>
+    request<TagSuggestionApplyResult>('/tags/suggestions/apply', {
+      method: 'POST',
+      body: JSON.stringify({ tags }),
+    }),
 
   // --- Household profiles (watch progress / rating / favorite per member) ---
   getProfiles: (signal?: AbortSignal) => request<{ profiles: ProfileInfo[]; current: string }>('/profiles', { signal }),

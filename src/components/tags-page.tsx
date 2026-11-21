@@ -2,11 +2,12 @@ import { useState } from 'react'
 import { api, canManage } from '@/lib/api'
 import { useApp } from '@/lib/store'
 import { useIsTouchDevice } from '@/lib/use-touch'
-import { ChevronDown, ChevronRight, Pencil, Plus, Tags, Trash2 } from 'lucide-react'
+import { ChevronDown, ChevronRight, Pencil, Plus, Sparkles, Tags, Trash2 } from 'lucide-react'
 import { ColorPicker, getTagColorStyle } from './tag-badge'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
+import { TagSuggestionsDialog } from './tag-suggestions-dialog'
 import { cn } from '@/lib/utils'
 import type { Tag } from '@/lib/types'
 
@@ -58,6 +59,7 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
   const [editId, setEditId] = useState<string | null>(null)
   const [editName, setEditName] = useState('')
   const [editColor, setEditColor] = useState('')
+  const [showSuggestions, setShowSuggestions] = useState(false)
   // Touch devices have no hover: pill actions must stay visible.
   const isTouch = useIsTouchDevice()
 
@@ -202,10 +204,20 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
           <h2 className="text-sm font-semibold text-foreground">Tags</h2>
           <span className="text-xs text-muted-foreground">{tags.length}</span>
         </div>
-        <Button variant="outline" size="sm" onClick={() => setShowCreate(!showCreate)}>
-          <Plus className="h-3.5 w-3.5 mr-1" />
-          New Tag
-        </Button>
+        <div className="flex items-center gap-2">
+          {/* Suggestions create tags and attach them library-wide: manager only,
+              matching the server guard. */}
+          {canManage() && (
+            <Button variant="outline" size="sm" onClick={() => setShowSuggestions(true)}>
+              <Sparkles className="h-3.5 w-3.5 mr-1" />
+              Suggest
+            </Button>
+          )}
+          <Button variant="outline" size="sm" onClick={() => setShowCreate(!showCreate)}>
+            <Plus className="h-3.5 w-3.5 mr-1" />
+            New Tag
+          </Button>
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto scrollbar-thin p-6">
@@ -272,6 +284,7 @@ export function TagsPage({ onSelectTag }: { onSelectTag: (id: string) => void })
         )}
       </div>
       {dialog}
+      {showSuggestions && <TagSuggestionsDialog onClose={() => setShowSuggestions(false)} />}
     </div>
   )
 }

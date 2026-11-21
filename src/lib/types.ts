@@ -56,6 +56,27 @@ export interface CreatedShareLink extends ShareLink {
   url: string
 }
 
+// Rule-based tag suggestions (resolution / decade / duration). The server only
+// returns aggregates; applying recomputes the rules, so the preview can be stale.
+export type TagSuggestionRule = 'resolution' | 'decade' | 'duration'
+
+export interface TagSuggestion {
+  tag: string
+  rule: TagSuggestionRule
+  reason: string
+  count: number
+  examples: string[]
+}
+
+export interface TagSuggestionResult {
+  videos: number
+  suggestions: TagSuggestion[]
+}
+
+export interface TagSuggestionApplyResult {
+  applied: Array<{ tag: string; count: number; created: boolean }>
+}
+
 export interface VideoMeta {
   cover?: VideoCover
   width?: number

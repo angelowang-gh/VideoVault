@@ -213,3 +213,32 @@ test('unknown tags and malformed requests are rejected without saving', async t 
   assert.deepEqual(f.server.writes, [], 'rejected requests must not write any JSON-era files')
   assert.deepEqual(f.server.state.getState(), before, 'rejected requests must not change stored data')
 })
+
+test('rule suggestions preview decades, then apply creates one tag and converges', async t => {
+  const f = await fixture(t)
+  const { a, b } = f.videos
+  await f.api('PUT', `/api/videos/${a}/meta`, { year: 1994 })
+  await f.api('PUT', `/api/videos/${b}/meta`, { year: 1995 })
+
+  const preview = await f.api('GET', '/api/tags/suggestions')
+  const decade = preview.suggestions.find(suggestion => suggestion.tag === '1990s')
+  assert.ok(decade, 'both years fall in the 1990s bucket')
+  assert.equal(decade.count, 2)
+  assert.deepEqual([...decade.examples].sort(), ['a.mp4', 'b.mp4'])
+  assert.equal(decade.reason, 'Release decade')
+
+  const applied = await f.api('POST', '/api/tags/suggestions/apply', { tags: ['1990s'] })
+  assert.equal(applied.applied.length, 1)
+  assert.deepEqual(applied.applied[0], { tag: '1990s', count: 2, created: true })
+  const tags = await f.api('GET', '/api/tags')
+  const created = tags.find(tag => tag.name === '1990s')
+  assert.ok(created, 'the missing tag is created once')
+  assert.ok((await readTagsFor(f, a)).includes(created.id))
+  assert.ok((await readTagsFor(f, b)).includes(created.id))
+
+  // Re-running converges: videos already carrying the tag are not proposed again.
+  const again = await f.api('GET', '/api/tags/suggestions')
+  assert.equal(again.suggestions.some(suggestion => suggestion.tag === '1990s'), false)
+  // A stale preview cannot write an arbitrary tag name.
+  await f.api('POST', '/api/tags/suggestions/apply', { tags: ['1990s'] }, 409)
+})

@@ -8,6 +8,7 @@ import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
 import { capabilityAtLeast } from '../core/capability'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
 import { resolveProfileId } from '../core/profiles'
+import { suggestTags, type SuggestionInput, type SuggestionRule } from '../core/tag-suggestions'
 
 // --- Shared write guards ---
 // Every route in this module mutates shared library state, so they all pass
@@ -489,6 +490,92 @@ app.post('/api/videos/batch-tags', (req, res) => {
     }
   })
   res.json({ success: true, data: { updated } })
+})
+// --- Rule-based tag suggestions ---
+// Only videos carrying a probed fact can produce a suggestion (height, year or
+// duration), so this iterates videoMeta instead of walking the snapshot. The
+// apply step recomputes the rules server-side and only accepts names that still
+// exist, so a stale preview cannot write arbitrary tags.
+const SUGGESTION_APPLY_LIMIT = 40
+const SUGGESTION_COLORS: Record<SuggestionRule, string> = { resolution: 'blue', decade: 'teal', duration: 'orange' }
+
+function suggestionInputs(data: AppData): SuggestionInput[] {
+  const namesById = new Map(data.tags.map(tag => [tag.id, tag.name]))
+  const inputs: SuggestionInput[] = []
+  for (const [videoId, meta] of Object.entries(data.videoMeta)) {
+    const info = findVideo(data, videoId)
+    if (!info) continue
+    inputs.push({
+      videoId,
+      name: info.name,
+      meta,
+      tagNames: (data.videoTags[videoId] ?? [])
+        .map(tagId => namesById.get(tagId))
+        .filter((name): name is string => Boolean(name)),
+    })
+  }
+  return inputs
+}
+
+app.get('/api/tags/suggestions', (req, res) => {
+  if (!capabilityAtLeast(req, 'manager')) {
+    res.status(403).json({ success: false, error: MANAGER_DENIED })
+    return
+  }
+  const inputs = suggestionInputs(loadData())
+  const suggestions = suggestTags(inputs).map(suggestion => ({
+    tag: suggestion.tag,
+    rule: suggestion.rule,
+    reason: suggestion.reason,
+    count: suggestion.videoIds.length,
+    examples: suggestion.examples,
+  }))
+  res.json({ success: true, data: { videos: inputs.length, suggestions } })
+})
+
+app.post('/api/tags/suggestions/apply', (req, res) => {
+  if (!guardWrite(req, res)) return
+  const requested = (req.body ?? {}).tags
+  if (!Array.isArray(requested) || requested.length === 0 || requested.length > SUGGESTION_APPLY_LIMIT
+    || !requested.every((tag: unknown) => typeof tag === 'string' && tag.trim().length > 0 && tag.length <= 60)) {
+    res.status(400).json({ success: false, error: `tags must contain 1-${SUGGESTION_APPLY_LIMIT} names` })
+    return
+  }
+  const data = loadData()
+  const inputs = suggestionInputs(data)
+  const byTag = new Map(suggestTags(inputs, Number.MAX_SAFE_INTEGER).map(suggestion => [suggestion.tag.toLowerCase(), suggestion]))
+  const names = [...new Set<string>(requested.map((tag: string) => tag.trim()))]
+  const unknown = names.filter((name: string) => !byTag.has(name.toLowerCase()))
+  if (unknown.length > 0) {
+    res.status(409).json({ success: false, error: `No current suggestions for: ${unknown.join(', ')}. Refresh and try again.` })
+    return
+  }
+  const applied: Array<{ tag: string; count: number; created: boolean }> = []
+  withDbTransaction(() => {
+    for (const name of names) {
+      const suggestion = byTag.get(name.toLowerCase())!
+      // Reuse a tag with the same name (any casing) instead of creating a twin.
+      let tag = data.tags.find(candidate => candidate.name.toLowerCase() === name.toLowerCase())
+      let created = false
+      if (!tag) {
+        tag = { id: uuidv4(), name: suggestion.tag, color: SUGGESTION_COLORS[suggestion.rule] }
+        data.tags.push(tag)
+        persistTags()
+        created = true
+      }
+      let count = 0
+      for (const videoId of suggestion.videoIds) {
+        const current = new Set(data.videoTags[videoId] ?? [])
+        if (current.has(tag.id)) continue
+        current.add(tag.id)
+        data.videoTags[videoId] = [...current]
+        persistVideoTags(videoId)
+        count++
+      }
+      applied.push({ tag: tag.name, count, created })
+    }
+  })
+  res.json({ success: true, data: { applied } })
 })
 // --- Countries & Scenes lists ---
 app.get('/api/countries', (_req, res) => {

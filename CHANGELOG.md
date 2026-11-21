@@ -48,6 +48,11 @@
   also reports the SQLite files (main + WAL/SHM), the summed derived-cache
   bytes and the data volume's free/total space, and the panel shows how much a
   cleanup pass could free under the current per-tier limits.
+- Rule-based tag suggestions on the Tags page: 4K/1080p/720p from height,
+  release decades from the year, and Long (≥ 2.5 h) / Short (≤ 10 min) from
+  duration. The preview only counts videos missing the tag, applying creates
+  missing tags and attaches them in one transaction, and the server recomputes
+  the rules on apply (stale selections are rejected) so repeated runs converge.
 - Diagnostics bundle from Settings → About: log tail, health, version, settings
   presence and library counts in one JSON, with home/data/media paths replaced
   by placeholders and credential-like pairs redacted. Host-only.
