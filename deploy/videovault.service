@@ -1,0 +1,51 @@
+# VideoVault systemd unit template.
+#
+#   1. install the app at /opt/videovault (checkout + `npm ci --omit=dev` +
+#      `npm run build`, or unpack the portable-style tree),
+#   2. create the service user and data directory:
+#        useradd --system --home /var/lib/videovault --shell /usr/sbin/nologin videovault
+#        install -d -o videovault -g videovault /var/lib/videovault
+#   3. copy this file to /etc/systemd/system/videovault.service, adjust the
+#      paths below, then:
+#        systemctl daemon-reload && systemctl enable --now videovault
+#
+# Optional overrides live in /etc/videovault.env (PORT, VIDEOVAULT_BIND,
+# VIDEOVAULT_PASSWORD, ...). That file is read as root and must stay 0600.
+[Unit]
+Description=VideoVault local video library
+Documentation=https://github.com/your-org/videovault
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=videovault
+Group=videovault
+WorkingDirectory=/opt/videovault
+EnvironmentFile=-/etc/videovault.env
+Environment=NODE_ENV=production
+# process.cwd()/data would live inside the checkout; point runtime data at the
+# state directory instead so upgrades can replace /opt/videovault safely.
+Environment=VIDEOVAULT_DATA_DIR=/var/lib/videovault
+# Without an access password the service binds 127.0.0.1 only. Uncomment to
+# trust the LAN without one (same as the app's "Trust this network"), or set a
+# password in the app instead.
+#Environment=VIDEOVAULT_TRUST_LAN=1
+# `node --import tsx` runs the TypeScript server directly, exactly like
+# `npm start` but without the rebuild step (dist/ is built at install time).
+ExecStart=/usr/bin/node --import tsx server/index.ts
+Restart=on-failure
+RestartSec=5
+# SIGTERM triggers the graceful drain (in-flight requests, ffmpeg children,
+# WAL checkpoint). 30s leaves headroom over the default 3.5s HTTP drain.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+# Modest hardening; ProtectSystem=strict would need every media path listed in
+# ReadWritePaths, and library folders vary per install.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

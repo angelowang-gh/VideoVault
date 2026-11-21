@@ -22,6 +22,7 @@ async function start() {
       hasPassword: version.hasPassword,
       dlnaEnabled: version.dlnaEnabled,
       bindLoopback: version.bindLoopback,
+      lanTrusted: version.lanTrusted,
     })
   } catch {
     applyClientContext(guessLocalClient())

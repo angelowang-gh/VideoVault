@@ -10,6 +10,7 @@ import {
   loginRateLimited, noteLoginFailure, noteLoginSuccess,
 } from '../core/auth'
 import { clientKey } from '../core/access'
+import { isLanTrusted, envTrustsLan, setLanTrusted, shouldBindLoopback, applyLanBinding } from '../core/exposure'
 import { logInfo, logWarn } from '../core/logger'
 
 // --- /auth: the password gate's own surface ---
@@ -157,6 +158,10 @@ app.get('/auth/status', (req, res) => {
       enabled: hasPassword(),
       authenticated: requestAuthenticated(req) || !hasPassword(),
       managerPasswordEnabled: hasManagerPassword(),
+      // Exposure posture: the settings panel shows whether other devices can
+      // reach this install and offers the explicit opt-in when they cannot.
+      lanTrusted: isLanTrusted(),
+      bindLoopback: shouldBindLoopback(hasPassword()),
     },
   })
 })
@@ -215,11 +220,54 @@ app.post('/auth/password', express.json({ limit: '8kb' }), (req, res) => {
   // removes it from renderers that already listed it). Startup refuses to
   // announce while a password is set; this closes the reverse order.
   if (hasPassword()) stopDlna()
+  // Setting a password is one of the two legal ways to open the LAN, so move
+  // the listener now. Removing the password again tightens it back to loopback
+  // unless this network was explicitly trusted.
+  applyLanBinding(hasPassword())
+  const lanOpen = !shouldBindLoopback(hasPassword())
   res.json({
     success: true,
-    data: { enabled: hasPassword(), message: !hasPassword()
-      ? 'Access password removed — LAN access is open again; turn DLNA back on to announce this server'
-      : wasEnabled ? 'Access password changed — all devices must sign in again'
-      : 'Access password enabled — DLNA discovery stopped' },
+    data: { enabled: hasPassword(), bindLoopback: !lanOpen, message: hasPassword()
+      ? (wasEnabled ? 'Access password changed — all devices must sign in again'
+        : 'Access password enabled — LAN access is on, DLNA discovery stopped')
+      : (lanOpen
+        ? 'Access password removed — this network is trusted, so LAN devices stay connected'
+        : 'Access password removed — the server is back to this machine only; trust the network to allow LAN devices') },
   })
+})
+
+// Explicit opt-in to the old behaviour: no password, but every device on this
+// network may read and edit the library. Host-only, persisted, and applied to
+// the running listener immediately so the user does not have to restart.
+app.post('/auth/trust-lan', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'LAN trust can only be changed from the host machine' })
+    return
+  }
+  if (envTrustsLan()) {
+    res.json({
+      success: true,
+      data: {
+        lanTrusted: true,
+        bindLoopback: shouldBindLoopback(hasPassword()),
+        message: 'LAN access is already enabled by VIDEOVAULT_TRUST_LAN',
+      },
+    })
+    return
+  }
+  setLanTrusted(true)
+  logInfo(`[security] LAN trust enabled from the host (${clientKey(req)})`)
+  const pinned = shouldBindLoopback(hasPassword())
+  res.json({
+    success: true,
+    data: {
+      lanTrusted: true,
+      bindLoopback: pinned,
+      message: pinned
+        ? 'LAN trust saved, but VIDEOVAULT_BIND=loopback keeps this server on the host machine'
+        : 'LAN access enabled — other devices on this network can now open this library',
+    },
+  })
+  // Let the response above leave over the old listener before moving it.
+  applyLanBinding(hasPassword())
 })

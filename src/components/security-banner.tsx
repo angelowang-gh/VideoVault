@@ -1,13 +1,15 @@
-import { useState } from 'react'
-import { ShieldAlert, X } from 'lucide-react'
-import { clientSecurity } from '@/lib/api'
+import { useEffect, useState } from 'react'
+import { ShieldAlert, Loader2, X } from 'lucide-react'
+import { clientSecurity, trustLan } from '@/lib/api'
 import { useApp } from '@/lib/store'
+import { toast } from '@/components/ui/toast'
 
-// One-time first-run banner for the one configuration the UI must surface
-// loudly: no access password while the server listens on every interface —
-// any device on the LAN can browse, play and edit metadata. Dismissible; the
-// choice is remembered for this browser. A loopback-only deployment or a
-// password-protected one never sees it.
+// First-run exposure decision. A fresh install has no access password, so the
+// server deliberately listens on loopback only: other devices cannot reach it
+// until the host picks one of the two ways to open the LAN — set a password, or
+// explicitly trust this network. The banner disappears once either choice is
+// made; a loopback-pinned deployment (VIDEOVAULT_BIND) never offers the trust
+// action and is reduced to the password route.
 const DISMISSED_KEY = 'videovault-security-banner-dismissed'
 
 export function SecurityBanner() {
@@ -15,7 +17,16 @@ export function SecurityBanner() {
   const [dismissed, setDismissed] = useState(() => {
     try { return localStorage.getItem(DISMISSED_KEY) === '1' } catch { return true }
   })
-  const open = !clientSecurity.hasPassword && !clientSecurity.bindLoopback && !dismissed
+  const [trusted, setTrusted] = useState(false)
+  const [busy, setBusy] = useState(false)
+  // The settings panel can resolve the question too; it announces the change
+  // so the banner does not keep claiming the LAN is closed.
+  useEffect(() => {
+    const settle = () => setTrusted(true)
+    window.addEventListener('vv:security-changed', settle)
+    return () => window.removeEventListener('vv:security-changed', settle)
+  }, [])
+  const open = !clientSecurity.hasPassword && !clientSecurity.lanTrusted && !trusted && !dismissed
   if (!open) return null
 
   const dismiss = () => {
@@ -23,27 +34,51 @@ export function SecurityBanner() {
     setDismissed(true)
   }
 
+  const trust = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const result = await trustLan()
+      setTrusted(true)
+      toast(result.message, 'success')
+    } catch (err) {
+      toast(`Could not enable LAN access: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div role="status" className="mx-4 mt-3 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-sm">
       <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
       <p className="min-w-0 flex-1 text-foreground">
-        No access password is set and the server listens on every network interface — any device on this
-        network can browse, play and edit metadata.{' '}
+        This server is listening on <span className="font-medium">127.0.0.1 only</span> — other devices on the
+        network cannot open the library yet. Set an access password, or explicitly trust this network if every
+        device on it should be able to browse and edit.
+      </p>
+      <div className="flex shrink-0 items-center gap-2">
         <button
           onClick={() => { dismiss(); setShowSettings(true) }}
           className="font-medium text-amber-400 underline underline-offset-2 hover:text-amber-300"
         >
-          Set an access password
-        </button>{' '}
-        or bind the server to loopback if this is a shared network.
-      </p>
-      <button
-        onClick={dismiss}
-        aria-label="Dismiss"
-        className="shrink-0 rounded-md p-1 text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
-      >
-        <X className="h-4 w-4" />
-      </button>
+          Set a password
+        </button>
+        <button
+          onClick={() => void trust()}
+          disabled={busy}
+          className="inline-flex items-center gap-1 rounded-md border border-amber-500/50 px-2 py-1 text-xs font-medium text-amber-300 transition-smooth hover:bg-amber-500/15 disabled:opacity-50"
+        >
+          {busy && <Loader2 className="h-3 w-3 animate-spin" />}
+          Trust this network
+        </button>
+        <button
+          onClick={dismiss}
+          aria-label="Dismiss"
+          className="shrink-0 rounded-md p-1 text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
     </div>
   )
 }

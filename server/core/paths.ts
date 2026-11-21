@@ -4,7 +4,15 @@ import path from 'path'
 // Data file path. The SQLite database is the single source of truth; the two
 // legacy JSON paths are only read once during the automatic migration and then
 // renamed aside.
-const DATA_DIR = path.join(process.cwd(), 'data')
+//
+// VIDEOVAULT_DATA_DIR moves the whole runtime directory elsewhere. Containers
+// and service managers mount a dedicated volume for it (/data, /var/lib/...),
+// where deriving it from the working directory would bury it inside the image
+// layer or the read-only install path. Relative values resolve against the
+// working directory, so `VIDEOVAULT_DATA_DIR=data` keeps the historical layout.
+const DATA_DIR = process.env.VIDEOVAULT_DATA_DIR
+  ? path.resolve(process.cwd(), process.env.VIDEOVAULT_DATA_DIR)
+  : path.join(process.cwd(), 'data')
 const DB_FILE = path.join(DATA_DIR, 'videovault.db')
 // Persisted encoder-probe result: the second cold start must not re-pay the
 // hardware probing cost before the first playable segment.

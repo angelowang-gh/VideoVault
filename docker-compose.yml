@@ -1,0 +1,38 @@
+# VideoVault on Docker / NAS.
+#
+#   VIDEOVAULT_MEDIA_DIR=/volume1/video docker compose up -d --build
+#
+# The media directory is mounted read-write on purpose: delete-to-trash,
+# "convert to web copy" and subtitle upload all write beside the source file.
+# Mount it :ro only if that whole group of actions is meant to answer 403.
+services:
+  videovault:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: videovault:0.1.0
+    container_name: videovault
+    restart: unless-stopped
+    # The container always listens on 3001; PORT only changes the host side.
+    # Do not set VIDEOVAULT_BIND=loopback here: inside the container that would
+    # bind 127.0.0.1 and the published port would answer nothing.
+    ports:
+      - "${VIDEOVAULT_HOST_PORT:-3001}:3001"
+    environment:
+      VIDEOVAULT_DATA_DIR: /data
+      # Publishing a port is already an explicit "this network may use it"
+      # decision, and a container cannot reach a LAN user through the
+      # loopback-only default. Drop this line and set an access password in the
+      # app instead if every device should sign in.
+      VIDEOVAULT_TRUST_LAN: "1"
+    volumes:
+      - ./data:/data
+      - ${VIDEOVAULT_MEDIA_DIR:-./media}:/media
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    # Long transcodes and the shutdown drain both need more than the 10s default.
+    stop_grace_period: 30s

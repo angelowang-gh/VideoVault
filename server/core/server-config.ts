@@ -3,7 +3,10 @@
 
 // VIDEOVAULT_BIND=loopback restricts the listener to 127.0.0.1 — the strictest
 // stance for a host-only deployment where no other machine may even connect.
-// The default stays all interfaces: the LAN is this app's audience.
+// This is no longer the only gate: core/exposure keeps a fresh, password-less
+// install on loopback until the user sets a password, trusts the LAN in the
+// app, or declares VIDEOVAULT_TRUST_LAN=1. This flag still pins the listener
+// regardless of those choices.
 export const BIND_LOOPBACK = process.env.VIDEOVAULT_BIND === 'loopback'
 
 // Forwarded headers are zero-trust by default: X-Forwarded-For is trivially

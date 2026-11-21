@@ -41,10 +41,53 @@ Open <http://localhost:3001>. Override the port with `PORT`.
 
 > Do not deploy a copied `dist/` from an older build: `public/sw.js`, the icons and other non-hashed assets are only synced into `dist/` at build time. To reuse an existing build deliberately, run `npx tsx server/index.ts`.
 
+## Deployment
+
+**Docker / NAS**
+
+```bash
+VIDEOVAULT_MEDIA_DIR=/volume1/video docker compose up -d --build
+```
+
+The multi-stage `Dockerfile` compiles the native dependencies inside the image, so the host needs nothing but Docker. Runtime data is bind-mounted at `./data` (container `/data`), the media directory at `/media` (add it under Settings → Scan paths). The media mount is read-write because trash, "convert to web copy" and subtitle upload all write next to the source. Do not set `VIDEOVAULT_BIND=loopback` inside the container: the published port would answer nothing. The healthcheck polls `/api/health`; override the host port with `VIDEOVAULT_HOST_PORT`.
+
+**systemd**
+
+Install the app under `/opt/videovault`, create the `videovault` user and `/var/lib/videovault`, then use the template [deploy/videovault.service](deploy/videovault.service). It runs `node --import tsx server/index.ts` against the pre-built frontend and reads optional overrides from `/etc/videovault.env` (see [.env.example](.env.example)).
+
+**Windows portable package**
+
+Run `npm run package:win` on a Windows host with Node 22+. The output in `release/VideoVault-<version>-win-x64/` bundles `node.exe`, the built frontend, the server and production dependencies. Double-click **Start VideoVault.vbs** to start it without a console window and open the browser once `/api/health` responds; `VideoVault.cmd` does the same with visible output. The package ships `build-info.json` (commit, build time, SHA-256 of every `dist/` file) and the server refuses to start when `dist/` does not match it — replace a frontend by rebuilding the package, never by copying another build's `dist/`. Runtime data stays in `data/` inside the package folder.
+
+**Environment variables**
+
+The server does **not** read `.env` automatically; export variables in the shell, use a systemd `EnvironmentFile` or the compose `environment:` block. [.env.example](.env.example) documents everything.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PORT` | `3001` | HTTP port; the Vite dev proxy reads the same value |
+| `VIDEOVAULT_DATA_DIR` | `./data` | Runtime data directory (database, thumbnails, HLS cache, logs, models) |
+| `VIDEOVAULT_BIND` | policy | `loopback` always binds 127.0.0.1 only |
+| `VIDEOVAULT_TRUST_LAN` | off | `1` / `true` explicitly trusts the LAN without a password (containers/services) |
+| `VIDEOVAULT_PASSWORD` | unset | Startup access password, overriding the settings panel |
+| `VIDEOVAULT_ALLOWED_HOSTS` | empty | Extra allowed Host values, comma separated, `*.example.com` matches subdomains |
+| `VIDEOVAULT_TRUST_PROXY` | off | `1` / `true` trusts `X-Forwarded-*`; the proxy then owns access control |
+| `VIDEOVAULT_TRUST_PROXY_HOPS` | `1` | Trusted proxy hops (1–10), counted from the connecting side |
+| `VIDEOVAULT_SHUTDOWN_DRAIN_MS` | `3500` | Milliseconds to wait for in-flight requests after SIGINT/SIGTERM |
+| `VIDEOVAULT_FACE_THREADS` | half the CPU cores | Face inference threads; the settings panel wins |
+| `VIDEOVAULT_FFMPEG_BG_THREADS` | half the CPU cores | Decode threads for background transcode/thumbnails |
+| `VIDEOVAULT_FACE_PIPELINE` | on | `0` disables automatic face analysis |
+| `VIDEOVAULT_META_BACKFILL` | on | `0` disables metadata backfill |
+| `VIDEOVAULT_SCENE_UPGRADE` | on | `0` keeps random shots instead of upgrading them to scene chapters |
+| `VIDEOVAULT_DUPLICATES_PAUSED` | not paused | `1` starts with on-demand duplicate checks paused |
+| `HTTPS_PROXY` / `NO_PROXY` | unset | The face model download honours the standard proxy variables |
+
+
 ## LAN access
 
-- The server listens on every interface; other devices use `http://<host-ip>:3001`.
-- Set an access password in Settings to require sign-in from the network.
+- A fresh install without an access password listens on `127.0.0.1` only — other devices cannot connect. Open the LAN either by setting an access password, or by choosing **Trust this network** in the first-run banner / Settings → Access Password. `VIDEOVAULT_TRUST_LAN=1` pre-sets that trust for containers and service deployments; `VIDEOVAULT_BIND=loopback` always pins the listener.
+- With a password, other devices use `http://<host-ip>:3001` and sign in once at `/auth`. Session cookies are `HttpOnly; SameSite=Strict`.
+- Writes without an `Origin` header must carry `X-VideoVault-Client: 1` (the SPA sends it automatically; scripts must add it).
 - Host-only actions (delete, screenshot generation, transcoding, backup restore, …) answer 403 elsewhere.
 
 ## Data

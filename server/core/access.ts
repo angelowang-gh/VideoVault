@@ -191,21 +191,23 @@ function linkableAllowedHosts(): string[] {
 // the host gate closes the DNS rebinding route on top.
 // Process-launching and file-touching routes keep the strict local rule.
 //
-// A request with no Origin header is trusted as a write, subject to the same
-// Host whitelist. Browsers always send Origin on cross-origin fetch/form
-// POSTs, so this does not open a CSRF hole; what it does mean is that
-// curl/Python/any LAN script is treated exactly like the SPA when no access
-// password is set. That is deliberate — Origin can constrain browsers, never
-// local processes — but it is the reason a password-less deployment must stay
-// off the public internet. See README "本地使用" for the same statement in
-// user-facing terms.
+// A request with no Origin header is only trusted as a write when it carries
+// the client header every VideoVault frontend sends. Browsers always send
+// Origin on cross-origin fetch/form POSTs, so a foreign page cannot satisfy
+// this by omission; what the header does change is that curl/Python/any LAN
+// script must opt in explicitly instead of being treated exactly like the SPA.
+// Origin can constrain browsers, never local processes, which is why the
+// no-password deployment is additionally pinned to loopback by core/exposure
+// unless this network was explicitly trusted.
+const CLIENT_HEADER = 'X-VideoVault-Client'
+
 function isTrustedWriteRequest(req: express.Request): boolean {
   if (isLocalControlRequest(req)) return true
   // Re-checking the Host here keeps each route's verdict self-contained even
   // if the global gate is ever bypassed by a direct router mount.
   if (!hostAllowed(req.get('Host'))) return false
   const origin = req.get('Origin')
-  if (origin === undefined) return true
+  if (origin === undefined) return req.get(CLIENT_HEADER) === '1'
   try {
     const url = new URL(origin)
     return ['http:', 'https:'].includes(url.protocol)

@@ -1,0 +1,32 @@
+# Everything the image builds itself, or never needs to see.
+node_modules
+dist
+data
+release
+
+# Repositories and tooling state
+.git
+.github
+.vs
+.qoder
+.zcode
+.workbuddy
+.trae-html-share-packages
+
+# Local scratch and screenshots
+*.tsbuildinfo
+test-*.log
+tmp-*.log
+build.log
+tmp-*.mjs
+tmp-*.txt
+vv-*.mjs
+vv-*.json
+screenshot*.png
+vibe_images
+.screenshots
+
+# Secrets stay out of the build context
+.env
+.env.*
+!.env.example

@@ -244,7 +244,10 @@ test('document navigations bounce to the login page, /auth itself stays open', a
 
   const status = await f.server.request('GET', '/auth/status', { remoteAddress: LAN_CLIENT })
   assert.equal(status.status, 200)
-  assert.deepEqual(status.body.data, { enabled: true, authenticated: false, managerPasswordEnabled: false })
+  assert.deepEqual(status.body.data, {
+    enabled: true, authenticated: false, managerPasswordEnabled: false,
+    lanTrusted: false, bindLoopback: false,
+  })
 })
 
 test('signing in with the right password grants a working session cookie', async t => {
@@ -259,7 +262,7 @@ test('signing in with the right password grants a working session cookie', async
   assert.equal(ok.response.status, 200, ok.response.text)
   assert.match(ok.cookie, /^vv_session=[0-9a-f]{64}$/)
   assert.match(ok.response.headers['set-cookie'][0], /HttpOnly/i)
-  assert.match(ok.response.headers['set-cookie'][0], /SameSite=Lax/)
+  assert.match(ok.response.headers['set-cookie'][0], /SameSite=Strict/)
 
   const browse = await f.server.request('GET', '/api/videos?limit=500', {
     remoteAddress: LAN_CLIENT,
@@ -267,10 +270,19 @@ test('signing in with the right password grants a working session cookie', async
   })
   assert.equal(browse.status, 200, browse.text)
 
-  const write = await f.server.request('PUT', ROUTE(f.id), {
+  // A write with no Origin header must now carry the client header: a LAN
+  // script is no longer silently equivalent to the SPA.
+  const headerless = await f.server.request('PUT', ROUTE(f.id), {
     body: { tagIds: [], meta: { rating: 5 } },
     remoteAddress: LAN_CLIENT,
     headers: { Cookie: ok.cookie },
+  })
+  assert.equal(headerless.status, 403, 'a headerless LAN write is refused')
+
+  const write = await f.server.request('PUT', ROUTE(f.id), {
+    body: { tagIds: [], meta: { rating: 5 } },
+    remoteAddress: LAN_CLIENT,
+    headers: { Cookie: ok.cookie, 'X-VideoVault-Client': '1' },
   })
   assert.equal(write.status, 200, write.text)
   // Ratings are per profile: the session's member slice (the default member —
@@ -332,7 +344,10 @@ test('password changes and removal behave like the settings panel expects', asyn
   assert.equal(open.status, 200, 'removing the password restores open-LAN mode')
 
   const status = await f.server.request('GET', '/auth/status', { remoteAddress: LAN_CLIENT })
-  assert.deepEqual(status.body.data, { enabled: false, authenticated: true, managerPasswordEnabled: false })
+  assert.deepEqual(status.body.data, {
+    enabled: false, authenticated: true, managerPasswordEnabled: false,
+    lanTrusted: false, bindLoopback: true,
+  })
 })
 
 test('a set password pins DLNA off at both the switch and the HTTP surface', async t => {

@@ -179,14 +179,19 @@ test('a foreign Host is refused before auth, a local one passes, ports are ignor
   assert.equal((await f.server.request('GET', '/api/videos', { host: `${os.hostname().toLowerCase()}:59999` })).status, 200)
 })
 
-test('the no-Origin LAN write trust never applies to a foreign Host', async t => {
+test('the client-header write trust never applies to a foreign Host', async t => {
   const f = await fixture(t)
   const route = `/api/videos/${f.id}/classification`
   const body = { body: { tagIds: [], meta: { rating: 4, country: 'Japan' } } }
-  // A LAN client (spoofed remote address) writing without Origin is trusted —
-  // but only when the Host names this machine.
+  // A LAN client writing without Origin is trusted only with the explicit
+  // client header — and only when the Host names this machine.
+  const headerless = await f.server.request('PUT', route, {
+    ...body, remoteAddress: '192.168.1.50', host: 'localhost:59999',
+  })
+  assert.equal(headerless.status, 403)
   const lan = await f.server.request('PUT', route, {
     ...body, remoteAddress: '192.168.1.50', host: 'localhost:59999',
+    headers: { 'X-VideoVault-Client': '1' },
   })
   assert.equal(lan.status, 200)
   // The identical write against a rebinding Host is refused although the SPA
@@ -194,6 +199,7 @@ test('the no-Origin LAN write trust never applies to a foreign Host', async t =>
   // no-Origin rule safe, so it applies here too.
   const rebound = await f.server.request('PUT', route, {
     ...body, remoteAddress: '192.168.1.50', host: REBINDING_HOST,
+    headers: { 'X-VideoVault-Client': '1' },
   })
   assert.equal(rebound.status, 403)
   // An Origin matching the foreign Host does not help either.

@@ -30,7 +30,7 @@ import { clearJob, journalJob, readJob } from '../core/job-journal'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
 import { isLocalControlRequest } from '../core/access'
 import { hasPassword, hasManagerPassword } from '../core/auth'
-import { BIND_LOOPBACK } from '../core/server-config'
+import { shouldBindLoopback, isLanTrusted } from '../core/exposure'
 import { requestCapability } from '../core/capability'
 import { resolveProfileId } from '../core/profiles'
 import { parseSearchQuery } from '../../src/lib/search-query'
@@ -67,7 +67,11 @@ app.get('/api/library-version', (req, res) => {
       managerPasswordEnabled: hasManagerPassword(),
       hasPassword: hasPassword(),
       dlnaEnabled: loadData().dlnaEnabled !== false,
-      bindLoopback: BIND_LOOPBACK,
+      // The *policy* verdict, not a probe of the current socket: after a change
+      // the listener is moved within a few hundred milliseconds, and the UI
+      // renders from this before that happens.
+      bindLoopback: shouldBindLoopback(hasPassword()),
+      lanTrusted: isLanTrusted(),
     },
   })
 })

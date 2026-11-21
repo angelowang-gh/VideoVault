@@ -11,6 +11,7 @@
     "dev:client": "vite",
     "dev:server": "tsx server/index.ts",
     "build": "tsc -b && vite build",
+    "package:win": "node scripts/package-windows.mjs",
     "typecheck": "tsc -b --pretty false",
     "lint": "eslint src server vite.config.ts",
     "serve": "npm run build && tsx server/index.ts",

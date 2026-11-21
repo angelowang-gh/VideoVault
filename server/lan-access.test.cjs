@@ -163,11 +163,20 @@ const LAN_CLIENT = '192.168.1.50'
 const CLASSIFY = id => ({ body: { tagIds: [], meta: { rating: 4, country: 'Japan' } } })
 const ROUTE = id => `/api/videos/${id}/classification`
 
-test('a LAN client can save tags and classification without an Origin header', async t => {
+test('a headerless LAN write is refused; the explicit client header is the allowlist', async t => {
   const f = await fixture(t)
+  const headerless = await f.server.request('PUT', ROUTE(f.id), {
+    ...CLASSIFY(f.id),
+    remoteAddress: LAN_CLIENT,
+  })
+  assert.equal(headerless.status, 403, 'a LAN script is no longer equivalent to the SPA by omission')
+  assert.match(headerless.body.error, /Library editing/)
+  assert.equal(f.server.state.getState().videoMeta[f.id]?.rating, undefined, 'rejected writes must not save')
+
   const response = await f.server.request('PUT', ROUTE(f.id), {
     ...CLASSIFY(f.id),
     remoteAddress: LAN_CLIENT,
+    headers: { 'X-VideoVault-Client': '1' },
   })
   assert.equal(response.status, 200, response.text)
   const state = f.server.state.getState()

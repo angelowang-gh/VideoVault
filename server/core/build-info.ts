@@ -1,0 +1,103 @@
+// Build fingerprint for packaged builds.
+//
+// `npm start` always rebuilds before serving, so a stale dist/ cannot happen
+// there. A portable/NAS package is different: the frontend is shipped
+// pre-built, and users (or an installer that only replaces part of the tree)
+// can leave an old dist/ next to a newer server. Non-hashed assets such as
+// public/sw.js and the icons only reach dist/ during a build, so mixing
+// versions silently keeps old frontend code alive.
+//
+// The packaging script writes build-info.json (version, commit, build time and
+// a sha256 per dist file). When that file exists the server refuses to start
+// unless dist/ still matches it. Unpackaged checkouts have no manifest and are
+// left untouched.
+import crypto from 'crypto'
+import fs from 'fs'
+import path from 'path'
+
+export const BUILD_INFO_FILE = 'build-info.json'
+
+export interface BuildFingerprintResult {
+  ok: boolean
+  // Human-readable refusal reason; only set when ok is false.
+  reason?: string
+}
+
+interface BuildInfoManifest {
+  version?: unknown
+  commit?: unknown
+  builtAt?: unknown
+  dist?: unknown
+}
+
+function sha256(file: string): string {
+  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+}
+
+// Verifies dist/ against the manifest written at packaging time. `root` is the
+// install directory (the process working directory in production).
+export function verifyBuildFingerprint(root: string = process.cwd()): BuildFingerprintResult {
+  const manifestPath = path.join(root, BUILD_INFO_FILE)
+  let raw: string
+  try {
+    raw = fs.readFileSync(manifestPath, 'utf8')
+  } catch {
+    // No manifest: a source checkout or a container image built by `npm run
+    // build` inside the image, where dist/ is guaranteed fresh.
+    return { ok: true }
+  }
+
+  let manifest: BuildInfoManifest
+  try {
+    manifest = JSON.parse(raw) as BuildInfoManifest
+  } catch (err) {
+    return { ok: false, reason: `${manifestPath} is not valid JSON (${(err as Error).message})` }
+  }
+
+  const dist = manifest.dist
+  if (!dist || typeof dist !== 'object' || Array.isArray(dist) || Object.keys(dist).length === 0) {
+    return { ok: false, reason: `${manifestPath} has no dist file hashes — rebuild the package` }
+  }
+  const entries = dist as Record<string, unknown>
+  if (typeof entries['index.html'] !== 'string') {
+    return { ok: false, reason: `${manifestPath} does not list dist/index.html — rebuild the package` }
+  }
+
+  for (const [relative, expected] of Object.entries(entries)) {
+    if (typeof expected !== 'string') {
+      return { ok: false, reason: `${manifestPath} has a malformed hash for dist/${relative}` }
+    }
+    const file = path.join(root, 'dist', relative)
+    let actual: string
+    try {
+      actual = sha256(file)
+    } catch {
+      return {
+        ok: false,
+        reason: `dist/${relative} is missing but the package manifest lists it — rebuild or replace the whole dist/ directory`,
+      }
+    }
+    if (actual !== expected) {
+      return {
+        ok: false,
+        reason: `dist/${relative} does not match the package build (expected ${expected.slice(0, 12)}…, found ${actual.slice(0, 12)}…) — the dist/ directory is from a different build`,
+      }
+    }
+  }
+
+  return { ok: true }
+}
+
+// Small summary line for the startup log, so an operator can tell which build
+// is running without opening build-info.json.
+export function describeBuild(root: string = process.cwd()): string | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(root, BUILD_INFO_FILE), 'utf8')) as BuildInfoManifest
+    const version = typeof parsed.version === 'string' ? parsed.version : 'unknown'
+    const commit = typeof parsed.commit === 'string' ? parsed.commit.slice(0, 12) : 'unknown'
+    const builtAt = typeof parsed.builtAt === 'string' ? parsed.builtAt : 'unknown'
+    return `v${version} (${commit}, built ${builtAt})`
+  } catch {
+    return null
+  }
+}

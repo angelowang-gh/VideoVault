@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { getAuthStatus, getAllowedHosts, setAccessPassword, setManagerPassword, clientSecurity } from '@/lib/api'
+import { getAuthStatus, getAllowedHosts, setAccessPassword, setManagerPassword, trustLan, clientSecurity } from '@/lib/api'
 import { Lock, Loader2, ShieldCheck, Tv, Wifi, WifiOff } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Button } from '../ui/button'
@@ -14,6 +14,8 @@ export function AccessSection() {
   const [enabled, setEnabled] = useState<boolean | null>(null)
   const [managerEnabled, setManagerEnabled] = useState<boolean | null>(null)
   const [allowedHosts, setAllowedHosts] = useState<string[] | null>(null)
+  const [lanTrusted, setLanTrusted] = useState(false)
+  const [loopback, setLoopback] = useState(true)
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
   const [busy, setBusy] = useState(false)
@@ -23,6 +25,8 @@ export function AccessSection() {
     getAuthStatus().then(data => {
       setEnabled(data.enabled)
       setManagerEnabled(data.managerPasswordEnabled)
+      setLanTrusted(data.lanTrusted)
+      setLoopback(data.bindLoopback)
     }).catch(() => setEnabled(null))
     getAllowedHosts().then(data => setAllowedHosts(data.hosts)).catch(() => setAllowedHosts(null))
   }, [])
@@ -60,9 +64,12 @@ export function AccessSection() {
     try {
       const result = await setAccessPassword(next)
       setEnabled(result.enabled)
+      setLoopback(result.bindLoopback)
       setPassword('')
       setConfirm('')
       toast(result.message, 'success')
+      // A password is the other way to settle the first-run question.
+      window.dispatchEvent(new Event('vv:security-changed'))
     } catch (err) {
       toast(`Failed to update access password: ${(err as Error).message}`, 'error')
     } finally {
@@ -90,9 +97,27 @@ export function AccessSection() {
   const remove = async () => {
     if (busy || enabled !== true) return
     const ok = await confirmDialog(
-      'Remove the access password?\nLAN devices will browse and play without signing in again, and DLNA sharing becomes available.',
+      'Remove the access password?\nThe server returns to this machine only unless this network is trusted, and DLNA sharing becomes available.',
     )
     if (ok) void save('')
+  }
+
+  // The second legal way to open the LAN: no password, every device trusted.
+  // Persisted by the server and applied to the running listener immediately.
+  const trust = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const result = await trustLan()
+      setLanTrusted(result.lanTrusted)
+      setLoopback(result.bindLoopback)
+      toast(result.message, 'success')
+      window.dispatchEvent(new Event('vv:security-changed'))
+    } catch (err) {
+      toast(`Could not enable LAN access: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
   }
 
   return (
@@ -101,20 +126,36 @@ export function AccessSection() {
         <Lock className="h-5 w-5 text-primary" />
         <h3 className="text-sm font-semibold text-foreground">Access Password</h3>
       </div>
-      <SecurityStatusCard passwordEnabled={enabled} />
+      <SecurityStatusCard passwordEnabled={enabled} lanTrusted={lanTrusted} loopback={loopback} />
       <p className="mb-3 text-xs text-muted-foreground">
-        With a password set, every browser on the LAN must sign in once at <code className="rounded bg-surface-hover px-1">/auth</code> before it can browse, stream, or write metadata. The host machine stays trusted without signing in. Sessions last 30 days; changing the password signs all devices out. While protection is on, DLNA sharing is disabled.
+        With a password set, every browser on the LAN must sign in once at <code className="rounded bg-surface-hover px-1">/auth</code> before it can browse, stream, or write metadata. The host machine stays trusted without signing in. Sessions last 30 days; changing the password signs all devices out. While protection is on, DLNA sharing is disabled. Without a password the server listens on this machine only unless the network is explicitly trusted (or started with <code className="rounded bg-surface-hover px-1">VIDEOVAULT_TRUST_LAN=1</code>).
       </p>
       {enabled === null ? (
         <div className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 animate-spin" /> Checking status…</div>
       ) : (
         <div className="space-y-3">
           <div className="flex items-center gap-2 text-xs">
-            <span className={cn('inline-block h-2 w-2 rounded-full', enabled ? 'bg-primary' : 'bg-muted-foreground/40')} />
-            <span className={enabled ? 'text-foreground' : 'text-muted-foreground'}>
-              {enabled ? 'Protection is on — LAN devices must sign in' : 'No password — LAN access is open (trusted-LAN mode)'}
+            <span className={cn('inline-block h-2 w-2 rounded-full', enabled || lanTrusted ? 'bg-primary' : 'bg-muted-foreground/40')} />
+            <span className={enabled || lanTrusted ? 'text-foreground' : 'text-muted-foreground'}>
+              {enabled ? 'Protection is on — LAN devices must sign in'
+                : lanTrusted ? 'No password — this network is trusted; every device can browse and edit'
+                : 'No password — this machine only; other devices cannot connect'}
             </span>
           </div>
+          {enabled === false && !lanTrusted && (
+            <div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-xs">
+              <span className="min-w-0 flex-1 text-amber-200/90">
+                To reach this library from a phone or TV without a password, trust this network explicitly.
+              </span>
+              <button
+                onClick={() => void trust()}
+                disabled={busy}
+                className="rounded-md border border-amber-500/50 px-2 py-1 text-xs font-medium text-amber-300 transition-smooth hover:bg-amber-500/15 disabled:opacity-40"
+              >
+                Trust this network
+              </button>
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-2">
             <input
               type="password"
@@ -218,9 +259,8 @@ export function AccessSection() {
 // used to live on separate pages. One card answers "am I exposed?" at a
 // glance; the loud case is an open (password-less) instance listening on
 // every interface.
-function SecurityStatusCard({ passwordEnabled }: { passwordEnabled: boolean | null }) {
+function SecurityStatusCard({ passwordEnabled, lanTrusted, loopback }: { passwordEnabled: boolean | null; lanTrusted: boolean; loopback: boolean }) {
   const dlnaOn = clientSecurity.dlnaEnabled
-  const loopback = clientSecurity.bindLoopback
   const exposed = passwordEnabled === false && !loopback
   return (
     <div className={cn(
@@ -240,7 +280,8 @@ function SecurityStatusCard({ passwordEnabled }: { passwordEnabled: boolean | nu
           <span>
             Access password:{' '}
             <span className={passwordEnabled ? 'text-foreground' : 'text-amber-400'}>
-              {passwordEnabled === null ? 'checking…' : passwordEnabled ? 'on' : 'off — LAN can browse and edit metadata'}
+              {passwordEnabled === null ? 'checking…' : passwordEnabled ? 'on'
+                : lanTrusted ? 'off — this network is explicitly trusted' : 'off — this machine only'}
             </span>
           </span>
         </li>
@@ -261,7 +302,7 @@ function SecurityStatusCard({ passwordEnabled }: { passwordEnabled: boolean | nu
       </ul>
       {exposed && (
         <p className="mt-2 text-[11px] text-amber-400">
-          Set an access password (below) or start with <code className="rounded bg-surface-hover px-1">VIDEOVAULT_BIND=loopback</code> if this network is shared.
+          This network is explicitly trusted without a password. Set an access password above to require sign-in.
         </p>
       )}
     </div>

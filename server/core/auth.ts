@@ -184,12 +184,12 @@ function destroyAllSessions(): void {
 export function sessionCookieHeader(req: express.Request, res: express.Response, token: string): void {
   const secure = req.secure ? '; Secure' : ''
   res.setHeader('Set-Cookie',
-    `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax${secure}; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`)
+    `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict${secure}; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`)
 }
 
 export function clearSessionCookieHeader(req: express.Request, res: express.Response): void {
   const secure = req.secure ? '; Secure' : ''
-  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax${secure}; Max-Age=0`)
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict${secure}; Max-Age=0`)
 }
 
 function readSessionToken(req: express.Request): string | null {

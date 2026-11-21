@@ -21,6 +21,8 @@ import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, terminateAllFf
 import { __subtitleTest } from './core/subtitles'
 import { hasPassword, __resetInMemoryState as resetAuthInMemoryState } from './core/auth'
 import { BIND_LOOPBACK } from './core/server-config'
+import { shouldBindLoopback, exposureMode, registerLanBindingListener } from './core/exposure'
+import { verifyBuildFingerprint, describeBuild } from './core/build-info'
 import { startFacePipeline, stopFacePipeline, drainFacePipeline, __setFaceEngineForTests, __resetFaceQueueForTests, analyzeFrames, removeFacesOfVideo, getFacePipelineStatus, setFacePipelinePaused, configureFacePipeline, isWithinNightWindow, getNightWindow, reanalyzeFaces, isAcceptableFaceDetection, resumeInterruptedFaceJob } from './core/face-pipeline'
 import { startMetaBackfill, stopMetaBackfill, drainMetaBackfill, getMetaBackfillStatus, __drainMetaBackfillForTests, __resetMetaBackfillForTests } from './core/meta-backfill'
 import { facePoseMetrics, alignedSharpness } from './core/face-engine'
@@ -538,28 +540,100 @@ const onListening = () => {
       startDlna()
     }
   }
+  const buildLabel = describeBuild()
   console.log(servingDist
-    ? `VideoVault running at http://localhost:${PORT} (production, serving dist/)`
+    ? `VideoVault running at http://localhost:${PORT} (production, serving dist/${buildLabel ? `, ${buildLabel}` : ''})`
     : `VideoVault API server running at http://localhost:${PORT}`)
 }
 
-const httpServer = BIND_LOOPBACK
-  ? app.listen(PORT, '127.0.0.1', onListening)
-  : app.listen(PORT, onListening)
-
-// EADDRINUSE used to surface as an unhandled 'error' event and a raw stack
-// trace after every startup step had already run. Say what actually happened
-// (another copy is bound to this port) and release the lock so the next start
-// is not blocked by a server that never listened.
-httpServer.on('error', (err: NodeJS.ErrnoException) => {
-  if (err.code === 'EADDRINUSE') {
-    console.error(`[startup] port ${PORT} is already in use — another VideoVault (or another program) is listening there. Set PORT to use a different port.`)
-  } else {
-    console.error('[startup] HTTP server failed:', err)
-  }
-  releaseInstanceLock()
+// A packaged install ships a pre-built dist/ and a build-info.json listing its
+// hashes. Serving a dist/ from another build silently keeps stale non-hashed
+// assets (sw.js, icons) alive, so a mismatch is a hard startup failure rather
+// than a warning. Source checkouts have no manifest and skip this entirely.
+const buildFingerprint = verifyBuildFingerprint()
+if (!buildFingerprint.ok) {
+  console.error(`[startup] ${buildFingerprint.reason}`)
   process.exit(1)
-})
+}
+
+// --- Exposure policy ---
+// A fresh install has no access password, so it must not answer on the LAN by
+// default: loopback until the user sets a password or explicitly trusts the
+// network (see core/exposure). The decision is persisted, so the choice
+// survives restarts, and changing it at runtime moves the listener instead of
+// waiting for a restart.
+const initialBindLoopback = shouldBindLoopback(hasPassword())
+let boundLoopback = initialBindLoopback
+
+function createHttpServer(loopback: boolean, onReady: () => void) {
+  return loopback ? app.listen(PORT, '127.0.0.1', onReady) : app.listen(PORT, onReady)
+}
+
+function attachListenErrorHandler(server: ReturnType<typeof createHttpServer>, initial: boolean): void {
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`[startup] port ${PORT} is already in use — another VideoVault (or another program) is listening there. Set PORT to use a different port.`)
+    } else {
+      console.error('[startup] HTTP server failed:', err)
+    }
+    if (initial) {
+      releaseInstanceLock()
+      process.exit(1)
+    }
+    // A rebind failed (another program grabbed the wildcard address, or the
+    // firewall refused it). Stay reachable from this machine instead of
+    // leaving the app with no listener at all.
+    logError('[security] re-binding the listener failed; falling back to 127.0.0.1')
+    if (!boundLoopback) {
+      boundLoopback = true
+      try {
+        httpServer = createHttpServer(true, () => logInfo('[security] listener is bound to 127.0.0.1 only'))
+        attachListenErrorHandler(httpServer, false)
+      } catch (fallbackErr) {
+        logError('[security] loopback fallback failed:', fallbackErr)
+      }
+    }
+  })
+}
+
+let httpServer = createHttpServer(initialBindLoopback, onListening)
+attachListenErrorHandler(httpServer, true)
+
+function rebindListener(loopback: boolean): void {
+  if (loopback === boundLoopback) return
+  // The test harness replaces app.listen with a stub that returns the Express
+  // app; there is no real socket to move.
+  if (typeof httpServer.close !== 'function') {
+    boundLoopback = loopback
+    return
+  }
+  const previous = httpServer
+  boundLoopback = loopback
+  // The request that changed the decision is still writing its response over
+  // this listener; moving it synchronously would cut that response off.
+  setTimeout(() => {
+    // close() waits for connections, including keep-alive sockets that would
+    // otherwise hold it open until their idle timeout.
+    try { previous.closeAllConnections() } catch { /* older runtime */ }
+    previous.close(() => {
+      httpServer = createHttpServer(loopback, () => {
+        logInfo(`[security] listener now ${loopback ? 'bound to 127.0.0.1 only' : 'accepting connections from the LAN'}`)
+      })
+      attachListenErrorHandler(httpServer, false)
+    })
+  }, 250)
+}
+
+registerLanBindingListener(rebindListener)
+
+if (BIND_LOOPBACK) {
+  console.log('[security] VIDEOVAULT_BIND=loopback — only this machine can connect.')
+} else if (exposureMode(hasPassword()) === 'loopback') {
+  console.warn('[security] no access password and no explicit LAN trust — listening on 127.0.0.1 only. '
+    + 'Set a password or trust this network in the app, or start with VIDEOVAULT_TRUST_LAN=1, to allow other devices.')
+} else if (!hasPassword()) {
+  console.warn('[security] LAN access is explicitly trusted without an access password — every device on this network can browse and edit the library.')
+}
 
 // Flush pending WAL content and release the file handle. Exported for the
 // VM-based test harness, which must close the database before deleting the

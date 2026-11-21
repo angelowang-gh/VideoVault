@@ -128,15 +128,46 @@ FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里
 
 1.  `npm start`（与 `npm run serve` 等价）会先执行类型检查与前端构建，再启动后端。**不要直接复制旧 `dist/` 部署**：`public/sw.js`、图标等非哈希资源只在构建时同步进 `dist/`，运行旧产物会让前端修复（包括 service worker）完全不生效。只需要复用已构建产物时，可显式运行 `npx tsx server/index.ts`。
 2.  默认访问 <http://localhost:3001>；端口用 `PORT` 覆盖，例如 `PORT=4000 npm start`。开发模式下 Vite 代理读取同一个 `PORT`，不会再把请求打到写死的 3001。
-3.  仅主机自用：`VIDEOVAULT_BIND=loopback npm start`，只监听 127.0.0.1。
+3.  **默认只监听 127.0.0.1**：未设置访问密码时，其他设备无法连接。放行方式有两种——在应用里设置访问密码，或在首启横幅 / 设置 →「Access Password」点「Trust this network」显式信任当前网络（容器与 systemd 部署可用 `VIDEOVAULT_TRUST_LAN=1`）。`VIDEOVAULT_BIND=loopback` 始终强制仅本机。开发时同理：`npm run dev` 的后端默认只监听 127.0.0.1，用 `vite --host` 给手机预览前先设密码或信任网络，或用 `VIDEOVAULT_TRUST_LAN=1 npm run dev`。
 4.  反向代理、访问密码与 Host 白名单的配置方式见下方「数据与使用边界」。
 
+**Docker / NAS**
+
+1.  根目录自带多阶段 `Dockerfile` 与 `docker-compose.yml`，宿主只需 Docker，不必安装 Node、FFmpeg 或编译工具（原生依赖都在镜像里编译好）。
+2.  把媒体目录通过 `VIDEOVAULT_MEDIA_DIR` 指给 compose，然后启动：
+
+    ```bash
+    VIDEOVAULT_MEDIA_DIR=/volume1/video docker compose up -d --build
+    ```
+
+3.  运行数据挂到 `./data`（容器内 `/data`）；媒体目录挂到 `/media`，在应用「设置 → 扫描路径」里添加 `/media` 或它的子目录。
+4.  媒体卷默认**读写**挂载：删除到回收站、转码网页副本、上传字幕都要写源文件旁边。只有确定不需要这些操作时才改成 `:ro`。
+5.  healthcheck 请求容器内 `/api/health`，`docker compose ps` 显示 healthy 后再打开 <http://NAS-IP:3001>。宿主机端口用 `VIDEOVAULT_HOST_PORT` 覆盖。
+6.  **不要**在容器里设 `VIDEOVAULT_BIND=loopback`：容器内绑定 127.0.0.1 后，映射出去的端口不会有任何响应。群晖/威联通在「项目」里导入本仓库或先 `docker compose build` 均可；首次启动会下载人脸模型（约 190MB），不需要人脸功能可忽略。
+
+**Linux 服务（systemd）**
+
+1.  按 [deploy/videovault.service](deploy/videovault.service) 顶部注释安装到 `/opt/videovault`，创建 `videovault` 用户与 `/var/lib/videovault` 数据目录。
+2.  把 unit 复制到 `/etc/systemd/system/`，按需修改路径，然后 `systemctl daemon-reload && systemctl enable --now videovault`。
+3.  可选变量写进 `/etc/videovault.env`（权限 0600），格式参考 [.env.example](.env.example)。服务以 `node --import tsx server/index.ts` 直接运行已构建产物，不重复构建。
+
+**Windows 便携包**
+
+1.  在装有 Node 22+ 的 Windows 上执行 `npm run package:win`，产物在 `release/VideoVault-<版本>-win-x64/`。
+2.  整个目录拷到目标机器，双击 **Start VideoVault.vbs**：内置 `node.exe`，无黑窗启动，健康检查通过后自动打开浏览器；需要看启动输出时改用 `VideoVault.cmd`。
+3.  打包时会生成 `build-info.json`（提交号、构建时间、`dist/` 每个文件的 SHA-256）。服务启动前会校验；**只要 `dist/` 与清单不一致就拒绝启动**，避免「复用旧 dist 导致 service worker 与图标不更新」——替换前端请重新打包，而不是拷贝别的构建的 `dist/`。
+4.  运行数据在便携包目录下的 `data/`；卸载即删除整个目录。
+
 **环境变量**
+
+`.env.example` 是所有变量的说明模板。注意服务端**不会自动读取 `.env`**：请通过 shell 导出、systemd 的 `EnvironmentFile` 或 compose 的 `environment:` 注入。
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `PORT` | `3001` | HTTP 监听端口，开发代理同步读取 |
-| `VIDEOVAULT_BIND` | 全部网卡 | 设为 `loopback` 只监听 127.0.0.1 |
+| `VIDEOVAULT_DATA_DIR` | `./data` | 运行数据目录（数据库、缩略图、HLS 缓存、日志、模型）；容器/服务用它指向独立卷 |
+| `VIDEOVAULT_BIND` | 按策略决定 | 设为 `loopback` 始终只监听 127.0.0.1 |
+| `VIDEOVAULT_TRUST_LAN` | 未启用 | `1` / `true` 显式信任当前局域网（无密码也监听全网卡）；容器/服务部署用 |
 | `VIDEOVAULT_PASSWORD` | 未设置 | 启动时作为访问密码，覆盖设置面板中的值 |
 | `VIDEOVAULT_ALLOWED_HOSTS` | 空 | 额外允许的 Host，逗号分隔，`*.example.com` 覆盖子域名 |
 | `VIDEOVAULT_TRUST_PROXY` | 未启用 | `1` / `true` 时信任 `X-Forwarded-*`；认证责任转移给代理 |
@@ -146,6 +177,7 @@ FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里
 | `VIDEOVAULT_FFMPEG_BG_THREADS` | CPU 核数的一半 | 后台转码/截图的解码线程数 |
 | `VIDEOVAULT_FACE_PIPELINE` | 启用 | 设为 `0` 关闭自动人脸分析 |
 | `VIDEOVAULT_META_BACKFILL` | 启用 | 设为 `0` 关闭元数据回填 |
+| `VIDEOVAULT_SCENE_UPGRADE` | 启用 | 设为 `0` 关闭截图后台升级为场景章节 |
 | `VIDEOVAULT_DUPLICATES_PAUSED` | 未暂停 | 设为 `1` 启动时暂停按需查重 |
 | `HTTPS_PROXY` / `NO_PROXY` | 未设置 | 人脸模型下载遵循标准代理变量 |
 
@@ -257,9 +289,9 @@ npm run test:integration
 - **缓存封面优先**：有手选封面时优先显示；否则使用 FFmpeg 自动封面。自动截帧会根据已知时长选择位置，并在部分情况下尝试回退，不保证固定取视频 25% 处。
 - **格式支持有区别**：能被目录扫描识别或由 FFmpeg 生成截图，不代表浏览器一定能够播放或提取人脸；实际播放取决于浏览器支持的容器和编解码器。
 - **流式播放**：后端支持 HTTP Range 请求，以便大文件起播和拖动进度条。
-- **本地使用**：应用按本地视频库场景设计，不要直接暴露到公网。局域网内其他设备（手机、平板访问 `http://局域网IP:3001`）可以正常浏览，并保存标签、评分、国家/场景/人物、片单与播放进度等元数据（同源请求即可，无需额外配置）；涉及主机自身的操作——系统播放器打开、资源管理器定位、删除/移动视频文件、回收站还原、数据导入导出与查重控制、**文件夹浏览与扫描路径增删**——仍仅限主机本机使用，所有来源不匹配的跨域请求一律拒绝。**不可逆的删除同样仅限主机**：删除标签、删除片单、删除人脸簇/人脸、孤儿人脸簇的批量合并与清理，即使在局域网浏览器里点开，也只能在主机上执行（返回 403）；同网段的脚本无法借未设密码时的开放模式抹掉这些数据。**元数据写入（标签、评分、封面、缩略图上传、片单、进度）的判定规则是**：本机请求直接信任；跨主机请求带 `Origin` 时其 host 必须与请求的 `Host` 一致（挡掉跨站页面伪造的浏览器请求）；**不带 `Origin` 头的请求视为可信写入，但前提是 `Host` 指向本机**——`curl`、Python、局域网内任何脚本都不带该头，所以未设密码时它们与浏览器同权。所有请求的 `Host` 还必须在白名单内（localhost/127.0.0.1/[::1]、本机所有网卡地址与主机名，端口不限）：把攻击者域名解析到本机 IP 的 DNS rebinding 探测会在鉴权之前拿到 403。**自定义域名**：需要用固定域名（内网 DNS、反代）访问时，设 `VIDEOVAULT_ALLOWED_HOSTS=media.example.net`（逗号分隔多个；`*.media.internal` 形式的通配覆盖全部子域名）。注意不要对 `*.nip.io`、`*.sslip.io` 这类公共泛解析域名开白名单——任何人都能把它的子域名解析到任意地址，Host 白名单的 DNS rebinding 防护就形同虚设；这类过宽配置会在启动日志中告警。被 Host 门拦下的浏览器错误页会按当前请求的协议与端口给出可点击的正确地址。这与「浏览器 Origin 校验」并不冲突：Origin 只能约束浏览器，无法约束本机脚本，真正的边界是访问密码与「不暴露公网」。**反向代理**：应用默认不信任任何 `X-Forwarded-*` 头，直接伪造该头无法冒充本机；确需反代时设置 `VIDEOVAULT_TRUST_PROXY=1`，此时认证与访问控制的责任转移给代理（代理必须自行完成客户端认证，并把 `Host` 改写为本机名，如 nginx 的 `proxy_set_header Host localhost:3001`）。**代理链信任按跳数计算**：只相信紧邻代理写入的那一条 `X-Forwarded-For`（从连接端往回数 1 跳），因此客户端自带的前置伪造条目不会生效；多级代理时用 `VIDEOVAULT_TRUST_PROXY_HOPS=2`（支持 1–10）声明跳数。代理必须把真实客户端地址写入该头（nginx 用 `proxy_set_header X-Forwarded-For $remote_addr` 覆盖；`$proxy_add_x_forwarded_for` 只是追加，虽然同样安全，但多级代理时需要相应增加跳数）。**开发代理同理**：`npm run dev` 的 vite 代理会注入 `X-Forwarded-For`，后端只对「loopback 对端 + 转发头」解出真实客户端再判本机——用 `vite --host` 把开发页暴露给局域网时，其他设备不再因代理的 loopback 连接被误判为本机（文件级操作保持仅主机），而主机自己的浏览器经同一代理仍视为本机；`--host` 启动时会打印告警，建议先设访问口令。经 TLS 反代访问时登录 Cookie 会自动带上 `Secure`。若整个部署只服务主机本机，可设 `VIDEOVAULT_BIND=loopback` 把监听绑定到 127.0.0.1，任何其他设备将无法建立连接。
+- **本地使用**：应用按本地视频库场景设计，不要直接暴露到公网。局域网内其他设备（手机、平板访问 `http://局域网IP:3001`）可以正常浏览，并保存标签、评分、国家/场景/人物、片单与播放进度等元数据（同源请求即可，无需额外配置）；涉及主机自身的操作——系统播放器打开、资源管理器定位、删除/移动视频文件、回收站还原、数据导入导出与查重控制、**文件夹浏览与扫描路径增删**——仍仅限主机本机使用，所有来源不匹配的跨域请求一律拒绝。**不可逆的删除同样仅限主机**：删除标签、删除片单、删除人脸簇/人脸、孤儿人脸簇的批量合并与清理，即使在局域网浏览器里点开，也只能在主机上执行（返回 403）；同网段的脚本无法借未设密码时的开放模式抹掉这些数据。**元数据写入（标签、评分、封面、缩略图上传、片单、进度）的判定规则是**：本机请求直接信任；跨主机请求带 `Origin` 时其 host 必须与请求的 `Host` 一致（挡掉跨站页面伪造的浏览器请求）；**不带 `Origin` 头的写请求必须带 `X-VideoVault-Client: 1`**（SPA 自动发送；`curl`、Python 等脚本需显式加上，否则 403），且 `Host` 必须指向本机。所有请求的 `Host` 还必须在白名单内（localhost/127.0.0.1/[::1]、本机所有网卡地址与主机名，端口不限）：把攻击者域名解析到本机 IP 的 DNS rebinding 探测会在鉴权之前拿到 403。**自定义域名**：需要用固定域名（内网 DNS、反代）访问时，设 `VIDEOVAULT_ALLOWED_HOSTS=media.example.net`（逗号分隔多个；`*.media.internal` 形式的通配覆盖全部子域名）。注意不要对 `*.nip.io`、`*.sslip.io` 这类公共泛解析域名开白名单——任何人都能把它的子域名解析到任意地址，Host 白名单的 DNS rebinding 防护就形同虚设；这类过宽配置会在启动日志中告警。被 Host 门拦下的浏览器错误页会按当前请求的协议与端口给出可点击的正确地址。这与「浏览器 Origin 校验」并不冲突：Origin 只能约束浏览器，无法约束本机脚本，真正的边界是访问密码与「不暴露公网」。**反向代理**：应用默认不信任任何 `X-Forwarded-*` 头，直接伪造该头无法冒充本机；确需反代时设置 `VIDEOVAULT_TRUST_PROXY=1`，此时认证与访问控制的责任转移给代理（代理必须自行完成客户端认证，并把 `Host` 改写为本机名，如 nginx 的 `proxy_set_header Host localhost:3001`）。**代理链信任按跳数计算**：只相信紧邻代理写入的那一条 `X-Forwarded-For`（从连接端往回数 1 跳），因此客户端自带的前置伪造条目不会生效；多级代理时用 `VIDEOVAULT_TRUST_PROXY_HOPS=2`（支持 1–10）声明跳数。代理必须把真实客户端地址写入该头（nginx 用 `proxy_set_header X-Forwarded-For $remote_addr` 覆盖；`$proxy_add_x_forwarded_for` 只是追加，虽然同样安全，但多级代理时需要相应增加跳数）。**开发代理同理**：`npm run dev` 的 vite 代理会注入 `X-Forwarded-For`，后端只对「loopback 对端 + 转发头」解出真实客户端再判本机——用 `vite --host` 把开发页暴露给局域网时，其他设备不再因代理的 loopback 连接被误判为本机（文件级操作保持仅主机），而主机自己的浏览器经同一代理仍视为本机；`--host` 启动时会打印告警，建议先设访问口令。经 TLS 反代访问时登录 Cookie 会自动带上 `Secure`。若整个部署只服务主机本机，可用 `VIDEOVAULT_BIND=loopback` 强制绑定 127.0.0.1（这也是无密码时的默认策略）。
 - **三级能力矩阵（viewer / manager / host）**：在设置面板「Manager Password」分区设置可选的第二口令（或在主机上 POST /auth/manager-password）后，登录口令决定局域网会话的能力：**访问口令 → viewer**，只能浏览、搜索、播放与记录个人数据（观看进度、评分、收藏按成员 profile 各自保存，可自由切换成员）；**管理口令 → manager**，额外解锁全部库整理类写入（标签、共享元数据、片单、人脸管理、查重扫描）；**主机本机 → host**，仍独占文件系统级操作（扫描路径增删、批量移动/删除、回收站还原与彻底清除、数据导入导出、备份恢复、口令管理、DLNA 开关与缓存限额）。前端按能力隐藏不可用入口，后端对每个写路由统一校验（同源信任 + 角色两层）。**未设置管理口令时行为与从前一致**：所有登录会话都是 manager。更改管理口令会使所有设备重新登录。profile 成员列表的创建/改名/删除/PIN 管理仍是主机专属，成员切换则所有会话可用。
-- **访问密码（可选的局域网防护）**：在设置面板「Access Password」分区设置密码（或在启动环境里给 `VIDEOVAULT_PASSWORD`，每次启动以该值为准）后，局域网内所有浏览器必须先在 `http://<主机IP>:3001/auth` 登录一次才能浏览、播放或写入任何数据；API 类请求返回 401，页面访问跳转登录页。主机本机始终信任、无需登录；会话以 HttpOnly Cookie 维持 30 天，更改密码会使所有设备重新登录，删除密码即恢复开放模式。登录接口带按 IP 的失败限速，成功与失败登录均写入文件日志（`data/logs/server.log`）留审计痕迹。设置面板「Access Password」分区顶部的**安全状态卡**汇总访问口令、DLNA 与监听绑定三个维度——「无口令 + 监听全网卡」的组合会显示醒目提示，主界面也会在相同状态下显示一次性引导横幅（关闭后本浏览器不再出现）。两点边界需要知道：**设密码期间 DLNA 分享强制停用**（DLNA 协议无法要求密码，电视等渲染端将发现不了本服务，开关也会拒绝打开）；服务仍是明文 HTTP，密码能挡住直接访问与顺手浏览，但不防同网段的主动嗅探/中间人——需要更强保证时请自行加反向代理 TLS（配合 `VIDEOVAULT_TRUST_PROXY=1` 时登录 Cookie 会自动带 `Secure`），并继续保持不暴露公网。未设密码时行为与从前完全一致（可信局域网模式）。
+- **访问密码（可选的局域网防护）**：在设置面板「Access Password」分区设置密码（或在启动环境里给 `VIDEOVAULT_PASSWORD`，每次启动以该值为准）后，局域网内所有浏览器必须先在 `http://<主机IP>:3001/auth` 登录一次才能浏览、播放或写入任何数据；API 类请求返回 401，页面访问跳转登录页。主机本机始终信任、无需登录；会话以 HttpOnly Cookie 维持 30 天（`SameSite=Strict`：从外部站点点进来的链接需重新登录一次）。登录接口带按 IP 的失败限速，成功与失败登录均写入文件日志（`data/logs/server.log`）留审计痕迹。设置面板「Access Password」分区顶部的**安全状态卡**汇总访问口令、DLNA 与监听绑定三个维度；未设密码且仅监听本机时，主界面显示一次性引导横幅，提供「设密码 / 信任此网络」两个选择（关闭后本浏览器不再出现）。两点边界需要知道：**设密码期间 DLNA 分享强制停用**（DLNA 协议无法要求密码，电视等渲染端将发现不了本服务，开关也会拒绝打开）；服务仍是明文 HTTP，密码能挡住直接访问与顺手浏览，但不防同网段的主动嗅探/中间人——需要更强保证时请自行加反向代理 TLS（配合 `VIDEOVAULT_TRUST_PROXY=1` 时登录 Cookie 会自动带 `Secure`），并继续保持不暴露公网。**未设密码时默认只监听 127.0.0.1**（其他设备完全连不上）：首启横幅或设置页提供两种放行方式——设置访问密码，或点「Trust this network」显式信任当前网络（决策写入 `data/exposure.json` 并立即生效，也可用 `VIDEOVAULT_TRUST_LAN=1` 预置）。删除密码后若未信任网络，监听会立即收回 loopback。
 - **移动端播放**：播放页接入 Media Session——锁屏/耳机/车载界面显示片名与缩略图，可远程播放/暂停/快进快退/拖动；桌面 Chrome/Edge/Safari 与 Android Chrome 的播放页有「画中画」按钮（悬浮小窗，离线副本同样可用）。浏览器原生控制条与手势（单击暂停、双击快进）不变。
 - **PWA / 添加到主屏**：应用带 Web App manifest 与一个只缓存应用壳的 service worker，手机浏览器可用「添加到主屏幕」以独立窗口全屏打开；设置页概览会在浏览器允许安装时给出「Install this app」按钮（iOS Safari 无该事件，仍走「添加到主屏幕」）。缓存范围刻意收窄：预哈希的 `/assets` 缓存优先；图标、图片与 `/models/` 使用带 24 小时 TTL 的 stale-while-revalidate（期限内直接读缓存，过期后才在后台刷新，大模型不会每次命中都重下）；页面壳网络优先（断网时至少能打开界面），而 `/api`、`/video-stream`、`/dlna`、`/auth` 一律不经过缓存——视频流的 Range 请求一旦被缓存应答会破坏拖动进度条，元数据则必须保持新鲜。service worker 仅在生产构建注册，vite 开发模式不受影响。
 - **搜索与分页**：服务端查询模式下每行的 11 字段检索文本与拼音键在 memo 行对象上做懒缓存（元数据编辑即失效、标签名实时拼接，改标签立即生效），长 synopsis 大库的重复字符串重建不再随每次按键重复发生；默认页 200 行（上限仍 500，游标翻页不变）。

@@ -30,8 +30,12 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const method = (options?.method ?? 'GET').toUpperCase()
   const signal = options?.signal ?? (method === 'GET' ? AbortSignal.timeout(DEFAULT_GET_TIMEOUT_MS) : undefined)
   const res = await fetch(BASE + url, {
-    headers: { 'Content-Type': 'application/json' },
     ...options,
+    // X-VideoVault-Client is the write-side allowlist for requests that carry
+    // no Origin header (see core/access.ts). A browser same-origin PUT usually
+    // sends Origin too; the header keeps older clients and non-browser launchers
+    // of this exact frontend working.
+    headers: { 'Content-Type': 'application/json', 'X-VideoVault-Client': '1', ...(options?.headers ?? {}) },
     ...(signal ? { signal } : {}),
   })
   // Session expired (or another device signed in): the gate wants a login.
@@ -68,11 +72,24 @@ export async function getAllowedHosts(): Promise<{ hosts: string[] }> {
   return json.data as { hosts: string[] }
 }
 
-export async function getAuthStatus(): Promise<{ enabled: boolean; authenticated: boolean; managerPasswordEnabled: boolean }> {
+export async function getAuthStatus(): Promise<{ enabled: boolean; authenticated: boolean; managerPasswordEnabled: boolean; lanTrusted: boolean; bindLoopback: boolean }> {
   const res = await fetch('/auth/status')
-  const json: ApiResponse<{ enabled: boolean; authenticated: boolean; managerPasswordEnabled: boolean }> = await res.json()
+  const json: ApiResponse<{ enabled: boolean; authenticated: boolean; managerPasswordEnabled: boolean; lanTrusted: boolean; bindLoopback: boolean }> = await res.json()
   if (!res.ok || !json.success) throw new ApiError(json.error || 'Request failed', res.status)
-  return json.data as { enabled: boolean; authenticated: boolean; managerPasswordEnabled: boolean }
+  return json.data as { enabled: boolean; authenticated: boolean; managerPasswordEnabled: boolean; lanTrusted: boolean; bindLoopback: boolean }
+}
+
+// Host-only opt-in to the old open-LAN behaviour when no access password is
+// set. The server persists the decision and moves its listener immediately.
+export async function trustLan(): Promise<{ lanTrusted: boolean; bindLoopback: boolean; message: string }> {
+  const res = await fetch('/auth/trust-lan', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-VideoVault-Client': '1' },
+    body: '{}',
+  })
+  const json: ApiResponse<{ lanTrusted: boolean; bindLoopback: boolean; message: string }> = await res.json()
+  if (!res.ok || !json.success) throw new ApiError(json.error || 'Request failed', res.status)
+  return json.data as { lanTrusted: boolean; bindLoopback: boolean; message: string }
 }
 
 // The manager password decides which LAN sign-ins may organize the library.
@@ -88,17 +105,17 @@ export async function setManagerPassword(password: string | null): Promise<{ man
   return json.data as { managerPasswordEnabled: boolean; message: string }
 }
 
-export async function setAccessPassword(password: string): Promise<{ enabled: boolean; message: string }> {
+export async function setAccessPassword(password: string): Promise<{ enabled: boolean; bindLoopback: boolean; message: string }> {
   const res = await fetch('/auth/password', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-VideoVault-Client': '1' },
     body: JSON.stringify({ password }),
   })
-  const json: ApiResponse<{ enabled: boolean; message: string }> = await res.json().catch(() => {
+  const json: ApiResponse<{ enabled: boolean; bindLoopback: boolean; message: string }> = await res.json().catch(() => {
     throw new ApiError(`Request failed (${res.status})`, res.status)
   })
   if (!res.ok || !json.success) throw new ApiError(json.error || 'Request failed', res.status)
-  return json.data as { enabled: boolean; message: string }
+  return json.data as { enabled: boolean; bindLoopback: boolean; message: string }
 }
 
 export interface ProgressMeta {
@@ -124,7 +141,7 @@ export const api = {
   // collection / series chain without depending on the loaded window.
   getVideosByIds: (ids: string[]) =>
     request<VideoFile[]>(`/videos/ids?ids=${encodeURIComponent(ids.join(','))}`),
-  getLibraryVersion: (signal?: AbortSignal) => request<{ structureVersion: number; metaVersion: number; collectionsVersion: number; local: boolean; capability: ClientCapability; managerPasswordEnabled: boolean; hasPassword: boolean; dlnaEnabled: boolean; bindLoopback: boolean }>('/library-version', { signal }),
+  getLibraryVersion: (signal?: AbortSignal) => request<{ structureVersion: number; metaVersion: number; collectionsVersion: number; local: boolean; capability: ClientCapability; managerPasswordEnabled: boolean; hasPassword: boolean; dlnaEnabled: boolean; bindLoopback: boolean; lanTrusted: boolean }>('/library-version', { signal }),
 
   // --- Household profiles (watch progress / rating / favorite per member) ---
   getProfiles: (signal?: AbortSignal) => request<{ profiles: ProfileInfo[]; current: string }>('/profiles', { signal }),
@@ -705,10 +722,13 @@ export interface ClientSecurity {
   hasPassword: boolean
   dlnaEnabled: boolean
   bindLoopback: boolean
+  // True when the LAN was opened explicitly (UI opt-in or VIDEOVAULT_TRUST_LAN)
+  // without an access password.
+  lanTrusted: boolean
 }
 export let isLocalClient = false
 export let clientCapability: ClientCapability = 'viewer'
-export let clientSecurity: ClientSecurity = { hasPassword: false, dlnaEnabled: false, bindLoopback: false }
+export let clientSecurity: ClientSecurity = { hasPassword: false, dlnaEnabled: false, bindLoopback: false, lanTrusted: false }
 export function applyClientContext(
   local: boolean,
   capability: ClientCapability = local ? 'host' : 'viewer',

@@ -133,15 +133,40 @@ test('library-version carries the security posture fields', async t => {
   const version = await f.api('GET', '/api/library-version')
   assert.equal(version.hasPassword, false, 'a fresh fixture has no password')
   assert.equal(version.dlnaEnabled, false, 'DLNA defaults off for a never-configured instance')
-  assert.equal(version.bindLoopback, false, 'the default listener binds every interface')
+  assert.equal(version.bindLoopback, true, 'a password-less, untrusted install binds loopback only')
+  assert.equal(version.lanTrusted, false)
   assert.equal(version.local, true, 'the fixture request comes from the host')
 
-  // The fields track reality: enabling the password flips hasPassword (and
-  // pins DLNA off through the existing interplay).
+  // The fields track reality: enabling the password flips hasPassword and is
+  // one of the two legal ways to open the LAN.
   await f.api('POST', '/auth/password', { password: 'secret123' })
   const after = await f.api('GET', '/api/library-version', undefined, 200)
   assert.equal(after.hasPassword, true)
+  assert.equal(after.bindLoopback, false, 'a password opens the LAN')
   assert.equal(after.dlnaEnabled, false)
+
+  // Removing it again closes the LAN unless the network was trusted.
+  await f.api('POST', '/auth/password', { password: '' })
+  const removed = await f.api('GET', '/api/library-version')
+  assert.equal(removed.bindLoopback, true, 'removing the password returns to loopback')
+})
+
+test('LAN trust is an explicit, persisted decision', async t => {
+  const f = await fixture(t)
+  const trusted = await f.api('POST', '/auth/trust-lan', {})
+  assert.equal(trusted.lanTrusted, true)
+  assert.equal(trusted.bindLoopback, false, 'trusting the network opens the listener')
+
+  const version = await f.api('GET', '/api/library-version')
+  assert.equal(version.lanTrusted, true)
+  assert.equal(version.bindLoopback, false)
+
+  // The decision lives in data/, so a restart keeps it instead of silently
+  // dropping the household back to host-only.
+  await f.restart()
+  const after = await f.api('GET', '/api/library-version')
+  assert.equal(after.lanTrusted, true, 'the explicit trust survives a restart')
+  assert.equal(after.bindLoopback, false)
 })
 
 test('DLNA stays off by default and the enable route keeps the password interplay', async t => {
