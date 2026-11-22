@@ -12,6 +12,7 @@
     "dev:server": "tsx server/index.ts",
     "build": "tsc -b && vite build",
     "package:win": "node scripts/package-windows.mjs",
+    "release:win": "node scripts/release-windows.mjs",
     "smoke": "node scripts/smoke-first-play.mjs",
     "backup:tool": "node --import tsx scripts/backup-tool.ts",
     "typecheck": "tsc -b --pretty false",

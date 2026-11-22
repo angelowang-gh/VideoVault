@@ -184,6 +184,8 @@ FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里
 3.  打包时会生成 `build-info.json`（提交号、构建时间、`dist/` 每个文件的 SHA-256）。服务启动前会校验；**只要 `dist/` 与清单不一致就拒绝启动**，避免「复用旧 dist 导致 service worker 与图标不更新」——替换前端请重新打包，而不是拷贝别的构建的 `dist/`。
 4.  运行数据在便携包目录下的 `data/`；卸载即删除整个目录。
 
+发布给别人时用 `npm run release:win`：一条命令完成构建、打包并由 PowerShell 压成 `release/VideoVault-v<版本>-win-x64.zip`，同时写出对应的 `.sha256` 和 `RELEASE-NOTES-<版本>.md`（内容取自 `CHANGELOG.md` 的该版本小节）。GitHub Actions 的 tag 工作流做的是同一件事，脚本用于 Gitee 上手动发版。
+
 **环境变量**
 
 `.env.example` 是所有变量的说明模板。注意服务端**不会自动读取 `.env`**：请通过 shell 导出、systemd 的 `EnvironmentFile` 或 compose 的 `environment:` 注入。

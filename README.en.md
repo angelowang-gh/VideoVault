@@ -91,6 +91,8 @@ Do not forward port 3001 on the router. Two supported routes: a **Tailscale priv
 
 Run `npm run package:win` on a Windows host with Node 22+. The output in `release/VideoVault-<version>-win-x64/` bundles `node.exe`, the built frontend, the server and production dependencies. Double-click **Start VideoVault.vbs** to start it without a console window and open the browser once `/api/health` responds; `VideoVault.cmd` does the same with visible output. The package ships `build-info.json` (commit, build time, SHA-256 of every `dist/` file) and the server refuses to start when `dist/` does not match it — replace a frontend by rebuilding the package, never by copying another build's `dist/`. Runtime data stays in `data/` inside the package folder.
 
+To hand a build to someone else, run `npm run release:win`: one command builds, packages and zips `release/VideoVault-v<version>-win-x64.zip`, then writes the matching `.sha256` and `RELEASE-NOTES-<version>.md` taken from that version's `CHANGELOG.md` section. The tag-triggered GitHub workflow performs the same steps; the script covers manual releases on Gitee.
+
 **Environment variables**
 
 The server does **not** read `.env` automatically; export variables in the shell, use a systemd `EnvironmentFile` or the compose `environment:` block. [.env.example](.env.example) documents everything.

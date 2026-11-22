@@ -12,6 +12,10 @@
 
 ### Added
 
+- `npm run release:win` produces a release on a machine without GitHub: build,
+  Windows package, zip, SHA-256 file and release notes cut from this file's
+  matching version section. The tag workflow remains the CI path; this covers
+  the Gitee-only remote, where that workflow cannot run.
 - Share links gain two options aligned with Jellyfin's: downloading can be
   turned off (playback-only page, no download action, native download control
   hidden) and a 4–64 character password can be set. Passwords are scrypt-hashed,
