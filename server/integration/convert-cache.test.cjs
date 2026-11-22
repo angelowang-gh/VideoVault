@@ -351,7 +351,7 @@ test('live transcodes are capped: the third concurrent viewer gets 503 until a s
     'long2.avi': (dir, name) => makeMpeg4Avi(dir, name, 120),
     'long3.avi': (dir, name) => makeMpeg4Avi(dir, name, 120),
   })
-  const manifest = id => f.server.request('GET', `/video-stream/${id}/hls/index.m3u8`)
+  const manifest = id => f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
 
   // Pin the software encoder: hardware probes (AMF/NVENC/QSV) can report
   // available on machines where concurrent sessions still fail, which would
@@ -464,13 +464,23 @@ test('a live transcode of an MP3 source keeps the audio bit-exact (copy, not re-
   assert.equal((await server.request('POST', '/api/scan-paths', { body: { path: dirA } })).status, 200)
   const id = generateVideoId(path.join(dirA, 'clip.avi'))
 
-  const first = await server.request('GET', '/video-stream/' + id + '/hls/index.m3u8')
+  const first = await server.request('GET', '/video-stream/' + id + '/hls/master.m3u8')
   assert.equal(first.status, 200, first.text)
-  const segmentName = first.text.split('\n').map(l => l.trim()).find(l => /^seg[a-z0-9]+_\d{5}\.ts$/.test(l))
+  // With an audio group the audio track lives in its own rendition (the last
+  // playlist, v3), so the codec check must read a segment from there. The
+  // master only waits for the first video segment, so poll briefly.
+  let media
+  for (let i = 0; i < 50; i++) {
+    media = await server.request('GET', '/video-stream/' + id + '/hls/v3/index.m3u8')
+    if (media.status === 200 && /^seg[a-z0-9]+_\d{5}\.ts$/m.test(media.text)) break
+    await new Promise(resolve => setTimeout(resolve, 200))
+  }
+  assert.equal(media.status, 200, media.text)
+  const segmentName = media.text.split('\n').map(l => l.trim()).find(l => /^seg[a-z0-9]+_\d{5}\.ts$/.test(l))
   assert.ok(segmentName, 'the first segment must be listed')
 
   // Fetch the segment and read its audio codec back: still MP3 means copy.
-  const seg = await server.request('GET', '/video-stream/' + id + '/hls/' + segmentName)
+  const seg = await server.request('GET', '/video-stream/' + id + '/hls/v3/' + segmentName)
   assert.equal(seg.status, 200)
   const probePath = path.join(root, 'segment.ts')
   fs.writeFileSync(probePath, seg.buffer)
@@ -505,11 +515,12 @@ test('a 10-bit HEVC source transcodes into an 8-bit segment browsers can decode'
   assert.equal((await server.request('POST', '/api/scan-paths', { body: { path: dirA } })).status, 200)
   const id = generateVideoId(path.join(dirA, 'clip.mp4'))
 
-  const first = await server.request('GET', '/video-stream/' + id + '/hls/index.m3u8')
+  const first = await server.request('GET', '/video-stream/' + id + '/hls/master.m3u8')
   assert.equal(first.status, 200, first.text)
-  const segmentName = first.text.split('\n').map(l => l.trim()).find(l => /^seg[a-z0-9]+_\d{5}\.ts$/.test(l))
+  const media = await server.request('GET', '/video-stream/' + id + '/hls/v0/index.m3u8')
+  const segmentName = media.text.split('\n').map(l => l.trim()).find(l => /^seg[a-z0-9]+_\d{5}\.ts$/.test(l))
   assert.ok(segmentName)
-  const seg = await server.request('GET', '/video-stream/' + id + '/hls/' + segmentName)
+  const seg = await server.request('GET', '/video-stream/' + id + '/hls/v0/' + segmentName)
   assert.equal(seg.status, 200)
   const probePath = path.join(root, 'segment.ts')
   fs.writeFileSync(probePath, seg.buffer)

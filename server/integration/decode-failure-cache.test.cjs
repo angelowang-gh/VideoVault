@@ -274,7 +274,7 @@ test('undecodable sources are badged in the library listing', async t => {
 
 test('a failed live transcode is reported and cooled down', async t => {
   const f = await fixture(t)
-  const manifest = `/video-stream/${f.brokenB.id}/hls/index.m3u8`
+  const manifest = `/video-stream/${f.brokenB.id}/hls/master.m3u8`
 
   // First attempt really runs ffmpeg, which dies on the garbage source.
   const first = await f.server.request('GET', manifest)

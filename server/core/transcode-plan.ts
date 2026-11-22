@@ -228,41 +228,43 @@ const HDR_TRANSFER_RE = /smpte2084|arib-std-b67/
 // (eac3, dts, flac, pcm...) is re-encoded to AAC stereo.
 const TS_COPY_AUDIO_CODECS = new Set(['aac', 'mp3'])
 
-export function planLiveTranscode(input: LiveTranscodeInput): LiveTranscodePlan {
-  const encoder = resolveConvertEncoder(input.encoder, input.availableEncoders)
-  const videoArgs = videoEncoderArgs(encoder, input.quality)
-  const scaleCap = liveScaleCap(input.maxSize ?? 1920)
+// HDR10 / HLG → SDR colour chain, shared by the single-tier plan and every
+// ladder variant: the caller appends its own resolution cap to the prefix.
+function liveColorChain(input: LiveTranscodeInput): { prefix: string[]; inputColorArgs: string[] } {
   const hdr = HDR_TRANSFER_RE.test(input.colorTransfer ?? '')
-
-  let filterChain: string | null = null
-  let inputColorArgs: string[] = []
-  if (hdr && input.filters.zscale && input.filters.tonemap) {
-    // HDR10 / HLG → SDR: linearize, tone map (Hable), convert to bt709 — then
-    // the resolution cap runs on plain 8-bit frames. The pre-input color args
-    // pin the source metadata so untagged-but-HDR streams behave identically.
-    filterChain = [
+  if (!(hdr && input.filters.zscale && input.filters.tonemap)) {
+    return { prefix: [], inputColorArgs: [] }
+  }
+  const isHlg = /arib-std-b67/.test(input.colorTransfer ?? '')
+  return {
+    prefix: [
       'zscale=t=linear:npl=100',
       'format=gbrpf32le',
       'zscale=p=bt709',
       'tonemap=tonemap=hable:desat=0',
       'zscale=t=bt709:m=bt709:r=tv',
       'format=yuv420p',
-      scaleCap,
-    ].join(',')
-    const isHlg = /arib-std-b67/.test(input.colorTransfer ?? '')
-    inputColorArgs = isHlg
+    ],
+    inputColorArgs: isHlg
       ? ['-color_primaries', 'bt2020', '-color_trc', 'arib-std-b67', '-colorspace', 'bt2020nc']
-      : ['-color_primaries', 'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc']
-    videoArgs.push('-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709')
-  } else {
-    filterChain = scaleCap
+      : ['-color_primaries', 'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc'],
   }
+}
+
+export function planLiveTranscode(input: LiveTranscodeInput): LiveTranscodePlan {
+  const encoder = resolveConvertEncoder(input.encoder, input.availableEncoders)
+  const videoArgs = videoEncoderArgs(encoder, input.quality)
+  const chain = liveColorChain(input)
+  if (chain.inputColorArgs.length > 0) {
+    videoArgs.push('-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709')
+  }
+  const filterChain = [...chain.prefix, liveScaleCap(input.maxSize ?? 1920)].join(',')
 
   const audioArgs = TS_COPY_AUDIO_CODECS.has(input.audioCodec ?? '')
     ? ['-c:a', 'copy']
     : ['-c:a', 'aac', '-b:a', '128k', '-ac', '2']
 
-  return { encoder, inputColorArgs, videoArgs, filterChain, audioArgs }
+  return { encoder, inputColorArgs: chain.inputColorArgs, videoArgs, filterChain, audioArgs }
 }
 
 // Quality maps to each encoder's native rate control: CRF for x264, CQ/QP
@@ -282,4 +284,50 @@ export function videoEncoderArgs(encoder: string, quality: number): string[] {
       // produce High10 H.264 no browser can decode.
       return ['-c:v', 'libx264', '-crf', String(quality), '-preset', 'veryfast', '-pix_fmt', 'yuv420p']
   }
+}
+
+export interface LiveLadderTier {
+  // Long-side resolution cap for this variant (no upscaling).
+  maxSize: number
+  videoKbps: number
+}
+
+export interface LiveLadderPlan {
+  encoder: string
+  inputColorArgs: string[]
+  audioArgs: string[]
+  variants: Array<{ maxSize: number; videoArgs: string[]; filterChain: string }>
+}
+
+// True ABR: one ffmpeg run encodes every tier from the same decoded frames, so
+// all variant playlists share segment boundaries and hls.js can switch levels
+// without seeking. Explicit bitrate targets are required — the HLS muxer only
+// writes STREAM-INF BANDWIDTH when it has them, and without BANDWIDTH hls.js
+// has nothing to rank the levels by.
+export function planLiveLadder(input: LiveTranscodeInput, tiers: LiveLadderTier[]): LiveLadderPlan {
+  const encoder = resolveConvertEncoder(input.encoder, input.availableEncoders)
+  const baseArgs = videoEncoderArgs(encoder, input.quality)
+  const chain = liveColorChain(input)
+  const variants = tiers.map((tier, index) => {
+    // `-c:v:<n>` targets the n-th output video stream; the shared options
+    // (CRF/CQ, preset, pix_fmt) apply to every variant of that encoder.
+    const videoArgs = baseArgs.map(arg => (arg === '-c:v' ? `-c:v:${index}` : arg))
+    videoArgs.push(
+      `-b:v:${index}`, `${tier.videoKbps}k`,
+      `-maxrate:v:${index}`, `${Math.round(tier.videoKbps * 1.07)}k`,
+      `-bufsize:v:${index}`, `${Math.round(tier.videoKbps * 1.5)}k`,
+    )
+    if (chain.inputColorArgs.length > 0) {
+      videoArgs.push('-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709')
+    }
+    return {
+      maxSize: tier.maxSize,
+      videoArgs,
+      filterChain: [...chain.prefix, liveScaleCap(tier.maxSize)].join(','),
+    }
+  })
+  const audioArgs = TS_COPY_AUDIO_CODECS.has(input.audioCodec ?? '')
+    ? ['-c:a', 'copy']
+    : ['-c:a', 'aac', '-b:a', '128k', '-ac', '2']
+  return { encoder, inputColorArgs: chain.inputColorArgs, audioArgs, variants }
 }

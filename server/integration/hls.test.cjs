@@ -224,23 +224,35 @@ function segmentNames(manifestText) {
     .filter(line => /^seg[a-z0-9]+_\d{5}\.ts$/.test(line))
 }
 
-test('the first manifest request starts a live transcode and grows into a finished VOD', async t => {
+test('the master request starts a live ladder and grows into a finished VOD', async t => {
   const f = await fixture(t, ['clip.mp4'])
   const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
 
-  // The first fetch blocks until the first segment exists, so the manifest the
-  // player sees is immediately playable.
-  const first = await f.server.request('GET', `/video-stream/${id}/hls/index.m3u8`)
-  assert.equal(first.status, 200, first.text)
-  assert.match(first.headers['content-type'], /mpegurl/)
-  assert.match(first.text, /^#EXTM3U/m)
+  // The first fetch blocks until the highest tier has a finished segment, so
+  // the master the player sees is immediately playable.
+  const master = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
+  assert.equal(master.status, 200, master.text)
+  assert.match(master.headers['content-type'], /mpegurl/)
+  assert.match(master.text, /^#EXTM3U/m)
+  // One STREAM-INF per tier: this is what hls.js ranks and switches between.
+  assert.equal(
+    master.text.split('\n').filter(line => line.startsWith('#EXT-X-STREAM-INF:')).length,
+    3,
+    'the master must advertise all three tiers',
+  )
+  assert.match(master.text, /RESOLUTION=\d+x\d+/)
+  assert.match(master.text, /BANDWIDTH=\d+/)
+  assert.ok(!master.text.includes('\\'), 'variant URIs must use URL separators on every platform')
+
+  const media = await f.server.request('GET', `/video-stream/${id}/hls/v0/index.m3u8`)
+  assert.equal(media.status, 200, media.text)
   // A software transcode answers with a growing EVENT playlist; a hardware
   // one (QSV) can finish the whole source before the first answer — accept
   // both, as long as the answer is not an empty phantom playlist.
-  if (!first.text.includes('#EXT-X-ENDLIST')) {
-    assert.match(first.text, /#EXT-X-PLAYLIST-TYPE:EVENT/, 'the growing playlist must be an EVENT playlist')
+  if (!media.text.includes('#EXT-X-ENDLIST')) {
+    assert.match(media.text, /#EXT-X-PLAYLIST-TYPE:EVENT/, 'the growing playlist must be an EVENT playlist')
   }
-  const runSegments = segmentNames(first.text)
+  const runSegments = segmentNames(media.text)
   assert.ok(runSegments.length >= 1, 'the first manifest answer must already list the first finished segment')
   assert.equal(
     new Set(runSegments.map(name => name.match(/^seg([a-z0-9]+)_/)[1])).size,
@@ -249,12 +261,12 @@ test('the first manifest request starts a live transcode and grows into a finish
   )
 
   // The segment is real MPEG-TS on disk and served with the right type.
-  const seg = await f.server.request('GET', `/video-stream/${id}/hls/${runSegments[0]}`)
+  const seg = await f.server.request('GET', `/video-stream/${id}/hls/v0/${runSegments[0]}`)
   assert.equal(seg.status, 200, seg.text)
   assert.equal(seg.headers['content-type'], 'video/mp2t')
   assert.equal(seg.buffer.subarray(0, 1).toString('hex'), '47', 'an MPEG-TS segment starts with the 0x47 sync byte')
 
-  // Status reflects the run, then the playlist completes into a VOD cache.
+  // Status reflects the run, then the ladder completes into a VOD cache.
   let status
   let completed = null
   for (let i = 0; i < 120; i++) {
@@ -265,15 +277,16 @@ test('the first manifest request starts a live transcode and grows into a finish
   assert.ok(completed, `the transcode must finish (last status: ${JSON.stringify(status)})`)
   assert.equal(completed.error, undefined)
 
-  const manifestPath = path.join(f.dataDir, 'hls', id, 'index.m3u8')
-  const finalText = fs.readFileSync(manifestPath, 'utf8')
-  assert.match(finalText, /#EXT-X-ENDLIST/, 'the finished playlist must end the event')
-  assert.ok(segmentNames(finalText).length >= 1)
+  // Every tier finishes with ENDLIST in the same run.
+  for (const variant of ['v0', 'v1', 'v2']) {
+    const text = fs.readFileSync(path.join(f.dataDir, 'hls', id, variant, 'index.m3u8'), 'utf8')
+    assert.match(text, /#EXT-X-ENDLIST/, `${variant} must finish with the same run`)
+  }
 
   // A later play gets the finished VOD directly.
-  const again = await f.server.request('GET', `/video-stream/${id}/hls/index.m3u8`)
+  const again = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
   assert.equal(again.status, 200)
-  assert.ok(again.text.includes('#EXT-X-ENDLIST'))
+  assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/v0/index.m3u8`)).status, 200)
 })
 
 test('a live transcode nobody watches is abandoned and its partial output discarded', async t => {
@@ -281,7 +294,7 @@ test('a live transcode nobody watches is abandoned and its partial output discar
   const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
   f.server.state.hlsSetIdleMs(400)
 
-  const first = await f.server.request('GET', `/video-stream/${id}/hls/index.m3u8`)
+  const first = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
   assert.equal(first.status, 200, first.text)
 
   // With no further requests the idle clock runs out; a 0.6s clip may even
@@ -294,7 +307,7 @@ test('a live transcode nobody watches is abandoned and its partial output discar
     assert.match(status.error || '', /nobody was watching/)
     assert.ok(!fs.existsSync(dir), 'an abandoned run must not leave a partial directory')
     // The next play starts a fresh run cleanly.
-    const restarted = await f.server.request('GET', `/video-stream/${id}/hls/index.m3u8`)
+    const restarted = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
     assert.equal(restarted.status, 200, restarted.text)
     assert.ok(restarted.text.includes('#EXTM3U'))
   } else {
@@ -306,14 +319,16 @@ test('the hls segment route rejects unknown names, traversal and missing videos'
   const f = await fixture(t, ['clip.mp4'])
   const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
 
-  const traversal = await f.server.request('GET', '/video-stream/' + id + '/hls/..%2F..%2Findex.m3u8')
+  const traversal = await f.server.request('GET', '/video-stream/' + id + '/hls/v0/..%2F..%2Findex.m3u8')
   assert.equal(traversal.status, 404, 'encoded traversal must not resolve')
-  const junk = await f.server.request('GET', `/video-stream/${id}/hls/index.m3u8.bak`)
+  const junk = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8.bak`)
   assert.equal(junk.status, 404)
-  const notTs = await f.server.request('GET', `/video-stream/${id}/hls/segabc_00000.mp4`)
+  const notTs = await f.server.request('GET', `/video-stream/${id}/hls/v0/segabc_00000.mp4`)
   assert.equal(notTs.status, 404)
+  const badVariant = await f.server.request('GET', `/video-stream/${id}/hls/v9/segabc_00000.ts`)
+  assert.equal(badVariant.status, 404, 'a variant index beyond the ladder is not a directory')
 
-  const missing = await f.server.request('GET', '/video-stream/v_nonexistent/hls/index.m3u8')
+  const missing = await f.server.request('GET', '/video-stream/v_nonexistent/hls/master.m3u8')
   assert.equal(missing.status, 404, 'an unknown video must 404')
   const missingStatus = await f.server.request('GET', '/api/videos/v_nonexistent/hls-status')
   assert.equal(missingStatus.status, 404)
@@ -323,76 +338,73 @@ test('stale partial output from a crashed server is wiped before a fresh transco
   const f = await fixture(t, ['clip.mp4'])
   const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
 
-  // Plant exactly what an abandoned run leaves: a directory whose EVENT
-  // playlist has no ENDLIST.
+  // Plant exactly what an abandoned ladder run leaves: variant playlists
+  // without ENDLIST and an unreferenced run-token segment.
   const staleDir = path.join(f.dataDir, 'hls', id)
-  fs.mkdirSync(staleDir, { recursive: true })
-  fs.writeFileSync(path.join(staleDir, 'segold_00000.ts'), Buffer.alloc(188, 0x47))
-  fs.writeFileSync(path.join(staleDir, 'index.m3u8'), '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n')
-  const oldProgress = path.join(staleDir, 'segold_00000.ts')
+  fs.mkdirSync(path.join(staleDir, 'v0'), { recursive: true })
+  fs.writeFileSync(path.join(staleDir, 'v0', 'segold_00000.ts'), Buffer.alloc(188, 0x47))
+  fs.writeFileSync(path.join(staleDir, 'v0', 'index.m3u8'), '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n')
+  fs.writeFileSync(path.join(staleDir, 'master.m3u8'), '#EXTM3U\n')
 
-  const fresh = await f.server.request('GET', `/video-stream/${id}/hls/index.m3u8`)
+  const fresh = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
   assert.equal(fresh.status, 200, fresh.text)
-  assert.ok(!fs.existsSync(oldProgress), 'the stale run-token segment must have been wiped')
+  assert.ok(!fs.existsSync(path.join(staleDir, 'v0', 'segold_00000.ts')), 'the stale run-token segment must have been wiped')
   assert.match(fresh.text, /^#EXTM3U/m)
 })
 
-test('a ?q=720 request caches into its own tier directory', async t => {
+test('every tier shares one segment timeline, so a level switch needs no reload', async t => {
   const f = await fixture(t, ['clip.mp4'])
   const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
 
-  const manifest = await f.server.request('GET', `/video-stream/${id}/hls/index.m3u8?q=720`)
-  assert.equal(manifest.status, 200, manifest.text)
-  assert.ok(fs.existsSync(path.join(f.dataDir, 'hls', `${id}-p720`, 'index.m3u8')), 'the 720p tier caches under its own directory')
-  assert.ok(!fs.existsSync(path.join(f.dataDir, 'hls', id)), 'a 720p request must not create the default tier')
+  const master = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
+  assert.equal(master.status, 200, master.text)
 
-  const seg = segmentNames(manifest.text)[0]
-  assert.ok(seg, 'the 720p manifest lists real segments')
-  // Segment URIs are relative, so the browser drops the manifest's query when
-  // resolving them. The playlist must re-attach the tier selector or the
-  // segment request would look in the default directory.
-  const rawSegment = manifest.text.split('\n').map(line => line.trim()).find(line => /^seg[a-z0-9]+_\d{5}\.ts\?q=720$/.test(line))
-  assert.ok(rawSegment, '720p segment URIs carry the tier query')
-  const resolved = await f.server.request('GET', `/video-stream/${id}/hls/${rawSegment}`)
-  assert.equal(resolved.status, 200, resolved.text)
-  const fetched = await f.server.request('GET', `/video-stream/${id}/hls/${seg}?q=720`)
-  assert.equal(fetched.status, 200, fetched.text)
-  assert.equal(fetched.headers['content-type'], 'video/mp2t')
+  // Playlists grow while ffmpeg works, so compare them only once the run has
+  // finished; aligned timelines are what make a mid-playback level switch safe.
+  let ladderStatus = null
+  for (let i = 0; i < 240; i++) {
+    ladderStatus = JSON.parse((await f.server.request('GET', `/api/videos/${id}/hls-status`)).text).data
+    if (ladderStatus.done) break
+    await new Promise(resolve => setTimeout(resolve, 250))
+  }
+  assert.equal(ladderStatus?.done, true, 'the ladder must finish before its timelines are compared')
 
+  const playlists = {}
+  for (const variant of ['v0', 'v1', 'v2']) {
+    const media = await f.server.request('GET', `/video-stream/${id}/hls/${variant}/index.m3u8`)
+    assert.equal(media.status, 200, media.text)
+    playlists[variant] = segmentNames(media.text)
+  }
+  // Identical names (same run token, same indices) is exactly what lets hls.js
+  // switch levels at the current playback position.
+  assert.deepEqual(playlists.v1, playlists.v0, 'v1 must mirror the top tier timeline')
+  assert.deepEqual(playlists.v2, playlists.v0, 'v2 must mirror the top tier timeline')
+  assert.ok(playlists.v0.length >= 1)
+
+  // A variant segment is served from its own subdirectory.
+  assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/v2/${playlists.v0[0]}`)).status, 200)
+  // Audio-track selection still resolves to the ladder sibling directory.
+  assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/v2/${playlists.v0[0]}?a=0`)).status, 200)
+
+  // The status endpoint ignores the legacy ?q= selector: one ladder per video.
   const status = JSON.parse((await f.server.request('GET', `/api/videos/${id}/hls-status?q=720`)).text).data
-  assert.ok(status.running || status.done, 'the status endpoint tracks the 720p job')
-  // An unknown tier falls back to the default without inventing directories.
-  const fallback = await f.server.request('GET', `/video-stream/${id}/hls/index.m3u8?q=bogus`)
-  assert.equal(fallback.status, 200, fallback.text)
-  assert.ok(fs.existsSync(path.join(f.dataDir, 'hls', id, 'index.m3u8')), 'unknown tiers land in the default cache')
+  assert.ok(status.running || status.done, 'status tracks the ladder whichever tier an older client asks about')
 })
 
-test('two quality tiers of one video transcode side by side', async t => {
+test('two viewers share one ladder job instead of starting a second transcode', async t => {
   const f = await fixture(t, ['clip.mp4'])
   const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
 
-  const [m1080, m720] = await Promise.all([
-    f.server.request('GET', `/video-stream/${id}/hls/index.m3u8`),
-    f.server.request('GET', `/video-stream/${id}/hls/index.m3u8?q=720`),
+  const [first, second] = await Promise.all([
+    f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`),
+    f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`),
   ])
-  assert.equal(m1080.status, 200, m1080.text)
-  assert.equal(m720.status, 200, m720.text)
-  const dir1080 = path.join(f.dataDir, 'hls', id)
-  const dir720 = path.join(f.dataDir, 'hls', `${id}-p720`)
-  assert.ok(fs.existsSync(path.join(dir1080, 'index.m3u8')))
-  assert.ok(fs.existsSync(path.join(dir720, 'index.m3u8')))
+  assert.equal(first.status, 200, first.text)
+  assert.equal(second.status, 200, second.text)
 
-  const seg1080 = segmentNames(m1080.text)[0]
-  const seg720 = segmentNames(m720.text)[0]
-  assert.ok(seg1080 && seg720, 'both tiers answered with real segments')
-  const s1080 = await f.server.request('GET', `/video-stream/${id}/hls/${seg1080}`)
-  const s720 = await f.server.request('GET', `/video-stream/${id}/hls/${seg720}?q=720`)
-  assert.equal(s1080.status, 200)
-  assert.equal(s720.status, 200)
-  // The playlists must not cross: each tier's manifest lists only segments its
-  // own directory actually holds.
-  const crossFetch = await f.server.request('GET', `/video-stream/${id}/hls/${seg720}`)
-  assert.equal(crossFetch.status, 404, 'a 720p segment is invisible to the default tier')
+  // One directory, one run: the second request joined the first job.
+  const dirs = fs.readdirSync(path.join(f.dataDir, 'hls')).filter(name => name.startsWith(id))
+  assert.deepEqual(dirs, [id], 'no per-tier sibling directory may be created any more')
 })
 
 test('an ?a=1 manifest transcodes the second audio stream into its own tier', async t => {
@@ -405,19 +417,24 @@ test('an ?a=1 manifest transcodes the second audio stream into its own tier', as
   assert.equal(tracks.audio[0].language, 'en')
   assert.equal(tracks.audio[1].language, 'ja')
 
-  const manifest = await f.server.request('GET', `/video-stream/${id}/hls/index.m3u8?a=1`)
-  assert.equal(manifest.status, 200, manifest.text)
-  assert.ok(fs.existsSync(path.join(f.dataDir, 'hls', `${id}-a1`, 'index.m3u8')), 'the second audio stream caches in its own tier')
-  assert.ok(!fs.existsSync(path.join(f.dataDir, 'hls', id)), 'the default audio tier stays untouched')
-  const rawSegment = manifest.text.split('\n').map(line => line.trim()).find(line => /^seg[a-z0-9]+_\d{5}\.ts\?a=1$/.test(line))
-  assert.ok(rawSegment, 'audio-tier segment URIs carry the audio selector')
-  const seg = await f.server.request('GET', `/video-stream/${id}/hls/${rawSegment}`)
-  assert.equal(seg.status, 200, seg.text)
+  const master = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8?a=1`)
+  assert.equal(master.status, 200, master.text)
+  assert.ok(fs.existsSync(path.join(f.dataDir, 'hls', `${id}-a1`, 'master.m3u8')), 'the second audio stream caches in its own directory')
+  assert.ok(!fs.existsSync(path.join(f.dataDir, 'hls', id)), 'the default audio ladder stays untouched')
+  const media = await f.server.request('GET', `/video-stream/${id}/hls/v0/index.m3u8?a=1`)
+  assert.equal(media.status, 200, media.text)
+  // Browsers drop the query when resolving relative URIs, so the server must
+  // re-attach the audio selector or the alternate track reads the default one.
+  assert.match(media.text, /seg[a-z0-9]+_\d{5}\.ts\?a=1/, 'alternate-audio segment URIs keep the audio selector')
+  assert.match(master.text, /URI="v3\/index\.m3u8\?a=1"/, 'the audio rendition URI keeps the audio selector')
+  const seg = segmentNames(media.text)[0]
+  assert.ok(seg, 'the alternate-audio ladder lists real segments')
+  assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/v0/${seg}?a=1`)).status, 200)
 
   const status = JSON.parse((await f.server.request('GET', `/api/videos/${id}/hls-status?a=1`)).text).data
-  assert.ok(status.running || status.done, 'status is tracked per audio tier')
+  assert.ok(status.running || status.done, 'status is tracked per audio track')
   const fallback = JSON.parse((await f.server.request('GET', `/api/videos/${id}/hls-status?a=bogus`)).text).data
-  assert.equal(fallback.running, false, 'an invalid audio selector falls back to the default tier')
+  assert.equal(fallback.running, false, 'an invalid audio selector falls back to the default track')
 })
 
 test('sidecar subtitles are discovered and converted to WebVTT on demand', async t => {
@@ -470,24 +487,57 @@ test('transcode plans cap the long side per quality tier', async t => {
   assert.ok(plan({ maxSize: 854 }).filterChain.includes('min(iw,854)'), 'the 480p tier caps at 854')
 })
 
+test('the ladder plan caps every tier and targets explicit bitrates', async t => {
+  const f = await fixture(t, ['clip.mp4'])
+  const plan = f.server.state.planLiveLadder(
+    { encoder: 'auto', availableEncoders: ['libx264'], quality: 19, filters: { zscale: false, tonemap: false } },
+    [
+      { maxSize: 1920, videoKbps: 5000 },
+      { maxSize: 1280, videoKbps: 2800 },
+      { maxSize: 854, videoKbps: 1200 },
+    ],
+  )
+  assert.equal(plan.variants.length, 3)
+  assert.ok(plan.variants[0].filterChain.includes('min(iw,1920)'))
+  assert.ok(plan.variants[1].filterChain.includes('min(iw,1280)'))
+  assert.ok(plan.variants[2].filterChain.includes('min(iw,854)'))
+  // Each variant must name its own output stream, or ffmpeg applies the last
+  // codec/filter to every variant and the ladder collapses.
+  assert.ok(plan.variants[0].videoArgs.includes('-c:v:0'))
+  assert.ok(plan.variants[1].videoArgs.includes('-c:v:1'))
+  assert.ok(!plan.variants[1].videoArgs.includes('-c:v'))
+  // Explicit bitrates are what give the master real BANDWIDTH values.
+  assert.ok(plan.variants[2].videoArgs.includes('-b:v:2'))
+  assert.ok(plan.variants[2].videoArgs.includes('1200k'))
+})
+
 test('the startup sweep wipes stale tier dirs and keeps completed VODs', async t => {
   const f = await fixture(t, ['clip.mp4'])
   const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
 
-  const stale720 = path.join(f.dataDir, 'hls', `${id}-p720`)
-  fs.mkdirSync(stale720, { recursive: true })
-  fs.writeFileSync(path.join(stale720, 'index.m3u8'), '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n')
-  const done1080 = path.join(f.dataDir, 'hls', id)
-  fs.mkdirSync(done1080, { recursive: true })
-  fs.writeFileSync(path.join(done1080, 'index.m3u8'), '#EXTM3U\n#EXT-X-ENDLIST\n')
+  // A per-tier directory from an older build is always removed.
+  const legacy = path.join(f.dataDir, 'hls', `${id}-p720`)
+  fs.mkdirSync(legacy, { recursive: true })
+  fs.writeFileSync(path.join(legacy, 'index.m3u8'), '#EXTM3U\n#EXT-X-ENDLIST\n')
+  // An unfinished ladder has no ENDLIST on its top tier.
+  const staleLadder = path.join(f.dataDir, 'hls', id)
+  fs.mkdirSync(path.join(staleLadder, 'v0'), { recursive: true })
+  fs.writeFileSync(path.join(staleLadder, 'v0', 'index.m3u8'), '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n')
+  // A completed ladder survives as a VOD cache.
+  const doneId = 'v_donecache01'
+  const doneLadder = path.join(f.dataDir, 'hls', doneId, 'v0')
+  fs.mkdirSync(doneLadder, { recursive: true })
+  fs.writeFileSync(path.join(doneLadder, 'index.m3u8'), '#EXTM3U\n#EXT-X-ENDLIST\n')
 
-  // The sweep runs when the module loads, so a restart re-evaluates both dirs.
-  // The second instance must be stopped here: the fixture's after-hook only
-  // knows the first one, and an open database wedges the Windows cleanup.
+  // The sweep runs when the server starts, so a restart re-evaluates every
+  // directory. The second instance must be stopped here: the fixture's
+  // after-hook only knows the first one, and an open database wedges the
+  // Windows cleanup.
   const second = await startServer(f.root)
   try {
-    assert.ok(!fs.existsSync(stale720), 'a stale tier dir is wiped at startup')
-    assert.ok(fs.existsSync(path.join(done1080, 'index.m3u8')), 'a completed VOD cache survives the sweep')
+    assert.ok(!fs.existsSync(legacy), 'a per-tier directory from an older build is wiped at startup')
+    assert.ok(!fs.existsSync(staleLadder), 'a stale ladder is wiped at startup')
+    assert.ok(fs.existsSync(path.join(doneLadder, 'index.m3u8')), 'a completed VOD cache survives the sweep')
   } finally {
     await second.stop()
   }

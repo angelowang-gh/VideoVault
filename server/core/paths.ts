@@ -91,38 +91,33 @@ function getMetadataDir(videoId: string): string {
 function getRemuxPath(videoId: string): string {
   return path.join(REMUX_DIR, `${videoId}.mp4`)
 }
-function getHlsDir(videoId: string): string {
-  return path.join(HLS_DIR, videoId)
-}
 // Converted WebVTT renditions live one directory per video and are rebuilt on
 // demand, so they are safe to purge alongside the other derived caches.
 function getSubtitleDir(videoId: string): string {
   return path.join(SUBTITLE_DIR, videoId)
 }
-// Manual transcode tiers cache in sibling directories: the default 1080p tier
-// keeps the historical `<id>` directory, lower tiers get an `-p<height>`
-// suffix, so old completed caches stay valid and purge/migrate code can walk
-// every tier from this one list.
-const HLS_QUALITY_SUFFIXES = ['', '-p720', '-p480']
-// Audio tracks above the default get their own sibling directory too: two
-// viewers (or one viewer switching tracks) must never rewrite each other's
-// playlist and segments under the same path.
-function getHlsTierDir(videoId: string, quality: '1080' | '720' | '480', audio = 0): string {
-  const suffix = quality === '1080' ? '' : `-p${quality}`
-  const audioSuffix = audio > 0 ? `-a${audio}` : ''
-  return path.join(HLS_DIR, `${videoId}${suffix}${audioSuffix}`)
+// One directory per (video, audio stream) holds the whole ABR ladder:
+// master.m3u8 plus v0/…v2/ variant playlists and segments (and v3/ for the
+// audio-only rendition). Every tier is encoded by a single ffmpeg run, so a
+// viewer can switch levels mid-playback without restarting from zero.
+// Older builds cached one directory per tier (-p720, -p480); those names are
+// still discovered so purge/move code cleans them up, but nothing writes them.
+const HLS_LEGACY_TIER_SUFFIXES = ['-p720', '-p480']
+function getHlsRootDir(videoId: string, audio = 0): string {
+  return path.join(HLS_DIR, audio > 0 ? `${videoId}-a${audio}` : videoId)
 }
 function getAllHlsDirs(videoId: string): string[] {
-  const dirs = HLS_QUALITY_SUFFIXES.map(suffix => path.join(HLS_DIR, `${videoId}${suffix}`))
-  // Alternate-audio tiers are only discoverable on disk (their count depends on
-  // the source), so purge/move operations gather them here as well.
+  const dirs = [getHlsRootDir(videoId, 0)]
+  // Alternate-audio and legacy per-tier directories are only discoverable on
+  // disk (their count depends on the source), so purge/move operations gather
+  // them here as well.
   try {
-    const audioTier = new RegExp(`^${videoId}(-p(720|480))?-a\\d{1,2}$`)
+    const known = new RegExp(`^${videoId}(?:-p(?:720|480))?(?:-a\\d{1,2})?$`)
     for (const entry of fs.readdirSync(HLS_DIR, { withFileTypes: true })) {
-      if (entry.isDirectory() && audioTier.test(entry.name)) dirs.push(path.join(HLS_DIR, entry.name))
+      if (entry.isDirectory() && known.test(entry.name)) dirs.push(path.join(HLS_DIR, entry.name))
     }
   } catch { /* no cache yet */ }
-  return dirs
+  return [...new Set(dirs)]
 }
 
 // ffmpeg-class binaries open files through the Win32 API and fail past
@@ -151,5 +146,5 @@ export {
   VIDEO_EXTENSIONS, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS,
   ensureDataDir, getFaceThumbPath, saveFaceThumb, getThumbPath, getCoverPath, getPosterPath, getMetadataDir,
   toExternalPath, toExternalArgs,
-  getRemuxPath, getHlsDir, getHlsTierDir, getAllHlsDirs, getSubtitleDir,
+  getRemuxPath, getHlsRootDir, getAllHlsDirs, getSubtitleDir, HLS_LEGACY_TIER_SUFFIXES,
 }

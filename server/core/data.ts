@@ -3099,6 +3099,29 @@ export function getSettingValue<T>(key: string, fallback: T): T {
 // is fine for an informational manifest.
 const CACHE_STATS_TTL_MS = 5000
 
+// The HLS tree is two levels deep now (master + one directory per ladder
+// variant), so the census has to recurse; the other caches simply have no
+// subdirectories and pay the same cost as before.
+function countFilesRecursive(dir: string, stats: { files: number; bytes: number }): void {
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name)
+    if (entry.isDirectory()) {
+      countFilesRecursive(full, stats)
+      continue
+    }
+    try {
+      const stat = fs.statSync(full)
+      if (stat.isFile()) { stats.files++; stats.bytes += stat.size }
+    } catch { /* vanished mid-walk */ }
+  }
+}
+
 export function collectCacheStats(): Record<string, { files: number; bytes: number }> {
   if (cacheStatsMemo && Date.now() - cacheStatsMemo.at < CACHE_STATS_TTL_MS) return cacheStatsMemo.stats
   const stats: Record<string, { files: number; bytes: number }> = {}
@@ -3115,8 +3138,9 @@ export function collectCacheStats(): Record<string, { files: number; bytes: numb
       }
     } catch { /* no dir yet */ }
   }
-  // Shots live one directory per video; HLS one directory per video; subtitles
-  // one directory per video as well.
+  // Shots live one directory per video; HLS one directory per video (holding
+  // the master plus one subdirectory per ladder variant); subtitles one
+  // directory per video as well.
   for (const [name, dir] of [
     ['shots', SHOTS_DIR], ['hls', HLS_DIR], ['subtitles', SUBTITLE_DIR], ['metadata', METADATA_DIR],
   ] as Array<[string, string]>) {
@@ -3124,14 +3148,7 @@ export function collectCacheStats(): Record<string, { files: number; bytes: numb
     try {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue
-        try {
-          for (const file of fs.readdirSync(path.join(dir, entry.name))) {
-            try {
-              const stat = fs.statSync(path.join(dir, entry.name, file))
-              if (stat.isFile()) { stats[name].files++; stats[name].bytes += stat.size }
-            } catch { /* vanished mid-walk */ }
-          }
-        } catch { /* vanished mid-walk */ }
+        countFilesRecursive(path.join(dir, entry.name), stats[name])
       }
     } catch { /* no dir yet */ }
   }

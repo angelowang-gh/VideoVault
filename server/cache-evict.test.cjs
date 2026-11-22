@@ -148,10 +148,11 @@ async function fixture(t) {
   // dir older than the remux file so LRU order is unambiguous.
   f.plantCaches = () => {
     const hlsDir = path.join(f.dataDir, 'hls', id)
-    fs.mkdirSync(hlsDir, { recursive: true })
-    fs.writeFileSync(path.join(hlsDir, 'index.m3u8'), '#EXTM3U\n#EXT-X-ENDLIST\n')
-    fs.writeFileSync(path.join(hlsDir, 'segaaa_00000.ts'), Buffer.alloc(512 * 1024, 0x47))
-    fs.writeFileSync(path.join(hlsDir, 'segaaa_00001.ts'), Buffer.alloc(512 * 1024, 0x47))
+    fs.mkdirSync(path.join(hlsDir, 'v0'), { recursive: true })
+    fs.writeFileSync(path.join(hlsDir, 'master.m3u8'), '#EXTM3U\n')
+    fs.writeFileSync(path.join(hlsDir, 'v0', 'index.m3u8'), '#EXTM3U\n#EXT-X-ENDLIST\n')
+    fs.writeFileSync(path.join(hlsDir, 'v0', 'segaaa_00000.ts'), Buffer.alloc(512 * 1024, 0x47))
+    fs.writeFileSync(path.join(hlsDir, 'v0', 'segaaa_00001.ts'), Buffer.alloc(512 * 1024, 0x47))
     const remuxFile = path.join(f.dataDir, 'remuxed', `${id}.mp4`)
     fs.mkdirSync(path.dirname(remuxFile), { recursive: true })
     fs.writeFileSync(remuxFile, Buffer.alloc(64 * 1024, 1))
@@ -201,9 +202,9 @@ test('playing a cache bumps its recency: the manifest serves and touches the dir
   const { hlsDir } = f.plantCaches()
   const planted = fs.statSync(hlsDir).mtimeMs
 
-  const manifest = await f.server.request('GET', `/video-stream/${f.id}/hls/index.m3u8`)
+  const manifest = await f.server.request('GET', `/video-stream/${f.id}/hls/master.m3u8`)
   assert.equal(manifest.status, 200, manifest.text)
-  assert.ok(manifest.text.includes('#EXT-X-ENDLIST'))
+  assert.ok(manifest.text.includes('#EXTM3U'))
 
   const fresh = fs.statSync(hlsDir).mtimeMs
   assert.ok(fresh > planted + 30 * 60 * 1000, 'serving the manifest must refresh the access stamp')
@@ -247,7 +248,7 @@ test('the cache census is memoized briefly and refreshed by eviction', async t =
   // Eviction invalidates: the settings panel must not keep counting evicted files.
   const planted = f.plantCaches()
   f.server.state.resetCacheStatsMemo()
-  assert.equal(f.server.state.collectCacheStats().hls.files, 3, 'the planted hls cache is counted')
+  assert.equal(f.server.state.collectCacheStats().hls.files, 4, 'the planted hls ladder is counted, variant subdirectories included')
   const put = await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: 1024 })
   assert.equal(put.status, 200, put.text)
   const evict = JSON.parse((await f.server.request('POST', '/api/library/cache-evict', {})).text).data

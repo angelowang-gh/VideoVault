@@ -140,7 +140,7 @@ test('a plan-stage failure settles the job: fast 503, cooldown, error on hls-sta
   const videoId = catalog.body.data.videos[0].id
   assert.ok(videoId, 'the fixture clip must be scanned')
 
-  const manifest = `/video-stream/${videoId}/hls/index.m3u8`
+  const manifest = `/video-stream/${videoId}/hls/master.m3u8`
   const started = Date.now()
   const first = await f.server.request('GET', manifest)
   const elapsed = Date.now() - started
