@@ -1,0 +1,66 @@
+name: release
+
+# Tag pushes are the only release trigger: the same commit that passed CI on
+# master is tagged, and this workflow turns it into downloadable artifacts.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  windows-package:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run package:win
+      # The packaging script writes a directory (build-info.json protects it
+      # against partial copies); releases want a single downloadable file.
+      - name: Zip the portable package
+        run: Compress-Archive -Path "release\VideoVault-*-win-x64" -DestinationPath "VideoVault-${{ github.ref_name }}-win-x64.zip"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: VideoVault-${{ github.ref_name }}-win-x64.zip
+          generate_release_notes: true
+          # CHANGELOG.md is the curated list; generated notes only supplement it.
+          body_path: CHANGELOG.md
+          draft: false
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Lowercase the image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=ref,event=tag
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

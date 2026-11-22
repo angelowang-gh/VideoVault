@@ -2,6 +2,14 @@
 
 VideoVault is a local-first video library manager that runs in the browser. Point it at folders on your machine or a mounted NAS; it indexes the videos, generates thumbnails and scene chapters, and lets you browse, search, tag, rate and play them — including formats the browser cannot decode on its own.
 
+## Screenshots
+
+| Library | Player |
+| --- | --- |
+| ![Library](docs/screenshots/library.png) | ![Player](docs/screenshots/player.png) |
+| **Cleanup** | **Derived caches** |
+| ![Cleanup](docs/screenshots/cleanup.png) | ![Derived caches](docs/screenshots/settings.png) |
+
 ## Features
 
 - **Multi-folder scanning** with incremental refresh, move detection (size + filename similarity) and an orphan report for records whose files are gone.
@@ -14,6 +22,7 @@ VideoVault is a local-first video library manager that runs in the browser. Poin
 - **Offline copies**: "Save offline" on the player downloads in 8 MB chunks (resumable after an interruption, each chunk length-checked) and caches subtitles and chapter times with it. With the network down the player replays the copy through the service worker's Range handler, so seeking reads only the chunks it needs. The per-file cap is 4 GB, admission follows the browser's storage estimate, and copies are managed from Settings → Offline Content.
 - **Rule-based tag suggestions**: the Tags page "Suggest" dialog derives tags from probed facts only — 4K/1080p/720p from height, release decades from the year, and Long (≥ 2.5 h) / Short (≤ 10 min). Only videos missing the tag are counted, the preview can be applied wholesale or per tag, and missing tags are created in the same pass. The server recomputes the rules on apply and rejects stale names, so re-running converges. No model inference: fixed, explainable rules.
 - **Storage overview**: Settings → Derived caches shows the database (main file plus WAL/SHM), the sum of every derived tier, the data disk's free/total space and how much a cleanup pass could free right now, alongside the per-tier limits with LRU eviction and one-click rebuild of missing thumbnails and shots. Pre-SQLite leftovers (`app-data.json*`, `library-snapshot.json*`, including migration's `.imported-*` copies) are listed separately and can be removed on the host in one click.
+- **Cleanup views**: a manager-only Cleanup tab lists finished videos that are still on disk (largest first, one-click recycle with confirmation) and duplicate groups where every copy is rated 1–2★, with a jump to the Duplicates page. Both are rule-based and nothing is deleted without a confirmation.
 - **Read-only share links (one video)**: a manager can mint a link for the playing video (1, 7 or 30 days, default 7). `/s/<token>` is a standalone minimal player: whoever holds the link can watch without an account, cannot browse the library and cannot change anything. Only the SHA-256 of the token is stored; the raw link is shown once and can be revoked at any time, and revocation/expiry takes effect immediately. With an access password set, the page and `/api/share/*` stay reachable for the link holder (the token is the credential) while `/api/shares` management stays manager-only. The stream supports Range and is served uncached, preferring an existing browser-friendly remux twin. Links are LAN-only by default; public use needs a reverse proxy and the domain in `VIDEOVAULT_ALLOWED_HOSTS`.
 - **Faces**: server-side detection and clustering, manual merge review, filename/subtitle name suggestions. It never infers a real identity from a face.
 - **Organisation**: tags, ratings, country/scene/person facets, collections, batch edits, duplicate detection (size groups + full SHA-256) over the current filter.
@@ -105,6 +114,9 @@ The server does **not** read `.env` automatically; export variables in the shell
 | `VIDEOVAULT_DUPLICATES_PAUSED` | not paused | `1` starts with on-demand duplicate checks paused |
 | `VIDEOVAULT_TMDB_API_KEY` | unset | TMDB API key; enables online matching and poster downloads (feature hidden when empty) |
 | `VIDEOVAULT_TMDB_LANGUAGE` | `zh-CN` | TMDB response language (e.g. `en-US`); affects titles and overviews |
+| `VIDEOVAULT_BACKUP_KEEP` | `3` | Rotating daily snapshots to keep (1–30; the oldest weekly tier is kept in addition) |
+| `VIDEOVAULT_BACKUP_ENCRYPT` | off | `1` writes an encrypted twin next to every automatic snapshot (needs a passphrase) |
+| `VIDEOVAULT_BACKUP_PASSPHRASE` | unset | Passphrase for those automatic encrypted twins; the plaintext snapshot stays for unattended restore |
 | `VIDEOVAULT_OPENSUBTITLES_API_KEY` | unset | OpenSubtitles API key; enables online subtitle search/download in the player (hidden when empty) |
 | `VIDEOVAULT_OPENSUBTITLES_USER_AGENT` | `VideoVault` | User-Agent sent to OpenSubtitles (their API requires an identifying one) |
 | `HTTPS_PROXY` / `NO_PROXY` | unset | The face model download and the update check honour the standard proxy variables |
@@ -134,12 +146,18 @@ For a full disaster recovery, stop the server first (or make sure nothing is wri
 npm run typecheck
 npm run lint
 npm run test:unit
+npm run test:components   # Vitest + Testing Library, with coverage
 npm run test:integration
 npm run build
+npm run test:e2e          # Playwright; build first, runs Chromium + WebKit + a phone viewport
 ```
 
 Frontend: React 18, React Router 7, Vite 6, Tailwind CSS 3. Backend: Express 4, better-sqlite3, FFmpeg, onnxruntime-node.
 
 ## Notes
+
+**Interface language.** The UI is English-first: source strings, code comments and the settings panel are written in English, and the Chinese dictionary covers a small set of navigation labels. This is a deliberate scope choice for a single-family tool, not a promise of a fully localised interface.
+
+**Single-family network.** VideoVault is not a multi-user product. It has one household password plus an optional manager password, and profiles are a convenience switch without authentication: anyone who can open the app can switch to any profile. That is the intended boundary — it keeps accidental deletions away from family members, while real per-user accounts are left to a future version.
 
 See [README.md](README.md) for the full Chinese feature documentation.

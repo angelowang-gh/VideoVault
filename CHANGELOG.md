@@ -4,6 +4,12 @@
 
 ### Added
 
+- A tag-triggered release workflow builds the Windows portable zip, publishes
+  the GitHub release with the changelog, and pushes a multi-arch-friendly
+  Docker image to GHCR.
+- The English README now mirrors the Chinese one on screenshots, cleanup views,
+  new backup variables and all test commands, and both READMEs state the
+  English-first UI and single-family (profile PIN, not accounts) positioning.
 - Vitest + Testing Library component tests (jsdom) for the cleanup page,
   settings shell and player page, with a v8 coverage floor wired into
   `npm test` and CI. Coverage currently gates the cleanup view at 60% and will
