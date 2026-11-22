@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The hourly backup check could be swallowed by the write throttle: the boot
+  pass counted as a check, so a server that started writing immediately waited
+  out the full ten minutes before the first scheduled attempt. The periodic
+  check now bypasses the throttle and honours only the 24h interval, so an idle
+  library gets its snapshot on the first tick after boot.
+
 ### Added
 
 - Share links gain two options aligned with Jellyfin's: downloading can be

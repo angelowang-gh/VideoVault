@@ -1206,9 +1206,9 @@ function maybeEncryptAutomaticBackup(backupPath: string): void {
 let backupScheduled = false
 
 let pendingAutoBackup: Promise<string | null> | null = null
-function maybeAutoBackupDatabase(): void {
+function maybeAutoBackupDatabase(force = false): void {
   if (backupScheduled) return
-  if (Date.now() - lastBackupCheckAt < DB_BACKUP_CHECK_INTERVAL_MS) return
+  if (!force && Date.now() - lastBackupCheckAt < DB_BACKUP_CHECK_INTERVAL_MS) return
   backupScheduled = true
   // Runs after the current request has been answered: a checkpoint blocks the
   // main thread regardless of caller, so it must at least not delay a response.
@@ -1226,11 +1226,12 @@ function maybeAutoBackupDatabase(): void {
   })
 }
 
-// The listener calls this hourly. It shares the write-triggered gate, so the
-// 24h interval and the in-flight guard still decide whether anything happens;
-// this only gives an idle library a chance to be backed up at all.
+// The listener calls this hourly. Unlike the write-triggered gate it bypasses
+// the 10-minute throttle: otherwise the first write after boot would consume
+// the slot and the idle check would never run. The 24h interval still decides
+// whether a snapshot is actually written.
 export function checkScheduledBackup(): void {
-  maybeAutoBackupDatabase()
+  maybeAutoBackupDatabase(true)
 }
 
 // Between snapshots the WAL only ever grows. A periodic PASSIVE checkpoint

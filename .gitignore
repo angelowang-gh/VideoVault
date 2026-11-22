@@ -33,6 +33,9 @@ playwright-report/
 test-results/
 blob-report/
 
+# Vitest coverage output
+coverage/
+
 # Local test / debug scratch
 test-*.log
 build.log
