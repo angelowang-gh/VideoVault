@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { UIEvent } from 'react'
+import type { KeyboardEvent, UIEvent } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { useApp } from '@/lib/store'
 import { defaultFilters } from '@/lib/store/types'
@@ -337,7 +337,11 @@ export function VideoGrid() {
     const card = viewMode === 'list'
       ? <VideoListItem key={video.id} video={video} nonInteractive={selectionMode} />
       : <VideoCard key={video.id} video={video} nonInteractive={selectionMode} />
-    if (!selectionMode) return card
+    if (!selectionMode) {
+      // `contents` keeps the grid layout while giving the keyboard navigator one
+      // element per card (a card contains several links itself).
+      return <div key={video.id} data-video-card={video.id} className="contents">{card}</div>
+    }
     const selected = selectedVideoIds.includes(video.id)
     return (
       <div key={video.id} className={cn('relative rounded-lg', selected && 'ring-2 ring-primary ring-offset-2 ring-offset-background')}>
@@ -574,6 +578,34 @@ export function VideoGrid() {
   const chipRow = firstVisible && firstVisible.index > 0 ? rows[firstVisible.index] : null
   const chipLabel = chipRow && chipRow.kind !== 'header' ? rowLabel(chipRow) : null
 
+  // Arrow keys move focus card to card, Enter follows the focused link. Only
+  // mounted rows exist (the grid is virtualized), so at a boundary the
+  // container scrolls to mount the next row and the following press continues.
+  const handleKeyboardNav = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+    const active = document.activeElement as HTMLElement | null
+    const card = active?.closest('[data-video-card]') as HTMLElement | null
+    if (!card || !event.currentTarget.contains(card)) return
+    const cards = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[data-video-card]'))
+    const index = cards.indexOf(card)
+    if (index < 0) return
+    const top = cards[0].getBoundingClientRect().top
+    const columns = Math.max(1, cards.filter(el => Math.abs(el.getBoundingClientRect().top - top) < 4).length)
+    const nextIndex = event.key === 'ArrowLeft' ? index - 1
+      : event.key === 'ArrowRight' ? index + 1
+        : event.key === 'ArrowUp' ? index - columns
+          : index + columns
+    event.preventDefault()
+    const nextCard = cards[nextIndex]
+    if (!nextCard) {
+      event.currentTarget.scrollBy({ top: event.key === 'ArrowUp' ? -240 : 240 })
+      return
+    }
+    const link = nextCard.querySelector<HTMLElement>('a[href]')
+    ;(link ?? nextCard).focus()
+    nextCard.scrollIntoView({ block: 'nearest' })
+  }
+
   return (
     <div className="relative min-h-0 flex-1">
       {/* Off-screen rows are not mounted, so keyboard users reach them by
@@ -582,6 +614,7 @@ export function VideoGrid() {
       <div
         ref={attachScroll}
         onScroll={handleLibraryScroll}
+        onKeyDown={handleKeyboardNav}
         tabIndex={0}
         role="region"
         aria-label="Video library"

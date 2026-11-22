@@ -75,10 +75,14 @@ function MainPage() {
 
   return (
     <div className="flex h-screen overflow-hidden bg-background">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-50 focus:rounded-md focus:bg-primary focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-primary-foreground"
+      >Skip to content</a>
       {/* Filter state lives in the URL: shareable, refreshable, restorable. */}
       <FilterUrlSync />
       <Sidebar nav={nav} onNavigateToVideos={() => setTab('videos')} />
-      <main className="flex flex-1 min-h-0 min-w-0 flex-col">
+      <main id="main-content" tabIndex={-1} className="flex flex-1 min-h-0 min-w-0 flex-col focus:outline-none">
         <MainTabs tab={tab} onChange={setTab} showSettings={showSettings} onCloseSettings={closeSettings} trashCount={trashItems.length} />
         {/* A failed load used to only clear the spinner, so an unreachable
             server looked like an empty library. Say what happened and offer a
