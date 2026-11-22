@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- A manager-only Cleanup tab with the two rule-based views from the roadmap:
+  finished videos that are still on disk (largest first, one-click recycle with
+  a confirmation) and duplicate groups where every copy is rated 1–2★. The
+  server's `watchFilter` gains `watched`, so the list covers the whole library
+  rather than the loaded grid window.
+
 ### Changed
 
 - Offline copies are stored in 8 MB chunks instead of one Cache API entry: the

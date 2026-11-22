@@ -272,6 +272,9 @@ test('faceClusterId, collectionId, seriesKey and watchFilter restrict the window
   assert.deepEqual(namesOf(continueData), ['clip-gamma.mp4'])
   const recentData = await f.api('GET', `/api/videos?${q({ watchFilter: 'recent' })}`)
   assert.deepEqual(namesOf(recentData), ['clip-alpha.mp4', 'clip-gamma.mp4'])
+  await f.api('PUT', `/api/videos/${f.id('clip-alpha')}/watched`, { watched: true })
+  const watchedData = await f.api('GET', `/api/videos?${q({ watchFilter: 'watched' })}`)
+  assert.deepEqual(namesOf(watchedData), ['clip-alpha.mp4'])
 })
 
 test('sort+dir keyset cursors walk the filtered set stably', async t => {

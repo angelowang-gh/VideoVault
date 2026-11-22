@@ -17,6 +17,7 @@ const CollectionsPage = lazy(() => import('@/components/collections-page').then(
 const HistoryPage = lazy(() => import('@/components/history-page').then(m => ({ default: m.HistoryPage })))
 const TrashPage = lazy(() => import('@/components/trash-page').then(m => ({ default: m.TrashPage })))
 const DuplicatesPage = lazy(() => import('@/components/duplicates-page').then(m => ({ default: m.DuplicatesPage })))
+const CleanupPage = lazy(() => import('@/components/cleanup-page').then(m => ({ default: m.CleanupPage })))
 const SettingsPanel = lazy(() => import('@/components/settings-modal').then(m => ({ default: m.SettingsPanel })))
 
 function PageLoading() {
@@ -123,6 +124,8 @@ function MainPage() {
             <HistoryPage />
           ) : tab === 'duplicates' ? (
             <DuplicatesPage />
+          ) : tab === 'cleanup' ? (
+            <CleanupPage onOpenDuplicates={() => setTab('duplicates')} />
           ) : tab === 'trash' ? (
             <TrashPage />
           ) : (

@@ -19,6 +19,7 @@ const STRINGS: Record<string, Entry> = {
   'nav.collections': { en: 'Collections', zh: '片单' },
   'nav.history': { en: 'History', zh: '历史' },
   'nav.duplicates': { en: 'Duplicates', zh: '重复项' },
+  'nav.cleanup': { en: 'Cleanup', zh: '清理' },
   'nav.trash': { en: 'Trash', zh: '回收站' },
   'nav.settings': { en: 'Settings', zh: '设置' },
 

@@ -5,7 +5,7 @@ import { Search, Grid3X3, List, Settings, Film, FolderOpen, Plus, RefreshCw,
   Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users, ChevronDown, X, Tag, Calendar,
   Pause, Play, ScanSearch, LoaderCircle, Copy, History, Clock, CheckSquare, ScanFace,
   ListVideo, Shuffle, Tv, Trash2, Menu, PanelLeft, PanelLeftClose, Heart,
-  HelpCircle, Equal } from 'lucide-react'
+  HelpCircle, Equal, Recycle } from 'lucide-react'
 import { Button } from './ui/button'
 import { getTagColorStyle } from './tag-badge'
 import { ShortcutsDialog } from './shortcuts-dialog'
@@ -802,7 +802,7 @@ function DuplicateControls() {
 }
 
 // --- Main area tabs ---
-export type MainTab = 'videos' | 'people' | 'tags' | 'collections' | 'history' | 'duplicates' | 'trash' | 'settings'
+export type MainTab = 'videos' | 'people' | 'tags' | 'collections' | 'history' | 'duplicates' | 'cleanup' | 'trash' | 'settings'
 
 export function MainTabs({ tab, onChange, showSettings, onCloseSettings, trashCount }: {
   tab: MainTab
@@ -815,7 +815,7 @@ export function MainTabs({ tab, onChange, showSettings, onCloseSettings, trashCo
   return (
     <div className="flex h-11 shrink-0 items-center gap-3 border-b border-border bg-background px-3 [container-type:inline-size]">
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-        {(['videos', 'people', 'tags', 'collections', 'history', ...(isLocalClient && canManage() ? ['duplicates'] as const : []), ...(trashCount > 0 ? ['trash'] as const : [])] as const).map(tabId => (
+        {(['videos', 'people', 'tags', 'collections', 'history', ...(isLocalClient && canManage() ? ['duplicates', 'cleanup'] as const : []), ...(trashCount > 0 ? ['trash'] as const : [])] as const).map(tabId => (
           <button
             key={tabId}
             title={t(`nav.${tabId}`)}
@@ -834,6 +834,7 @@ export function MainTabs({ tab, onChange, showSettings, onCloseSettings, trashCo
               : tabId === 'collections' ? <ListVideo className="h-3.5 w-3.5 shrink-0" />
               : tabId === 'trash' ? <Trash2 className="h-3.5 w-3.5 shrink-0" />
               : tabId === 'duplicates' ? <Equal className="h-3.5 w-3.5 shrink-0" />
+              : tabId === 'cleanup' ? <Recycle className="h-3.5 w-3.5 shrink-0" />
               : <History className="h-3.5 w-3.5 shrink-0" />}
             <span className="truncate [@container(max-width:480px)]:hidden">{t(`nav.${tabId}`)}</span>
           </button>

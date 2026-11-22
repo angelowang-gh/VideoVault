@@ -513,7 +513,7 @@ interface VideoQuery {
   faceClusterId?: string
   collectionId?: string
   seriesKey?: string
-  watchFilter?: 'continue' | 'recent'
+  watchFilter?: 'continue' | 'recent' | 'watched'
   sort?: 'duration' | 'size' | 'date' | 'rating'
   // Random order seed (unsigned 32-bit). When present the rows are ordered by
   // a deterministic hash of the seed and the video id, so the shuffle covers
@@ -589,7 +589,9 @@ export function parseVideoQuery(search: Record<string, unknown>): VideoQuery | n
   query.collectionId = optionalString(search.collectionId)
   query.seriesKey = optionalString(search.seriesKey)
   if (search.watchFilter !== undefined) {
-    if (search.watchFilter !== 'continue' && search.watchFilter !== 'recent') throw new Error('watchFilter must be "continue" or "recent"')
+    if (search.watchFilter !== 'continue' && search.watchFilter !== 'recent' && search.watchFilter !== 'watched') {
+      throw new Error('watchFilter must be "continue", "recent" or "watched"')
+    }
     query.watchFilter = search.watchFilter
   }
   if (search.sort !== undefined) {
@@ -738,7 +740,11 @@ function filterRowsForQuery(rows: RawVideoEntry[], data: AppData, query: VideoQu
     if (query.seriesKey !== undefined && parseSeriesInfo(entry.name, entry.path)?.key !== query.seriesKey) return false
     if (query.watchFilter !== undefined) {
       const watch = getWatchState(data, profileId, entry.id)
-      if (query.watchFilter === 'recent') {
+      if (query.watchFilter === 'watched') {
+        // The cleanup view: finished and still on disk, i.e. a recycle
+        // candidate. A partially watched clip is "Continue Watching" instead.
+        if (!watch?.watched) return false
+      } else if (query.watchFilter === 'recent') {
         if (!watch) return false
       } else {
         // Same continue rule as buildLibraryCounts: started (>=15s) and not

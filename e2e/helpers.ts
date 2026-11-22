@@ -35,6 +35,16 @@ export async function setReleaseYear(request: APIRequestContext, videoId: string
   expect(response.ok(), `setting the release year failed: ${response.status()} ${await response.text()}`).toBe(true)
 }
 
+// The cleanup view lists finished videos; marking one through the public API
+// keeps the spec independent of how playback marks a clip at 95%.
+export async function setWatched(request: APIRequestContext, videoId: string, watched: boolean): Promise<void> {
+  const response = await request.put(`/api/videos/${videoId}/watched`, {
+    data: { watched },
+    headers: { 'X-VideoVault-Client': '1' },
+  })
+  expect(response.ok(), `setting the watched flag failed: ${response.status()} ${await response.text()}`).toBe(true)
+}
+
 // Projects share one server, so the Chromium pass would consume the tag before
 // WebKit runs and the dialog would legitimately say "nothing to suggest". Remove
 // the tags this suite creates first; deleting a tag requires the impact token.

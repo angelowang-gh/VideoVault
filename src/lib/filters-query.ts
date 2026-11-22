@@ -9,7 +9,7 @@ import type { Resolution, Orientation, DurationCategory, Rating, SortField } fro
 const RESOLUTIONS: Resolution[] = ['4K', '2K', '1080p', '720p', '480p', 'other']
 const ORIENTATIONS: Orientation[] = ['landscape', 'portrait', 'square']
 const DURATIONS: DurationCategory[] = ['<1min', '1-5min', '5-10min', '10-30min', '30-60min', '>60min']
-const WATCH_FILTERS: WatchFilter[] = ['continue', 'recent']
+const WATCH_FILTERS: WatchFilter[] = ['continue', 'recent', 'watched']
 const SORT_FIELDS: SortField[] = ['default', 'duration', 'size', 'date', 'rating']
 
 // View-only state (how the same result is ordered and laid out). Kept apart from

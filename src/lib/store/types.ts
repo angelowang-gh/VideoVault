@@ -6,7 +6,7 @@ import type {
   LibraryCounts,
 } from '../types'
 
-export type WatchFilter = 'continue' | 'recent'
+export type WatchFilter = 'continue' | 'recent' | 'watched'
 
 export interface Filters {
   searchQuery: string
