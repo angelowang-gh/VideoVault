@@ -4,6 +4,12 @@
 
 ### Added
 
+- Library search now runs through an FTS5 trigram index (title, filename, tags,
+  cast/person, studio, synopsis and pinyin keys). The index refreshes lazily when
+  any library counter moves; one- and two-character queries keep the previous
+  in-memory path because trigram tokens need three characters. Results are still
+  verified by the existing predicate, so ranking and pinyin semantics are
+  unchanged.
 - HLS playback starts at a tier chosen from the connection (`navigator.connection.downlink`)
   capped by the source resolution, and the quality menu gains "Auto" with the
   resolved tier. A weak link no longer waits for a 1080p encode before the first

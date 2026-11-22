@@ -6,7 +6,8 @@ import { v4 as uuidv4 } from 'uuid'
 import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, THUMB_DIR, METADATA_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, SUBTITLE_DIR, MODELS_DIR, ensureDataDir } from './paths'
 import { FACE_ENGINE_ID } from './face-engine'
 import { journalFilePath } from './job-journal'
-import { noteVideoMetaChanged, noteFacetsChanged, noteFacesChanged, noteCollectionsChanged, resetLibraryVersions } from './library-version'
+import { noteVideoMetaChanged, noteFacetsChanged, noteFacesChanged, noteCollectionsChanged, resetLibraryVersions, getMetaVersion, getFacetVersion, getCollectionsVersion, getFaceVersion } from './library-version'
+import { getPinyinKeys } from '../../src/lib/pinyin'
 
 
 // The default profile id. It is a plain constant (never `p_…`) so it cannot
@@ -3157,6 +3158,100 @@ export function hasProfileRowsForVideo(data: AppData, videoId: string): boolean 
     if (parseWatchKey(key)?.videoId === videoId) return true
   }
   return false
+}
+
+// --- FTS5 search prefilter ---
+// The search predicate used to walk every row's lowercased haystack on each
+// keystroke. That is fine for thousands of videos and painful at tens of
+// thousands with mixed titles, tags and people. A trigram FTS5 table answers
+// the free-text part in SQL, and the in-memory predicate still runs over the
+// surviving ids, so ranking/semantics stay identical.
+//
+// The index is rebuilt lazily when any library counter moved. It is keyed on
+// the same versions the rows memo uses, so a tag rename, a meta edit or a scan
+// invalidates it exactly once instead of every query. Pinyin keys are indexed
+// too: without them an ASCII query would silently lose the pinyin matches the
+// haystack path provides.
+let ftsSchemaDb: Database.Database | null = null
+let ftsCachedVersion = ''
+
+function ensureFtsSchema(): boolean {
+  if (ftsSchemaDb === db) return true
+  try {
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(video_id UNINDEXED, body, tokenize='trigram');
+      CREATE TABLE IF NOT EXISTS search_fts_state (id INTEGER PRIMARY KEY CHECK (id = 1), version TEXT NOT NULL);
+    `)
+    ftsSchemaDb = db
+    ftsCachedVersion = ''
+    return true
+  } catch {
+    // An older SQLite without the trigram tokenizer must keep the old path.
+    return false
+  }
+}
+
+function searchFtsBody(name: string, meta: VideoMeta, tagNames: string[]): string {
+  const keys = [getPinyinKeys(name)]
+  if (meta.title) keys.push(getPinyinKeys(meta.title))
+  if (meta.person) keys.push(getPinyinKeys(meta.person))
+  return [
+    name,
+    meta.title ?? '',
+    meta.year ? String(meta.year) : '',
+    ...(meta.cast ?? []),
+    meta.studio ?? '',
+    meta.synopsis ?? '',
+    meta.person ?? '', meta.country ?? '', meta.scene ?? '', meta.device ?? '',
+    ...tagNames,
+    ...keys.flatMap(pair => [pair.full, pair.initials]),
+  ].filter(Boolean).join('\n').toLowerCase()
+}
+
+function rebuildSearchFts(version: string): void {
+  const tagNames: Record<string, string> = {}
+  for (const tag of data.tags) tagNames[tag.id] = tag.name
+  const insert = db.prepare('INSERT INTO search_fts (video_id, body) VALUES (?, ?)')
+  const state = db.prepare('INSERT INTO search_fts_state (id, version) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version')
+  // The videos table keys on (scan_path, video_id); the same file reachable
+  // through two scan paths must contribute one document.
+  const rows = db.prepare('SELECT DISTINCT video_id, name FROM videos').all() as Array<{ video_id: string; name: string }>
+  db.transaction(() => {
+    db.exec('DELETE FROM search_fts')
+    for (const row of rows) {
+      const meta = data.videoMeta[row.video_id] || defaultMeta
+      const names = (data.videoTags[row.video_id] || []).map(id => tagNames[id]).filter(Boolean)
+      insert.run(row.video_id, searchFtsBody(row.name, meta, names))
+    }
+    state.run(version)
+  })()
+  ftsCachedVersion = version
+}
+
+// Returns the ids that contain every term, or null when the query must stay on
+// the in-memory path (short terms, FTS unavailable). Callers must treat null as
+// "no prefilter", never as "no matches".
+export function searchFtsVideoIds(terms: string[]): Set<string> | null {
+  // Trigram tokens are three characters wide; one- and two-character queries
+  // cannot be indexed and fall back unchanged.
+  if (terms.length === 0 || terms.some(term => term.length < 3)) return null
+  if (!ensureFtsSchema()) return null
+  try {
+    const count = (db.prepare('SELECT COUNT(DISTINCT video_id) AS n FROM videos').get() as { n: number }).n
+    const version = [
+      getMetaVersion(), getFacetVersion(), getCollectionsVersion(), getFaceVersion(), count,
+    ].join(':')
+    if (ftsCachedVersion !== version) {
+      const stored = db.prepare('SELECT version FROM search_fts_state WHERE id = 1').get() as { version?: string } | undefined
+      if (stored?.version === version) ftsCachedVersion = version
+      else rebuildSearchFts(version)
+    }
+    const match = terms.map(term => `"${term.replace(/"/g, '""')}"`).join(' AND ')
+    const hits = db.prepare('SELECT video_id FROM search_fts WHERE search_fts MATCH ?').all(match) as Array<{ video_id: string }>
+    return new Set(hits.map(hit => hit.video_id))
+  } catch {
+    return null
+  }
 }
 
 export {

@@ -8,7 +8,7 @@ import {
   loadData, stashDeletedVideo, persistSetting, persistVideoMeta, deleteSnapshotRow, queueBackupScrub,
   getRecentlyDeleted, readLibrarySnapshotRows, saveLibrarySnapshot,
   persistVideoMigration, defaultMeta, collectCacheStats, persistSettingScalar, withDbTransaction, purgeScanSnapshot,
-  reloadData, resetCacheStatsMemo,
+  reloadData, resetCacheStatsMemo, searchFtsVideoIds,
   getWatchState, getProfileMeta, effectiveMeta, watchKey, parseWatchKey,
   hasProfileRowsForVideo, DEFAULT_PROFILE_ID, DB_FILE, DATA_DIR,
 } from '../core/data'
@@ -675,6 +675,13 @@ function filterRowsForQuery(rows: RawVideoEntry[], data: AppData, query: VideoQu
   const tagNamesById: Record<string, string> = {}
   for (const tag of data.tags) tagNamesById[tag.id] = tag.name
   const predicates = query.searchQuery !== undefined ? parseSearchQuery(query.searchQuery) : null
+  // One FTS lookup narrows the row set before the per-row haystack/pinyin
+  // checks; null means the query cannot use the index and every row keeps the
+  // old path. The checks below still run on the survivors, so a hit here can
+  // never invent a result.
+  const ftsCandidates = predicates && predicates.freeText.length > 0
+    ? searchFtsVideoIds(predicates.freeText)
+    : null
   const collectionMembership = query.collectionId
     ? new Set((data.collections.find(c => c.id === query.collectionId)?.items ?? []).map(item => item.videoId))
     : null
@@ -691,6 +698,7 @@ function filterRowsForQuery(rows: RawVideoEntry[], data: AppData, query: VideoQu
   }
 
   return rows.filter(entry => {
+    if (ftsCandidates && !ftsCandidates.has(entry.id)) return false
     const row = entry as SearchableRow
     const meta = data.videoMeta[entry.id] || defaultMeta
     if (predicates) {
