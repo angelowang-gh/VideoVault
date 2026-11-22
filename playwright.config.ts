@@ -6,6 +6,10 @@ import { defineConfig, devices } from '@playwright/test'
 // here, so the specs assert only cross-platform UI paths.
 const port = Number(process.env.E2E_PORT ?? 3179)
 const baseURL = `http://127.0.0.1:${port}`
+// A second, never-seeded instance: the onboarding spec needs a genuinely empty
+// library, and undoing the seeded one mid-run would race every other spec.
+const emptyPort = Number(process.env.E2E_EMPTY_PORT ?? 3180)
+const emptyURL = `http://127.0.0.1:${emptyPort}`
 
 export default defineConfig({
   testDir: './e2e',
@@ -28,14 +32,25 @@ export default defineConfig({
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
   },
-  webServer: {
-    command: 'node scripts/e2e-server.mjs',
-    url: baseURL,
-    reuseExistingServer: false,
-    timeout: 180_000,
-    stdout: 'pipe',
-    stderr: 'pipe',
-  },
+  webServer: [
+    {
+      command: 'node scripts/e2e-server.mjs',
+      url: baseURL,
+      reuseExistingServer: false,
+      timeout: 180_000,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    },
+    {
+      command: 'node scripts/e2e-server.mjs',
+      url: emptyURL,
+      env: { E2E_PORT: String(emptyPort), E2E_EMPTY: '1' },
+      reuseExistingServer: false,
+      timeout: 180_000,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    },
+  ],
   // The roadmap asks for both engines plus a phone-sized viewport. WebKit's
   // media stack is the reason it is here: the player and offline surfaces must
   // not silently depend on Chromium-only behaviour.
@@ -43,12 +58,12 @@ export default defineConfig({
     {
       name: 'chromium',
       use: { ...devices['Desktop Chrome'] },
-      testIgnore: /mobile\.spec\.ts/,
+      testIgnore: [/mobile\.spec\.ts/, /onboarding\.spec\.ts/],
     },
     {
       name: 'webkit',
       use: { ...devices['Desktop Safari'] },
-      testIgnore: /mobile\.spec\.ts/,
+      testIgnore: [/mobile\.spec\.ts/, /onboarding\.spec\.ts/],
     },
     {
       // One mobile pass on Chromium is enough to catch layouts that only work
@@ -56,6 +71,11 @@ export default defineConfig({
       name: 'mobile-chromium',
       use: { ...devices['Pixel 7'] },
       testMatch: /mobile\.spec\.ts/,
+    },
+    {
+      name: 'onboarding',
+      use: { ...devices['Desktop Chrome'], baseURL: emptyURL },
+      testMatch: /onboarding\.spec\.ts/,
     },
   ],
 })

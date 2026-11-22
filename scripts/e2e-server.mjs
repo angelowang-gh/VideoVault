@@ -21,6 +21,9 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const require = createRequire(path.join(root, 'package.json'))
 const port = Number(process.env.E2E_PORT ?? 3179)
 const base = `http://127.0.0.1:${port}`
+// A second, empty instance lets the onboarding spec see the first-run library
+// without having to undo the seeded one.
+const empty = process.env.E2E_EMPTY === '1'
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
 
 // Deterministic names: the specs assert on them, so they must not change. The
@@ -152,25 +155,27 @@ async function main() {
     fail('dist/index.html is missing — run `npm run build` first (the suite drives the built app)')
   }
 
-  console.log('[e2e] generating sample clips…')
-  for (const sample of SAMPLES) {
-    runFfmpeg([
-      '-y', '-loglevel', 'error',
-      '-f', 'lavfi', '-i', sample.source,
-      '-f', 'lavfi', '-i', `sine=frequency=${sample.tone}`,
-      '-t', String(sample.seconds),
-      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
-      path.join(mediaDir, sample.file),
-    ])
+  if (!empty) {
+    console.log('[e2e] generating sample clips…')
+    for (const sample of SAMPLES) {
+      runFfmpeg([
+        '-y', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', sample.source,
+        '-f', 'lavfi', '-i', `sine=frequency=${sample.tone}`,
+        '-t', String(sample.seconds),
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+        path.join(mediaDir, sample.file),
+      ])
+    }
+    // A language-tagged sidecar: the player discovers it next to the video and
+    // labels it "English", which is what the subtitle menu spec asserts.
+    fs.writeFileSync(
+      path.join(mediaDir, 'e2e-sunrise.en.srt'),
+      '1\n00:00:01,000 --> 00:00:05,000\nE2E subtitle line\n',
+    )
   }
-  // A language-tagged sidecar: the player discovers it next to the video and
-  // labels it "English", which is what the subtitle menu spec asserts.
-  fs.writeFileSync(
-    path.join(mediaDir, 'e2e-sunrise.en.srt'),
-    '1\n00:00:01,000 --> 00:00:05,000\nE2E subtitle line\n',
-  )
 
-  console.log(`[e2e] starting the server on ${base}…`)
+  console.log(`[e2e] starting the server on ${base}${empty ? ' (empty library)' : ''}…`)
   child = startServer()
 
   await waitFor('the health check', 120_000, async () => {
@@ -180,19 +185,21 @@ async function main() {
     return body.data
   })
 
-  const added = await request('/api/scan-paths', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path: mediaDir }),
-  })
-  if (!added.body?.success) fail(`adding the scan path failed: ${added.text.slice(0, 400)}`)
+  if (!empty) {
+    const added = await request('/api/scan-paths', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: mediaDir }),
+    })
+    if (!added.body?.success) fail(`adding the scan path failed: ${added.text.slice(0, 400)}`)
 
-  const videos = await waitFor('the first scan', 120_000, async () => {
-    const { body } = await request('/api/videos?limit=50')
-    const rows = body?.data?.videos
-    return Array.isArray(rows) && rows.length >= SAMPLES.length ? rows : null
-  })
-  console.log(`[e2e] indexed ${videos.length} clip(s): ${videos.map(video => video.name).join(', ')}`)
+    const videos = await waitFor('the first scan', 120_000, async () => {
+      const { body } = await request('/api/videos?limit=50')
+      const rows = body?.data?.videos
+      return Array.isArray(rows) && rows.length >= SAMPLES.length ? rows : null
+    })
+    console.log(`[e2e] indexed ${videos.length} clip(s): ${videos.map(video => video.name).join(', ')}`)
+  }
   console.log('[e2e] ready')
 
   // Stay attached for as long as Playwright keeps the webServer alive; an
