@@ -1,4 +1,4 @@
-import { defineConfig } from '@playwright/test'
+import { defineConfig, devices } from '@playwright/test'
 
 // The suite drives the production build (dist/) on a fixed loopback port; see
 // scripts/e2e-server.mjs for the throwaway data directory and sample clips.
@@ -36,4 +36,26 @@ export default defineConfig({
     stdout: 'pipe',
     stderr: 'pipe',
   },
+  // The roadmap asks for both engines plus a phone-sized viewport. WebKit's
+  // media stack is the reason it is here: the player and offline surfaces must
+  // not silently depend on Chromium-only behaviour.
+  projects: [
+    {
+      name: 'chromium',
+      use: { ...devices['Desktop Chrome'] },
+      testIgnore: /mobile\.spec\.ts/,
+    },
+    {
+      name: 'webkit',
+      use: { ...devices['Desktop Safari'] },
+      testIgnore: /mobile\.spec\.ts/,
+    },
+    {
+      // One mobile pass on Chromium is enough to catch layouts that only work
+      // with a mouse; the engine matrix above already covers WebKit.
+      name: 'mobile-chromium',
+      use: { ...devices['Pixel 7'] },
+      testMatch: /mobile\.spec\.ts/,
+    },
+  ],
 })

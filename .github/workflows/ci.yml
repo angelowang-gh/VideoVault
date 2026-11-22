@@ -49,9 +49,9 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      # Playwright's bundled Chromium has no system dependencies on Windows, so
-      # no --with-deps is needed here.
-      - run: npx playwright install chromium
+      # Both engines are part of the gate: WebKit catches player/offline code
+      # that quietly depends on Chromium, and the mobile project reuses Chromium.
+      - run: npx playwright install chromium webkit
       # The specs drive the production build (dist/), not the Vite dev server.
       - run: npm run build
       - run: npm run test:e2e

@@ -34,3 +34,23 @@ export async function setReleaseYear(request: APIRequestContext, videoId: string
   })
   expect(response.ok(), `setting the release year failed: ${response.status()} ${await response.text()}`).toBe(true)
 }
+
+// Projects share one server, so the Chromium pass would consume the tag before
+// WebKit runs and the dialog would legitimately say "nothing to suggest". Remove
+// the tags this suite creates first; deleting a tag requires the impact token.
+export async function deleteTagIfPresent(request: APIRequestContext, name: string): Promise<void> {
+  const listed = await request.get('/api/tags')
+  expect(listed.ok(), `listing tags failed: ${listed.status()}`).toBe(true)
+  const tags = (await listed.json())?.data as Array<{ id: string; name: string }> | undefined
+  const tag = tags?.find(entry => entry.name === name)
+  if (!tag) return
+
+  const impact = await request.get(`/api/tags/${tag.id}/impact`)
+  expect(impact.ok(), `reading the tag impact failed: ${impact.status()}`).toBe(true)
+  const previewToken = (await impact.json())?.data?.previewToken
+  const removed = await request.delete(`/api/tags/${tag.id}`, {
+    data: { previewToken },
+    headers: { 'X-VideoVault-Client': '1' },
+  })
+  expect(removed.ok(), `deleting the tag failed: ${removed.status()} ${await removed.text()}`).toBe(true)
+}

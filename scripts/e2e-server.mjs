@@ -23,10 +23,13 @@ const port = Number(process.env.E2E_PORT ?? 3179)
 const base = `http://127.0.0.1:${port}`
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
 
-// Deterministic names: the specs assert on them, so they must not change.
+// Deterministic names: the specs assert on them, so they must not change. The
+// clips are deliberately long enough that the player does not reach its
+// end-of-playback recommendations while a spec is still clicking header
+// controls; 2-second clips made the WebKit runs race the panel.
 const SAMPLES = [
-  { file: 'e2e-sunrise.mp4', source: 'testsrc=size=320x240:rate=25', tone: 440, seconds: 2 },
-  { file: 'e2e-harbor.mp4', source: 'testsrc2=size=320x240:rate=25', tone: 554, seconds: 3 },
+  { file: 'e2e-sunrise.mp4', source: 'testsrc=size=320x240:rate=25', tone: 440, seconds: 30 },
+  { file: 'e2e-harbor.mp4', source: 'testsrc2=size=320x240:rate=25', tone: 554, seconds: 40 },
 ]
 
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-e2e-'))
