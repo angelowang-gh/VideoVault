@@ -61,7 +61,10 @@
   mid-playback. "Auto" is hls.js' own adaptation (the connection-based pick only
   chooses the first fragment, still capped by the source resolution), a manual
   tier pins the level without reloading, and switching audio tracks keeps its
-  own ladder. Old per-tier cache directories are swept at startup.
+  own ladder. Old per-tier cache directories are swept at startup. Because one
+  ladder already runs three encoders, the concurrent-job cap drops to one on a
+  software-only server (no hardware encoder, or libx264 forced); hardware
+  encoders keep two.
 - A manager-only Cleanup tab with the two rule-based views from the roadmap:
   finished videos that are still on disk (largest first, one-click recycle with
   a confirmation) and duplicate groups where every copy is rated 1–2★. The

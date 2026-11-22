@@ -889,7 +889,24 @@ let hlsIdleMs = 90_000
 // share of the pool. Requests beyond the cap first evict jobs nobody has
 // been watching for a while, then answer 503.
 const HLS_MAX_CONCURRENT = 2
+// One ladder job is three encoders. Two jobs' worth of hardware sessions is
+// fine; six simultaneous libx264 transcodes fall behind realtime, so a
+// software-only server gets a single slot instead of stacking them.
+const HLS_SOFTWARE_MAX_CONCURRENT = 1
 const HLS_EVICT_IDLE_MS = 30_000
+
+// The cap follows the encoder that will actually run: an explicit libx264
+// preference or a probe that found no hardware encoder means one ladder at a
+// time. Before the probe settles the default cap applies; the plan is built
+// (and may fall back) inside the job anyway.
+function hlsMaxConcurrent(): number {
+  if (!hasSettledEncoderProbe()) return HLS_MAX_CONCURRENT
+  const configured = loadData().convertEncoder ?? 'auto'
+  if (configured === 'libx264') return HLS_SOFTWARE_MAX_CONCURRENT
+  return cachedEncoders().some(encoder => encoder !== 'libx264')
+    ? HLS_MAX_CONCURRENT
+    : HLS_SOFTWARE_MAX_CONCURRENT
+}
 
 // ABR ladder: every tier caps the long side without upscaling and is encoded
 // by the same ffmpeg run into one directory (master.m3u8 + v0/v1/v2), so a
@@ -1346,18 +1363,20 @@ async function requestHlsMaster(res: express.Response, videoId: string, audio: n
   }
   // Concurrency cap: a viewer joining an EXISTING job must never be refused —
   // startHlsTranscode reuses the same key, so there is no extra transcode. Only
-  // a genuinely new key competes for the fixed slot budget.
-  if (!hlsJobs.has(key) && hlsJobs.size >= HLS_MAX_CONCURRENT) {
+  // a genuinely new key competes for the slot budget, which shrinks to one on
+  // software encoders (see hlsMaxConcurrent).
+  const maxConcurrent = hlsMaxConcurrent()
+  if (!hlsJobs.has(key) && hlsJobs.size >= maxConcurrent) {
     const idle = [...hlsJobs.values()]
       .filter(job => Date.now() - job.lastActivity > HLS_EVICT_IDLE_MS)
       .sort((a, b) => a.lastActivity - b.lastActivity)
-    for (const job of idle.slice(0, hlsJobs.size - HLS_MAX_CONCURRENT + 1)) {
+    for (const job of idle.slice(0, hlsJobs.size - maxConcurrent + 1)) {
       abandonHlsJob(job, 'Evicted: concurrent live-transcode limit')
     }
-    if (hlsJobs.size >= HLS_MAX_CONCURRENT) {
+    if (hlsJobs.size >= maxConcurrent) {
       res.status(503).json({
         success: false,
-        error: `Too many concurrent live transcodes (limit ${HLS_MAX_CONCURRENT}) — try again in a moment`,
+        error: `Too many concurrent live transcodes (limit ${maxConcurrent}) — try again in a moment`,
       })
       return
     }
