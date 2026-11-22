@@ -463,8 +463,8 @@ export function VideoPlayerPage() {
     // The receiver owns playback while a cast session is live.
     if (casting) videoRef.current?.pause()
   }, [casting])
-  // Position at the moment of a quality/source switch; restored once the new
-  // stream's element is ready so tier changes resume instead of restarting.
+  // Position at the moment of a source switch; restored once the native
+  // element is ready so leaving HLS resumes instead of restarting.
   const switchSeekRef = useRef<number | null>(null)
 
   const handleQualityPick = (choice: QualityChoice) => {
@@ -476,7 +476,9 @@ export function VideoPlayerPage() {
       stopHls()
       return
     }
-    setHlsQuality(choice, resumeFrom ?? undefined)
+    // A tier is an hls.js level now: the switch happens in place, so there is
+    // nothing to seek back to.
+    setHlsQuality(choice)
     if (!hlsMode) startHls()
   }
   // Browsers expose no audio-track switch on a native <video> (only Safari's
@@ -1187,7 +1189,7 @@ export function VideoPlayerPage() {
             {!isOfflinePlayback && <AudioMenu tracks={playbackTracks?.audio ?? []} value={hlsAudio} onPick={handleAudioPick} />}
             <ChapterMenu times={chapterTimes} onSeek={seekToTime} />
             <SpeedMenu rate={playbackRate} onRate={changePlaybackRate} />
-            {!isOfflinePlayback && <QualityMenu value={hlsMode ? (hlsAuto ? 'auto' : hlsQuality) : 'source'} onPick={handleQualityPick} software={softwareTranscode} autoTier={hlsQuality} />}
+            {!isOfflinePlayback && <QualityMenu value={hlsMode ? (hlsAuto ? 'auto' : hlsQuality) : 'source'} onPick={handleQualityPick} software={softwareTranscode} />}
             {castAvailable && !isOfflinePlayback && (
               <button
                 onClick={() => (casting ? castStop() : castRequestConnect())}

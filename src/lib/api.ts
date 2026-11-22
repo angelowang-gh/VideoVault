@@ -227,9 +227,11 @@ export const api = {
     body: JSON.stringify({}),
   }),
   getRemuxProgress: (videoId: string) => request<{ running: boolean; percent: number; speed: number | null; done?: boolean; error?: string }>(`/videos/${videoId}/remux-progress`),
-  getHlsStatus: (videoId: string, quality?: HlsQuality, audio = 0) => {
+  // `quality` is accepted for call-site compatibility but ignored: the server
+  // encodes the whole ABR ladder in one run and keeps one status per audio
+  // track. hls.js picks the level, the status just reports the job.
+  getHlsStatus: (videoId: string, _quality?: HlsQuality, audio = 0) => {
     const params = new URLSearchParams()
-    if (quality && quality !== '1080') params.set('q', quality)
     if (audio > 0) params.set('a', String(audio))
     const query = params.toString()
     return request<HlsTranscodeStatus>(`/videos/${videoId}/hls-status${query ? `?${query}` : ''}`)
@@ -775,15 +777,11 @@ export function getSubtitleUrl(videoId: string, trackId: string): string {
 }
 
 // The on-the-fly transcode stream for codecs the browser cannot decode. The
-// first fetch of the manifest starts the transcode server-side, so opening
-// this URL is what kicks the conversion off. Each quality tier caches in its
-// own server-side directory.
-export function getHlsManifestUrl(videoId: string, quality?: HlsQuality, audio = 0): string {
-  const params = new URLSearchParams()
-  if (quality && quality !== '1080') params.set('q', quality)
-  if (audio > 0) params.set('a', String(audio))
-  const query = params.toString()
-  return `/video-stream/${videoId}/hls/index.m3u8${query ? `?${query}` : ''}`
+// first fetch of the master playlist starts the transcode server-side, so
+// opening this URL is what kicks the conversion off. The master lists every
+// tier (one directory per audio track), which is what makes playback adaptive.
+export function getHlsManifestUrl(videoId: string, audio = 0): string {
+  return `/video-stream/${videoId}/hls/master.m3u8${audio > 0 ? `?a=${audio}` : ''}`
 }
 
 // Whether the app itself runs on the machine that hosts the server. On the
