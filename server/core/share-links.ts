@@ -10,6 +10,10 @@ export interface ShareRecord {
   tokenHash: string
   createdAt: number
   expiresAt: number
+  // Older records predate these two fields; readShares() normalises the
+  // defaults (downloads allowed, no extra password) instead of dropping links.
+  allowDownload: boolean
+  passwordHash: string | null
 }
 
 // 32 random bytes → 43 base64url characters. Guessing one is infeasible, which
@@ -31,7 +35,7 @@ export function newShareToken(): string {
 }
 
 export function createShareRecord(
-  input: { videoId: string; days: number; now?: number },
+  input: { videoId: string; days: number; now?: number; allowDownload?: boolean; passwordHash?: string | null },
 ): { record: ShareRecord; token: string } {
   const token = newShareToken()
   const now = input.now ?? Date.now()
@@ -41,6 +45,8 @@ export function createShareRecord(
     tokenHash: hashShareToken(token),
     createdAt: now,
     expiresAt: now + input.days * 24 * 60 * 60 * 1000,
+    allowDownload: input.allowDownload !== false,
+    passwordHash: input.passwordHash ?? null,
   }
   return { record, token }
 }
@@ -70,6 +76,8 @@ export function isValidShareRecord(value: unknown): value is ShareRecord {
     && /^[0-9a-f]{64}$/.test(record.tokenHash)
     && Number.isFinite(record.createdAt)
     && Number.isFinite(record.expiresAt)
+    && (record.allowDownload === undefined || typeof record.allowDownload === 'boolean')
+    && (record.passwordHash === undefined || record.passwordHash === null || typeof record.passwordHash === 'string')
 }
 
 export function isShareExpiryDays(value: unknown): value is ShareExpiryDays {

@@ -4,6 +4,12 @@
 
 ### Added
 
+- Share links gain two options aligned with Jellyfin's: downloading can be
+  turned off (playback-only page, no download action, native download control
+  hidden) and a 4–64 character password can be set. Passwords are scrypt-hashed,
+  guesses are rate-limited separately, and the unlock grant is an HttpOnly
+  cookie held in memory — a restart or expiry locks the link again. Managed from
+  the share dialog, which also badges each active link.
 - A tag-triggered release workflow builds the Windows portable zip, publishes
   the GitHub release with the changelog, and pushes a multi-arch-friendly
   Docker image to GHCR.

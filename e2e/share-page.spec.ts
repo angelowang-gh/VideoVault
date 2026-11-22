@@ -25,3 +25,27 @@ test('a share page plays for a recipient and rejects unknown tokens', async ({ p
   await page.goto('/s/not-a-real-token')
   await expect(page.getByText('This share link is invalid, expired or revoked.')).toBeVisible()
 })
+
+test('a share link can require a password and withhold the download action', async ({ page, request }) => {
+  const videos = await waitForLibrary(request)
+  const sunrise = videos.find(video => video.name === 'e2e-sunrise.mp4')
+  expect(sunrise, 'the seeded clip is missing').toBeTruthy()
+
+  const created = await request.post('/api/shares', {
+    data: { videoId: sunrise!.id, expiresInDays: 1, allowDownload: false, password: 'family' },
+    headers: { 'X-VideoVault-Client': '1' },
+  })
+  expect(created.ok(), `creating the protected link failed: ${created.status()} ${await created.text()}`).toBe(true)
+  const { url } = (await created.json())?.data as { url: string }
+
+  await page.goto(url)
+  await expect(page.getByRole('heading', { name: 'This link is password-protected' })).toBeVisible()
+  // Nothing about the video leaks before the password is checked.
+  await expect(page.getByRole('heading', { name: 'e2e-sunrise.mp4' })).toHaveCount(0)
+
+  await page.getByPlaceholder('Password').fill('family')
+  await page.getByRole('button', { name: 'Unlock' }).click()
+  await expect(page.getByRole('heading', { name: 'e2e-sunrise.mp4' })).toBeVisible()
+  await expect(page.getByText(/playback only/)).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Download a copy' })).toHaveCount(0)
+})

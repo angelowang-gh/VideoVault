@@ -1,7 +1,9 @@
+import crypto from 'crypto'
 import fs from 'fs'
 import type express from 'express'
 import { app } from '../app'
 import { clientKey, isTrustedWriteRequest } from '../core/access'
+import { hashSecret, verifySecret } from '../core/auth'
 import { capabilityAtLeast } from '../core/capability'
 import { getSettingValue, loadData, persistSettingScalar } from '../core/data'
 import { parseRangeHeader, streamFile } from '../core/media'
@@ -29,6 +31,34 @@ const SETTINGS_KEY = 'shareLinks'
 // stream is exempt: media players burst many Range requests per seek, and a
 // 256-bit token cannot be guessed anyway.
 const publicLimiter = createRateLimiter({ capacity: 120, refillPerSecond: 2 })
+// Password guesses are far more valuable than page loads; a household link
+// with a 4-digit code must not be brute-forceable from a script.
+const unlockLimiter = createRateLimiter({ capacity: 10, refillPerSecond: 0.05 })
+
+// An unlock is deliberately in-memory: restarting the server asks the
+// recipient for the password again, and no grant can outlive the token itself.
+const shareGrants = new Map<string, Set<string>>()
+const SHARE_GRANT_COOKIE = 'vv_share_grant'
+
+function readCookie(req: express.Request, name: string): string | null {
+  const header = req.headers.cookie
+  if (!header) return null
+  for (const part of header.split(';')) {
+    const [key, ...rest] = part.trim().split('=')
+    if (key === name) return decodeURIComponent(rest.join('='))
+  }
+  return null
+}
+
+function hasShareAccess(req: express.Request, record: ShareRecord): boolean {
+  if (!record.passwordHash) return true
+  const raw = readCookie(req, SHARE_GRANT_COOKIE)
+  if (!raw) return false
+  const separator = raw.indexOf('.')
+  if (separator <= 0) return false
+  const grant = raw.slice(separator + 1)
+  return raw.slice(0, separator) === record.id && shareGrants.get(record.id)?.has(grant) === true
+}
 
 const MIME_TYPES: Record<string, string> = {
   mp4: 'video/mp4', mkv: 'video/x-matroska', avi: 'video/x-msvideo',
@@ -43,7 +73,10 @@ const REMUX_EXTENSIONS = new Set(['mkv', 'avi', 'wmv', 'flv', 'mov', 'mpg', 'mpe
 function readShares(): ShareRecord[] {
   const stored = getSettingValue<unknown>(SETTINGS_KEY, [])
   if (!Array.isArray(stored)) return []
-  return pruneShares(stored.filter(isValidShareRecord))
+  const normalized = stored
+    .filter(isValidShareRecord)
+    .map(record => ({ ...record, allowDownload: record.allowDownload !== false, passwordHash: record.passwordHash ?? null }))
+  return pruneShares(normalized)
 }
 
 function writeShares(records: ShareRecord[]): void {
@@ -110,12 +143,26 @@ app.post('/api/shares', (req, res) => {
     res.status(400).json({ success: false, error: 'expiresInDays must be 1, 7 or 30' })
     return
   }
+  if (body.allowDownload !== undefined && typeof body.allowDownload !== 'boolean') {
+    res.status(400).json({ success: false, error: 'allowDownload must be a boolean' })
+    return
+  }
+  const password = body.password === undefined || body.password === null || body.password === '' ? null : body.password
+  if (password !== null && (typeof password !== 'string' || password.length < 4 || password.length > 64)) {
+    res.status(400).json({ success: false, error: 'password must be 4–64 characters' })
+    return
+  }
   const active = readShares()
   if (active.length >= SHARE_MAX_ACTIVE) {
     res.status(409).json({ success: false, error: `Too many active share links (${SHARE_MAX_ACTIVE}). Revoke one first.` })
     return
   }
-  const { record, token } = createShareRecord({ videoId, days })
+  const { record, token } = createShareRecord({
+    videoId,
+    days,
+    allowDownload: body.allowDownload !== false,
+    passwordHash: password === null ? null : hashSecret(password),
+  })
   writeShares([record, ...active])
   const title = videoTitle(videoId, resolved.name)
   res.json({
@@ -127,6 +174,8 @@ app.post('/api/shares', (req, res) => {
       title,
       createdAt: record.createdAt,
       expiresAt: record.expiresAt,
+      allowDownload: record.allowDownload,
+      hasPassword: record.passwordHash !== null,
       // Shown once; only the hash is persisted.
       token,
       url: `/s/${token}`,
@@ -149,6 +198,8 @@ app.get('/api/shares', (req, res) => {
       title: videoTitle(record.videoId, name),
       createdAt: record.createdAt,
       expiresAt: record.expiresAt,
+      allowDownload: record.allowDownload,
+      hasPassword: record.passwordHash !== null,
     }
   })
   res.json({ success: true, data })
@@ -171,6 +222,41 @@ app.delete('/api/shares/:id', (req, res) => {
 
 // --- Public read-only surface ---
 
+// Exchanges the per-link password for an HttpOnly grant cookie. The grant lives
+// in memory, so a restart simply asks for the password again.
+app.post('/api/share/:token/unlock', (req, res) => {
+  const token = String(req.params.token ?? '')
+  const record = findShareByToken(readShares(), token)
+  if (!record) {
+    res.status(404).json({ success: false, error: 'Share link not found' })
+    return
+  }
+  if (!record.passwordHash) {
+    res.redirect(303, `/s/${token}`)
+    return
+  }
+  const isForm = String(req.headers['content-type'] ?? '').includes('application/x-www-form-urlencoded')
+  if (!unlockLimiter.take(clientKey(req))) {
+    if (isForm) res.redirect(303, `/s/${token}?locked=1`)
+    else res.status(429).json({ success: false, error: 'Too many attempts — try again later' })
+    return
+  }
+  const password = typeof req.body?.password === 'string' ? req.body.password : ''
+  if (!verifySecret(record.passwordHash, password)) {
+    if (isForm) res.redirect(303, `/s/${token}?locked=1`)
+    else res.status(401).json({ success: false, error: 'Incorrect password' })
+    return
+  }
+  const grant = crypto.randomBytes(24).toString('base64url')
+  const grants = shareGrants.get(record.id) ?? new Set<string>()
+  grants.add(grant)
+  shareGrants.set(record.id, grants)
+  const maxAge = Math.max(0, Math.floor((record.expiresAt - Date.now()) / 1000))
+  res.setHeader('Set-Cookie', `${SHARE_GRANT_COOKIE}=${record.id}.${grant}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`)
+  if (isForm) res.redirect(303, `/s/${token}`)
+  else res.json({ success: true, data: { unlocked: true } })
+})
+
 app.get('/api/share/:token', (req, res) => {
   if (!publicLimiter.take(clientKey(req))) {
     res.status(429).json({ success: false, error: 'Too many requests — try again in a moment' })
@@ -178,6 +264,10 @@ app.get('/api/share/:token', (req, res) => {
   }
   const record = resolvePublicShare(req, res)
   if (!record) return
+  if (!hasShareAccess(req, record)) {
+    res.status(401).json({ success: false, requiresPassword: true, error: 'This link requires a password' })
+    return
+  }
   const resolved = lookupVideoRaw(record.videoId)
   if (!resolved) {
     res.status(404).json({ success: false, error: 'This video is no longer available' })
@@ -203,6 +293,10 @@ app.get('/api/share/:token/poster', (req, res) => {
   }
   const record = resolvePublicShare(req, res)
   if (!record) return
+  if (!hasShareAccess(req, record)) {
+    res.status(401).json({ success: false, requiresPassword: true, error: 'This link requires a password' })
+    return
+  }
   const poster = publicPosterPath(record.videoId)
   if (!poster) {
     res.status(404).json({ success: false, error: 'No poster for this video' })
@@ -217,6 +311,10 @@ app.get('/api/share/:token/stream', (req, res) => {
   const record = findShareByToken(readShares(), String(req.params.token ?? ''))
   if (!record) {
     res.status(404).json({ success: false, error: 'Share link not found' })
+    return
+  }
+  if (!hasShareAccess(req, record)) {
+    res.status(401).json({ success: false, requiresPassword: true, error: 'This link requires a password' })
     return
   }
   const resolved = lookupVideoRaw(record.videoId)
@@ -279,10 +377,52 @@ app.get('/s/:token', (req, res) => {
   const title = videoTitle(record.videoId, resolved.name)
   const poster = publicPosterPath(record.videoId)
   const expires = new Date(record.expiresAt).toISOString().slice(0, 10)
+  res.setHeader('Cache-Control', 'no-store')
+
+  // A locked link shows only the password form; nothing about the video (title,
+  // poster, stream URL) is sent before the password is verified.
+  if (!hasShareAccess(req, record)) {
+    const wrong = req.query.locked === '1'
+    const limited = req.query.limited === '1'
+    res.status(401).type('html').send(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Password required — VideoVault</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:#0b0d17;color:#eceefc;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;place-items:center;padding:24px}
+form{width:min(360px,100%);background:#151a2c;border:1px solid #263049;border-radius:14px;padding:22px}
+h1{font-size:18px;margin:0 0 4px}
+p{color:#9aa0b8;font-size:13px;margin:0 0 16px}
+input{width:100%;padding:10px 12px;border-radius:8px;border:1px solid #2d3a56;background:#0f1422;color:inherit;font-size:15px}
+button{margin-top:12px;width:100%;padding:10px;border:0;border-radius:8px;background:#4f6ef7;color:#fff;font-size:14px;font-weight:600;cursor:pointer}
+.err{color:#ff8a8a;font-size:12px;margin:0 0 12px}
+</style>
+</head>
+<body>
+<form method="post" action="/api/share/${encodeURIComponent(token)}/unlock">
+  <h1>This link is password-protected</h1>
+  <p>Ask the person who shared it for the password.</p>
+  ${wrong ? '<p class="err">That password did not match. Try again.</p>' : ''}
+  ${limited ? '<p class="err">Too many attempts. Wait a few minutes and try again.</p>' : ''}
+  <input name="password" type="password" placeholder="Password" autocomplete="off" required autofocus>
+  <button type="submit">Unlock</button>
+</form>
+</body>
+</html>`)
+    return
+  }
+
   const posterTag = poster
     ? `<img class="poster" src="/api/share/${encodeURIComponent(token)}/poster" alt="">`
     : ''
-  res.setHeader('Cache-Control', 'no-store')
+  const downloadTag = record.allowDownload
+    ? `<p class="hint"><a href="/api/share/${encodeURIComponent(token)}/stream" download>Download a copy</a></p>`
+    : ''
   res.type('html').send(`<!doctype html>
 <html lang="en">
 <head>
@@ -301,17 +441,19 @@ h1{font-size:20px;line-height:1.3;margin:0 0 6px}
 video{display:block;width:100%;height:100%}
 .poster{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none}
 .hint{color:#9aa0b8;font-size:12px;margin:14px 0 0}
+.hint a{color:#9fb0ff}
 </style>
 </head>
 <body>
 <main>
   <h1>${escapeHtml(title)}</h1>
-  <p class="meta">Shared from VideoVault · read-only · expires ${escapeHtml(expires)}</p>
+  <p class="meta">Shared from VideoVault · read-only${record.allowDownload ? '' : ' · playback only'} · expires ${escapeHtml(expires)}</p>
   <div class="video">
     ${posterTag}
-    <video controls preload="metadata" src="/api/share/${encodeURIComponent(token)}/stream"></video>
+    <video controls preload="metadata" controlsList="${record.allowDownload ? 'nodownload' : 'nodownload noplaybackrate'}" src="/api/share/${encodeURIComponent(token)}/stream"></video>
   </div>
   <p class="hint">This link can be revoked by the host at any time.</p>
+  ${downloadTag}
 </main>
 </body>
 </html>`)

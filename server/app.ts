@@ -165,5 +165,8 @@ app.use('/api/app-data/import', (req, res, next) => {
 // the route stays a no-op for it.
 app.post('/api/videos/:videoId/subtitles', express.json({ limit: '16mb' }))
 app.use(express.json({ limit: '2mb' }))
+// Only the share unlock form posts urlencoded; parsing it here keeps the route
+// free of its own body handler.
+app.use(express.urlencoded({ extended: false, limit: '16kb' }))
 
 export { app, PORT }

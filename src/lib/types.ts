@@ -49,6 +49,8 @@ export interface ShareLink {
   title: string
   createdAt: number
   expiresAt: number
+  allowDownload: boolean
+  hasPassword: boolean
 }
 
 export interface CreatedShareLink extends ShareLink {

@@ -35,6 +35,8 @@ function ShareDialog({ video, onClose }: {
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const [days, setDays] = useState<number>(7)
+  const [allowDownload, setAllowDownload] = useState(true)
+  const [password, setPassword] = useState('')
   const [links, setLinks] = useState<ShareLink[] | null>(null)
   const [created, setCreated] = useState<CreatedShareLink | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
@@ -57,10 +59,18 @@ function ShareDialog({ video, onClose }: {
   }, [video.id, reloadKey])
 
   const create = async () => {
+    if (password.length > 0 && (password.length < 4 || password.length > 64)) {
+      toast('The password must be 4–64 characters', 'error')
+      return
+    }
     setBusy(true)
     try {
-      const link = await api.createShareLink(video.id, days)
+      const link = await api.createShareLink(video.id, days, {
+        allowDownload,
+        password: password.trim() === '' ? undefined : password,
+      })
       setCreated(link)
+      setPassword('')
       setReloadKey(key => key + 1)
       toast('Share link created', 'success')
     } catch (err) {
@@ -111,6 +121,29 @@ function ShareDialog({ video, onClose }: {
         The link is read-only: it opens this one video in a simple player, cannot browse the library,
         and stops working when it expires or is revoked.
       </p>
+
+      <div className="mb-3 space-y-2">
+        <label className="flex items-center gap-2 text-xs text-muted-foreground">
+          <input
+            type="checkbox"
+            checked={allowDownload}
+            onChange={event => setAllowDownload(event.currentTarget.checked)}
+            className="h-3.5 w-3.5 rounded border-border"
+          />
+          Allow downloading a copy
+        </label>
+        <label className="flex items-center gap-2 text-xs text-muted-foreground">
+          Password (optional)
+          <input
+            type="password"
+            value={password}
+            onChange={event => setPassword(event.currentTarget.value)}
+            placeholder="4–64 characters"
+            autoComplete="new-password"
+            className="w-40 rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground"
+          />
+        </label>
+      </div>
 
       <div className="mb-4 flex flex-wrap items-end gap-3">
         <label className="text-xs text-muted-foreground">
@@ -165,6 +198,12 @@ function ShareDialog({ video, onClose }: {
               <span className="min-w-0 flex-1 truncate text-muted-foreground">
                 Expires {new Date(link.expiresAt).toLocaleString()}
               </span>
+              {!link.allowDownload && (
+                <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">no download</span>
+              )}
+              {link.hasPassword && (
+                <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">password</span>
+              )}
               <button
                 onClick={() => void revoke(link)}
                 disabled={busy}

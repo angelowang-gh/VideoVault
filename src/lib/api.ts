@@ -147,8 +147,8 @@ export const api = {
   // The raw token comes back from createShareLink exactly once; the list only
   // carries ids/counters so settings can revoke without re-exposing the link.
   listShareLinks: (signal?: AbortSignal) => request<ShareLink[]>('/shares', { signal }),
-  createShareLink: (videoId: string, expiresInDays: number) =>
-    request<CreatedShareLink>('/shares', { method: 'POST', body: JSON.stringify({ videoId, expiresInDays }) }),
+  createShareLink: (videoId: string, expiresInDays: number, options?: { allowDownload?: boolean; password?: string }) =>
+    request<CreatedShareLink>('/shares', { method: 'POST', body: JSON.stringify({ videoId, expiresInDays, ...options }) }),
   revokeShareLink: (id: string) =>
     request<{ id: string }>(`/shares/${encodeURIComponent(id)}`, { method: 'DELETE', body: '{}' }),
 
