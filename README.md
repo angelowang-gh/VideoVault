@@ -4,6 +4,14 @@
 
 VideoVault 是一个基于 Web 的本地视频库管理应用。它扫描你指定的本地文件夹，自动生成视频缩略图，并以自适应卡片网格或列表展示，让你像浏览在线视频网站一样管理自己的本地视频收藏。
 
+#### 界面预览
+
+| 媒体库 | 播放页 |
+| --- | --- |
+| ![媒体库](docs/screenshots/library.png) | ![播放页](docs/screenshots/player.png) |
+| **清理视图** | **派生缓存** |
+| ![清理视图](docs/screenshots/cleanup.png) | ![派生缓存](docs/screenshots/settings.png) |
+
 **核心功能**
 
 - **多目录扫描**：可添加多个本地文件夹，递归扫描全部视频文件（支持 MP4、MKV、AVI、MOV、WebM 等 15 种常见格式）
