@@ -32,11 +32,12 @@
 - Playwright end-to-end suite (`npm run test:e2e`) on a throwaway server: it
   generates sample clips with the bundled FFmpeg, scans them through the real
   API, and drives the built UI through the library → player path, the settings
-  derived-cache overview, applying rule-based tag suggestions, minting a share
-  link, and saving an offline copy. Every spec runs on Chromium and WebKit, and
-  a Pixel 7 viewport covers the mobile library → player path. CI runs it as a
-  separate `windows-latest` job, so a broken browser path fails the PR instead
-  of only the unit tests.
+  derived-cache overview, applying rule-based tag suggestions, selecting a
+  sidecar subtitle, minting a share link, saving an offline copy, and the
+  standalone share page (including its unknown-token rejection). Every spec runs
+  on Chromium and WebKit, and a Pixel 7 viewport covers the mobile library →
+  player path. CI runs it as a separate `windows-latest` job, so a broken browser
+  path fails the PR instead of only the unit tests.
 - Passphrase-encrypted copies of the newest database snapshot (AES-256-GCM,
   scrypt, passphrase never stored) from Settings → Database backups or
   `npm run backup:tool -- encrypt/decrypt`.

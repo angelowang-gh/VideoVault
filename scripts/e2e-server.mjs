@@ -163,6 +163,12 @@ async function main() {
       path.join(mediaDir, sample.file),
     ])
   }
+  // A language-tagged sidecar: the player discovers it next to the video and
+  // labels it "English", which is what the subtitle menu spec asserts.
+  fs.writeFileSync(
+    path.join(mediaDir, 'e2e-sunrise.en.srt'),
+    '1\n00:00:01,000 --> 00:00:05,000\nE2E subtitle line\n',
+  )
 
   console.log(`[e2e] starting the server on ${base}…`)
   child = startServer()
