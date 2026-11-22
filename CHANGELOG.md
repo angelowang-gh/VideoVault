@@ -4,6 +4,11 @@
 
 ### Added
 
+- The backup panel gains "Back up now" (a snapshot outside the daily gate),
+  backed by `POST /api/library/db-backups`. The E2E suite now also proves that a
+  saved offline copy streams a ranged 206 through the service worker with the
+  network down, and that the newest snapshot is listed and passes the built-in
+  quick_check drill.
 - Database snapshots are no longer left to chance on an idle server: the
   listener checks the existing daily gate every hour (plus once a minute after
   boot), so a library nobody touches still produces its 24h backup. Retention

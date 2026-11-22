@@ -654,6 +654,22 @@ app.put('/api/library/db-backup-dir', (req, res) => {
   res.json({ success: true, data: { backupDir } })
 })
 
+// A snapshot on demand. The daily gate covers ordinary use; this is for the
+// "I am about to do something risky" moment, and it gives the E2E suite a
+// deterministic way to exercise the list/drill path.
+app.post('/api/library/db-backups', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Creating a backup is only available to local clients' })
+    return
+  }
+  const source = backupDatabaseFile()
+  if (!source) {
+    res.status(500).json({ success: false, error: 'Could not create a database snapshot' })
+    return
+  }
+  res.json({ success: true, data: { name: path.basename(source), dir: path.dirname(source) } })
+})
+
 // An encrypted copy of the newest snapshot, for carrying off-site. The
 // passphrase is used once and never written: the server keeps no key, so a
 // stolen backup directory stays useless without the phrase the user remembers.

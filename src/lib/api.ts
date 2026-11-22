@@ -261,6 +261,8 @@ export const api = {
       body: '{}',
     }),
   getDbBackups: () => request<{ backups: DatabaseBackupEntry[]; encryptedBackups: EncryptedBackupEntry[]; backupDir: string }>('/library/db-backups'),
+  createDbBackup: (): Promise<{ name: string; dir: string }> =>
+    request<{ name: string; dir: string }>('/library/db-backups', { method: 'POST' }),
   createEncryptedDbBackup: (passphrase: string): Promise<EncryptedBackupResult> =>
     request<EncryptedBackupResult>('/library/db-backups/encrypted', { method: 'POST', body: JSON.stringify({ passphrase }) }),
   drillDbBackup: (payload: { name?: string; passphrase?: string } = {}): Promise<BackupDrillResult> =>

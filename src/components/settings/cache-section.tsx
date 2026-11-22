@@ -275,6 +275,7 @@ function DatabaseBackupsPanel() {
   const [dirBusy, setDirBusy] = useState(false)
   const [drilling, setDrilling] = useState(false)
   const [drill, setDrill] = useState<BackupDrillResult | null>(null)
+  const [backupBusy, setBackupBusy] = useState(false)
   const [showEncrypt, setShowEncrypt] = useState(false)
   const [passphrase, setPassphrase] = useState('')
   const [passphraseConfirm, setPassphraseConfirm] = useState('')
@@ -295,6 +296,19 @@ function DatabaseBackupsPanel() {
       .finally(() => setLoading(false))
   }
   useEffect(load, [])
+
+  const backUpNow = async () => {
+    setBackupBusy(true)
+    try {
+      const created = await api.createDbBackup()
+      toast(`Snapshot written: ${created.name}`, 'success')
+      load()
+    } catch (err) {
+      toast(`Backup failed: ${(err as Error).message}`, 'error')
+    } finally {
+      setBackupBusy(false)
+    }
+  }
 
   // Snapshots written next to the library's own data/ die with that disk.
   // Pointing the writer at another drive (or a UNC share) is what makes them
@@ -413,6 +427,10 @@ function DatabaseBackupsPanel() {
         The server snapshots the database daily and keeps a 7-day tier. Restoring swaps the live database for the chosen snapshot — the current state is backed up first, so a wrong restore can be undone by restoring again.
       </p>
       <div className="mt-2 flex flex-wrap gap-2">
+        <Button variant="outline" size="sm" disabled={backupBusy} onClick={() => void backUpNow()}>
+          {backupBusy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <DatabaseBackup className="mr-1 h-3.5 w-3.5" />}
+          Back up now
+        </Button>
         <Button variant="outline" size="sm" disabled={drilling || !backups?.length} onClick={() => void verifyLatest()}>
           {drilling ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="mr-1 h-3.5 w-3.5" />}
           Verify latest backup
