@@ -91,17 +91,20 @@ async function startServer(tempRoot, extraEnv = {}) {
         server.closeAllConnections()
       })
     },
-    request(method, route, { headers, remoteAddress, body } = {}) {
+    request(method, route, { headers, remoteAddress, body, rawBody } = {}) {
       return new Promise((resolve, reject) => {
         const key = String(++requestNumber)
         if (remoteAddress) remotes.set(key, remoteAddress)
-        const payload = body === undefined ? undefined : JSON.stringify(body)
+        // `rawBody` sends a pre-encoded payload (the standalone page posts a
+        // real form), `body` the JSON used by the API tests.
+        const payload = rawBody !== undefined ? rawBody : (body === undefined ? undefined : JSON.stringify(body))
         const req = http.request({
           hostname: '127.0.0.1', port: server.address().port, path: route, method, agent: false,
           headers: {
             ...headers,
             ...(payload === undefined ? {} : {
-              'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload),
+              ...(rawBody === undefined ? { 'Content-Type': 'application/json' } : {}),
+              'Content-Length': Buffer.byteLength(payload),
             }),
             'x-fixture-request': key,
           },
@@ -246,4 +249,43 @@ test('invalid links answer 404 everywhere', async t => {
   assert.equal((await f.server.request('GET', `/api/share/${bogus}`)).status, 404)
   assert.equal((await f.server.request('GET', `/api/share/${bogus}/stream`)).status, 404)
   assert.equal((await f.server.request('GET', `/s/${bogus}`)).status, 404)
+})
+
+test('a short share password is rate-limited instead of brute-forceable', async t => {
+  const f = await fixture(t)
+  const created = await f.server.request('POST', '/api/shares', {
+    body: { videoId: f.id, expiresInDays: 1, password: '1234' },
+  })
+  assert.equal(created.status, 200, created.text)
+  const share = JSON.parse(created.text).data
+
+  // Without the grant cookie every read surface stays locked.
+  const locked = await f.server.request('GET', `/api/share/${share.token}`)
+  assert.equal(locked.status, 401)
+  assert.equal(JSON.parse(locked.text).requiresPassword, true)
+  assert.equal((await f.server.request('GET', `/api/share/${share.token}/stream`)).status, 401)
+
+  // The bucket holds ten guesses: each wrong attempt is a plain rejection…
+  for (let attempt = 1; attempt <= 10; attempt++) {
+    const wrong = await f.server.request('POST', `/api/share/${share.token}/unlock`, {
+      body: { password: '0000' },
+    })
+    assert.equal(wrong.status, 401, `attempt ${attempt} must be a plain rejection`)
+  }
+  // …and the next one is refused before the password is even compared, so a
+  // 4-digit code cannot be enumerated by a script.
+  const throttled = await f.server.request('POST', `/api/share/${share.token}/unlock`, {
+    body: { password: '1234' },
+  })
+  assert.equal(throttled.status, 429)
+  assert.match(JSON.parse(throttled.text).error, /Too many attempts/)
+  assert.equal((await f.server.request('GET', `/api/share/${share.token}`)).status, 401, 'no grant may be issued')
+
+  // The form path used by the standalone page is throttled the same way.
+  const formThrottled = await f.server.request('POST', `/api/share/${share.token}/unlock`, {
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    rawBody: 'password=1234',
+  })
+  assert.equal(formThrottled.status, 303)
+  assert.match(String(formThrottled.headers.location), /locked=1/)
 })
