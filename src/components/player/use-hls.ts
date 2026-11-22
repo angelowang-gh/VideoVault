@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, getHlsManifestUrl } from '@/lib/api'
+import { pickInitialQuality } from '@/lib/quality-pick'
 import { usePoll } from '@/lib/use-poll'
 import type { HlsQuality, HlsTranscodeStatus } from '@/lib/types'
 
@@ -14,9 +15,18 @@ export function useHlsPlayback(
   videoId: string | undefined,
   videoRef: React.RefObject<HTMLVideoElement | null>,
   onUnplayable: () => void,
+  sourceHeight?: number,
 ) {
   const [hlsMode, setHlsMode] = useState(false)
   const [quality, setQualityState] = useState<HlsQuality>('1080')
+  // "Auto" picks the first tier from the connection speed once per start. The
+  // tier itself is a real single-bitrate transcode, so this is not per-segment
+  // ABR — it removes the slow first segment on weak links, which is the part
+  // viewers actually feel.
+  const [auto, setAuto] = useState(true)
+  // The ref mirrors the state so start()/setQuality() in one event handler see
+  // the same value without waiting for a re-render.
+  const autoRef = useRef(true)
   // Audio stream ordinal mapped by the server-side transcode. Switching tracks
   // means a different ffmpeg mapping, so it gets its own cache tier and reload.
   const [audio, setAudioState] = useState(0)
@@ -36,9 +46,11 @@ export function useHlsPlayback(
     onUnplayableRef.current()
   }, [])
 
-  // A new video starts in native mode at the default tier again.
+  // A new video starts in native mode at the automatic tier again.
   useEffect(() => {
     setHlsMode(false)
+    autoRef.current = true
+    setAuto(true)
     setQualityState('1080')
     setAudioState(0)
     setHlsStatus(null)
@@ -140,19 +152,35 @@ export function useHlsPlayback(
     }
   }, [hlsMode, videoId, quality, audio, videoRef, markUnplayable])
 
+  const pickAutoQuality = useCallback((): HlsQuality => {
+    const connection = (navigator as Navigator & { connection?: { downlink?: number } }).connection
+    return pickInitialQuality(sourceHeight, connection?.downlink)
+  }, [sourceHeight])
+
   const start = useCallback(() => {
     setLastError(null)
+    // A decode-failure retry or a first HLS start honours the automatic pick;
+    // a manual tier chosen earlier set autoRef to false and is left alone.
+    if (autoRef.current) setQualityState(pickAutoQuality())
     setHlsMode(true)
-  }, [])
+  }, [pickAutoQuality])
   const stop = useCallback(() => {
     setHlsMode(false)
     pendingSeekRef.current = null
   }, [])
   // `seekFrom` keeps the viewer's position across the tier switch.
-  const setQuality = useCallback((next: HlsQuality, seekFrom?: number) => {
+  const setQuality = useCallback((next: HlsQuality | 'auto', seekFrom?: number) => {
     pendingSeekRef.current = seekFrom ?? null
+    if (next === 'auto') {
+      autoRef.current = true
+      setAuto(true)
+      setQualityState(pickAutoQuality())
+      return
+    }
+    autoRef.current = false
+    setAuto(false)
     setQualityState(next)
-  }, [])
+  }, [pickAutoQuality])
   // Audio switching restarts the transcode on the same tier; the position is
   // carried over exactly like a tier switch.
   const setAudio = useCallback((next: number, seekFrom?: number) => {
@@ -165,6 +193,7 @@ export function useHlsPlayback(
     hlsStatus,
     lastError,
     quality,
+    auto,
     audio,
     start,
     stop,

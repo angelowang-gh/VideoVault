@@ -7,7 +7,7 @@ export type FitMode = 'contain' | 'cover' | 'fill'
 export type RatioOption = 'auto' | '16:9' | '4:3' | '3:2' | '1:1' | '2.35:1'
 // 'source' plays the original file (or its remux); anything else pins playback
 // to a live-transcode tier, whatever the source codec is.
-export type QualityChoice = 'source' | HlsQuality
+export type QualityChoice = 'source' | 'auto' | HlsQuality
 
 const RATIO_OPTIONS: Array<{ value: RatioOption; label: string }> = [
   { value: 'auto', label: 'Source ratio' },
@@ -136,14 +136,18 @@ const QUALITY_OPTIONS: Array<{ value: HlsQuality; label: string }> = [
 
 // Picks between the original file and the manual live-transcode tiers. Choosing
 // a tier starts (or retargets) the server-side transcode at that resolution;
-// the server caches every tier separately.
-export function QualityMenu({ value, onPick, software = false }: {
+// "Auto" re-runs the initial-tier pick from the current connection, which is
+// the cheap stand-in for per-segment ABR: a viewer on a weak link starts at
+// 480p instead of waiting for a 1080p encode.
+export function QualityMenu({ value, onPick, software = false, autoTier }: {
   value: QualityChoice
   onPick: (choice: QualityChoice) => void
   // The server fell back to libx264 (no usable hardware encoder). The settings
   // page knew this but the player did not, so a slow, CPU-hungry transcode
   // looked like a mystery.
   software?: boolean
+  // The tier "Auto" resolved to for this playback session, shown in the menu.
+  autoTier?: HlsQuality
 }) {
   const [open, setOpen] = useState(false)
   const itemCls = (active: boolean) =>
@@ -161,7 +165,7 @@ export function QualityMenu({ value, onPick, software = false }: {
         className="flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
       >
         <Layers className="h-4 w-4" />
-        {value === 'source' ? '' : value}
+        {value === 'source' ? '' : value === 'auto' ? (autoTier ? `Auto ${autoTier}p` : 'Auto') : value}
         {value !== 'source' && software && (
           <span
             title="Transcoding with the software encoder (libx264): slower and heavier on the CPU"
@@ -176,6 +180,10 @@ export function QualityMenu({ value, onPick, software = false }: {
             <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Quality</p>
             <button onClick={() => { onPick('source'); setOpen(false) }} className={itemCls(value === 'source')}>
               Source (original)
+            </button>
+            <button onClick={() => { onPick('auto'); setOpen(false) }} className={itemCls(value === 'auto')}>
+              {autoTier ? `Auto (${autoTier}p)` : 'Auto'}
+              <span className="ml-auto text-[10px] text-muted-foreground">connection</span>
             </button>
             {QUALITY_OPTIONS.map(opt => (
               <button

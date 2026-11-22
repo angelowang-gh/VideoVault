@@ -4,6 +4,10 @@
 
 ### Added
 
+- HLS playback starts at a tier chosen from the connection (`navigator.connection.downlink`)
+  capped by the source resolution, and the quality menu gains "Auto" with the
+  resolved tier. A weak link no longer waits for a 1080p encode before the first
+  frame; manual tiers still work exactly as before.
 - A manager-only Cleanup tab with the two rule-based views from the roadmap:
   finished videos that are still on disk (largest first, one-click recycle with
   a confirmation) and duplicate groups where every copy is rated 1–2★. The
