@@ -10,12 +10,37 @@ VideoVault is a local-first video library manager that runs in the browser. Poin
 | **Cleanup** | **Derived caches** |
 | ![Cleanup](docs/screenshots/cleanup.png) | ![Derived caches](docs/screenshots/settings.png) |
 
+## Architecture
+
+A single-node application: the React SPA talks to an Express API on the same origin (in development Vite proxies `/api` and `/video-stream` to `:3001`), and all state lives in one SQLite database.
+
+```text
+React 18 + Vite 6 (dist/)  ──HTTP──▶  Express 4 (:3001)
+                                          │
+                                        data/
+                                          videovault.db  SQLite WAL: metadata, tags, watch state…
+                                          thumbnails/    auto thumbnails + chosen covers
+                                          shots/         chapter screenshots (WebP)
+                                          faces/         face crops
+                                          remuxed/       browser-friendly MP4 remux cache
+                                          hls/           adaptive ladder: master.m3u8 + v0–v3
+```
+
+| Layer | Choice |
+| --- | --- |
+| Frontend | React 18, React Router 7, Vite 6, Tailwind CSS 3 |
+| Backend | Express 4 (same origin, no CORS) |
+| Media | FFmpeg (`ffmpeg-static`), hardware encoders probed at runtime |
+| Faces | insightface buffalo_l through `onnxruntime-node` |
+| Storage | SQLite (`better-sqlite3`, WAL) + local image caches |
+| Tests | `node --test`, Vitest + Testing Library, Playwright |
+
 ## Features
 
 - **Multi-folder scanning** with incremental refresh, move detection (size + filename similarity) and an orphan report for records whose files are gone.
 - **Thumbnails and chapters**: FFmpeg thumbnails, instant random preview shots, then background scene-detection chapters (up to 36 per video, 1280 px wide). Each cut is a real chapter; continuous shots keep the random set. Screenshots are stored as WebP (~30% smaller than JPEG); `.jpg` caches from older builds keep serving as-is until regenerated, and selecting one as a cover re-encodes it to JPEG.
 - **Playback**: resume positions, watch history and stats, next-episode autoplay for `S01E02`-style series, playlists, shuffle over the whole filtered scope.
-- **Unsupported codecs**: on-the-fly HLS transcode (first segment plays immediately, cached for later), plus a lossless MP4 remux for FLV/MKV/AVI containers.
+- **Unsupported codecs**: on-the-fly HLS transcode with a real ABR ladder — one ffmpeg run encodes 1080p/720p/480p into a master playlist with aligned segments, so hls.js switches levels mid-playback (Auto) or pins one without reloading; finished ladders are cached for later plays. A lossless MP4 remux covers FLV/MKV/AVI containers.
 - **Web-copy transcode**: one-click H.264/AAC copy next to the source, with a serial background queue, hardware encoder detection and per-job progress.
 - **Online metadata (TMDB, optional)**: with `VIDEOVAULT_TMDB_API_KEY` set, the settings page bulk-matches empty title/year/cast, shows a preview-and-confirm table, fills only empty fields (hand-typed values always win) and downloads posters in two tiers into `data/metadata/<video id>/`. Cards use the local poster and fall back to screenshots offline. Douban is linked, never scraped.
 - **Online subtitles (OpenSubtitles, optional)**: with `VIDEOVAULT_OPENSUBTITLES_API_KEY` set, the player's subtitle menu gains an Online section: search by title/year/season/episode in Simplified Chinese, Traditional Chinese, English, Japanese or Korean, pick by release name and download count, and a manager download saves `<video>.<language>.srt` beside the media and selects it. Hidden during offline playback.
@@ -29,6 +54,31 @@ VideoVault is a local-first video library manager that runs in the browser. Poin
 - **Trash**: files move to the OS recycle bin, and the app keeps a restorable record including tags, rating, progress and playlists.
 - **Persistence**: SQLite (WAL) with verified rotating backups, integrity checks, and recovery when a restore is interrupted.
 - **Access control**: optional password for network clients; destructive and host-local actions stay disabled off the host machine.
+
+## Usage
+
+1. **Add a folder**: Settings → Video folders; the scan is recursive.
+2. **Browse**: grid or list, search across filename/description/tags/people/country/scene/device (`Ctrl + K`, pinyin full and initials work for Chinese), with folder/year/tag facets on the left.
+3. **Play**: a card opens the player in place; `←`/`→` seek 5 seconds, a click pauses, a double-click toggles fullscreen. Progress saves every 5 seconds and reopening an unfinished video asks to resume. The folder button reveals the file in Explorer (host only).
+4. **Watch state**: auto-marked watched at ≥95%, or toggled manually; History lists every play with the position reached.
+5. **Batch edits**: multi-select with `Shift`-click ranges, then set tags/rating/country/scene/people in one confirmed pass.
+6. **Collections and series**: add to ordered collections from a card, the player or multi-select; `S01E02`-style names group into series with 10-second next-episode autoplay. "Play all" follows the server-side order even when only part of a long collection is loaded.
+7. **Cleanup**: the manager-only Cleanup tab lists finished videos still on disk (largest first, recycle with confirmation) and duplicate groups where every copy is rated 1–2★.
+8. **Duplicates**: confirmed only by full SHA-256 inside size groups (first/middle/last sampling just decides what gets hashed). Keep one copy, merge the tags/rating/progress of the rest, then recycle them (restorable).
+9. **Offline copies**: "Save offline" per device; the copy replays through the service worker with the network down, subtitles and chapters included.
+10. **Household profiles**: the member menu switches profiles for watch state, ratings, favourites and history; the host can add members and set a 4–8 digit switch PIN. Profiles are a convenience switch, not accounts (see Notes).
+
+## Files: move, rename, delete
+
+Rescans compare the new scan with the stored snapshot. A vanished entry and a new entry are paired only when **the file size matches** and **the name is identical or at least 50% similar by edit distance**; a successful pairing carries tags, rating, country/scene/people, cover, watch state and face records to the new id, and moves the thumbnail/shot caches.
+
+- Different sizes never pair. Unrelated renames (a GoPro `GOPR7381.MP4` → `GX010012.MP4`) stay unmatched and need manual re-filing.
+- Ties (several equally good candidates) never migrate; the old record stays.
+- A same-folder match wins over a cross-folder one, and cross-folder pairing is only allowed when the target folder is **new** (absent from the snapshot). An existing target folder is refused — the NAS two-way-sync trap where automatic pairing would graft one file's metadata onto another.
+- Copies do not migrate (the original never disappears); removing a scan path clears its snapshot rows.
+- Migration is not undoable item by item; unmatched vanished entries keep their history.
+- Video ids derive from the full path. Deleting a file removes its card on the next refresh; cached thumbnails of videos that left the library are removed by the cache pass, while chosen covers, trash records and offline-scan-path caches are kept.
+- Batch move/delete are explicit user actions; nothing else ever modifies or moves the source files.
 
 ## Requirements
 
@@ -162,4 +212,4 @@ Frontend: React 18, React Router 7, Vite 6, Tailwind CSS 3. Backend: Express 4, 
 
 **Single-family network.** VideoVault is not a multi-user product. It has one household password plus an optional manager password, and profiles are a convenience switch without authentication: anyone who can open the app can switch to any profile. That is the intended boundary — it keeps accidental deletions away from family members, while real per-user accounts are left to a future version.
 
-See [README.md](README.md) for the full Chinese feature documentation.
+The Chinese [README.md](README.md) carries the same sections; the two are meant to stay in sync, so a feature change belongs in both.

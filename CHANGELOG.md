@@ -30,13 +30,19 @@
   English-first UI and single-family (profile PIN, not accounts) positioning.
 - Vitest + Testing Library component tests (jsdom) for the cleanup page,
   settings shell and player page, with a v8 coverage floor wired into
-  `npm test` and CI. Coverage currently gates the cleanup view at 60% and will
-  widen as the component suite grows.
+  `npm test` and CI. Coverage now measures **every** `src/**/*.tsx` file rather
+  than the tested handful, and the thresholds (5% statements/lines, 33%
+  branches, 10% functions) sit just under the measured baseline as a ratchet —
+  the previous 60% floor only covered one file and could not catch anything.
 - The backup panel gains "Back up now" (a snapshot outside the daily gate),
   backed by `POST /api/library/db-backups`. The E2E suite now also proves that a
   saved offline copy streams a ranged 206 through the service worker with the
-  network down, and that the newest snapshot is listed and passes the built-in
-  quick_check drill.
+  network down and then actually decodes and advances (not just a probe fetch),
+  that the newest snapshot is listed and passes the built-in quick_check drill,
+  and that restoring a snapshot really rolls the database back: a tag created
+  after the snapshot disappears and the library reloads. Password-protected
+  share links gained a server test pinning the unlock throttle (ten guesses,
+  then 429) so a short code cannot be enumerated.
 - Database snapshots are no longer left to chance on an idle server: the
   listener checks the existing daily gate every hour (plus once a minute after
   boot), so a library nobody touches still produces its 24h backup. Retention
@@ -49,10 +55,13 @@
   in-memory path because trigram tokens need three characters. Results are still
   verified by the existing predicate, so ranking and pinyin semantics are
   unchanged.
-- HLS playback starts at a tier chosen from the connection (`navigator.connection.downlink`)
-  capped by the source resolution, and the quality menu gains "Auto" with the
-  resolved tier. A weak link no longer waits for a 1080p encode before the first
-  frame; manual tiers still work exactly as before.
+- HLS playback is now real ABR instead of a one-shot tier pick: one ffmpeg run
+  encodes 1080p/720p/480p from the same decoded frames into a master playlist
+  with aligned segments, so hls.js measures the buffer and switches levels
+  mid-playback. "Auto" is hls.js' own adaptation (the connection-based pick only
+  chooses the first fragment, still capped by the source resolution), a manual
+  tier pins the level without reloading, and switching audio tracks keeps its
+  own ladder. Old per-tier cache directories are swept at startup.
 - A manager-only Cleanup tab with the two rule-based views from the roadmap:
   finished videos that are still on disk (largest first, one-click recycle with
   a confirmation) and duplicate groups where every copy is rated 1–2★. The
