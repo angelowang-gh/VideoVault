@@ -138,13 +138,16 @@ const QUALITY_OPTIONS: Array<{ value: HlsQuality; label: string }> = [
 // publishes one master playlist covering every tier, so choosing one pins the
 // hls.js level and "Auto" hands control back to ABR — hls.js measures the
 // buffer and switches variants without interrupting playback.
-export function QualityMenu({ value, onPick, software = false }: {
+export function QualityMenu({ value, onPick, software = false, activeTier }: {
   value: QualityChoice
   onPick: (choice: QualityChoice) => void
   // The server fell back to libx264 (no usable hardware encoder). The settings
   // page knew this but the player did not, so a slow, CPU-hungry transcode
   // looked like a mystery.
   software?: boolean
+  // The level hls.js is actually playing. Under Auto this moves as ABR reacts,
+  // which is the only honest way to show what "adaptive" currently means.
+  activeTier?: HlsQuality | null
 }) {
   const [open, setOpen] = useState(false)
   const itemCls = (active: boolean) =>
@@ -162,7 +165,7 @@ export function QualityMenu({ value, onPick, software = false }: {
         className="flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
       >
         <Layers className="h-4 w-4" />
-        {value === 'source' ? '' : value === 'auto' ? 'Auto' : value}
+        {value === 'source' ? '' : value === 'auto' ? `Auto${activeTier ? ` · ${activeTier}p` : ''}` : value}
         {value !== 'source' && software && (
           <span
             title="Transcoding with the software encoder (libx264): slower and heavier on the CPU"
@@ -180,7 +183,7 @@ export function QualityMenu({ value, onPick, software = false }: {
             </button>
             <button onClick={() => { onPick('auto'); setOpen(false) }} className={itemCls(value === 'auto')}>
               Auto
-              <span className="ml-auto text-[10px] text-muted-foreground">adaptive</span>
+              <span className="ml-auto text-[10px] text-muted-foreground">{activeTier ? `${activeTier}p` : 'adaptive'}</span>
             </button>
             {QUALITY_OPTIONS.map(opt => (
               <button

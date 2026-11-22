@@ -35,6 +35,10 @@ export function useHlsPlayback(
   // means a different ffmpeg mapping, so it gets its own cache and reload.
   const [audio, setAudioState] = useState(0)
   const [hlsStatus, setHlsStatus] = useState<HlsTranscodeStatus | null>(null)
+  // The tier hls.js is actually playing right now. Under Auto it moves as ABR
+  // reacts to the buffer, so the menu can show "Auto · 720p" instead of only
+  // the tier the session started on.
+  const [activeTier, setActiveTier] = useState<HlsQuality | null>(null)
   // The server's reason for the last transcode failure (cooldown text rides
   // along in the status), shown in the decode-failure panel so a corrupt
   // source is explained instead of silently bouncing back.
@@ -61,6 +65,7 @@ export function useHlsPlayback(
     setQualityState('1080')
     setAudioState(0)
     setHlsStatus(null)
+    setActiveTier(null)
     setLastError(null)
   }, [videoId])
 
@@ -145,6 +150,10 @@ export function useHlsPlayback(
           resumeFromPendingSeek()
           el.play().catch(() => {})
         })
+        hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
+          const tier = TIER_ORDER[data.level]
+          if (tier) setActiveTier(tier)
+        })
         hls.on(Hls.Events.ERROR, (_event, data) => {
           if (!data.fatal) return
           // Any fatal stream error funnels back to the decode-failure panel,
@@ -216,12 +225,14 @@ export function useHlsPlayback(
       const initial = pickAutoQuality()
       qualityRef.current = initial
       setQualityState(initial)
+      // Keep showing the last real level until ABR reports the next one.
       return
     }
     autoRef.current = false
     setAuto(false)
     qualityRef.current = next
     setQualityState(next)
+    setActiveTier(next)
   }, [pickAutoQuality])
   // Audio switching restarts the transcode on the same ladder; the position is
   // carried over exactly like a reload.
@@ -236,6 +247,7 @@ export function useHlsPlayback(
     lastError,
     quality,
     auto,
+    activeTier,
     audio,
     start,
     stop,

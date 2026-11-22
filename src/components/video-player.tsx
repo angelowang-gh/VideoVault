@@ -405,7 +405,7 @@ export function VideoPlayerPage() {
   // quality tier, live status (whose polling keeps the server transcode alive)
   // and hls.js attachment. Every fatal path drops back to the decode-failure
   // panel via onUnplayable.
-  const { hlsMode, hlsStatus, lastError: hlsLastError, quality: hlsQuality, auto: hlsAuto, audio: hlsAudio, start: startHls, stop: stopHls, setQuality: setHlsQuality, setAudio: setHlsAudio } = useHlsPlayback(videoId, videoRef, markDecodeFailed, video?.meta?.height)
+  const { hlsMode, hlsStatus, lastError: hlsLastError, quality: hlsQuality, auto: hlsAuto, activeTier: hlsActiveTier, audio: hlsAudio, start: startHls, stop: stopHls, setQuality: setHlsQuality, setAudio: setHlsAudio } = useHlsPlayback(videoId, videoRef, markDecodeFailed, video?.meta?.height)
   // Lock screen / headset / car-screen control (no-op on browsers without the
   // API). The element key mirrors the <video> remount key below.
   useMediaSession(
@@ -1093,7 +1093,7 @@ export function VideoPlayerPage() {
               <div className="h-3 w-3 shrink-0 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />
               <span className="text-xs tabular-nums text-muted-foreground" aria-live="polite">
                 {hlsStatus?.running
-                  ? `Live transcode ${hlsQuality}p ${hlsStatus.percent}%${hlsStatus.speed ? ` · ${hlsStatus.speed}x` : ''}`
+                  ? `Live transcode ${(hlsActiveTier ?? hlsQuality)}p ${hlsStatus.percent}%${hlsStatus.speed ? ` · ${hlsStatus.speed}x` : ''}`
                   : 'Starting live transcode…'}
               </span>
             </div>
@@ -1189,7 +1189,7 @@ export function VideoPlayerPage() {
             {!isOfflinePlayback && <AudioMenu tracks={playbackTracks?.audio ?? []} value={hlsAudio} onPick={handleAudioPick} />}
             <ChapterMenu times={chapterTimes} onSeek={seekToTime} />
             <SpeedMenu rate={playbackRate} onRate={changePlaybackRate} />
-            {!isOfflinePlayback && <QualityMenu value={hlsMode ? (hlsAuto ? 'auto' : hlsQuality) : 'source'} onPick={handleQualityPick} software={softwareTranscode} />}
+            {!isOfflinePlayback && <QualityMenu value={hlsMode ? (hlsAuto ? 'auto' : hlsQuality) : 'source'} onPick={handleQualityPick} software={softwareTranscode} activeTier={hlsActiveTier} />}
             {castAvailable && !isOfflinePlayback && (
               <button
                 onClick={() => (casting ? castStop() : castRequestConnect())}

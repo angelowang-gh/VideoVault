@@ -61,7 +61,9 @@
   mid-playback. "Auto" is hls.js' own adaptation (the connection-based pick only
   chooses the first fragment, still capped by the source resolution), a manual
   tier pins the level without reloading, and switching audio tracks keeps its
-  own ladder. Old per-tier cache directories are swept at startup. Because one
+  own ladder. The quality menu now shows the tier hls.js is actually playing
+  ("Auto · 720p") and tracks it across ABR switches. Old per-tier cache
+  directories are swept at startup. Because one
   ladder already runs three encoders, the concurrent-job cap drops to one on a
   software-only server (no hardware encoder, or libx264 forced); hardware
   encoders keep two.
