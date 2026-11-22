@@ -109,7 +109,7 @@ export function CleanupPage({ onOpenDuplicates }: { onOpenDuplicates: () => void
             <div className="space-y-2">
               {rows.map(video => (
                 <div key={video.id} className="flex items-center gap-3 rounded-lg border border-border/60 p-2">
-                  <Link to={`/video/${video.id}`} className="w-24 shrink-0 overflow-hidden rounded" tabIndex={-1}>
+                  <Link to={`/video/${video.id}`} className="relative block h-14 w-24 shrink-0 overflow-hidden rounded bg-surface" tabIndex={-1}>
                     <Thumbnail videoId={video.id} coverVersion={video.meta.cover?.version} />
                   </Link>
                   <div className="min-w-0 flex-1">
