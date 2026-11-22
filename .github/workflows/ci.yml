@@ -30,6 +30,8 @@ jobs:
       # ESLint is part of the gate: rules-of-hooks caught a conditional hook in
       # add-to-collection.tsx that typecheck and tests both pass over.
       - run: npm run lint
+      # Includes the Vitest component suite, which enforces the coverage floor
+      # configured in vitest.config.ts.
       - run: npm test
       # The client build is also part of the gate: a broken import or a
       # chunk-splitting regression should fail here, not on `npm start`.

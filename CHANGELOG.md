@@ -4,6 +4,10 @@
 
 ### Added
 
+- Vitest + Testing Library component tests (jsdom) for the cleanup page,
+  settings shell and player page, with a v8 coverage floor wired into
+  `npm test` and CI. Coverage currently gates the cleanup view at 60% and will
+  widen as the component suite grows.
 - The backup panel gains "Back up now" (a snapshot outside the daily gate),
   backed by `POST /api/library/db-backups`. The E2E suite now also proves that a
   saved offline copy streams a ranged 206 through the service worker with the

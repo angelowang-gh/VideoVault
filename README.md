@@ -304,11 +304,14 @@ npm run dev:server
 # TypeScript 检查与生产构建
 npm run build
 
-# 完整回归测试 = 快速单测 + 真 FFmpeg 集成（顺序执行两组）
+# 完整回归测试 = 快速单测 + 组件测试 + 真 FFmpeg 集成（顺序执行三组）
 npm test
 
 # 只跑快速单测（VM 隔离、假 spawn，不启动任何真实 FFmpeg，4 并发）
 npm run test:unit
+
+# 只跑组件测试（Vitest + Testing Library，jsdom；同时输出覆盖率并卡门槛）
+npm run test:components
 
 # 只跑真 FFmpeg 集成测试（server/integration/，串行执行，单用例 5 分钟显式超时）
 npm run test:integration
