@@ -4,6 +4,12 @@
 
 ### Added
 
+- Database snapshots are no longer left to chance on an idle server: the
+  listener checks the existing daily gate every hour (plus once a minute after
+  boot), so a library nobody touches still produces its 24h backup. Retention
+  is configurable with `VIDEOVAULT_BACKUP_KEEP` (1–30), and
+  `VIDEOVAULT_BACKUP_ENCRYPT=1` with `VIDEOVAULT_BACKUP_PASSPHRASE` writes a
+  rolling encrypted twin next to each plaintext snapshot.
 - Library search now runs through an FTS5 trigram index (title, filename, tags,
   cast/person, studio, synopsis and pinyin keys). The index refreshes lazily when
   any library counter moves; one- and two-character queries keep the previous

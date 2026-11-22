@@ -8,7 +8,7 @@ import {
   readLibrarySnapshotRows, execSql, selectSql, reloadData, resetBackupCheckGate, seedState,
   listDatabaseBackupsDetailed, restoreDatabaseBackup, stopWalCheckpointTimer,
   registerBackgroundWriters, DB_FILE, DATA_DIR, collectCacheStats, resetCacheStatsMemo,
-  waitForPendingAutoBackup, enableBackgroundBackupScrub,
+  waitForPendingAutoBackup, enableBackgroundBackupScrub, checkScheduledBackup,
 } from './core/data'
 import { syncLibraryWatchers, closeLibraryWatchers, markProductionListening, verifyCopiedFile, getScanFreshnessStamp } from './core/scan'
 import { HLS_DIR } from './core/paths'
@@ -526,6 +526,11 @@ const onListening = () => {
     // served (video streams included) 15s after startup.
     void enforceDerivedCacheLimit().catch(err => console.error('[cache-evict]', err))
   }, 15_000).unref()
+  // The daily snapshot also has a write-triggered gate, which by definition
+  // never fires on a library nobody touches. A cheap hourly check covers the
+  // idle case; the gate itself still enforces the 24h interval.
+  setTimeout(() => checkScheduledBackup(), 60_000).unref()
+  setInterval(() => checkScheduledBackup(), 60 * 60 * 1000).unref()
   // A force-killed run leaves its queues in an in-memory void. Three
   // subsystems keep a small journal for exactly this moment; the rest
   // recover on their own and deliberately have none: HLS/remux progress is

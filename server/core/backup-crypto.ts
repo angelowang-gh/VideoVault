@@ -2,9 +2,11 @@
 //
 // The daily snapshots stay plain so the app can restore them unattended; this
 // module turns one of them into a copy that is safe to carry on a USB stick or
-// upload elsewhere. The passphrase is supplied per operation and never stored:
-// there is no key file, no env fallback in the server, and the CLI reads it
-// from VIDEOVAULT_BACKUP_PASSPHRASE so it never shows up in `ps`.
+// upload elsewhere. The passphrase is supplied per operation and never stored;
+// the CLI reads it from VIDEOVAULT_BACKUP_PASSPHRASE. The automatic backup
+// scheduler only uses the environment passphrase when the operator explicitly
+// opts in with VIDEOVAULT_BACKUP_ENCRYPT=1, and even then the plaintext
+// snapshot remains in place.
 //
 // Format (version 1):
 //   "VVBAK1\n" | salt(16) | iv(12) | tag(16) | AES-256-GCM ciphertext

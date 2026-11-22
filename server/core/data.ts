@@ -8,6 +8,7 @@ import { FACE_ENGINE_ID } from './face-engine'
 import { journalFilePath } from './job-journal'
 import { noteVideoMetaChanged, noteFacetsChanged, noteFacesChanged, noteCollectionsChanged, resetLibraryVersions, getMetaVersion, getFacetVersion, getCollectionsVersion, getFaceVersion } from './library-version'
 import { getPinyinKeys } from '../../src/lib/pinyin'
+import { encryptBackupFile, encryptedOutputPath, ENCRYPTED_BACKUP_NAME_RE, isValidPassphrase } from './backup-crypto'
 
 
 // The default profile id. It is a plain constant (never `p_…`) so it cannot
@@ -133,6 +134,14 @@ const DB_BACKUP_KEEP = 3
 const DB_BACKUP_WEEKLY_TIER_MS = 7 * 24 * 60 * 60 * 1000
 const DB_BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000
 const DB_BACKUP_CHECK_INTERVAL_MS = 10 * 60 * 1000
+
+// Operators can widen or shrink the rolling window without a UI round-trip.
+// Out-of-range values fall back to the default instead of silently keeping one
+// backup forever.
+function backupKeepCount(): number {
+  const raw = Number(process.env.VIDEOVAULT_BACKUP_KEEP)
+  return Number.isInteger(raw) && raw >= 1 && raw <= 30 ? raw : DB_BACKUP_KEEP
+}
 
 let db: Database.Database
 let data: AppData
@@ -964,6 +973,7 @@ async function backupDatabaseFileAsync(): Promise<string | null> {
     }
     copyJobJournalSidecar(backupPath)
     pruneDbBackups()
+    maybeEncryptAutomaticBackup(backupPath)
     return backupPath
   } finally {
     autoBackupInFlight = false
@@ -1140,11 +1150,12 @@ function pruneDbBackups(): void {
   // directory it actually lives in (the configured output dir or legacy data/).
   const backups = listDbBackupLocations()
   const now = Date.now()
+  const keepCount = backupKeepCount()
   const keep = new Set<string>()
   let weeklyKept = false
   for (let i = backups.length - 1; i >= 0; i--) {
     const { name, dir } = backups[i]
-    if (keep.size < DB_BACKUP_KEEP) { keep.add(name); continue }
+    if (keep.size < keepCount) { keep.add(name); continue }
     if (!weeklyKept && now - backupStampMs(name) >= DB_BACKUP_WEEKLY_TIER_MS) {
       keep.add(name)
       weeklyKept = true
@@ -1153,6 +1164,35 @@ function pruneDbBackups(): void {
     try { fs.unlinkSync(path.join(dir, name)) } catch { /* already gone */ }
     try { fs.unlinkSync(path.join(dir, `${name}.manifest.json`)) } catch { /* already gone */ }
     try { fs.unlinkSync(path.join(dir, `${name}.job-journal.json`)) } catch { /* already gone */ }
+  }
+}
+
+// Automatic encrypted twins are opt-in (VIDEOVAULT_BACKUP_ENCRYPT=1 plus a
+// passphrase in the environment). The plaintext snapshot stays in place so an
+// unattended restore keeps working; the twin is for carrying off-site, and it
+// rolls over with the same retention count instead of accumulating forever.
+function pruneEncryptedBackups(dir: string): void {
+  try {
+    const names = fs.readdirSync(dir).filter(name => ENCRYPTED_BACKUP_NAME_RE.test(name)).sort()
+    const excess = names.length - backupKeepCount()
+    for (const name of names.slice(0, Math.max(0, excess))) {
+      try { fs.unlinkSync(path.join(dir, name)) } catch { /* already gone */ }
+    }
+  } catch { /* unreadable directory: the plaintext snapshot still succeeded */ }
+}
+
+function maybeEncryptAutomaticBackup(backupPath: string): void {
+  if (process.env.VIDEOVAULT_BACKUP_ENCRYPT !== '1') return
+  const passphrase = process.env.VIDEOVAULT_BACKUP_PASSPHRASE
+  if (!isValidPassphrase(passphrase)) {
+    console.error('[backup] VIDEOVAULT_BACKUP_ENCRYPT is on but the passphrase is missing or too short; the snapshot stays plaintext')
+    return
+  }
+  try {
+    encryptBackupFile(backupPath, encryptedOutputPath(backupPath), passphrase)
+    pruneEncryptedBackups(path.dirname(backupPath))
+  } catch (err) {
+    console.error('[backup] automatic encryption failed:', err instanceof Error ? err.message : err)
   }
 }
 
@@ -1184,6 +1224,13 @@ function maybeAutoBackupDatabase(): void {
       console.error('[data] auto-backup failed:', err)
     })
   })
+}
+
+// The listener calls this hourly. It shares the write-triggered gate, so the
+// 24h interval and the in-flight guard still decide whether anything happens;
+// this only gives an idle library a chance to be backed up at all.
+export function checkScheduledBackup(): void {
+  maybeAutoBackupDatabase()
 }
 
 // Between snapshots the WAL only ever grows. A periodic PASSIVE checkpoint

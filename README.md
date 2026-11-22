@@ -207,6 +207,9 @@ FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里
 | `VIDEOVAULT_DUPLICATES_PAUSED` | 未暂停 | 设为 `1` 启动时暂停按需查重 |
 | `VIDEOVAULT_TMDB_API_KEY` | 未设置 | TMDB API Key；设置后启用在线元数据与海报下载，留空则功能隐藏 |
 | `VIDEOVAULT_TMDB_LANGUAGE` | `zh-CN` | TMDB 返回语言（如 `en-US`），影响标题与简介 |
+| `VIDEOVAULT_BACKUP_KEEP` | `3` | 自动数据库快照的滚动保留份数（1–30，另保留一份最老周备份） |
+| `VIDEOVAULT_BACKUP_ENCRYPT` | 未启用 | 设为 `1` 时，每次自动快照额外生成同保留份数的加密副本（需同时设置口令） |
+| `VIDEOVAULT_BACKUP_PASSPHRASE` | 未设置 | 自动加密副本使用的口令（至少 8 位）；明文快照仍保留以便无人值守恢复 |
 | `VIDEOVAULT_OPENSUBTITLES_API_KEY` | 未设置 | OpenSubtitles API Key；设置后在播放器字幕菜单启用在线搜索/下载，留空则隐藏 |
 | `VIDEOVAULT_OPENSUBTITLES_USER_AGENT` | `VideoVault` | 请求 OpenSubtitles 时发送的 User-Agent（其 API 要求可识别标识） |
 | `HTTPS_PROXY` / `NO_PROXY` | 未设置 | 人脸模型与更新检查遵循标准代理变量 |
