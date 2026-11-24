@@ -2788,7 +2788,10 @@ export async function restoreDatabaseBackup(name?: string): Promise<DatabaseRest
   }
 }
 
-initializePersistence()
+// Booting from here would run persistAllData before the module-level state
+// declared further down (the FTS schema handle above all) is initialised, which
+// is a temporal-dead-zone crash on a fresh data directory. The call sits at the
+// end of the file instead.
 
 // The shared in-memory state: reads return it directly, mutations apply to it
 // and reach the database through the persist helpers above.
@@ -3460,3 +3463,8 @@ export {
   // waitForPendingAutoBackup is exported inline above (duplicate export here
   // would break the bundle build).
 }
+
+// Last statement on purpose: open (or create, or restore) the database only
+// after every module-level binding exists, so a fresh install cannot crash in
+// the temporal dead zone of state declared further down.
+initializePersistence()
