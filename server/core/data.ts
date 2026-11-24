@@ -6,7 +6,7 @@ import { v4 as uuidv4 } from 'uuid'
 import { DATA_DIR, DB_FILE, LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE, DEFAULT_COUNTRIES, DEFAULT_SCENES, DEFAULT_PERSONS, THUMB_DIR, METADATA_DIR, FACES_DIR, SHOTS_DIR, REMUX_DIR, HLS_DIR, SUBTITLE_DIR, MODELS_DIR, ensureDataDir } from './paths'
 import { FACE_ENGINE_ID } from './face-engine'
 import { journalFilePath } from './job-journal'
-import { noteVideoMetaChanged, noteFacetsChanged, noteFacesChanged, noteCollectionsChanged, resetLibraryVersions, getMetaVersion, getFacetVersion, getCollectionsVersion, getFaceVersion } from './library-version'
+import { noteVideoMetaChanged, noteFacetsChanged, noteFacesChanged, noteCollectionsChanged, resetLibraryVersions } from './library-version'
 import { getPinyinKeys } from '../../src/lib/pinyin'
 import { encryptBackupFile, encryptedOutputPath, ENCRYPTED_BACKUP_NAME_RE, isValidPassphrase } from './backup-crypto'
 
@@ -788,6 +788,10 @@ export function persistScanSnapshot(scanPath: string, entries: ScanSnapshotEntry
         + 'ON CONFLICT(scan_path) DO UPDATE SET scanned_at = excluded.scanned_at').run(scanPath, Date.now())
     })()
   })
+  // Added, renamed and removed rows all change the searchable names. The
+  // reconciliation runs in the background and writes only the documents whose
+  // body actually differs.
+  scheduleSearchFtsSync()
 }
 
 // null means the path was never snapshotted (first run): callers must fall
@@ -1389,6 +1393,9 @@ function persistTags(): void {
     for (const tag of data.tags) insert.run(tag.id, tag.name, tag.color)
   })
   guardedPersist(write)
+  // A rename rewrites the tag text inside every document that references it,
+  // so one background reconciliation is cheaper than N single-document writes.
+  scheduleSearchFtsSync()
   maybeAutoBackupDatabase()
 }
 
@@ -1407,6 +1414,9 @@ function persistVideoTags(videoId: string): void {
   // Tag membership rides the meta delta payload, so another tab patches the
   // card badges instead of waiting for a full library reload.
   noteVideoMetaChanged(videoId)
+  // Tag names are part of the search body, so this one video's document is
+  // rewritten on the spot.
+  refreshSearchDocument(videoId)
   maybeAutoBackupDatabase()
 }
 
@@ -1440,6 +1450,7 @@ function persistVideoMeta(videoId: string): void {
   // Every meta writer (user edits, probe results, covers, person-name applies)
   // funnels through here, so the delta log hook catches them all.
   noteVideoMetaChanged(videoId)
+  refreshSearchDocument(videoId)
   maybeAutoBackupDatabase()
 }
 
@@ -1474,6 +1485,9 @@ export function persistVideoMetas(videoIds: string[]): void {
   })
   guardedPersist(write)
   for (const videoId of videoIds) noteVideoMetaChanged(videoId)
+  // A folder-default apply can touch thousands of rows; one background
+  // reconciliation beats a single-document write per row.
+  scheduleSearchFtsSync()
   maybeAutoBackupDatabase()
 }
 
@@ -1899,6 +1913,10 @@ function persistVideoMigration(oldId: string, newId: string): void {
   const signature = watchFacetSignatures.get(oldId)
   watchFacetSignatures.delete(oldId)
   if (signature !== undefined) watchFacetSignatures.set(newId, signature)
+  // A rename moves the document to the new id; a stale one would keep the old
+  // path searchable forever.
+  refreshSearchDocument(oldId)
+  refreshSearchDocument(newId)
   maybeAutoBackupDatabase()
 }
 
@@ -1943,6 +1961,9 @@ function persistVideoPurge(videoId: string, affectedClusterIds: string[], suppre
   })
   noteFacetsChanged()
   noteCollectionsChanged()
+  // The purge strips meta and tags; the document has to follow, or the deleted
+  // video would keep matching searches through the stale index body.
+  refreshSearchDocument(videoId)
   maybeAutoBackupDatabase()
 }
 
@@ -2171,6 +2192,9 @@ function persistAllData(next: AppData, supplement?: Partial<SupplementalExport>,
   // The recycle-bin stash is memory-backed; the rows above were written in
   // the transaction, so re-imported records are visible without a restart.
   if (supplement?.recentlyDeleted) recentlyDeleted = [...supplement.recentlyDeleted].sort((a, b) => b.deletedAt - a.deletedAt)
+  // A restore rewrote every meta and tag row: reconcile the whole index in the
+  // background instead of leaving the previous library's documents behind.
+  scheduleSearchFtsSync()
 }
 // --- Legacy JSON migration (one-time, runs only while app-data.json exists) ---
 
@@ -3232,27 +3256,148 @@ export function hasProfileRowsForVideo(data: AppData, videoId: string): boolean 
 // the free-text part in SQL, and the in-memory predicate still runs over the
 // surviving ids, so ranking/semantics stay identical.
 //
-// The index is rebuilt lazily when any library counter moved. It is keyed on
-// the same versions the rows memo uses, so a tag rename, a meta edit or a scan
-// invalidates it exactly once instead of every query. Pinyin keys are indexed
-// too: without them an ASCII query would silently lose the pinyin matches the
-// haystack path provides.
+// The index is maintained incrementally: a meta/tag edit rewrites one document
+// on the spot, while scans and tag renames queue a background reconciliation
+// that only writes rows whose body actually changed. Queries never wait for it
+// — a not-ready index returns null and the in-memory haystack answers instead.
+// Pinyin keys are indexed too: without them an ASCII query would silently lose
+// the pinyin matches the haystack path provides.
 let ftsSchemaDb: Database.Database | null = null
-let ftsCachedVersion = ''
+let ftsReady = false
+let ftsSyncing = false
+let ftsSyncQueued = false
 
-function ensureFtsSchema(): boolean {
+function openFtsSchema(): boolean {
   if (ftsSchemaDb === db) return true
   try {
-    db.exec(`
-      CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(video_id UNINDEXED, body, tokenize='trigram');
-      CREATE TABLE IF NOT EXISTS search_fts_state (id INTEGER PRIMARY KEY CHECK (id = 1), version TEXT NOT NULL);
-    `)
+    db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(video_id UNINDEXED, body, tokenize='trigram');")
     ftsSchemaDb = db
-    ftsCachedVersion = ''
+    ftsReady = false
     return true
   } catch {
     // An older SQLite without the trigram tokenizer must keep the old path.
     return false
+  }
+}
+
+// Any library write that can change a document body (scan, rename, tag rename,
+// restore) calls this. The actual work runs in a later tick so an HTTP request
+// never pays for a whole-library pass.
+export function scheduleSearchFtsSync(): void {
+  if (!openFtsSchema()) return
+  ftsReady = false
+  // A write that lands while a pass is running must not be lost: queue one
+  // more pass instead of dropping the invalidation (the running pass may have
+  // already written that document).
+  if (ftsSyncing) { ftsSyncQueued = true; return }
+  if (ftsSyncQueued) return
+  ftsSyncQueued = true
+  setImmediate(() => {
+    ftsSyncQueued = false
+    runSearchFtsSync()
+  })
+}
+
+// Documents per tick. A whole-library pass over tens of thousands of rows used
+// to run as one synchronous block, stalling every request (and every playing
+// video's segment response) for the duration. Slicing keeps the event loop
+// responsive; searches simply keep using the in-memory haystack until the last
+// slice flips ftsReady.
+const FTS_SYNC_CHUNK = 400
+
+function runSearchFtsSync(): void {
+  if (!openFtsSchema()) return
+  ftsSyncing = true
+  const finish = (ok: boolean) => {
+    ftsReady = ok
+    ftsSyncing = false
+    // Re-run when a write arrived mid-pass; the completed pass may predate it.
+    if (ftsSyncQueued) {
+      ftsSyncQueued = false
+      setImmediate(runSearchFtsSync)
+    }
+  }
+  let rows: Array<{ video_id: string; name: string }>
+  let existing: Map<string, string>
+  let remove: Database.Statement
+  let insert: Database.Statement
+  const tagNames: Record<string, string> = {}
+  try {
+    for (const tag of data.tags) tagNames[tag.id] = tag.name
+    rows = db.prepare('SELECT DISTINCT video_id, name FROM videos').all() as Array<{ video_id: string; name: string }>
+    existing = new Map(
+      (db.prepare('SELECT video_id, body FROM search_fts').all() as Array<{ video_id: string; body: string }>)
+        .map(row => [row.video_id, row.body] as const),
+    )
+    remove = db.prepare('DELETE FROM search_fts WHERE video_id = ?')
+    insert = db.prepare('INSERT INTO search_fts (video_id, body) VALUES (?, ?)')
+  } catch {
+    finish(false)
+    return
+  }
+  let index = 0
+  const step = () => {
+    try {
+      const end = Math.min(index + FTS_SYNC_CHUNK, rows.length)
+      const write = db.transaction(() => {
+        for (; index < end; index++) {
+          const row = rows[index]
+          const meta = data.videoMeta[row.video_id] || defaultMeta
+          const names = (data.videoTags[row.video_id] || []).map(id => tagNames[id]).filter(Boolean)
+          const body = searchFtsBody(row.name, meta, names)
+          // Unchanged documents are left alone: a scan that renamed one file
+          // must not rewrite the whole index.
+          if (existing.get(row.video_id) === body) {
+            existing.delete(row.video_id)
+            continue
+          }
+          remove.run(row.video_id)
+          insert.run(row.video_id, body)
+          existing.delete(row.video_id)
+        }
+      })
+      write()
+    } catch {
+      finish(false)
+      return
+    }
+    if (index < rows.length) {
+      setImmediate(step)
+      return
+    }
+    try {
+      // Whatever the library no longer contains has to leave the index too.
+      const stale = [...existing.keys()]
+      if (stale.length > 0) {
+        const purge = db.transaction(() => { for (const videoId of stale) remove.run(videoId) })
+        purge()
+      }
+      finish(true)
+    } catch {
+      finish(false)
+    }
+  }
+  step()
+}
+
+// One video changed: rewrite just its document. Falls back to the background
+// pass when the index is not ready yet, so a burst of probe results cannot
+// interleave a thousand single-row transactions with a full sync.
+export function refreshSearchDocument(videoId: string): void {
+  if (!openFtsSchema()) return
+  if (!ftsReady) { scheduleSearchFtsSync(); return }
+  try {
+    const row = db.prepare('SELECT name FROM videos WHERE video_id = ? LIMIT 1').get(videoId) as { name: string } | undefined
+    db.prepare('DELETE FROM search_fts WHERE video_id = ?').run(videoId)
+    if (!row) return
+    const tagNames: Record<string, string> = {}
+    for (const tag of data.tags) tagNames[tag.id] = tag.name
+    const meta = data.videoMeta[videoId] || defaultMeta
+    const names = (data.videoTags[videoId] || []).map(id => tagNames[id]).filter(Boolean)
+    db.prepare('INSERT INTO search_fts (video_id, body) VALUES (?, ?)').run(videoId, searchFtsBody(row.name, meta, names))
+  } catch {
+    ftsReady = false
+    scheduleSearchFtsSync()
   }
 }
 
@@ -3273,48 +3418,28 @@ function searchFtsBody(name: string, meta: VideoMeta, tagNames: string[]): strin
   ].filter(Boolean).join('\n').toLowerCase()
 }
 
-function rebuildSearchFts(version: string): void {
-  const tagNames: Record<string, string> = {}
-  for (const tag of data.tags) tagNames[tag.id] = tag.name
-  const insert = db.prepare('INSERT INTO search_fts (video_id, body) VALUES (?, ?)')
-  const state = db.prepare('INSERT INTO search_fts_state (id, version) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version')
-  // The videos table keys on (scan_path, video_id); the same file reachable
-  // through two scan paths must contribute one document.
-  const rows = db.prepare('SELECT DISTINCT video_id, name FROM videos').all() as Array<{ video_id: string; name: string }>
-  db.transaction(() => {
-    db.exec('DELETE FROM search_fts')
-    for (const row of rows) {
-      const meta = data.videoMeta[row.video_id] || defaultMeta
-      const names = (data.videoTags[row.video_id] || []).map(id => tagNames[id]).filter(Boolean)
-      insert.run(row.video_id, searchFtsBody(row.name, meta, names))
-    }
-    state.run(version)
-  })()
-  ftsCachedVersion = version
-}
-
 // Returns the ids that contain every term, or null when the query must stay on
-// the in-memory path (short terms, FTS unavailable). Callers must treat null as
-// "no prefilter", never as "no matches".
+// the in-memory path (short terms, FTS unavailable, index still catching up).
+// Callers must treat null as "no prefilter", never as "no matches".
 export function searchFtsVideoIds(terms: string[]): Set<string> | null {
   // Trigram tokens are three characters wide; one- and two-character queries
   // cannot be indexed and fall back unchanged.
   if (terms.length === 0 || terms.some(term => term.length < 3)) return null
-  if (!ensureFtsSchema()) return null
+  if (!openFtsSchema()) return null
+  // The index is rebuilt lazily in the background. Handing the query back to
+  // the in-memory haystack while that runs keeps the first search after a
+  // scan instant instead of blocking on a whole-library pass.
+  if (!ftsReady) {
+    scheduleSearchFtsSync()
+    return null
+  }
   try {
-    const count = (db.prepare('SELECT COUNT(DISTINCT video_id) AS n FROM videos').get() as { n: number }).n
-    const version = [
-      getMetaVersion(), getFacetVersion(), getCollectionsVersion(), getFaceVersion(), count,
-    ].join(':')
-    if (ftsCachedVersion !== version) {
-      const stored = db.prepare('SELECT version FROM search_fts_state WHERE id = 1').get() as { version?: string } | undefined
-      if (stored?.version === version) ftsCachedVersion = version
-      else rebuildSearchFts(version)
-    }
     const match = terms.map(term => `"${term.replace(/"/g, '""')}"`).join(' AND ')
     const hits = db.prepare('SELECT video_id FROM search_fts WHERE search_fts MATCH ?').all(match) as Array<{ video_id: string }>
     return new Set(hits.map(hit => hit.video_id))
   } catch {
+    ftsReady = false
+    scheduleSearchFtsSync()
     return null
   }
 }
