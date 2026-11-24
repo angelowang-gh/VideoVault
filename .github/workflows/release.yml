@@ -11,7 +11,25 @@ permissions:
   packages: write
 
 jobs:
+  # A tag must never ship an untested tree: the full suite (typecheck, lint,
+  # unit + component + integration tests, including the coverage floor) is a
+  # hard prerequisite for both artifacts below.
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+
   windows-package:
+    needs: verify
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -36,6 +54,7 @@ jobs:
           draft: false
 
   docker:
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
