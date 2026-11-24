@@ -2725,6 +2725,9 @@ function restoreDatabaseBackupSync(name?: string): DatabaseRestoreResult {
     // The restored library is not the one the clients were paging through:
     // make every subsequent delta ask answer "reset" so clients reload.
     resetLibraryVersions()
+    // The restored file may carry a search index from backup time; reconcile
+    // it against the restored rows immediately instead of on the first search.
+    scheduleSearchFtsSync()
     restoreJobJournalSidecar(sourcePath)
   } catch (err) {
     // The chosen backup cannot be opened by this build (typically a schema
