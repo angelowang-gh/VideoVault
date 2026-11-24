@@ -2,8 +2,17 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-24
+
 ### Fixed
 
+- A fresh install could not boot: the module ran its database bootstrap before
+  the FTS state declared later in the same file existed, so the first
+  `persistAllData` died in the temporal dead zone (`Cannot access 'ftsSchemaDb'
+  before initialization`) and the server exited with code 1. The bootstrap now
+  runs as the last statement of the module, after every binding is initialised.
+  The bundled integration tests had hidden this, while `npm run dev`,
+  `npm run serve` and the Playwright server were affected.
 - The hourly backup check could be swallowed by the write throttle: the boot
   pass counted as a check, so a server that started writing immediately waited
   out the full ten minutes before the first scheduled attempt. The periodic
@@ -12,6 +21,20 @@
 
 ### Added
 
+- Automatic backups can hand off to a post-backup hook: setting
+  `VIDEOVAULT_BACKUP_HOOK` runs an operator-provided shell command after every
+  verified snapshot, with the file path in `VIDEOVAULT_BACKUP_PATH`. This closes
+  the manual half of disaster recovery — the snapshot carries only the database,
+  while `data/models/` (a non-redownloadable ONNX download) and the rest of
+  `data/` still need a copy somewhere else. The hook is fire-and-forget with a
+  five-minute timeout, and any failure is logged without failing the backup.
+- The Playwright suite now covers the HLS/ABR surface: Auto hands control to
+  hls.js and names the tier it is actually playing, a manual pick pins a real
+  published rung (a 240p source no longer advertises a cosmetic 1080p),
+  switching to the second audio track restarts the ladder on that stream, and an
+  unreachable manifest degrades to the decode-failure panel and recovers through
+  "Transcode & play". The throwaway server gained a two-language sample clip so
+  the audio menu is reachable.
 - `npm run release:win` produces a release on a machine without GitHub: build,
   Windows package, zip, SHA-256 file and release notes cut from this file's
   matching version section. The tag workflow remains the CI path; this covers
