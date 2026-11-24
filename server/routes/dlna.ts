@@ -257,7 +257,8 @@ function containerXml(id: string, parentId: string, title: string, childCount: n
 }
 
 function itemXml(videoId: string, name: string, size: number, extension: string, parentId: string, base: string): string {
-  const mime = DLNA_MIME[extension.toLowerCase()] || 'video/mp4'
+  const container = extension.toLowerCase()
+  const mime = DLNA_MIME[container] || 'video/mp4'
   const meta = loadData().videoMeta[videoId]
   const duration = formatUpnpDuration(meta?.duration ?? 0)
   const resAttrs = [
@@ -266,12 +267,25 @@ function itemXml(videoId: string, name: string, size: number, extension: string,
     duration ? `duration="${duration}"` : '',
     meta?.width && meta?.height ? `resolution="${meta.width}x${meta.height}"` : '',
   ].filter(Boolean).join(' ')
+  const resources = [
+    `<res ${resAttrs}>${escapeXml(`${base}/video-stream/${videoId}`)}</res>`,
+  ]
+  // Renderers that cannot open the original container (MKV/AVI/WMV...) get a
+  // second resource: the same file remuxed to MP4 on first request and cached
+  // afterwards. The list order is a hint, not a promise — a TV picks whichever
+  // protocolInfo it understands, so both point at the identical video.
+  if (container !== 'mp4' && container !== 'm4v') {
+    const remuxDuration = duration ? ` duration="${duration}"` : ''
+    resources.push(
+      `<res protocolInfo="http-get:*:video/mp4:*"${remuxDuration}>${escapeXml(`${base}/video-stream/${videoId}?remux=1`)}</res>`,
+    )
+  }
   return [
     `<item id="${escapeXml(videoId)}" parentID="${escapeXml(parentId)}" restricted="1">`,
     `<dc:title>${escapeXml(name)}</dc:title>`,
     '<upnp:class>object.item.videoItem.movie</upnp:class>',
     `<upnp:albumArtURI>${escapeXml(`${base}/api/thumbnails/${videoId}`)}</upnp:albumArtURI>`,
-    `<res ${resAttrs}>${escapeXml(`${base}/video-stream/${videoId}`)}</res>`,
+    ...resources,
     '</item>',
   ].join('')
 }
@@ -294,12 +308,15 @@ function snapshotEntry(videoId: string, snapshotRows: SnapshotRows): { name: str
 function virtualVideoIds(key: Exclude<VirtualKey, 'collections'>, snapshotRows: SnapshotRows): string[] {
   const data = loadData()
   const rows = snapshotRows
+  // DLNA renderers cannot pick a household profile, so the host chooses which
+  // member's watch state and favorites the TV browses (default: the built-in
+  // profile). The setting lives outside AppData so older databases need no
+  // migration.
+  const profileId = getSettingValue('dlnaProfileId', DEFAULT_PROFILE_ID)
   const ids: string[] = []
   for (const videoId of Object.keys(rows)) {
-    // DLNA renderers cannot pick a household profile; they browse the shared
-    // default member's view.
-    const watched = getWatchState(data, DEFAULT_PROFILE_ID, videoId)?.watched === true
-    const favorite = getProfileMeta(data, DEFAULT_PROFILE_ID, videoId)?.favorite
+    const watched = getWatchState(data, profileId, videoId)?.watched === true
+    const favorite = getProfileMeta(data, profileId, videoId)?.favorite
       ?? data.videoMeta[videoId]?.favorite === true
     if (key === 'unwatched' ? !watched : favorite) {
       ids.push(videoId)

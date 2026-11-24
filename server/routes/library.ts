@@ -10,7 +10,7 @@ import {
   persistVideoMigration, defaultMeta, collectCacheStats, persistSettingScalar, withDbTransaction, purgeScanSnapshot,
   reloadData, resetCacheStatsMemo, searchFtsVideoIds,
   getWatchState, getProfileMeta, effectiveMeta, watchKey, parseWatchKey,
-  hasProfileRowsForVideo, DEFAULT_PROFILE_ID, DB_FILE, DATA_DIR,
+  hasProfileRowsForVideo, getSettingValue, DEFAULT_PROFILE_ID, DB_FILE, DATA_DIR,
 } from '../core/data'
 import { LEGACY_DATA_FILE, LEGACY_SNAPSHOT_FILE } from '../core/paths'
 import {
@@ -2991,7 +2991,13 @@ app.post('/api/library/meta-backfill/pause', (req, res) => {
 // LAN DLNA sharing switch. Takes effect immediately: on starts the SSDP
 // heartbeat, off kills it and the DLNA HTTP surface answers 404.
 app.get('/api/library/dlna', (_req, res) => {
-  res.json({ success: true, data: { enabled: loadData().dlnaEnabled !== false } })
+  res.json({
+    success: true,
+    data: {
+      enabled: loadData().dlnaEnabled !== false,
+      profileId: getSettingValue('dlnaProfileId', DEFAULT_PROFILE_ID),
+    },
+  })
 })
 
 app.put('/api/library/dlna', (req, res) => {
@@ -3003,10 +3009,16 @@ app.put('/api/library/dlna', (req, res) => {
     res.status(415).json({ success: false, error: 'A JSON request is required' })
     return
   }
-  const { enabled } = req.body ?? {}
+  const { enabled, profileId } = req.body ?? {}
   if (typeof enabled !== 'boolean') {
     res.status(400).json({ success: false, error: 'enabled boolean is required' })
     return
+  }
+  if (profileId !== undefined) {
+    if (typeof profileId !== 'string' || !loadData().profiles.some(profile => profile.id === profileId)) {
+      res.status(400).json({ success: false, error: 'profileId must name an existing household profile' })
+      return
+    }
   }
   // The DLNA protocol has no way to authenticate a renderer, so while the
   // access password is on, sharing must stay off entirely.
@@ -3017,9 +3029,13 @@ app.put('/api/library/dlna', (req, res) => {
   const data = loadData()
   data.dlnaEnabled = enabled
   persistSettingScalar('dlnaEnabled', enabled)
+  if (profileId !== undefined) persistSettingScalar('dlnaProfileId', profileId)
   if (enabled) startDlna()
   else stopDlna()
-  res.json({ success: true, data: { enabled } })
+  res.json({
+    success: true,
+    data: { enabled, profileId: getSettingValue('dlnaProfileId', DEFAULT_PROFILE_ID) },
+  })
 })
 
 app.post('/api/library/cache-rebuild', (req, res) => {

@@ -217,6 +217,31 @@ test('a set password gates LAN reads, streams and writes behind 401', async t =>
   assert.equal(write.status, 401, 'same-origin LAN clients still need a session')
 })
 
+test('a cast token unblocks exactly one video and nothing else', async t => {
+  const f = await fixture(t)
+  await enablePassword(f.server, 'hunter2')
+
+  // The signed-in browser (here: the host) mints the token.
+  const minted = await f.server.request('POST', `/api/videos/${f.id}/cast-token`)
+  assert.equal(minted.status, 200, minted.text)
+  const { token, expiresAt } = minted.body.data
+  assert.ok(token && expiresAt > Date.now())
+
+  // A TV without cookies can now fetch the media and its artwork.
+  const stream = await f.server.request('GET', `/video-stream/${f.id}?token=${encodeURIComponent(token)}`, { remoteAddress: LAN_CLIENT })
+  assert.equal(stream.status, 200, stream.text)
+  const thumb = await f.server.request('GET', `/api/thumbnails/${f.id}?token=${encodeURIComponent(token)}`, { remoteAddress: LAN_CLIENT })
+  assert.notEqual(thumb.status, 401, 'artwork must not be blocked by the login gate')
+
+  // The token is scoped to its video and its signature is checked.
+  const other = await f.server.request('GET', `/video-stream/v_other?token=${encodeURIComponent(token)}`, { remoteAddress: LAN_CLIENT })
+  assert.equal(other.status, 401, 'a token for one video must not unlock another')
+  const tampered = await f.server.request('GET', `/video-stream/${f.id}?token=${encodeURIComponent(token.slice(0, -2) + 'xx')}`, { remoteAddress: LAN_CLIENT })
+  assert.equal(tampered.status, 401)
+  const noToken = await f.server.request('GET', `/video-stream/${f.id}`, { remoteAddress: LAN_CLIENT })
+  assert.equal(noToken.status, 401, 'the token is the only credential a TV has')
+})
+
 test('the host machine keeps full access without signing in', async t => {
   const f = await fixture(t)
   await enablePassword(f.server, 'hunter2')

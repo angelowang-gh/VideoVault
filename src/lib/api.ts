@@ -619,9 +619,18 @@ export const api = {
   getBrowseDir: (path?: string) =>
     request<FolderListing>(`/browse-dir${path ? `?path=${encodeURIComponent(path)}` : ''}`),
   getLanAddresses: () => request<{ addresses: string[] }>('/lan-addresses'),
-  getDlnaSettings: () => request<{ enabled: boolean }>('/library/dlna'),
-  setDlnaEnabled: (enabled: boolean) =>
-    request<{ enabled: boolean }>('/library/dlna', { method: 'PUT', body: JSON.stringify({ enabled }) }),
+  // A cast receiver cannot carry the session cookie, so it gets a short-lived
+  // token bound to this video instead.
+  getCastToken: (videoId: string) =>
+    request<{ token: string; expiresAt: number }>(`/videos/${encodeURIComponent(videoId)}/cast-token`, { method: 'POST' }),
+  getDlnaSettings: () => request<{ enabled: boolean; profileId: string }>('/library/dlna'),
+  // DLNA has no way to pick a household member, so the host fixes which
+  // profile's watch state and favorites the TV sees.
+  setDlnaEnabled: (enabled: boolean, profileId?: string) =>
+    request<{ enabled: boolean; profileId: string }>('/library/dlna', {
+      method: 'PUT',
+      body: JSON.stringify(profileId === undefined ? { enabled } : { enabled, profileId }),
+    }),
   addScanPath: (path: string) =>
     request<string[]>('/scan-paths', { method: 'POST', body: JSON.stringify({ path }) }),
   removeScanPath: (path: string) =>

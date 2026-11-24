@@ -133,6 +133,14 @@ export function useChromecast(video: { id: string; name: string } | null, mediaU
       }
       const media = mediaUrlRef.current(origin)
       if (!media || !f) return
+      // The receiver fetches media itself and never carries the session cookie;
+      // a token bound to this video keeps casting working behind a password.
+      try {
+        const { token } = await api.getCastToken(video.id)
+        const withToken = (url: string) => `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`
+        media.url = withToken(media.url)
+        media.artwork = withToken(media.artwork)
+      } catch { /* older server or open LAN: the plain URL is still reachable */ }
       const metadata = new f.messages.GenericMediaMetadata()
       metadata.title = media.title
       metadata.images = [{ url: media.artwork }]

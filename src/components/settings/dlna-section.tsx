@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, clientSecurity, isLocalClient } from '@/lib/api'
+import type { ProfileInfo } from '@/lib/types'
 import { Tv } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { toast } from '../ui/toast'
@@ -10,11 +11,18 @@ import { useConfirm } from '../ui/confirm'
 // stated here because the DLNA protocol gives no playback feedback.
 export function DlnaSection() {
   const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [profileId, setProfileId] = useState('')
+  const [profiles, setProfiles] = useState<ProfileInfo[]>([])
   const [busy, setBusy] = useState(false)
   const { confirm, dialog } = useConfirm()
 
   useEffect(() => {
-    api.getDlnaSettings().then(data => setEnabled(data.enabled)).catch(() => {})
+    api.getDlnaSettings()
+      .then(data => { setEnabled(data.enabled); setProfileId(data.profileId) })
+      .catch(() => {})
+    api.getProfiles()
+      .then(data => setProfiles(data.profiles))
+      .catch(() => {})
   }, [])
 
   const toggle = async () => {
@@ -36,6 +44,20 @@ export function DlnaSection() {
         : 'DLNA sharing off — discovery stopped, DLNA endpoints answer 404', 'success')
     } catch (err) {
       toast(`Failed to update DLNA sharing: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const pickProfile = async (next: string) => {
+    if (enabled === null || busy || next === profileId) return
+    setBusy(true)
+    try {
+      const saved = await api.setDlnaEnabled(enabled, next)
+      setProfileId(saved.profileId)
+      toast('DLNA now browses that household profile', 'success')
+    } catch (err) {
+      toast(`Failed to change the DLNA profile: ${(err as Error).message}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -80,6 +102,26 @@ export function DlnaSection() {
           </span>
         )}
       </div>
+      {profiles.length > 0 && (
+        <label className="mt-3 flex items-center justify-between gap-4 rounded-lg border border-border p-3">
+          <span className="min-w-0">
+            <span className="block text-sm text-foreground">TV browses as</span>
+            <span className="mt-0.5 block text-xs text-muted-foreground">
+              Which household member&apos;s watch state and favorites the Unwatched and Favorites views use.
+            </span>
+          </span>
+          <select
+            value={profileId}
+            disabled={busy || !isLocalClient || enabled === null}
+            onChange={event => void pickProfile(event.target.value)}
+            className="shrink-0 rounded-md border border-border bg-background px-2 py-1 text-sm text-foreground disabled:opacity-50"
+          >
+            {profiles.map(profile => (
+              <option key={profile.id} value={profile.id}>{profile.name}</option>
+            ))}
+          </select>
+        </label>
+      )}
       {dialog}
     </section>
   )

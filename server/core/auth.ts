@@ -79,6 +79,37 @@ export function hasPassword(): boolean {
   return passwordHash !== null
 }
 
+// --- Cast tokens ---
+// A TV renderer fetches the media itself and cannot carry the session cookie,
+// so with a password set every cast would 401 at /video-stream. The signed-in
+// browser mints a short-lived token bound to one video id; the stream routes
+// accept it in the query string and propagate it into the HLS playlists.
+// The secret is per process: restarting the server invalidates outstanding
+// tokens, which is the right lifetime for a casting session.
+const CAST_TOKEN_TTL_MS = 2 * 60 * 60 * 1000
+const CAST_SECRET = crypto.randomBytes(32)
+
+function castSignature(videoId: string, expiresAt: number): string {
+  return crypto.createHmac('sha256', CAST_SECRET).update(`${videoId}:${expiresAt}`).digest('base64url')
+}
+
+export function createCastToken(videoId: string, now = Date.now()): { token: string; expiresAt: number } {
+  const expiresAt = now + CAST_TOKEN_TTL_MS
+  return { token: `${expiresAt}.${castSignature(videoId, expiresAt)}`, expiresAt }
+}
+
+export function verifyCastToken(videoId: string, token: unknown, now = Date.now()): boolean {
+  if (typeof token !== 'string' || token.length > 200) return false
+  const separator = token.indexOf('.')
+  if (separator <= 0) return false
+  const expiresAt = Number(token.slice(0, separator))
+  const signature = token.slice(separator + 1)
+  if (!Number.isFinite(expiresAt) || expiresAt < now || !signature) return false
+  const expected = Buffer.from(castSignature(videoId, expiresAt))
+  const actual = Buffer.from(signature)
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected)
+}
+
 export function hasManagerPassword(): boolean {
   return managerPasswordHash !== null
 }
@@ -276,6 +307,15 @@ function authGate(req: express.Request, res: express.Response, next: express.Nex
     if (req.path.startsWith('/api/share/') || req.path === '/s' || req.path.startsWith('/s/')) { next(); return }
   }
   if (requestAuthenticated(req)) { next(); return }
+  // A cast renderer carries no cookie: a signed token bound to this video id is
+  // its credential. Only the media and artwork it needs are unlocked.
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    const parts = req.path.split('/')
+    const castVideoId = req.path.startsWith('/video-stream/')
+      ? parts[2]
+      : req.path.startsWith('/api/thumbnails/') ? parts[3] : null
+    if (castVideoId && verifyCastToken(castVideoId, req.query.token)) { next(); return }
+  }
 
   const apiSurface = req.path.startsWith('/api') || req.path.startsWith('/video-stream')
   const writeVerb = req.method !== 'GET' && req.method !== 'HEAD'

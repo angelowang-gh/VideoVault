@@ -15,6 +15,7 @@ import { OfflineSaveButton } from './player/offline-button'
 import { ShareButton } from './player/share-dialog'
 import { loadOfflinePlaybackUrl, loadOfflineMeta, registryHas, type OfflinePlaybackMeta } from '@/lib/offline'
 import { canManage } from '@/lib/api'
+import { castSource } from '@/lib/cast-source'
 import type { FitMode, RatioOption, QualityChoice } from './player/controls'
 import type { OnlineSubtitleCandidate, OnlineSubtitleLanguageOption } from '@/lib/types'
 import { pickRecommendations, ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, RecommendationsOverlay } from './player/overlays'
@@ -442,17 +443,14 @@ export function VideoPlayerPage() {
     } catch { /* the element may not have metadata yet; the native button still works */ }
   }
   // Chromecast sender: the Cast button only appears in Chrome (the only
-  // browser with the Cast SDK), and pushes the direct /video-stream URL to
-  // the Default Media Receiver with a LAN-reachable absolute address.
+  // browser with the Cast SDK), and pushes a LAN-reachable absolute URL to the
+  // Default Media Receiver. Files it cannot demux/decode are sent as the same
+  // HLS master the desktop player uses, so HEVC/MKV titles stop black-screening.
   const castMediaInput = useCallback((origin: string) => {
     if (!video) return null
-    const mime: Record<string, string> = {
-      mp4: 'video/mp4', m4v: 'video/mp4', mkv: 'video/x-matroska', webm: 'video/webm',
-      mov: 'video/quicktime', avi: 'video/x-msvideo', wmv: 'video/x-ms-wmv', mpg: 'video/mpeg',
-    }
+    const source = castSource(video, origin)
     return {
-      url: `${origin}/video-stream/${video.id}`,
-      contentType: mime[video.extension?.toLowerCase() ?? ''] ?? 'video/mp4',
+      ...source,
       title: video.name,
       artwork: `${origin}/api/thumbnails/${video.id}`,
       duration: video.meta.duration,

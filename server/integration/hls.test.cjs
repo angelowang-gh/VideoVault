@@ -273,6 +273,16 @@ test('the master request starts a live ladder and grows into a finished VOD', as
     'all listed segments must come from one transcode run',
   )
 
+  // A cast token has to reach every URI: a TV resolves playlists and segments
+  // itself, so a query on the master alone would 401 on the next hop.
+  const tokenedMaster = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8?token=abc123`)
+  assert.equal(tokenedMaster.status, 200)
+  assert.match(tokenedMaster.text, /v0\/index\.m3u8\?token=abc123/)
+  assert.match(tokenedMaster.text, /URI="v2\/index\.m3u8\?token=abc123"/)
+  const tokenedVariant = await f.server.request('GET', `/video-stream/${id}/hls/v0/index.m3u8?token=abc123`)
+  assert.equal(tokenedVariant.status, 200)
+  assert.match(tokenedVariant.text, new RegExp(`${runSegments[0]}\\?token=abc123`))
+
   // The segment is real MPEG-TS on disk and served with the right type.
   const seg = await f.server.request('GET', `/video-stream/${id}/hls/v0/${runSegments[0]}`)
   assert.equal(seg.status, 200, seg.text)
