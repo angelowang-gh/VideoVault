@@ -9,6 +9,7 @@ import { journalFilePath } from './job-journal'
 import { noteVideoMetaChanged, noteFacetsChanged, noteFacesChanged, noteCollectionsChanged, resetLibraryVersions } from './library-version'
 import { getPinyinKeys } from '../../src/lib/pinyin'
 import { encryptBackupFile, encryptedOutputPath, ENCRYPTED_BACKUP_NAME_RE, isValidPassphrase } from './backup-crypto'
+import { runBackupHook } from './backup-hook'
 
 
 // The default profile id. It is a plain constant (never `p_…`) so it cannot
@@ -901,6 +902,9 @@ function backupDatabaseHandle(handle: Database.Database): string | null {
   }
   copyJobJournalSidecar(backupPath)
   pruneDbBackups()
+  // Offsite copy / model backup, if the operator configured one. Runs after the
+  // snapshot is durable and pruned, so the hook sees exactly what recovery does.
+  runBackupHook(backupPath, process.env, message => console.error(`[backup] ${message}`))
   return backupPath
 }
 
@@ -978,6 +982,7 @@ async function backupDatabaseFileAsync(): Promise<string | null> {
     copyJobJournalSidecar(backupPath)
     pruneDbBackups()
     maybeEncryptAutomaticBackup(backupPath)
+    runBackupHook(backupPath, process.env, message => console.error(`[backup] ${message}`))
     return backupPath
   } finally {
     autoBackupInFlight = false

@@ -170,6 +170,8 @@ The server does **not** read `.env` automatically; export variables in the shell
 | `VIDEOVAULT_BACKUP_KEEP` | `3` | Rotating daily snapshots to keep (1–30; the oldest weekly tier is kept in addition) |
 | `VIDEOVAULT_BACKUP_ENCRYPT` | off | `1` writes an encrypted twin next to every automatic snapshot (needs a passphrase) |
 | `VIDEOVAULT_BACKUP_PASSPHRASE` | unset | Passphrase for those automatic encrypted twins; the plaintext snapshot stays for unattended restore |
+| `VIDEOVAULT_BACKUP_HOOK` | unset | Shell command run after every published snapshot; the snapshot path arrives in `VIDEOVAULT_BACKUP_PATH`, so it can copy the backup, `data/models/` and anything else that is not rebuildable |
+| `VIDEOVAULT_BACKUP_HOOK_TIMEOUT_MS` | `300000` | Timeout for that hook; an overrun kills the hook and logs it without failing the finished backup |
 | `VIDEOVAULT_OPENSUBTITLES_API_KEY` | unset | OpenSubtitles API key; enables online subtitle search/download in the player (hidden when empty) |
 | `VIDEOVAULT_OPENSUBTITLES_USER_AGENT` | `VideoVault` | User-Agent sent to OpenSubtitles (their API requires an identifying one) |
 | `HTTPS_PROXY` / `NO_PROXY` | unset | The face model download and the update check honour the standard proxy variables |
@@ -187,7 +189,7 @@ The server does **not** read `.env` automatically; export variables in the shell
 
 Everything lives under `data/` beside the project: `videovault.db` (SQLite, WAL mode) with its `-wal` and `-shm` companions, `models/` (the ONNX face models), `subtitles/`, the derived caches (`thumbnails/`, `shots/`, `faces/`, `remuxed/`, `hls/`), rotating `.bak-*` database backups with `<name>.manifest.json`, and `job-journal.json` for interrupted background work.
 
-The automatic backup contains only the database plus the cache manifest and job journal. Thumbnails, shots, faces, remuxed files, HLS and subtitles are rebuildable caches; **`models/` is not** — it is a ~191 MB download an offline machine cannot fetch again, so keep a copy of it.
+The automatic backup contains only the database plus the cache manifest and job journal. Thumbnails, shots, faces, remuxed files, HLS and subtitles are rebuildable caches; **`models/` is not** — it is a ~191 MB download an offline machine cannot fetch again, so keep a copy of it. To make every backup carry that content automatically, set `VIDEOVAULT_BACKUP_HOOK` (e.g. `rclone copy "$VIDEOVAULT_BACKUP_PATH" remote:videovault/`): it runs asynchronously after the snapshot is published and verified, and a failure is logged without failing the backup.
 
 The Settings → Database backups panel can write an AES-256-GCM copy (`.enc`) of the newest snapshot. The passphrase is used once and never stored, so the file is safe to carry on a USB stick or upload; **Verify latest backup** opens a snapshot read-only and runs `quick_check` without touching the live database, and can also verify an encrypted copy with its passphrase. A `.enc` file placed in the backup directory shows up under **Encrypted copies** and can be restored in place: the server decrypts, runs `quick_check`, backs up the current state, then swaps the database. The same is available without the UI: `VIDEOVAULT_BACKUP_PASSPHRASE=... npm run backup:tool -- encrypt <file>`, `decrypt <file.enc>`, and `drill [name-or-file]` (newest snapshot by default).
 
