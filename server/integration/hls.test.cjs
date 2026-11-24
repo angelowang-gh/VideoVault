@@ -224,6 +224,16 @@ function segmentNames(manifestText) {
     .filter(line => /^seg[a-z0-9]+_\d{5}\.ts$/.test(line))
 }
 
+async function waitForHlsDone(server, videoId) {
+  let status = null
+  for (let i = 0; i < 240; i++) {
+    status = JSON.parse((await server.request('GET', `/api/videos/${videoId}/hls-status`)).text).data
+    if (status.done) return status
+    await new Promise(resolve => setTimeout(resolve, 250))
+  }
+  assert.fail(`the ladder never finished (last status: ${JSON.stringify(status)})`)
+}
+
 test('the master request starts a live ladder and grows into a finished VOD', async t => {
   const f = await fixture(t, ['clip.mp4'])
   const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
@@ -287,6 +297,67 @@ test('the master request starts a live ladder and grows into a finished VOD', as
   const again = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
   assert.equal(again.status, 200)
   assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/v0/index.m3u8`)).status, 200)
+})
+
+test('replacing the source file in place invalidates the finished ladder', async t => {
+  const f = await fixture(t, ['clip.mp4'])
+  const srcPath = path.join(f.dirA, 'clip.mp4')
+  const id = generateVideoId(srcPath)
+  const dir = path.join(f.dataDir, 'hls', id)
+
+  assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)).status, 200)
+  await waitForHlsDone(f.server, id)
+  const stampBefore = JSON.parse(fs.readFileSync(path.join(dir, 'source.json'), 'utf8'))
+  assert.equal(stampBefore.size, fs.statSync(srcPath).size, 'the stamp records the source size')
+  const previousSegments = fs.readdirSync(path.join(dir, 'v0')).filter(name => name.endsWith('.ts'))
+  assert.ok(previousSegments.length > 0)
+
+  // Same path, same id, different bytes: exactly the case a path-hash id
+  // cannot detect on its own.
+  fs.appendFileSync(srcPath, Buffer.from([0]))
+
+  const replaced = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
+  assert.equal(replaced.status, 200, replaced.text)
+  const stampAfter = JSON.parse(fs.readFileSync(path.join(dir, 'source.json'), 'utf8'))
+  assert.equal(stampAfter.size, stampBefore.size + 1, 'the stamp follows the replacement')
+  assert.notEqual(stampAfter.mtimeMs, stampBefore.mtimeMs)
+  for (const name of previousSegments) {
+    assert.ok(!fs.existsSync(path.join(dir, 'v0', name)), 'segments of the replaced video must not be served')
+  }
+
+  // The replacement is transcoded into a fresh, complete VOD.
+  const done = await waitForHlsDone(f.server, id)
+  assert.equal(done.error, undefined)
+  assert.match(fs.readFileSync(path.join(dir, 'v0', 'index.m3u8'), 'utf8'), /#EXT-X-ENDLIST/)
+})
+
+test('changing the transcode settings invalidates the finished ladder', async t => {
+  const f = await fixture(t, ['clip.mp4'])
+  const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
+  const dir = path.join(f.dataDir, 'hls', id)
+
+  assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)).status, 200)
+  await waitForHlsDone(f.server, id)
+  const stampBefore = JSON.parse(fs.readFileSync(path.join(dir, 'source.json'), 'utf8'))
+  const previousSegments = fs.readdirSync(path.join(dir, 'v0')).filter(name => name.endsWith('.ts'))
+
+  const put = await f.server.request('PUT', '/api/videos/convert-settings', {
+    body: { encoder: 'libx264', quality: 26 },
+  })
+  assert.equal(put.status, 200, put.text)
+
+  const rebuilt = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
+  assert.equal(rebuilt.status, 200, rebuilt.text)
+  const stampAfter = JSON.parse(fs.readFileSync(path.join(dir, 'source.json'), 'utf8'))
+  assert.equal(stampAfter.encoder, 'libx264')
+  assert.equal(stampAfter.quality, 26)
+  assert.notDeepEqual(stampAfter, stampBefore)
+  for (const name of previousSegments) {
+    assert.ok(!fs.existsSync(path.join(dir, 'v0', name)), 'segments encoded with the old settings must be discarded')
+  }
+
+  const done = await waitForHlsDone(f.server, id)
+  assert.equal(done.error, undefined)
 })
 
 test('a live transcode nobody watches is abandoned and its partial output discarded', async t => {

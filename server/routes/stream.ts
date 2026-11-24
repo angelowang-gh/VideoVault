@@ -1003,6 +1003,79 @@ function hlsLadderCompleted(videoId: string, audio: number): boolean {
   }
 }
 
+// A completed ladder is self-describing but not self-validating: the cache key
+// is (videoId, audio) and videoId is a hash of the path, so replacing a file in
+// place keeps the id. The stamp written next to the ladder records what the
+// bytes were and which settings produced them; a mismatch means the cached VOD
+// describes a different video and must never be served.
+const HLS_CACHE_VERSION = 1
+const HLS_FINGERPRINT_FILE = 'source.json'
+
+interface HlsSourceFingerprint {
+  version: number
+  size: number
+  mtimeMs: number
+  encoder: string
+  quality: number
+  ladder: string
+}
+
+function hlsLadderSignature(): string {
+  return HLS_LADDER.map(tier => `${tier.maxSize}@${tier.videoKbps}`).join(',')
+}
+
+function expectedHlsFingerprint(srcPath: string): HlsSourceFingerprint | null {
+  try {
+    const stat = fs.statSync(srcPath)
+    const data = loadData()
+    return {
+      version: HLS_CACHE_VERSION,
+      size: stat.size,
+      mtimeMs: Math.round(stat.mtimeMs),
+      encoder: data.convertEncoder ?? 'auto',
+      quality: data.convertQuality ?? 19,
+      ladder: hlsLadderSignature(),
+    }
+  } catch {
+    return null
+  }
+}
+
+function readHlsFingerprint(dir: string): HlsSourceFingerprint | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(dir, HLS_FINGERPRINT_FILE), 'utf8')) as Partial<HlsSourceFingerprint>
+    if (parsed.version !== HLS_CACHE_VERSION
+      || typeof parsed.size !== 'number' || typeof parsed.mtimeMs !== 'number'
+      || typeof parsed.encoder !== 'string' || typeof parsed.quality !== 'number'
+      || typeof parsed.ladder !== 'string') return null
+    return parsed as HlsSourceFingerprint
+  } catch {
+    return null
+  }
+}
+
+function sameFingerprint(actual: HlsSourceFingerprint | null, expected: HlsSourceFingerprint | null): boolean {
+  if (!actual || !expected) return false
+  return actual.version === expected.version
+    && actual.size === expected.size
+    && actual.mtimeMs === expected.mtimeMs
+    && actual.encoder === expected.encoder
+    && actual.quality === expected.quality
+    && actual.ladder === expected.ladder
+}
+
+// True when the ladder directory (finished or still running) belongs to the
+// source file and settings as they are right now.
+function hlsFingerprintStillValid(videoId: string, audio: number, srcPath: string): boolean {
+  return sameFingerprint(readHlsFingerprint(getHlsRootDir(videoId, audio)), expectedHlsFingerprint(srcPath))
+}
+
+function writeHlsFingerprint(dir: string, srcPath: string): void {
+  const fingerprint = expectedHlsFingerprint(srcPath)
+  if (!fingerprint) return
+  try { fs.writeFileSync(path.join(dir, HLS_FINGERPRINT_FILE), JSON.stringify(fingerprint)) } catch { /* best effort */ }
+}
+
 function touchHlsActivity(videoId: string, audio: number): void {
   const job = hlsJobs.get(hlsJobKey(videoId, audio))
   if (job) job.lastActivity = Date.now()
@@ -1059,6 +1132,9 @@ function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: nu
   for (let index = 0; index <= HLS_AUDIO_VARIANT; index += 1) {
     fs.mkdirSync(path.join(dir, `v${index}`), { recursive: true })
   }
+  // Stamp the source before any segment exists: a later request can then tell
+  // this run (or the finished VOD it becomes) apart from a replaced file.
+  writeHlsFingerprint(dir, srcPath)
   const job: HlsJob = {
     videoId, audio, runId: Date.now().toString(36), dir,
     proc: null, launched: false, settled: false, abortReason: null,
@@ -1280,10 +1356,15 @@ function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: nu
 
 // A directory left behind by a crashed server or an abandoned run holds an
 // EVENT playlist that can never finish — wipe it so a fresh play re-transcodes.
-function ensureFreshHlsState(videoId: string, audio: number): void {
+// Finished ladders survive only while their source fingerprint still matches.
+function ensureFreshHlsState(videoId: string, audio: number, srcPath: string): void {
   if (hlsJobs.has(hlsJobKey(videoId, audio))) return
   if (!fs.existsSync(getHlsRootDir(videoId, audio))) return
-  if (!hlsLadderCompleted(videoId, audio)) removeUnfinishedHlsDir(videoId, audio)
+  if (!hlsLadderCompleted(videoId, audio)) {
+    removeUnfinishedHlsDir(videoId, audio)
+    return
+  }
+  if (!hlsFingerprintStillValid(videoId, audio, srcPath)) removeUnfinishedHlsDir(videoId, audio)
 }
 
 // Relative URIs lose the query string when a browser resolves them, so the
@@ -1345,12 +1426,18 @@ async function requestHlsMaster(res: express.Response, videoId: string, audio: n
     res.status(404).json({ success: false, error: 'Video not found' })
     return
   }
+  const key = hlsJobKey(videoId, audio)
+  // A run started under the old bytes/settings cannot be trusted either: stop
+  // it before the checks below, which would otherwise just join it.
+  const runningJob = hlsJobs.get(key)
+  if (runningJob && !hlsFingerprintStillValid(videoId, audio, resolved.path)) {
+    abandonHlsJob(runningJob, 'The source file or the transcode settings changed')
+  }
+  ensureFreshHlsState(videoId, audio, resolved.path)
   if (hlsLadderCompleted(videoId, audio)) {
     await answerHlsMaster(res, videoId, audio)
     return
   }
-  ensureFreshHlsState(videoId, audio)
-  const key = hlsJobKey(videoId, audio)
   // A recent genuine failure (ffmpeg died on the source) blocks immediate
   // restarts — the retry would burn a transcode slot to fail the same way.
   const cooled = activeHlsFailureCooldown(key)
