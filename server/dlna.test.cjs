@@ -273,6 +273,51 @@ test('the dlnaEnabled switch stops the HTTP surface and restarts it', async t =>
   assert.equal(invalid.status, 400)
 })
 
+test('a container the renderer may not know gains a remuxed MP4 resource', async t => {
+  const f = await fixture(t)
+  const root = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('0') })
+  const folder = scanPathId(soapField(root.text, 'Result'))
+  const listing = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope(folder) })
+  const result = soapField(listing.text, 'Result')
+
+  // MP4 keeps a single resource: remuxing it would be a no-op.
+  const clipBlock = result.slice(result.indexOf('<dc:title>clip.mp4</dc:title>'), result.indexOf('</item>'))
+  assert.equal((clipBlock.match(/<res /g) ?? []).length, 1, 'clip.mp4 must not advertise a second resource')
+
+  // The MKV lives in the subfolder; browse there to inspect its item.
+  const nested = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope(subFolderId(result)) })
+  const nestedResult = soapField(nested.text, 'Result')
+  // MKV advertises the original plus an on-demand MP4 remux.
+  const mkvBlock = nestedResult.slice(nestedResult.indexOf('<dc:title>holiday.mkv</dc:title>'), nestedResult.indexOf('</item>'))
+  assert.match(mkvBlock, new RegExp(`<res protocolInfo="http-get:\\*:video/x-matroska:\\*"[^>]*>[^<]*\\/video-stream\\/${f.nestedId}</res>`))
+  assert.match(mkvBlock, new RegExp(`<res protocolInfo="http-get:\\*:video/mp4:\\*"[^>]*>[^<]*\\/video-stream\\/${f.nestedId}\\?remux=1</res>`))
+
+  // The compatible resource is a real endpoint, not a dead link.
+  const remux = await f.server.request('GET', `/video-stream/${f.nestedId}?remux=1`)
+  assert.notEqual(remux.status, 404)
+})
+
+test('the host can pin which household profile DLNA browses', async t => {
+  const f = await fixture(t)
+  const initial = await f.server.request('GET', '/api/library/dlna')
+  const firstProfile = JSON.parse(initial.text).data.profileId
+  assert.equal(typeof firstProfile, 'string')
+
+  const profilesResponse = await f.server.request('GET', '/api/profiles')
+  const profiles = JSON.parse(profilesResponse.text).data.profiles
+  assert.ok(profiles.length >= 1)
+
+  const unknown = await f.server.request('PUT', '/api/library/dlna', { body: { enabled: true, profileId: 'nobody' } })
+  assert.equal(unknown.status, 400)
+  assert.match(JSON.parse(unknown.text).error, /existing household profile/)
+
+  const picked = await f.server.request('PUT', '/api/library/dlna', { body: { enabled: true, profileId: profiles[0].id } })
+  assert.equal(picked.status, 200, picked.text)
+  assert.equal(JSON.parse(picked.text).data.profileId, profiles[0].id)
+  const reread = await f.server.request('GET', '/api/library/dlna')
+  assert.equal(JSON.parse(reread.text).data.profileId, profiles[0].id, 'the choice survives a reload')
+})
+
 test('browsing a scan path lists direct videos and virtual subfolders', async t => {
   const f = await fixture(t)
   const root = await f.server.request('POST', '/dlna/control/content-directory', { raw: browseEnvelope('0') })

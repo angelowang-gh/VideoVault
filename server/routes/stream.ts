@@ -18,6 +18,7 @@ import {
   type FfmpegPriority,
 } from '../core/media'
 import { clientKey, isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
+import { createCastToken } from '../core/auth'
 import { capabilityAtLeast } from '../core/capability'
 import { createRateLimiter } from '../core/rate-limit'
 import { ensureSubtitleVtt, listPlaybackTracks, subtitleCachePath, decodeSubtitleBytes, subtitleVariantTokens, SUBTITLE_FILE_EXTENSIONS } from '../core/subtitles'
@@ -45,6 +46,17 @@ const shotsLimiter = createRateLimiter({ capacity: 30, refillPerSecond: 1 })
 const remuxLimiter = createRateLimiter({ capacity: 6, refillPerSecond: 0.2 })
 // Listing is a cheap probe; fetching a .vtt can convert one track on demand.
 const subtitleLimiter = createRateLimiter({ capacity: 40, refillPerSecond: 3 })
+
+// The signed-in browser asks for a token before handing a media URL to a TV.
+// The token is bound to this video and to a two-hour lifetime; the stream and
+// thumbnail routes accept it when the session cookie cannot travel.
+app.post('/api/videos/:videoId/cast-token', (req, res) => {
+  if (!lookupVideoRaw(req.params.videoId)) {
+    res.status(404).json({ success: false, error: 'Video not found' })
+    return
+  }
+  res.json({ success: true, data: createCastToken(req.params.videoId) })
+})
 
 // --- Video streaming ---
 app.get('/video-stream/:videoId', async (req, res) => {
@@ -327,7 +339,7 @@ app.get('/video-stream/:videoId/hls/master.m3u8', (req, res) => {
   // Express 4 leaves an async rejection unanswered (no error middleware hop),
   // and the fire-and-forget form below hides it as an unhandledRejection —
   // attach a terminal catch so the player gets a real 500 instead of hanging.
-  requestHlsMaster(res, req.params.videoId, parseHlsAudio(req.query.a)).catch(err => {
+  requestHlsMaster(res, req.params.videoId, parseHlsAudio(req.query.a), castToken(req.query.token)).catch(err => {
     console.error('[hls-manifest] failed:', err)
     if (!res.headersSent) res.status(500).json({ success: false, error: 'HLS manifest unavailable' })
   })
@@ -352,7 +364,7 @@ app.get('/video-stream/:videoId/hls/:variant/index.m3u8', async (req, res) => {
   // briefly before answering 404 to a player that is fetching it right now.
   for (let attempt = 0; ; attempt++) {
     try {
-      const text = decorateHlsUris(fs.readFileSync(playlistPath, 'utf8'), audio)
+      const text = decorateHlsUris(fs.readFileSync(playlistPath, 'utf8'), audio, castToken(req.query.token))
       res.writeHead(200, {
         'Content-Type': 'application/vnd.apple.mpegurl',
         'Content-Length': Buffer.byteLength(text),
@@ -1375,9 +1387,19 @@ function ensureFreshHlsState(videoId: string, audio: number, srcPath: string): v
 // audio selector has to be re-attached to every URI the server hands out.
 // Without this an alternate audio track would ask for the default track's
 // playlists and segments (or 404) the moment hls.js resolves `v3/index.m3u8`.
-function decorateHlsUris(text: string, audio: number): string {
-  if (audio <= 0) return text
-  const suffix = `?a=${audio}`
+function castToken(raw: unknown): string {
+  return typeof raw === 'string' ? raw : ''
+}
+
+// Appends the audio selector and/or the cast token to every URI a playlist
+// emits. The token must travel on segments too: a TV resolves them itself and
+// never carries the session cookie.
+function decorateHlsUris(text: string, audio: number, token = ''): string {
+  const params: string[] = []
+  if (audio > 0) params.push(`a=${audio}`)
+  if (token) params.push(`token=${encodeURIComponent(token)}`)
+  if (params.length === 0) return text
+  const append = (target: string) => `${target}${target.includes('?') ? '&' : '?'}${params.join('&')}`
   return text
     .split('\n')
     .map(line => {
@@ -1385,15 +1407,15 @@ function decorateHlsUris(text: string, audio: number): string {
       if (!uri) return line
       if (uri.startsWith('#')) {
         // EXT-X-MEDIA carries its URI inside the tag.
-        return line.replace(/URI="([^"?#]+)"/g, (_match, target: string) => `URI="${target}${suffix}"`)
+        return line.replace(/URI="([^"]+)"/g, (_match, target: string) => `URI="${append(target)}"`)
       }
-      if (/^(?:https?:)?\/\//i.test(uri) || uri.includes('?')) return line
-      return `${uri}${suffix}`
+      if (/^(?:https?:)?\/\//i.test(uri)) return line
+      return append(uri)
     })
     .join('\n')
 }
 
-async function answerHlsMaster(res: express.Response, videoId: string, audio: number): Promise<void> {
+async function answerHlsMaster(res: express.Response, videoId: string, audio: number, token = ''): Promise<void> {
   bumpCacheAccess(getHlsRootDir(videoId, audio))
   // The master is written once, before the first segment; reading it can still
   // race that write, so retry briefly before giving up.
@@ -1404,6 +1426,7 @@ async function answerHlsMaster(res: express.Response, videoId: string, audio: nu
       const text = decorateHlsUris(
         fs.readFileSync(hlsMasterPath(videoId, audio), 'utf8').replace(/\\/g, '/'),
         audio,
+        token,
       )
       res.writeHead(200, {
         'Content-Type': 'application/vnd.apple.mpegurl',
@@ -1424,7 +1447,7 @@ async function answerHlsMaster(res: express.Response, videoId: string, audio: nu
   }
 }
 
-async function requestHlsMaster(res: express.Response, videoId: string, audio: number): Promise<void> {
+async function requestHlsMaster(res: express.Response, videoId: string, audio: number, token = ''): Promise<void> {
   const resolved = lookupVideoRaw(videoId)
   if (!resolved) {
     res.status(404).json({ success: false, error: 'Video not found' })
@@ -1439,7 +1462,7 @@ async function requestHlsMaster(res: express.Response, videoId: string, audio: n
   }
   ensureFreshHlsState(videoId, audio, resolved.path)
   if (hlsLadderCompleted(videoId, audio)) {
-    await answerHlsMaster(res, videoId, audio)
+    await answerHlsMaster(res, videoId, audio, token)
     return
   }
   // A recent genuine failure (ffmpeg died on the source) blocks immediate
@@ -1502,7 +1525,7 @@ async function requestHlsMaster(res: express.Response, videoId: string, audio: n
       // highest tier, encoded first in the same pass as the others.
       const firstSegment = path.join(job.dir, 'v0', `seg${job.runId}_00000.ts`)
       if (fs.existsSync(firstSegment)) {
-        await answerHlsMaster(res, videoId, audio)
+        await answerHlsMaster(res, videoId, audio, token)
         return
       }
       // The player is right here waiting for the stream — that is activity too,
