@@ -33,6 +33,16 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
 const SAMPLES = [
   { file: 'e2e-sunrise.mp4', source: 'testsrc=size=320x240:rate=25', tone: 440, seconds: 30 },
   { file: 'e2e-harbor.mp4', source: 'testsrc2=size=320x240:rate=25', tone: 554, seconds: 40 },
+  // Two language-tagged audio streams: the player's audio menu (and its HLS
+  // `?a=1` ladder) only exists for multi-track sources.
+  {
+    file: 'e2e-bilingual.mp4',
+    source: 'testsrc=size=320x240:rate=25',
+    tone: 440,
+    secondTone: 660,
+    languages: ['eng', 'jpn'],
+    seconds: 30,
+  },
 ]
 
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-e2e-'))
@@ -158,14 +168,21 @@ async function main() {
   if (!empty) {
     console.log('[e2e] generating sample clips…')
     for (const sample of SAMPLES) {
-      runFfmpeg([
+      const args = [
         '-y', '-loglevel', 'error',
         '-f', 'lavfi', '-i', sample.source,
         '-f', 'lavfi', '-i', `sine=frequency=${sample.tone}`,
-        '-t', String(sample.seconds),
-        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
-        path.join(mediaDir, sample.file),
-      ])
+      ]
+      if (sample.secondTone) args.push('-f', 'lavfi', '-i', `sine=frequency=${sample.secondTone}`)
+      args.push('-map', '0:v:0', '-map', '1:a:0')
+      if (sample.secondTone) args.push('-map', '2:a:0')
+      args.push('-t', String(sample.seconds))
+      if (sample.languages) {
+        args.push('-metadata:s:a:0', `language=${sample.languages[0]}`)
+        args.push('-metadata:s:a:1', `language=${sample.languages[1]}`)
+      }
+      args.push('-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', path.join(mediaDir, sample.file))
+      runFfmpeg(args)
     }
     // A language-tagged sidecar: the player discovers it next to the video and
     // labels it "English", which is what the subtitle menu spec asserts.
