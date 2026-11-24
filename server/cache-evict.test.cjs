@@ -153,6 +153,18 @@ async function fixture(t) {
     fs.writeFileSync(path.join(hlsDir, 'v0', 'index.m3u8'), '#EXTM3U\n#EXT-X-ENDLIST\n')
     fs.writeFileSync(path.join(hlsDir, 'v0', 'segaaa_00000.ts'), Buffer.alloc(512 * 1024, 0x47))
     fs.writeFileSync(path.join(hlsDir, 'v0', 'segaaa_00001.ts'), Buffer.alloc(512 * 1024, 0x47))
+    // A finished ladder is only served when its source stamp still matches the
+    // file on disk; planting without one made the server treat the cache as
+    // stale and re-transcode the (fake) fixture.
+    const stat = fs.statSync(f.videoPath)
+    fs.writeFileSync(path.join(hlsDir, 'source.json'), JSON.stringify({
+      version: 2,
+      size: stat.size,
+      mtimeMs: Math.round(stat.mtimeMs),
+      encoder: 'auto',
+      quality: 19,
+      ladder: 'source-aware-v1',
+    }))
     const remuxFile = path.join(f.dataDir, 'remuxed', `${id}.mp4`)
     fs.mkdirSync(path.dirname(remuxFile), { recursive: true })
     fs.writeFileSync(remuxFile, Buffer.alloc(64 * 1024, 1))
@@ -248,7 +260,7 @@ test('the cache census is memoized briefly and refreshed by eviction', async t =
   // Eviction invalidates: the settings panel must not keep counting evicted files.
   const planted = f.plantCaches()
   f.server.state.resetCacheStatsMemo()
-  assert.equal(f.server.state.collectCacheStats().hls.files, 4, 'the planted hls ladder is counted, variant subdirectories included')
+  assert.equal(f.server.state.collectCacheStats().hls.files, 5, 'the planted hls ladder is counted, variant subdirectories and the source stamp included')
   const put = await f.server.request('PUT', '/api/library/cache-limit', { limitBytes: 1024 })
   assert.equal(put.status, 200, put.text)
   const evict = JSON.parse((await f.server.request('POST', '/api/library/cache-evict', {})).text).data
