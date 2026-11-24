@@ -405,7 +405,7 @@ export function VideoPlayerPage() {
   // quality tier, live status (whose polling keeps the server transcode alive)
   // and hls.js attachment. Every fatal path drops back to the decode-failure
   // panel via onUnplayable.
-  const { hlsMode, hlsStatus, lastError: hlsLastError, quality: hlsQuality, auto: hlsAuto, activeTier: hlsActiveTier, audio: hlsAudio, start: startHls, stop: stopHls, setQuality: setHlsQuality, setAudio: setHlsAudio } = useHlsPlayback(videoId, videoRef, markDecodeFailed, video?.meta?.height)
+  const { hlsMode, hlsStatus, lastError: hlsLastError, quality: hlsQuality, auto: hlsAuto, levels: hlsLevels, activeTier: hlsActiveTier, audio: hlsAudio, start: startHls, stop: stopHls, setQuality: setHlsQuality, setAudio: setHlsAudio } = useHlsPlayback(videoId, videoRef, markDecodeFailed, video?.meta?.height)
   // Lock screen / headset / car-screen control (no-op on browsers without the
   // API). The element key mirrors the <video> remount key below.
   useMediaSession(
@@ -1189,7 +1189,7 @@ export function VideoPlayerPage() {
             {!isOfflinePlayback && <AudioMenu tracks={playbackTracks?.audio ?? []} value={hlsAudio} onPick={handleAudioPick} />}
             <ChapterMenu times={chapterTimes} onSeek={seekToTime} />
             <SpeedMenu rate={playbackRate} onRate={changePlaybackRate} />
-            {!isOfflinePlayback && <QualityMenu value={hlsMode ? (hlsAuto ? 'auto' : hlsQuality) : 'source'} onPick={handleQualityPick} software={softwareTranscode} activeTier={hlsActiveTier} />}
+            {!isOfflinePlayback && <QualityMenu value={hlsMode ? (hlsAuto ? 'auto' : hlsQuality) : 'source'} onPick={handleQualityPick} software={softwareTranscode} activeTier={hlsActiveTier} tiers={hlsLevels} />}
             {castAvailable && !isOfflinePlayback && (
               <button
                 onClick={() => (casting ? castStop() : castRequestConnect())}

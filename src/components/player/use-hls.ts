@@ -2,20 +2,35 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, getHlsManifestUrl } from '@/lib/api'
 import { pickInitialQuality } from '@/lib/quality-pick'
 import { usePoll } from '@/lib/use-poll'
-import type { HlsQuality, HlsTranscodeStatus } from '@/lib/types'
+import type { HlsTranscodeStatus } from '@/lib/types'
 
 // The server encodes every tier in one run and publishes a master playlist, so
 // hls.js does the adapting: it measures the buffer and switches variants while
 // playback continues. Manual tiers pin a level instead of reloading the stream,
 // which is what makes a switch seamless. "Auto" is hls.js' own ABR, with the
 // connection-based pick only choosing the first fragment.
-const TIER_ORDER: HlsQuality[] = ['1080', '720', '480']
+//
+// Levels are addressed by their real height: the server trims the ladder per
+// source (a 480p file may publish a single 854x480 rung, a software encoder
+// only two), so a fixed 1080/720/480 list would offer levels that do not exist.
 
 // Minimal shape of the hls.js instance this hook touches; the module is loaded
 // lazily, so importing its class type here would pull it into the main bundle.
 interface HlsHandle {
   currentLevel: number
+  startLevel: number
+  levels: Array<{ height: number }>
   destroy: () => void
+}
+
+// Index of the highest level at or below `height`, falling back to the lowest.
+function levelIndexForHeight(levels: Array<{ height: number }>, height: number): number {
+  let best = -1
+  for (let index = 0; index < levels.length; index += 1) {
+    const levelHeight = levels[index].height
+    if (levelHeight > 0 && levelHeight <= height && (best < 0 || levelHeight > levels[best].height)) best = index
+  }
+  return best >= 0 ? best : Math.max(0, levels.length - 1)
 }
 
 export function useHlsPlayback(
@@ -25,12 +40,16 @@ export function useHlsPlayback(
   sourceHeight?: number,
 ) {
   const [hlsMode, setHlsMode] = useState(false)
-  const [quality, setQualityState] = useState<HlsQuality>('1080')
+  // Heights of the levels actually published by the master playlist.
+  const [levels, setLevels] = useState<number[]>([])
+  const [quality, setQualityState] = useState(720)
   const [auto, setAuto] = useState(true)
   // The refs mirror the state so start()/setQuality() in one event handler see
   // the same value without waiting for a re-render.
   const autoRef = useRef(true)
-  const qualityRef = useRef<HlsQuality>('1080')
+  const qualityRef = useRef(720)
+  // Kept for the retarget effect: the level list only changes on manifest parse.
+  const levelsRef = useRef<Array<{ height: number }>>([])
   // Audio stream ordinal mapped by the server-side transcode. Switching tracks
   // means a different ffmpeg mapping, so it gets its own cache and reload.
   const [audio, setAudioState] = useState(0)
@@ -38,7 +57,7 @@ export function useHlsPlayback(
   // The tier hls.js is actually playing right now. Under Auto it moves as ABR
   // reacts to the buffer, so the menu can show "Auto · 720p" instead of only
   // the tier the session started on.
-  const [activeTier, setActiveTier] = useState<HlsQuality | null>(null)
+  const [activeTier, setActiveTier] = useState<number | null>(null)
   // The server's reason for the last transcode failure (cooldown text rides
   // along in the status), shown in the decode-failure panel so a corrupt
   // source is explained instead of silently bouncing back.
@@ -61,8 +80,10 @@ export function useHlsPlayback(
     setHlsMode(false)
     autoRef.current = true
     setAuto(true)
-    qualityRef.current = '1080'
-    setQualityState('1080')
+    qualityRef.current = 720
+    setQualityState(720)
+    setLevels([])
+    levelsRef.current = []
     setAudioState(0)
     setHlsStatus(null)
     setActiveTier(null)
@@ -108,7 +129,9 @@ export function useHlsPlayback(
     let cancelled = false
     let instance: HlsHandle | null = null
     const manifestUrl = getHlsManifestUrl(videoId, audio)
-    const startLevel = autoRef.current ? TIER_ORDER.indexOf(pickAutoQuality()) : TIER_ORDER.indexOf(qualityRef.current)
+    // The level list is only known after parsing the master, so the initial
+    // pick is resolved there (see MANIFEST_PARSED) instead of guessed here.
+    const startLevel = -1
     void (async () => {
       let streamReady = false
       let failureDetail: string | null = null
@@ -146,13 +169,19 @@ export function useHlsPlayback(
         hls.loadSource(manifestUrl)
         hls.attachMedia(el)
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          if (!autoRef.current) hls.currentLevel = Math.max(0, TIER_ORDER.indexOf(qualityRef.current))
+          const published = hls.levels.map(level => ({ height: level.height }))
+          levelsRef.current = published
+          setLevels(published.map(level => level.height).filter(height => height > 0))
+          // A manual pick pins its level; Auto only steers the first fragment
+          // and then hands control to ABR.
+          if (autoRef.current) hls.startLevel = levelIndexForHeight(published, qualityRef.current)
+          else hls.currentLevel = levelIndexForHeight(published, qualityRef.current)
           resumeFromPendingSeek()
           el.play().catch(() => {})
         })
         hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
-          const tier = TIER_ORDER[data.level]
-          if (tier) setActiveTier(tier)
+          const height = hls.levels[data.level]?.height
+          if (height) setActiveTier(height)
         })
         hls.on(Hls.Events.ERROR, (_event, data) => {
           if (!data.fatal) return
@@ -192,13 +221,12 @@ export function useHlsPlayback(
       hls.currentLevel = -1
       return
     }
-    const index = TIER_ORDER.indexOf(quality)
-    if (index >= 0) hls.currentLevel = index
+    hls.currentLevel = levelIndexForHeight(levelsRef.current, quality)
   }, [auto, quality])
 
-  const pickAutoQuality = useCallback((): HlsQuality => {
+  const pickAutoQuality = useCallback((): number => {
     const connection = (navigator as Navigator & { connection?: { downlink?: number } }).connection
-    return pickInitialQuality(sourceHeight, connection?.downlink)
+    return Number(pickInitialQuality(sourceHeight, connection?.downlink))
   }, [sourceHeight])
 
   const start = useCallback(() => {
@@ -218,7 +246,7 @@ export function useHlsPlayback(
   }, [])
   // No seek needed for a tier change any more: hls.js switches variants at the
   // current position. `seekFrom` is kept for the audio path only.
-  const setQuality = useCallback((next: HlsQuality | 'auto') => {
+  const setQuality = useCallback((next: number | 'auto') => {
     if (next === 'auto') {
       autoRef.current = true
       setAuto(true)
@@ -247,6 +275,7 @@ export function useHlsPlayback(
     lastError,
     quality,
     auto,
+    levels,
     activeTier,
     audio,
     start,

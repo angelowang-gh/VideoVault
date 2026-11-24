@@ -353,27 +353,34 @@ test('live transcodes are capped: the third concurrent viewer gets 503 until a s
   })
   const manifest = id => f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
 
-  // Pin the software encoder: hardware probes (AMF/NVENC/QSV) can report
-  // available on machines where concurrent sessions still fail, which would
-  // turn a cap assertion into a hardware lottery.
+  // Pin the software encoder and settle the probe: hardware probes (AMF/NVENC/
+  // QSV) can report available on machines where concurrent sessions still fail,
+  // and the software cap is one slot, so an unsettled probe would make this a
+  // hardware lottery.
+  f.server.state.seedEncoderProbe(['libx264'])
   const pinned = await f.server.request('PUT', '/api/videos/convert-settings', { body: { encoder: 'libx264', quality: 19 } })
   assert.equal(pinned.status, 200, pinned.text)
 
-  // Three viewers hit long videos at once: the first two start transcoding,
-  // the third is refused while both slots are busy.
-  const results = await Promise.all([manifest(f.idOf('long1.avi')), manifest(f.idOf('long2.avi')), manifest(f.idOf('long3.avi'))])
-  const statuses = results.map(r => r.status).sort()
-  assert.deepEqual(statuses, [200, 200, 503], 'exactly one request must be refused at the cap')
-  const refused = JSON.parse(results.find(r => r.status === 503).text)
-  assert.match(refused.error, /Too many concurrent live transcodes/)
+  // One libx264 ladder may run at a time: a single viewer starts it, two more
+  // are refused while the slot is busy.
+  const first = await manifest(f.idOf('long1.avi'))
+  assert.equal(first.status, 200, first.text)
+  const refusedResults = await Promise.all([manifest(f.idOf('long2.avi')), manifest(f.idOf('long3.avi'))])
+  assert.deepEqual(refusedResults.map(r => r.status), [503, 503], 'the busy slot must refuse extra viewers')
+  for (const refused of refusedResults) {
+    assert.match(JSON.parse(refused.text).error, /Too many concurrent live transcodes/)
+  }
 
-  // Once the running jobs finish, the refused video can start.
+  // Once the running job finishes, the queued videos start normally.
   const done = id => pollUntil(
     () => f.server.request('GET', `/api/videos/${id}/hls-status`).then(r => JSON.parse(r.text).data),
     data => data.done === true || data.error !== undefined,
     { attempts: 240 },
   )
-  await Promise.all([done(f.idOf('long1.avi')), done(f.idOf('long2.avi'))])
+  await done(f.idOf('long1.avi'))
+  const second = await manifest(f.idOf('long2.avi'))
+  assert.equal(second.status, 200, second.text)
+  await done(f.idOf('long2.avi'))
   const late = await manifest(f.idOf('long3.avi'))
   assert.equal(late.status, 200, late.text)
 }, { timeout: 300_000 })
@@ -466,12 +473,15 @@ test('a live transcode of an MP3 source keeps the audio bit-exact (copy, not re-
 
   const first = await server.request('GET', '/video-stream/' + id + '/hls/master.m3u8')
   assert.equal(first.status, 200, first.text)
-  // With an audio group the audio track lives in its own rendition (the last
-  // playlist, v3), so the codec check must read a segment from there. The
-  // master only waits for the first video segment, so poll briefly.
+  // With an audio group the audio track lives in its own rendition, whose index
+  // follows the video rungs (this small source keeps one, so it is v1). Read the
+  // URI from the master instead of assuming the count. The master only waits for
+  // the first video segment, so poll briefly.
+  const audioVariant = first.text.match(/URI="(v\d+)\/index\.m3u8/)?.[1]
+  assert.ok(audioVariant, 'the master must point at an audio rendition')
   let media
   for (let i = 0; i < 50; i++) {
-    media = await server.request('GET', '/video-stream/' + id + '/hls/v3/index.m3u8')
+    media = await server.request('GET', '/video-stream/' + id + '/hls/' + audioVariant + '/index.m3u8')
     if (media.status === 200 && /^seg[a-z0-9]+_\d{5}\.ts$/m.test(media.text)) break
     await new Promise(resolve => setTimeout(resolve, 200))
   }
@@ -480,7 +490,7 @@ test('a live transcode of an MP3 source keeps the audio bit-exact (copy, not re-
   assert.ok(segmentName, 'the first segment must be listed')
 
   // Fetch the segment and read its audio codec back: still MP3 means copy.
-  const seg = await server.request('GET', '/video-stream/' + id + '/hls/v3/' + segmentName)
+  const seg = await server.request('GET', '/video-stream/' + id + '/hls/' + audioVariant + '/' + segmentName)
   assert.equal(seg.status, 200)
   const probePath = path.join(root, 'segment.ts')
   fs.writeFileSync(probePath, seg.buffer)

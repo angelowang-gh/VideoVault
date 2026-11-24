@@ -15,7 +15,7 @@ import { HLS_DIR } from './core/paths'
 import { cleanupStaleHlsDirs, killAllHlsTranscodes, markShutdown, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, waitMediaJobsIdle, enforceDerivedCacheLimit, restoreConvertQueue, remuxToMp4, runTranscode } from './routes/stream'
 import { startDlna, stopDlna } from './routes/dlna'
 import { flushHashWrites } from './routes/duplicates'
-import { planLiveTranscode, planLiveLadder } from './routes/stream'
+import { planLiveTranscode, planLiveLadder, planLadderTiers } from './routes/stream'
 import { seedEncoderProbeForTests, resetEncoderProbeForTests, probeEncoders, cachedEncoders, hasSettledEncoderProbe, probeFilterSupport, setFilterProbeRetryTtlForTests } from './core/transcode-plan'
 import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, terminateAllFfmpeg, suspendFfmpegLaunch, drainFfmpeg, activeFfmpegCount, recordDecodeFailure, isDecodeFailureCached, decodeFailureTtlMs, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT, parseProbeOutput } from './core/media'
 import { __subtitleTest } from './core/subtitles'
@@ -778,6 +778,7 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     // Pure planners for the live transcode: exercised directly by tests.
     planLiveTranscode,
     planLiveLadder,
+    planLadderTiers,
     // Auth scenarios within one fixture need clean session/throttle maps.
     authResetInMemoryState: resetAuthInMemoryState,
     // The census memoizes for a few seconds; tests reset or read it directly.

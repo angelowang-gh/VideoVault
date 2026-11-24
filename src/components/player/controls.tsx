@@ -1,13 +1,14 @@
 import { useState } from 'react'
 import { Captions, Languages, Layers, Milestone, Scaling, Upload, Loader2, Search, CloudDownload } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import type { AudioTrackInfo, HlsQuality, OnlineSubtitleCandidate, OnlineSubtitleLanguageOption, SubtitleTrack } from '@/lib/types'
+import type { AudioTrackInfo, OnlineSubtitleCandidate, OnlineSubtitleLanguageOption, SubtitleTrack } from '@/lib/types'
 
 export type FitMode = 'contain' | 'cover' | 'fill'
 export type RatioOption = 'auto' | '16:9' | '4:3' | '3:2' | '1:1' | '2.35:1'
 // 'source' plays the original file (or its remux); anything else pins playback
-// to a live-transcode tier, whatever the source codec is.
-export type QualityChoice = 'source' | 'auto' | HlsQuality
+// to a live-transcode tier, whatever the source codec is. A tier is named by
+// its real output height, because the server trims the ladder per source.
+export type QualityChoice = 'source' | 'auto' | number
 
 const RATIO_OPTIONS: Array<{ value: RatioOption; label: string }> = [
   { value: 'auto', label: 'Source ratio' },
@@ -128,17 +129,11 @@ export function SpeedMenu({ rate, onRate }: {
   )
 }
 
-const QUALITY_OPTIONS: Array<{ value: HlsQuality; label: string }> = [
-  { value: '1080', label: '1080p' },
-  { value: '720', label: '720p' },
-  { value: '480', label: '480p' },
-]
-
 // Picks between the original file and the live-transcode tiers. The server
 // publishes one master playlist covering every tier, so choosing one pins the
 // hls.js level and "Auto" hands control back to ABR — hls.js measures the
 // buffer and switches variants without interrupting playback.
-export function QualityMenu({ value, onPick, software = false, activeTier }: {
+export function QualityMenu({ value, onPick, software = false, activeTier, tiers = [] }: {
   value: QualityChoice
   onPick: (choice: QualityChoice) => void
   // The server fell back to libx264 (no usable hardware encoder). The settings
@@ -147,7 +142,10 @@ export function QualityMenu({ value, onPick, software = false, activeTier }: {
   software?: boolean
   // The level hls.js is actually playing. Under Auto this moves as ABR reacts,
   // which is the only honest way to show what "adaptive" currently means.
-  activeTier?: HlsQuality | null
+  activeTier?: number | null
+  // Heights published by the master playlist. Empty until it is parsed; the
+  // list is never padded with tiers the server did not encode.
+  tiers?: number[]
 }) {
   const [open, setOpen] = useState(false)
   const itemCls = (active: boolean) =>
@@ -165,7 +163,7 @@ export function QualityMenu({ value, onPick, software = false, activeTier }: {
         className="flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
       >
         <Layers className="h-4 w-4" />
-        {value === 'source' ? '' : value === 'auto' ? `Auto${activeTier ? ` · ${activeTier}p` : ''}` : value}
+        {value === 'source' ? '' : value === 'auto' ? `Auto${activeTier ? ` · ${activeTier}p` : ''}` : `${value}p`}
         {value !== 'source' && software && (
           <span
             title="Transcoding with the software encoder (libx264): slower and heavier on the CPU"
@@ -185,13 +183,13 @@ export function QualityMenu({ value, onPick, software = false, activeTier }: {
               Auto
               <span className="ml-auto text-[10px] text-muted-foreground">{activeTier ? `${activeTier}p` : 'adaptive'}</span>
             </button>
-            {QUALITY_OPTIONS.map(opt => (
+            {tiers.map(height => (
               <button
-                key={opt.value}
-                onClick={() => { onPick(opt.value); setOpen(false) }}
-                className={itemCls(value === opt.value)}
+                key={height}
+                onClick={() => { onPick(height); setOpen(false) }}
+                className={itemCls(value === height)}
               >
-                {opt.label}
+                {height}p
                 <span className="ml-auto text-[10px] text-muted-foreground">transcode</span>
               </button>
             ))}

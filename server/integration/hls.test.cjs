@@ -134,11 +134,13 @@ async function startServer(tempRoot) {
 // A real HEVC MP4: a codec most browsers cannot decode, in a container they
 // otherwise understand — the exact case that used to end at the fallback panel.
 // 30s long so a live transcode stays in flight long enough to observe it.
-function makeHevcMp4(dir, name) {
+function makeHevcMp4(dir, name, size = '1280x720') {
   const out = path.join(dir, name)
   const result = spawnSync(ffmpegPath, [
     '-hide_banner', '-loglevel', 'error', '-y',
-    '-f', 'lavfi', '-i', 'testsrc=duration=30:size=320x180:rate=10',
+    // 720p by default so the source-aware ladder keeps two distinct rungs
+    // (1280x720 and 854x480); a tiny clip would legitimately collapse to one.
+    '-f', 'lavfi', '-i', `testsrc=duration=30:size=${size}:rate=10`,
     '-f', 'lavfi', '-i', 'sine=duration=30:frequency=440',
     '-c:v', 'libx265', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-tag:v', 'hvc1',
     '-c:a', 'aac', '-shortest', '-movflags', '+faststart',
@@ -154,7 +156,7 @@ function makeHevcMp4MultiAudio(dir, name) {
   const out = path.join(dir, name)
   const result = spawnSync(ffmpegPath, [
     '-hide_banner', '-loglevel', 'error', '-y',
-    '-f', 'lavfi', '-i', 'testsrc=duration=30:size=320x180:rate=10',
+    '-f', 'lavfi', '-i', 'testsrc=duration=30:size=1280x720:rate=10',
     '-f', 'lavfi', '-i', 'sine=duration=30:frequency=440',
     '-f', 'lavfi', '-i', 'sine=duration=30:frequency=880',
     '-map', '0:v:0', '-map', '1:a:0', '-map', '2:a:0',
@@ -190,7 +192,7 @@ function makeHevcMp4WithSubtitles(dir, name) {
   return out
 }
 
-async function fixture(t, files, { dualAudio = false, embeddedSubtitles = false } = {}) {
+async function fixture(t, files, { dualAudio = false, embeddedSubtitles = false, size = '1280x720' } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-hls-'))
   let server
   t.after(async () => {
@@ -204,7 +206,7 @@ async function fixture(t, files, { dualAudio = false, embeddedSubtitles = false 
   for (const name of files) {
     if (name.endsWith('.mp4')) {
       const seedName = `seed-${Math.random().toString(36).slice(2)}.mp4`
-      make(os.tmpdir(), seedName)
+      make(os.tmpdir(), seedName, size)
       fs.copyFileSync(path.join(os.tmpdir(), seedName), path.join(dirA, name))
       fs.rmSync(path.join(os.tmpdir(), seedName), { force: true })
     } else fs.writeFileSync(path.join(dirA, name), Buffer.alloc(2048, 7))
@@ -244,11 +246,12 @@ test('the master request starts a live ladder and grows into a finished VOD', as
   assert.equal(master.status, 200, master.text)
   assert.match(master.headers['content-type'], /mpegurl/)
   assert.match(master.text, /^#EXTM3U/m)
-  // One STREAM-INF per tier: this is what hls.js ranks and switches between.
+  // One STREAM-INF per rung: a 720p source keeps two distinct output sizes,
+  // which is what hls.js ranks and switches between.
   assert.equal(
     master.text.split('\n').filter(line => line.startsWith('#EXT-X-STREAM-INF:')).length,
-    3,
-    'the master must advertise all three tiers',
+    2,
+    'the master must advertise every rung the source needs',
   )
   assert.match(master.text, /RESOLUTION=\d+x\d+/)
   assert.match(master.text, /BANDWIDTH=\d+/)
@@ -288,7 +291,7 @@ test('the master request starts a live ladder and grows into a finished VOD', as
   assert.equal(completed.error, undefined)
 
   // Every tier finishes with ENDLIST in the same run.
-  for (const variant of ['v0', 'v1', 'v2']) {
+  for (const variant of ['v0', 'v1']) {
     const text = fs.readFileSync(path.join(f.dataDir, 'hls', id, variant, 'index.m3u8'), 'utf8')
     assert.match(text, /#EXT-X-ENDLIST/, `${variant} must finish with the same run`)
   }
@@ -441,7 +444,7 @@ test('every tier shares one segment timeline, so a level switch needs no reload'
   assert.equal(ladderStatus?.done, true, 'the ladder must finish before its timelines are compared')
 
   const playlists = {}
-  for (const variant of ['v0', 'v1', 'v2']) {
+  for (const variant of ['v0', 'v1']) {
     const media = await f.server.request('GET', `/video-stream/${id}/hls/${variant}/index.m3u8`)
     assert.equal(media.status, 200, media.text)
     playlists[variant] = segmentNames(media.text)
@@ -449,13 +452,12 @@ test('every tier shares one segment timeline, so a level switch needs no reload'
   // Identical names (same run token, same indices) is exactly what lets hls.js
   // switch levels at the current playback position.
   assert.deepEqual(playlists.v1, playlists.v0, 'v1 must mirror the top tier timeline')
-  assert.deepEqual(playlists.v2, playlists.v0, 'v2 must mirror the top tier timeline')
   assert.ok(playlists.v0.length >= 1)
 
   // A variant segment is served from its own subdirectory.
-  assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/v2/${playlists.v0[0]}`)).status, 200)
+  assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/v1/${playlists.v0[0]}`)).status, 200)
   // Audio-track selection still resolves to the ladder sibling directory.
-  assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/v2/${playlists.v0[0]}?a=0`)).status, 200)
+  assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/v1/${playlists.v0[0]}?a=0`)).status, 200)
 
   // The status endpoint ignores the legacy ?q= selector: one ladder per video.
   const status = JSON.parse((await f.server.request('GET', `/api/videos/${id}/hls-status?q=720`)).text).data
@@ -497,7 +499,7 @@ test('an ?a=1 manifest transcodes the second audio stream into its own tier', as
   // Browsers drop the query when resolving relative URIs, so the server must
   // re-attach the audio selector or the alternate track reads the default one.
   assert.match(media.text, /seg[a-z0-9]+_\d{5}\.ts\?a=1/, 'alternate-audio segment URIs keep the audio selector')
-  assert.match(master.text, /URI="v3\/index\.m3u8\?a=1"/, 'the audio rendition URI keeps the audio selector')
+  assert.match(master.text, /URI="v2\/index\.m3u8\?a=1"/, 'the audio rendition URI keeps the audio selector')
   const seg = segmentNames(media.text)[0]
   assert.ok(seg, 'the alternate-audio ladder lists real segments')
   assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/v0/${seg}?a=1`)).status, 200)
@@ -556,6 +558,36 @@ test('transcode plans cap the long side per quality tier', async t => {
   assert.ok(p720.includes('min(iw,1280)'), 'the 720p tier caps at 1280')
   assert.ok(!p720.includes('1920'), 'the 720p plan carries no 1080p residue')
   assert.ok(plan({ maxSize: 854 }).filterChain.includes('min(iw,854)'), 'the 480p tier caps at 854')
+})
+
+test('the rung list drops duplicates and shrinks for software encoding', async t => {
+  const f = await fixture(t, ['clip.mp4'])
+  const tiers = f.server.state.planLadderTiers
+  // The planner runs inside the bundled server realm, so compare plain strings
+  // instead of object identities.
+  const rungs = (source, options) => tiers(source, options).map(tier => `${tier.maxSize}@${tier.videoKbps}`).join(',')
+
+  // 480p source: every rung lands on the same 854x480 frame, so the cheapest
+  // encode is the whole ladder.
+  assert.equal(rungs({ width: 854, height: 480 }, { software: false }), '854@1200')
+  // 720p source: the 1080 and 720 rungs both cap to 1280x720; only the cheaper
+  // of the two survives, plus the genuinely smaller 480p rung.
+  assert.equal(rungs({ width: 1280, height: 720 }, { software: false }), '1280@2800,854@1200')
+  // 1080p source keeps all three rungs on hardware, two on software.
+  assert.equal(rungs({ width: 1920, height: 1080 }, { software: false }), '1920@5000,1280@2800,854@1200')
+  assert.equal(rungs({ width: 1920, height: 1080 }, { software: true }), '1920@5000,1280@2800')
+  // Portrait follows the same long-side rule.
+  assert.equal(rungs({ width: 720, height: 1280 }, { software: false }), '1280@2800,854@1200')
+  // Unknown dimensions cannot be deduplicated, so the full ladder survives.
+  assert.equal(rungs({}, { software: false }), '1920@5000,1280@2800,854@1200')
+})
+
+test('a low-resolution source produces a single-variant master', async t => {
+  const f = await fixture(t, ['small.mp4'], { size: '320x180' })
+  const id = generateVideoId(path.join(f.dirA, 'small.mp4'))
+  const master = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
+  assert.equal(master.status, 200, master.text)
+  assert.equal((master.text.match(/#EXT-X-STREAM-INF/g) ?? []).length, 1, master.text)
 })
 
 test('the ladder plan caps every tier and targets explicit bitrates', async t => {

@@ -292,6 +292,53 @@ export interface LiveLadderTier {
   videoKbps: number
 }
 
+// Candidate rungs, highest first. They are caps, not promises: a source smaller
+// than a rung is never upscaled, and planLadderTiers() drops rungs that would
+// produce the exact same output frame as the one above them.
+export const LIVE_LADDER_TIERS: LiveLadderTier[] = [
+  { maxSize: 1920, videoKbps: 5000 },
+  { maxSize: 1280, videoKbps: 2800 },
+  { maxSize: 854, videoKbps: 1200 },
+]
+
+// Output dimensions follow liveScaleCap(): the long side is capped and the
+// short side keeps the aspect ratio, both rounded down to even pixels.
+function ladderOutputSize(width: number, height: number, maxSize: number): string {
+  const even = (value: number) => Math.max(2, Math.floor(value / 2) * 2)
+  const longSide = Math.max(width, height)
+  if (longSide <= maxSize) return `${even(width)}x${even(height)}`
+  const scale = maxSize / longSide
+  return `${even(width * scale)}x${even(height * scale)}`
+}
+
+// Trims the fixed candidate list into the ladder this source actually needs.
+// Duplicate output sizes are collapsed to the cheapest bitrate — on a 480p
+// source every rung decodes to 854x480, so one 1200 kbps encode is the whole
+// ladder. Software encoding (libx264) is capped at two rungs: a NAS CPU cannot
+// sustain three realtime 1080p-class encodes even when only one viewer waits.
+export function planLadderTiers(
+  source: { width?: number; height?: number },
+  options: { software: boolean; tiers?: LiveLadderTier[] },
+): LiveLadderTier[] {
+  const tiers = options.tiers ?? LIVE_LADDER_TIERS
+  const width = source.width
+  const height = source.height
+  const known = typeof width === 'number' && typeof height === 'number' && width > 0 && height > 0
+  const kept: Array<{ tier: LiveLadderTier; size: string }> = []
+  for (const tier of tiers) {
+    const size = known ? ladderOutputSize(width, height, tier.maxSize) : `cap${tier.maxSize}`
+    const last = kept[kept.length - 1]
+    if (last && last.size === size) {
+      // Same frame, lower bitrate: keep the cheaper encode.
+      last.tier = tier
+      continue
+    }
+    kept.push({ tier, size })
+  }
+  const ladder = kept.map(entry => entry.tier)
+  return options.software ? ladder.slice(0, 2) : ladder
+}
+
 export interface LiveLadderPlan {
   encoder: string
   inputColorArgs: string[]

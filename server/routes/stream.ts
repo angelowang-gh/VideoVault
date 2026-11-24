@@ -24,7 +24,7 @@ import { ensureSubtitleVtt, listPlaybackTracks, subtitleCachePath, decodeSubtitl
 import { clearJob, journalJob, readJob } from '../core/job-journal'
 import {
   HW_ENCODER_CANDIDATES, cachedEncoders,
-  planLiveTranscode, planLiveLadder, probeEncoders, probeFilterSupport, hasSettledEncoderProbe,
+  planLiveTranscode, planLiveLadder, planLadderTiers, LIVE_LADDER_TIERS, probeEncoders, probeFilterSupport, hasSettledEncoderProbe,
   resolveConvertEncoder, videoEncoderArgs,
   type LiveTranscodeInput, type LiveTranscodePlan, type LiveLadderPlan,
 } from '../core/transcode-plan'
@@ -32,7 +32,7 @@ import {
 // The pure transcode decision logic lives in core/transcode-plan.ts. Only the
 // planner is re-exported: server/index.ts hands it to the test harness, and
 // keeping the name resolvable from here avoids touching that wiring.
-export { planLiveTranscode, planLiveLadder }
+export { planLiveTranscode, planLiveLadder, planLadderTiers }
 export type { LiveTranscodeInput, LiveTranscodePlan }
 
 // Per-client budgets for the GET routes that can start an ffmpeg job. The pool
@@ -909,17 +909,17 @@ function hlsMaxConcurrent(): number {
 }
 
 // ABR ladder: every tier caps the long side without upscaling and is encoded
-// by the same ffmpeg run into one directory (master.m3u8 + v0/v1/v2), so a
+// by the same ffmpeg run into one directory (master.m3u8 + v0/v1/v2/v3), so a
 // level switch swaps segment streams instead of restarting playback. Bitrate
 // targets are explicit so the master playlist carries real BANDWIDTH values.
+// The rungs actually encoded are chosen per source and encoder by
+// planLadderTiers() — low-resolution files and software encoders get fewer.
 export type HlsQuality = '1080' | '720' | '480'
-const HLS_LADDER: Array<{ quality: HlsQuality; maxSize: number; videoKbps: number }> = [
-  { quality: '1080', maxSize: 1920, videoKbps: 5000 },
-  { quality: '720', maxSize: 1280, videoKbps: 2800 },
-  { quality: '480', maxSize: 854, videoKbps: 1200 },
-]
-// ffmpeg appends an audio-only playlist after the video variants.
-const HLS_AUDIO_VARIANT = HLS_LADDER.length
+const HLS_MAX_VARIANTS = LIVE_LADDER_TIERS.length
+// ffmpeg appends an audio-only playlist after the video variants, so the
+// highest index any request may name is one past the largest ladder. Directories
+// v0..v3 always exist; a shorter ladder simply leaves the highest ones empty.
+const HLS_AUDIO_VARIANT = HLS_MAX_VARIANTS
 // Media playlists arrive as `v0`, `v1`…; anything else (including traversal)
 // is rejected before a path is built from it.
 function parseHlsVariant(raw: unknown): number | null {
@@ -1008,8 +1008,11 @@ function hlsLadderCompleted(videoId: string, audio: number): boolean {
 // place keeps the id. The stamp written next to the ladder records what the
 // bytes were and which settings produced them; a mismatch means the cached VOD
 // describes a different video and must never be served.
-const HLS_CACHE_VERSION = 1
+const HLS_CACHE_VERSION = 2
 const HLS_FINGERPRINT_FILE = 'source.json'
+// Bump whenever the rung policy changes: old ladders then fail the fingerprint
+// check and are rebuilt instead of serving a layout the player no longer expects.
+const HLS_LADDER_POLICY = 'source-aware-v1'
 
 interface HlsSourceFingerprint {
   version: number
@@ -1018,10 +1021,6 @@ interface HlsSourceFingerprint {
   encoder: string
   quality: number
   ladder: string
-}
-
-function hlsLadderSignature(): string {
-  return HLS_LADDER.map(tier => `${tier.maxSize}@${tier.videoKbps}`).join(',')
 }
 
 function expectedHlsFingerprint(srcPath: string): HlsSourceFingerprint | null {
@@ -1034,7 +1033,7 @@ function expectedHlsFingerprint(srcPath: string): HlsSourceFingerprint | null {
       mtimeMs: Math.round(stat.mtimeMs),
       encoder: data.convertEncoder ?? 'auto',
       quality: data.convertQuality ?? 19,
-      ladder: hlsLadderSignature(),
+      ladder: HLS_LADDER_POLICY,
     }
   } catch {
     return null
@@ -1153,6 +1152,9 @@ function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: nu
   // hardware encoder can be re-planned with libx264 without re-probing.
   let plan: LiveLadderPlan | null = null
   let planInput: LiveTranscodeInput | null = null
+  // Probe-time source dimensions decide which rungs are worth encoding; the
+  // software fallback below re-uses them to build its shorter ladder.
+  let sourceSize: { width?: number; height?: number } = {}
 
   const launch = () => {
     if (job.settled) return // abandoned while queued
@@ -1182,7 +1184,9 @@ function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: nu
           audioCodec: info.audioCodec,
           filters,
         }
-        plan = planLiveLadder(planInput, HLS_LADDER.map(tier => ({ maxSize: tier.maxSize, videoKbps: tier.videoKbps })))
+        sourceSize = { width: info.width, height: info.height }
+        const software = resolveConvertEncoder(planInput.encoder, availableEncoders) === 'libx264'
+        plan = planLiveLadder(planInput, planLadderTiers(sourceSize, { software }))
         launch()
       })().catch(err => {
         // Whatever the planning stage dies of, the job never spawns — settle
@@ -1331,7 +1335,7 @@ function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: nu
         rotateAttemptId()
         const softwarePlan = planLiveLadder(
           { ...planInput, encoder: 'libx264', availableEncoders: [] },
-          HLS_LADDER.map(tier => ({ maxSize: tier.maxSize, videoKbps: tier.videoKbps })),
+          planLadderTiers(sourceSize, { software: true }),
         )
         hlsProgress.set(key, { percent: 0, speed: null, running: true, degraded: true })
         launchWithPlan(softwarePlan)
