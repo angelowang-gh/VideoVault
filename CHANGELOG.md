@@ -29,11 +29,14 @@
   new backup variables and all test commands, and both READMEs state the
   English-first UI and single-family (profile PIN, not accounts) positioning.
 - Vitest + Testing Library component tests (jsdom) for the cleanup page,
-  settings shell and player page, with a v8 coverage floor wired into
-  `npm test` and CI. Coverage now measures **every** `src/**/*.tsx` file rather
-  than the tested handful, and the thresholds (5% statements/lines, 33%
-  branches, 10% functions) sit just under the measured baseline as a ratchet —
-  the previous 60% floor only covered one file and could not catch anything.
+  settings shell and player page, plus an App-shell suite (real store, sidebar,
+  grid, search, first-load failure) with a v8 coverage floor wired into
+  `npm test` and CI. Coverage measures **every** `src/**/*.tsx` file rather
+  than the tested handful; after the shell suite the measured baseline is
+  19.07% statements / 46.42% branches, and the thresholds sit just under it
+  (17% statements/lines, 43% branches, 15% functions) as a ratchet. The release
+  workflow now runs typecheck, lint and the full `npm test` before it packages
+  or publishes anything, so a red gate blocks a tag.
 - The backup panel gains "Back up now" (a snapshot outside the daily gate),
   backed by `POST /api/library/db-backups`. The E2E suite now also proves that a
   saved offline copy streams a ranged 206 through the service worker with the
@@ -50,23 +53,49 @@
   `VIDEOVAULT_BACKUP_ENCRYPT=1` with `VIDEOVAULT_BACKUP_PASSPHRASE` writes a
   rolling encrypted twin next to each plaintext snapshot.
 - Library search now runs through an FTS5 trigram index (title, filename, tags,
-  cast/person, studio, synopsis and pinyin keys). The index refreshes lazily when
-  any library counter moves; one- and two-character queries keep the previous
-  in-memory path because trigram tokens need three characters. Results are still
-  verified by the existing predicate, so ranking and pinyin semantics are
-  unchanged.
+  cast/person, studio, synopsis and pinyin keys). The index is maintained
+  incrementally: one metadata or tag edit rewrites exactly one document, while
+  scans, tag renames and restores queue a background reconciliation that only
+  writes documents whose body actually changed and drops ids that left the
+  library. That pass is sliced across event-loop ticks, so a twenty-thousand-row
+  rebuild no longer freezes requests — searches keep answering from the
+  in-memory haystack until it finishes. Invalidation is driven by real writes
+  instead of a version string, so face and collection changes no longer trigger
+  a rebuild. One- and two-character queries keep the in-memory path because
+  trigram tokens need three characters, and results are still verified by the
+  existing predicate, so ranking and pinyin semantics are unchanged.
 - HLS playback is now real ABR instead of a one-shot tier pick: one ffmpeg run
-  encodes 1080p/720p/480p from the same decoded frames into a master playlist
-  with aligned segments, so hls.js measures the buffer and switches levels
-  mid-playback. "Auto" is hls.js' own adaptation (the connection-based pick only
-  chooses the first fragment, still capped by the source resolution), a manual
-  tier pins the level without reloading, and switching audio tracks keeps its
-  own ladder. The quality menu now shows the tier hls.js is actually playing
-  ("Auto · 720p") and tracks it across ABR switches. Old per-tier cache
-  directories are swept at startup. Because one
+  encodes up to 1080p/720p/480p from the same decoded frames into a master
+  playlist with aligned segments, so hls.js measures the buffer and switches
+  levels mid-playback. "Auto" is hls.js' own adaptation (the connection-based
+  pick only chooses the first fragment, still capped by the source
+  resolution), a manual tier pins the level without reloading, and switching
+  audio tracks keeps its own ladder. The rung list is now derived from the
+  source: tiers that would encode to the same output frame collapse into one
+  (keeping the cheaper bitrate), software encoding (`libx264`) stops at two
+  rungs, and the quality menu lists the heights that were actually produced —
+  a 480p source never advertises "1080p". The quality menu also shows the tier
+  hls.js is actually playing ("Auto · 720p") and tracks it across ABR switches.
+  Old per-tier cache directories are swept at startup. Because one
   ladder already runs three encoders, the concurrent-job cap drops to one on a
   software-only server (no hardware encoder, or libx264 forced); hardware
   encoders keep two.
+- A finished HLS ladder is now stamped with a `source.json` fingerprint (source
+  size and mtime, encoder, quality, ladder policy). Replacing a file in place
+  keeps the same path-derived id, and changing the transcode settings changes
+  the output, so both now invalidate the cache: the stale directory is dropped,
+  any running job is abandoned, and the video is transcoded again. Previously a
+  completed ladder was reused on the strength of `#EXT-X-ENDLIST` alone and
+  could serve the old video.
+- Casting reuses the transcode pipeline. Chromecast receives the HLS master for
+  containers or codecs the default receiver may not decode (mkv/avi/hevc/…)
+  and a direct URL only when it is known to play; DLNA advertises an on-demand
+  MP4 remux `<res>` next to the original for containers a television may not
+  know, and Settings → LAN Sharing can pin which household profile DLNA browses
+  as (so unplayed/favorite folders reflect the right person). Because a TV
+  cannot carry the browser's session cookie, the player mints a per-video,
+  two-hour cast token and threads it through the HLS playlists (master, variant
+  and segment URIs), so casting still works behind an access password.
 - A manager-only Cleanup tab with the two rule-based views from the roadmap:
   finished videos that are still on disk (largest first, one-click recycle with
   a confirmation) and duplicate groups where every copy is rated 1–2★. The
