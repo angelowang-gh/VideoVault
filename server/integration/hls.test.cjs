@@ -192,7 +192,23 @@ function makeHevcMp4WithSubtitles(dir, name) {
   return out
 }
 
-async function fixture(t, files, { dualAudio = false, embeddedSubtitles = false, size = '1280x720' } = {}) {
+// A plain H.264 MP4: the codec every browser plays on its own, so it never
+// needs a live transcode (and must never be prewarmed).
+function makeH264Mp4(dir, name, size = '1280x720') {
+  const out = path.join(dir, name)
+  const result = spawnSync(ffmpegPath, [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', `testsrc=duration=5:size=${size}:rate=10`,
+    '-f', 'lavfi', '-i', 'sine=duration=5:frequency=440',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-shortest', '-movflags', '+faststart',
+    '-f', 'mp4', out,
+  ], { timeout: 120000 })
+  assert.equal(result.status, 0, `ffmpeg could not generate the test H.264 MP4: ${result.stderr}`)
+  return out
+}
+
+async function fixture(t, files, { dualAudio = false, embeddedSubtitles = false, native = false, size = '1280x720' } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-hls-'))
   let server
   t.after(async () => {
@@ -202,7 +218,9 @@ async function fixture(t, files, { dualAudio = false, embeddedSubtitles = false,
   })
   const dirA = path.join(root, 'library-a')
   fs.mkdirSync(dirA)
-  const make = embeddedSubtitles ? makeHevcMp4WithSubtitles : dualAudio ? makeHevcMp4MultiAudio : makeHevcMp4
+  const make = native
+    ? makeH264Mp4
+    : embeddedSubtitles ? makeHevcMp4WithSubtitles : dualAudio ? makeHevcMp4MultiAudio : makeHevcMp4
   for (const name of files) {
     if (name.endsWith('.mp4')) {
       const seedName = `seed-${Math.random().toString(36).slice(2)}.mp4`
@@ -226,6 +244,30 @@ function segmentNames(manifestText) {
     .filter(line => /^seg[a-z0-9]+_\d{5}\.ts$/.test(line))
 }
 
+// The video rungs a master advertises, in order. Each STREAM-INF is followed by
+// its playlist URI on the next line.
+function masterVariants(masterText) {
+  const lines = masterText.split('\n').map(line => line.trim())
+  const variants = []
+  for (let index = 0; index < lines.length; index += 1) {
+    if (!lines[index].startsWith('#EXT-X-STREAM-INF:')) continue
+    const uri = lines.slice(index + 1).find(line => line && !line.startsWith('#'))
+    const match = uri?.match(/^(v\d+)\//)
+    if (match) variants.push(match[1])
+  }
+  return variants
+}
+
+// The rung budget a software transcode gets. It decides how many quality
+// tiers the ladder encodes — and therefore the CPU bill of a live transcode.
+async function setSoftwareRungs(server, rungs) {
+  const put = await server.request('PUT', '/api/videos/convert-settings', {
+    body: { encoder: 'auto', quality: 19, softwareRungs: rungs },
+  })
+  assert.equal(put.status, 200, put.text)
+  return put
+}
+
 async function waitForHlsDone(server, videoId) {
   let status = null
   for (let i = 0; i < 240; i++) {
@@ -246,12 +288,14 @@ test('the master request starts a live ladder and grows into a finished VOD', as
   assert.equal(master.status, 200, master.text)
   assert.match(master.headers['content-type'], /mpegurl/)
   assert.match(master.text, /^#EXTM3U/m)
-  // One STREAM-INF per rung: a 720p source keeps two distinct output sizes,
-  // which is what hls.js ranks and switches between.
+  // One STREAM-INF per rung the ladder actually encodes. The software budget
+  // defaults to a single rung: one realtime libx264 encode is what a
+  // low-power NAS sustains, and the extra rungs are exactly what used to
+  // push it behind real time.
   assert.equal(
-    master.text.split('\n').filter(line => line.startsWith('#EXT-X-STREAM-INF:')).length,
-    2,
-    'the master must advertise every rung the source needs',
+    masterVariants(master.text).length,
+    1,
+    'the software default encodes a single rung',
   )
   assert.match(master.text, /RESOLUTION=\d+x\d+/)
   assert.match(master.text, /BANDWIDTH=\d+/)
@@ -278,7 +322,10 @@ test('the master request starts a live ladder and grows into a finished VOD', as
   const tokenedMaster = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8?token=abc123`)
   assert.equal(tokenedMaster.status, 200)
   assert.match(tokenedMaster.text, /v0\/index\.m3u8\?token=abc123/)
-  assert.match(tokenedMaster.text, /URI="v2\/index\.m3u8\?token=abc123"/)
+  // The audio rendition follows the encoded rungs, so its index depends on the
+  // ladder length — read it instead of assuming one.
+  const audioRendition = tokenedMaster.text.match(/URI="(v\d+)\/index\.m3u8\?token=abc123"/)?.[1]
+  assert.ok(audioRendition, 'the audio rendition must carry the cast token too')
   const tokenedVariant = await f.server.request('GET', `/video-stream/${id}/hls/v0/index.m3u8?token=abc123`)
   assert.equal(tokenedVariant.status, 200)
   assert.match(tokenedVariant.text, new RegExp(`${runSegments[0]}\\?token=abc123`))
@@ -300,8 +347,8 @@ test('the master request starts a live ladder and grows into a finished VOD', as
   assert.ok(completed, `the transcode must finish (last status: ${JSON.stringify(status)})`)
   assert.equal(completed.error, undefined)
 
-  // Every tier finishes with ENDLIST in the same run.
-  for (const variant of ['v0', 'v1']) {
+  // Every encoded tier finishes with ENDLIST in the same run.
+  for (const variant of masterVariants(master.text)) {
     const text = fs.readFileSync(path.join(f.dataDir, 'hls', id, variant, 'index.m3u8'), 'utf8')
     assert.match(text, /#EXT-X-ENDLIST/, `${variant} must finish with the same run`)
   }
@@ -310,6 +357,28 @@ test('the master request starts a live ladder and grows into a finished VOD', as
   const again = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
   assert.equal(again.status, 200)
   assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/v0/index.m3u8`)).status, 200)
+})
+
+test('the software quality budget decides how many rungs the ladder encodes', async t => {
+  const f = await fixture(t, ['clip.mp4'])
+  const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
+
+  // The default is one rung: the CPU-friendly answer for a machine that has
+  // to encode in realtime.
+  const first = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
+  assert.equal(first.status, 200, first.text)
+  assert.equal(masterVariants(first.text).length, 1, 'the software default encodes a single rung')
+  await waitForHlsDone(f.server, id)
+
+  // Raising the budget buys adaptive bitrate back. The ladder's shape is part
+  // of the cache identity, so the old cache is rebuilt instead of served.
+  await setSoftwareRungs(f.server, 3)
+
+  const second = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
+  assert.equal(second.status, 200, second.text)
+  assert.equal(masterVariants(second.text).length, 2, 'a 720p source keeps two distinct rungs')
+  const stamp = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'hls', id, 'source.json'), 'utf8'))
+  assert.equal(stamp.softwareRungs, 3, 'the cache identity records the rung budget')
 })
 
 test('replacing the source file in place invalidates the finished ladder', async t => {
@@ -439,9 +508,12 @@ test('stale partial output from a crashed server is wiped before a fresh transco
 test('every tier shares one segment timeline, so a level switch needs no reload', async t => {
   const f = await fixture(t, ['clip.mp4'])
   const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
+  // Two tiers need a budget of two: the software default is a single rung.
+  await setSoftwareRungs(f.server, 2)
 
   const master = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
   assert.equal(master.status, 200, master.text)
+  assert.deepEqual(masterVariants(master.text), ['v0', 'v1'], 'a 720p source keeps two distinct rungs')
 
   // Playlists grow while ffmpeg works, so compare them only once the run has
   // finished; aligned timelines are what make a mid-playback level switch safe.
@@ -472,6 +544,83 @@ test('every tier shares one segment timeline, so a level switch needs no reload'
   // The status endpoint ignores the legacy ?q= selector: one ladder per video.
   const status = JSON.parse((await f.server.request('GET', `/api/videos/${id}/hls-status?q=720`)).text).data
   assert.ok(status.running || status.done, 'status tracks the ladder whichever tier an older client asks about')
+})
+
+test('the prewarm starts the transcode before any viewer asks for it', async t => {
+  const f = await fixture(t, ['clip.mp4'])
+  const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
+
+  // The fixture is HEVC: a browser cannot play it, so the head start is
+  // exactly what the player asks for when it opens the file.
+  const prewarmed = JSON.parse((await f.server.request('POST', `/api/videos/${id}/hls-prewarm?codec=hevc`)).text).data
+  assert.equal(prewarmed.started, true, 'the prewarm starts the ladder')
+  assert.equal(prewarmed.reason, 'started')
+
+  // A second request finds the run already in flight instead of starting
+  // another one — the prewarm and the viewer share a single job.
+  const again = JSON.parse((await f.server.request('POST', `/api/videos/${id}/hls-prewarm?codec=hevc`)).text).data
+  assert.equal(again.started, false)
+  assert.equal(again.reason, 'running')
+
+  // The viewer joins that run: one ladder directory, one transcode.
+  const master = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
+  assert.equal(master.status, 200, master.text)
+  const dirs = fs.readdirSync(path.join(f.dataDir, 'hls')).filter(name => name.startsWith(id))
+  assert.deepEqual(dirs, [id], 'the prewarm and the viewer share one ladder')
+})
+
+test('the prewarm leaves browser-native files alone', async t => {
+  const f = await fixture(t, ['native.mp4'], { native: true })
+  const id = generateVideoId(path.join(f.dirA, 'native.mp4'))
+
+  const result = JSON.parse((await f.server.request('POST', `/api/videos/${id}/hls-prewarm?codec=h264`)).text).data
+  assert.equal(result.started, false)
+  assert.equal(result.reason, 'native', 'a file the browser plays must not be transcoded ahead of time')
+  assert.ok(
+    !fs.existsSync(path.join(f.dataDir, 'hls', id)),
+    'a declined prewarm must not leave a ladder directory behind',
+  )
+
+  // An unknown video is a plain 404, not a started job.
+  const missing = await f.server.request('POST', '/api/videos/v_nonexistent/hls-prewarm?codec=hevc')
+  assert.equal(missing.status, 404)
+})
+
+test('the prewarm and the viewer share one segment timeline', async t => {
+  const f = await fixture(t, ['clip.mp4'])
+  const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
+
+  assert.equal((await f.server.request('POST', `/api/videos/${id}/hls-prewarm?codec=hevc`)).status, 200)
+  const master = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
+  assert.equal(master.status, 200, master.text)
+
+  // The viewer's master must describe the run the prewarm started — same
+  // segment token, so the player can join the segments already on disk.
+  const media = await f.server.request('GET', `/video-stream/${id}/hls/v0/index.m3u8`)
+  assert.equal(media.status, 200, media.text)
+  assert.ok(segmentNames(media.text).length >= 1, 'the prewarmed run must have written segments')
+})
+
+test('a prewarm nobody joins expires on its own clock', async t => {
+  const f = await fixture(t, ['clip.mp4'])
+  const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
+  f.server.state.hlsSetPrewarmIdleMs(400)
+
+  const prewarmed = JSON.parse((await f.server.request('POST', `/api/videos/${id}/hls-prewarm?codec=hevc`)).text).data
+  assert.equal(prewarmed.started, true)
+
+  // Nobody joins: the head start runs out of patience on its own clock. A
+  // short clip may finish before that, so accept either outcome — but an
+  // unfinished run must leave nothing behind.
+  await new Promise(resolve => setTimeout(resolve, 2500))
+  const status = JSON.parse((await f.server.request('GET', `/api/videos/${id}/hls-status`)).text).data
+  const dir = path.join(f.dataDir, 'hls', id)
+  if (!status.done) {
+    assert.match(status.error || '', /nobody was watching/)
+    assert.ok(!fs.existsSync(dir), 'an expired prewarm must not leave a partial directory')
+  } else {
+    assert.ok(fs.existsSync(dir), 'a prewarm that finished in time persists as the VOD cache')
+  }
 })
 
 test('two viewers share one ladder job instead of starting a second transcode', async t => {
@@ -509,7 +658,10 @@ test('an ?a=1 manifest transcodes the second audio stream into its own tier', as
   // Browsers drop the query when resolving relative URIs, so the server must
   // re-attach the audio selector or the alternate track reads the default one.
   assert.match(media.text, /seg[a-z0-9]+_\d{5}\.ts\?a=1/, 'alternate-audio segment URIs keep the audio selector')
-  assert.match(master.text, /URI="v2\/index\.m3u8\?a=1"/, 'the audio rendition URI keeps the audio selector')
+  // The audio rendition follows the encoded rungs, so its index depends on the
+  // ladder length — read it instead of assuming one.
+  const audioRendition = master.text.match(/URI="(v\d+)\/index\.m3u8\?a=1"/)?.[1]
+  assert.ok(audioRendition, 'the audio rendition URI keeps the audio selector')
   const seg = segmentNames(media.text)[0]
   assert.ok(seg, 'the alternate-audio ladder lists real segments')
   assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/v0/${seg}?a=1`)).status, 200)
@@ -583,9 +735,16 @@ test('the rung list drops duplicates and shrinks for software encoding', async t
   // 720p source: the 1080 and 720 rungs both cap to 1280x720; only the cheaper
   // of the two survives, plus the genuinely smaller 480p rung.
   assert.equal(rungs({ width: 1280, height: 720 }, { software: false }), '1280@2800,854@1200')
-  // 1080p source keeps all three rungs on hardware, two on software.
+  // 1080p source keeps all three rungs on hardware. Software encoding is a
+  // CPU budget: one rung by default (the CPU-friendly answer for a NAS), and
+  // the budget decides how many of them are affordable.
   assert.equal(rungs({ width: 1920, height: 1080 }, { software: false }), '1920@5000,1280@2800,854@1200')
-  assert.equal(rungs({ width: 1920, height: 1080 }, { software: true }), '1920@5000,1280@2800')
+  assert.equal(rungs({ width: 1920, height: 1080 }, { software: true }), '1920@5000')
+  assert.equal(rungs({ width: 1920, height: 1080 }, { software: true, maxRungs: 2 }), '1920@5000,1280@2800')
+  assert.equal(rungs({ width: 1920, height: 1080 }, { software: true, maxRungs: 3 }), '1920@5000,1280@2800,854@1200')
+  // An out-of-range budget is clamped, never obeyed literally.
+  assert.equal(rungs({ width: 1920, height: 1080 }, { software: true, maxRungs: 9 }), '1920@5000,1280@2800,854@1200')
+  assert.equal(rungs({ width: 1920, height: 1080 }, { software: true, maxRungs: 0 }), '1920@5000')
   // Portrait follows the same long-side rule.
   assert.equal(rungs({ width: 720, height: 1280 }, { software: false }), '1280@2800,854@1200')
   // Unknown dimensions cannot be deduplicated, so the full ladder survives.

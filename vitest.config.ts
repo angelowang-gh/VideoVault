@@ -8,9 +8,9 @@ import react from '@vitejs/plugin-react'
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
 // catch a regression. The numbers below sit just under the measured baseline
-// (≈19% statements, ≈46% branches with the App shell suite) and are meant to
-// ratchet upwards as the component suite grows — they are deliberately not a
-// target.
+// (≈27% statements, ≈60% branches with the App shell suite and the component
+// suites) and are meant to ratchet upwards as the component suite grows — they
+// are deliberately not a target.
 export default defineConfig({
   plugins: [react()],
   resolve: {
@@ -28,7 +28,7 @@ export default defineConfig({
       // A small margin below the measured baseline keeps the gate meaningful
       // without failing on OS-specific code paths (media queries, storage
       // shims) that only one CI platform exercises.
-      thresholds: { statements: 17, branches: 43, functions: 15, lines: 17 },
+      thresholds: { statements: 25, branches: 58, functions: 28, lines: 25 },
     },
   },
 })

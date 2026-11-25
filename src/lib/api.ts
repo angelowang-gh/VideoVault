@@ -1,5 +1,5 @@
 import { enqueueOfflineProgress } from './offline-progress'
-import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ScanJobState, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, OnlineMetadataProposal, OnlineMetadataStatus, HlsTranscodeStatus, FaceCatalogEntry, FaceEngineStatus, HealthStatus, AboutInfo, UpdateCheckResult, EncryptedBackupResult, EncryptedBackupEntry, BackupDrillResult, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo, SavedFilterInfo, OnlineSubtitleSearch, ShareLink, CreatedShareLink, TagSuggestionResult, TagSuggestionApplyResult } from './types'
+import type { VideoFile, Tag, Collection, TrashItem, ApiResponse, ScanResult, VideoMeta, VideoClassification, VideoCover, VideoShot, WatchState, WatchHistoryEntry, VideoTagChanges, PlayStats, HlsQuality, CacheEvictionResult, FolderListing, FacesResult, FaceMergeSuggestionsResult, ClusterNameSuggestionsResult, PersonNameSuggestions, PersonNameConfirmation, PersonNameConfirmationResult, VideoDuplicatesResult, VideoDuplicatesCheckRequest, OrphanEntry, ScanPathHealth, ScanPathDefault, ScanPathDefaultsResult, ScanJobState, ConvertQueueStatus, ConvertSettings, CacheStats, CacheRebuildProgress, MetaBackfillStatus, OnlineMetadataProposal, OnlineMetadataStatus, HlsTranscodeStatus, HlsPrewarmResult, FaceCatalogEntry, FaceEngineStatus, HealthStatus, AboutInfo, UpdateCheckResult, EncryptedBackupResult, EncryptedBackupEntry, BackupDrillResult, OrphanCleanupReport, OrphanCleanupMergeResult, OrphanCleanupPurgeResult, SimilarClusterInfo, FaceMergePreview, FaceMergeHistoryEntry, DatabaseBackupEntry, DatabaseRestoreResult, PlaybackTracks, ProfileInfo, SavedFilterInfo, OnlineSubtitleSearch, ShareLink, CreatedShareLink, TagSuggestionResult, TagSuggestionApplyResult } from './types'
 
 const BASE = '/api'
 
@@ -237,6 +237,17 @@ export const api = {
     return request<HlsTranscodeStatus>(`/videos/${videoId}/hls-status${query ? `?${query}` : ''}`)
   },
   getPlaybackTracks: (videoId: string) => request<PlaybackTracks>(`/videos/${videoId}/tracks`),
+  // Starts the live transcode ahead of the first viewer ("提前预转"). The
+  // server decides whether it is needed: a browser-native codec, a finished
+  // cache or a busy transcode slot all come back as "not started".
+  prewarmHls: (videoId: string, codec?: string) => {
+    const params = new URLSearchParams()
+    if (codec) params.set('codec', codec)
+    const query = params.toString()
+    return request<HlsPrewarmResult>(`/videos/${videoId}/hls-prewarm${query ? `?${query}` : ''}`, {
+      method: 'POST',
+    })
+  },
   searchOnlineSubtitles: (videoId: string, language: string) =>
     request<OnlineSubtitleSearch>(`/subtitles/online/search?videoId=${encodeURIComponent(videoId)}&language=${encodeURIComponent(language)}`),
   downloadOnlineSubtitle: (videoId: string, fileId: number, language: string) =>
@@ -251,8 +262,8 @@ export const api = {
     }),
   getConvertQueue: () => request<ConvertQueueStatus>('/videos/convert-queue'),
   getConvertSettings: (refresh = false) => request<ConvertSettings>(`/videos/convert-settings${refresh ? '?refresh=1' : ''}`),
-  updateConvertSettings: (settings: { encoder: string; quality: number }) =>
-    request<{ encoder: string; quality: number }>('/videos/convert-settings', {
+  updateConvertSettings: (settings: { encoder: string; quality: number; softwareRungs?: number }) =>
+    request<{ encoder: string; quality: number; softwareRungs: number }>('/videos/convert-settings', {
       method: 'PUT',
       body: JSON.stringify(settings),
     }),

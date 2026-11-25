@@ -730,6 +730,11 @@ function loadAllData(): AppData {
     scanPathDefaults: readSettingScalar<Record<string, ScanPathDefault>>('scanPathDefaults', {}),
     convertEncoder: readSettingScalar('convertEncoder', 'auto'),
     convertQuality: readSettingScalar('convertQuality', 19),
+    // Software live transcodes encode a single rung by default: one realtime
+    // libx264 encode is what a low-power NAS can actually sustain. The
+    // ladder budget itself lives in core/transcode-plan.ts (this module may
+    // not import it: transcode-plan pulls in media, which pulls in data).
+    convertSoftwareRungs: readSettingScalar('convertSoftwareRungs', 1),
     cacheLimitBytes: readSettingScalar('cacheLimitBytes', DEFAULT_CACHE_LIMIT_BYTES),
     shotsCacheLimitBytes: readSettingScalar('shotsCacheLimitBytes', DEFAULT_SHOTS_CACHE_LIMIT_BYTES),
     dlnaEnabled: readSettingScalar('dlnaEnabled', false),
@@ -2024,7 +2029,7 @@ export function readSupplementalExport(): SupplementalExport {
 // exactly these.
 const APP_DATA_SETTING_KEYS = [
   'scanPaths', 'countries', 'scenes', 'persons', 'scanPathDefaults',
-  'convertEncoder', 'convertQuality', 'cacheLimitBytes', 'shotsCacheLimitBytes', 'dlnaEnabled',
+  'convertEncoder', 'convertQuality', 'convertSoftwareRungs', 'cacheLimitBytes', 'shotsCacheLimitBytes', 'dlnaEnabled',
 ] as const
 
 // Engine and queue configuration that shares the settings table with the ten
@@ -2088,6 +2093,7 @@ function persistAllData(next: AppData, supplement?: Partial<SupplementalExport>,
     insertSetting.run('scanPathDefaults', JSON.stringify(next.scanPathDefaults ?? {}))
     insertSetting.run('convertEncoder', JSON.stringify(next.convertEncoder ?? 'auto'))
     insertSetting.run('convertQuality', JSON.stringify(next.convertQuality ?? 19))
+    insertSetting.run('convertSoftwareRungs', JSON.stringify(next.convertSoftwareRungs ?? 1))
     insertSetting.run('cacheLimitBytes', JSON.stringify(next.cacheLimitBytes ?? DEFAULT_CACHE_LIMIT_BYTES))
     insertSetting.run('shotsCacheLimitBytes', JSON.stringify(next.shotsCacheLimitBytes ?? DEFAULT_SHOTS_CACHE_LIMIT_BYTES))
     insertSetting.run('dlnaEnabled', JSON.stringify(next.dlnaEnabled ?? true))

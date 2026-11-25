@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Software live transcodes encode a **single** quality rung by default. One rung
+  is one realtime libx264 encode, which is what a low-power NAS can actually
+  sustain — the previous two-rung ladder was the main reason a software
+  transcode fell behind real time. The budget is a setting ("Software quality
+  tiers", 1–3) so a machine with CPU to spare buys adaptive bitrate back, and
+  the ladder's shape joined the source fingerprint, so changing the budget
+  rebuilds the cached ladder instead of serving the old shape.
+- The player now asks the server for a **prewarm** when it opens a file the
+  browser cannot decode. The prewarm starts exactly the job the manifest
+  request would start, one step earlier, so a viewer joins the segments already
+  on disk instead of waiting for the encoder to reach the first one. It is
+  strictly opportunistic: it never queues behind live traffic, a real playback
+  request preempts it, and it expires on its own when nobody joins it.
+
+### Added
+
+- `POST /api/videos/:videoId/hls-prewarm` starts the live transcode ahead of
+  the first viewer and answers why it did (or did not): `started`, `running`,
+  `cached`, `native` (the browser plays the codec itself), `busy`,
+  `unknown-codec` or `missing`.
+
+### Tests
+
+- The component suite grew from 4 to 21 files (13 → 114 cases) and covers the
+  UI primitives, the error boundary, the tag badge, the shortcuts and offline
+  dialogs, the sidebar folder tree, the security banner, the convert-queue
+  indicator, the player header and overlays, and the transcoding, about, DLNA,
+  offline, list-management and settings-nav sections. Measured coverage is
+  now 26.78% statements / 60.16% branches / 30.33% functions, and the coverage
+  thresholds ratcheted up to match (25 / 58 / 28 / 25).
+
 ## [0.3.0] - 2026-11-24
 
 ### Fixed

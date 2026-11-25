@@ -163,6 +163,7 @@ async function fixture(t) {
       mtimeMs: Math.round(stat.mtimeMs),
       encoder: 'auto',
       quality: 19,
+      softwareRungs: 1,
       ladder: 'source-aware-v1',
     }))
     const remuxFile = path.join(f.dataDir, 'remuxed', `${id}.mp4`)

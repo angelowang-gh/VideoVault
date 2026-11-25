@@ -415,6 +415,7 @@ function validateImportedAppData(raw: unknown): { data: AppData; supplement?: Pa
     // Convert settings ride along with exports; older payloads get defaults.
     convertEncoder: typeof value.convertEncoder === 'string' ? value.convertEncoder : 'auto',
     convertQuality: Number.isInteger(value.convertQuality) ? (value.convertQuality as number) : 19,
+    convertSoftwareRungs: Number.isInteger(value.convertSoftwareRungs) ? (value.convertSoftwareRungs as number) : 1,
     cacheLimitBytes: Number.isInteger(value.cacheLimitBytes) ? (value.cacheLimitBytes as number) : DEFAULT_CACHE_LIMIT_BYTES,
     shotsCacheLimitBytes: Number.isInteger(value.shotsCacheLimitBytes)
       ? (value.shotsCacheLimitBytes as number)

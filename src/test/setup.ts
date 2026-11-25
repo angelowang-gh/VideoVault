@@ -55,4 +55,20 @@ if (!window.matchMedia) {
   }) as unknown as MediaQueryList
 }
 
+// jsdom implements <dialog> but not the modal methods the app uses. The stub
+// flips the `open` attribute, which is what makes the dialog visible to the
+// accessibility tree (and therefore to the queries).
+if (!HTMLDialogElement.prototype.showModal) {
+  Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+    configurable: true,
+    value: function showModal(this: HTMLDialogElement) { this.setAttribute('open', '') },
+  })
+}
+if (!HTMLDialogElement.prototype.close) {
+  Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+    configurable: true,
+    value: function close(this: HTMLDialogElement) { this.removeAttribute('open') },
+  })
+}
+
 afterEach(() => { cleanup() })

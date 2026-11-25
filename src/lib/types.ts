@@ -127,6 +127,20 @@ export function isLegacyCodec(codec?: string): boolean {
   return !!codec && LEGACY_VIDEO_CODECS.has(codec)
 }
 
+// Video codecs a mainstream browser plays straight from a <video> element.
+// Everything else (HEVC, WMV, MPEG-4 part 2, VP6...) needs a live transcode,
+// which is why the player asks the server for a prewarm when it opens such a
+// file. Mirrors BROWSER_NATIVE_CODECS in server/routes/stream.ts.
+export const BROWSER_NATIVE_VIDEO_CODECS = new Set([
+  'h264', 'avc1', 'av1', 'vp8', 'vp9',
+])
+
+// True when the browser cannot be expected to play this file on its own.
+export function needsTranscode(codec?: string): boolean {
+  if (!codec) return false
+  return !BROWSER_NATIVE_VIDEO_CODECS.has(codec.toLowerCase())
+}
+
 // A record/cache entry whose video no longer exists on disk. The list
 // endpoint omits the absolute path (readable by every client); only the
 // host-only cleanup preview still carries it.
@@ -201,6 +215,10 @@ export interface ConvertSettings {
   encoders: ConvertEncoderInfo[]
   encoder: string
   quality: number
+  // How many quality tiers a LIVE transcode encodes on software (libx264):
+  // 1 keeps the CPU bill at one realtime encode (no adaptive bitrate), 3 is
+  // the full ladder. Hardware encoders always use the full ladder.
+  softwareRungs: number
 }
 
 // Derived-cache census for the settings page and the rebuild action.
@@ -364,6 +382,14 @@ export interface HlsTranscodeStatus {
   speed: number | null
   done?: boolean
   error?: string
+}
+
+// What the server did with a prewarm request: "started" means the encoder is
+// already working on the file, the other reasons explain why it did not.
+export interface HlsPrewarmResult {
+  started: boolean
+  reason: 'started' | 'running' | 'cached' | 'native' | 'busy' | 'unknown-codec' | 'missing'
+  videoId: string
 }
 
 // One subtitle stream the player can turn on: a sidecar file next to the video

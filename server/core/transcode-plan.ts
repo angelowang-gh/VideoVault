@@ -311,14 +311,25 @@ function ladderOutputSize(width: number, height: number, maxSize: number): strin
   return `${even(width * scale)}x${even(height * scale)}`
 }
 
+// Software encoding budget. One rung is one realtime libx264 encode, so the
+// number of rungs is the CPU bill of a live transcode: a low-power NAS cannot
+// sustain three 1080p-class encodes at once, and even two leave the encoder
+// behind real time. The default is therefore a single rung (no ABR, but a
+// stream that keeps up); users with CPU to spare can trade it back through the
+// transcoding settings.
+export const SOFTWARE_LADDER_MIN_RUNGS = 1
+export const SOFTWARE_LADDER_MAX_RUNGS = 3
+export const SOFTWARE_LADDER_DEFAULT_RUNGS = 1
+
 // Trims the fixed candidate list into the ladder this source actually needs.
 // Duplicate output sizes are collapsed to the cheapest bitrate — on a 480p
 // source every rung decodes to 854x480, so one 1200 kbps encode is the whole
-// ladder. Software encoding (libx264) is capped at two rungs: a NAS CPU cannot
-// sustain three realtime 1080p-class encodes even when only one viewer waits.
+// ladder. Software encoding (libx264) is capped by the CPU budget
+// (`maxRungs`, one rung by default): a NAS CPU cannot sustain several
+// realtime 1080p-class encodes even when only one viewer waits.
 export function planLadderTiers(
   source: { width?: number; height?: number },
-  options: { software: boolean; tiers?: LiveLadderTier[] },
+  options: { software: boolean; tiers?: LiveLadderTier[]; maxRungs?: number },
 ): LiveLadderTier[] {
   const tiers = options.tiers ?? LIVE_LADDER_TIERS
   const width = source.width
@@ -336,7 +347,10 @@ export function planLadderTiers(
     kept.push({ tier, size })
   }
   const ladder = kept.map(entry => entry.tier)
-  return options.software ? ladder.slice(0, 2) : ladder
+  if (!options.software) return ladder
+  const requested = Math.floor(options.maxRungs ?? SOFTWARE_LADDER_DEFAULT_RUNGS)
+  const budget = Math.min(Math.max(requested, SOFTWARE_LADDER_MIN_RUNGS), SOFTWARE_LADDER_MAX_RUNGS)
+  return ladder.slice(0, budget)
 }
 
 export interface LiveLadderPlan {

@@ -120,6 +120,10 @@ export interface AppData {
   convertEncoder?: string
   // libx264 CRF / hardware quality-equivalent; lower is better quality.
   convertQuality?: number
+  // How many quality rungs a LIVE transcode encodes when it runs on software
+  // (libx264): 1 (lowest CPU cost, no adaptive bitrate) … 3 (full ladder).
+  // Hardware encoders ignore this — they encode the whole source-aware ladder.
+  convertSoftwareRungs?: number
   // Capacity cap for the transcode caches (hls + remuxed) in bytes;
   // 0 disables eviction. Least-recently-used entries go first.
   cacheLimitBytes?: number

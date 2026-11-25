@@ -12,7 +12,7 @@ import {
 } from './core/data'
 import { syncLibraryWatchers, closeLibraryWatchers, markProductionListening, verifyCopiedFile, getScanFreshnessStamp } from './core/scan'
 import { HLS_DIR } from './core/paths'
-import { cleanupStaleHlsDirs, killAllHlsTranscodes, markShutdown, setHlsIdleMs, stopAllHlsJobs, waitHlsIdle, waitMediaJobsIdle, enforceDerivedCacheLimit, restoreConvertQueue, remuxToMp4, runTranscode } from './routes/stream'
+import { cleanupStaleHlsDirs, killAllHlsTranscodes, markShutdown, setHlsIdleMs, setHlsPrewarmIdleMs, stopAllHlsJobs, waitHlsIdle, waitMediaJobsIdle, enforceDerivedCacheLimit, restoreConvertQueue, remuxToMp4, runTranscode } from './routes/stream'
 import { startDlna, stopDlna } from './routes/dlna'
 import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode, planLiveLadder, planLadderTiers } from './routes/stream'
@@ -756,6 +756,9 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     DATA_DIR,
     // Lets the HLS tests shrink the abandoned-transcode idle window.
     hlsSetIdleMs: setHlsIdleMs,
+    // The same for the prewarm budget (a head start nobody joins expires on
+    // its own, long after the watch clock would have given up).
+    hlsSetPrewarmIdleMs: setHlsPrewarmIdleMs,
     // Test teardown: kill every running transcode, then wait until their
     // close handlers released the processes (Windows locks the fixture dir
     // while an ffmpeg child is alive).

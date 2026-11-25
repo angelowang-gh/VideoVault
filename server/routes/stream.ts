@@ -27,6 +27,7 @@ import {
   HW_ENCODER_CANDIDATES, cachedEncoders,
   planLiveTranscode, planLiveLadder, planLadderTiers, LIVE_LADDER_TIERS, probeEncoders, probeFilterSupport, hasSettledEncoderProbe,
   resolveConvertEncoder, videoEncoderArgs,
+  SOFTWARE_LADDER_DEFAULT_RUNGS, SOFTWARE_LADDER_MAX_RUNGS, SOFTWARE_LADDER_MIN_RUNGS,
   type LiveTranscodeInput, type LiveTranscodePlan, type LiveLadderPlan,
 } from '../core/transcode-plan'
 
@@ -42,6 +43,9 @@ export type { LiveTranscodeInput, LiveTranscodePlan }
 // carry no limiter — only job-triggering requests are throttled.
 const thumbnailLimiter = createRateLimiter({ capacity: 100, refillPerSecond: 25 })
 const hlsManifestLimiter = createRateLimiter({ capacity: 20, refillPerSecond: 2 })
+// Prewarming starts an ffmpeg job ahead of any viewer, so it gets a tighter
+// budget than the manifest route (which the player legitimately retries).
+const hlsPrewarmLimiter = createRateLimiter({ capacity: 6, refillPerSecond: 0.5 })
 const shotsLimiter = createRateLimiter({ capacity: 30, refillPerSecond: 1 })
 const remuxLimiter = createRateLimiter({ capacity: 6, refillPerSecond: 0.2 })
 // Listing is a cheap probe; fetching a .vtt can convert one track on demand.
@@ -466,6 +470,26 @@ app.get('/api/videos/:videoId/hls-status', (req, res) => {
       ...(cooled ? { error: cooled.error } : {}),
     },
   })
+})
+// Starts the live transcode ahead of the first viewer: the player asks for it
+// when it opens a file the browser cannot decode, so the encoder is already
+// working when the viewer hits play. The answer says what happened, so the
+// client can tell "already running" from "not needed at all".
+app.post('/api/videos/:videoId/hls-prewarm', (req, res) => {
+  const { videoId } = req.params
+  if (!hlsPrewarmLimiter.take(clientKey(req))) {
+    res.status(429).json({ success: false, error: 'Too many prewarm requests — try again in a moment' })
+    return
+  }
+  const resolved = lookupVideoRaw(videoId)
+  if (!resolved) {
+    res.status(404).json({ success: false, error: 'Video not found' })
+    return
+  }
+  const codecHint = typeof req.query.codec === 'string' ? req.query.codec : ''
+  const duration = loadData().videoMeta[videoId]?.duration
+  const result = prewarmHlsTranscode(videoId, resolved.path, duration, codecHint)
+  res.json({ success: true, data: result })
 })
 const thumbJobs = new Map<string, Promise<boolean>>()
 // --- On-demand container remux ---
@@ -895,6 +919,12 @@ async function runCacheLimitPass(options: { skipOrphans?: boolean }): Promise<Ca
 // caches from an abandoned run can never be mixed into a later one.
 const HLS_SEGMENT_SECONDS = 4
 let hlsIdleMs = 90_000
+// A job started ahead of any viewer ("提前预转") only proves its worth if the
+// encoder gets long enough to finish (or at least to fill the first
+// segments), so it survives a longer stretch without traffic than a job
+// somebody is watching. A live request takes it over and puts it back on the
+// normal watch clock.
+let hlsPrewarmIdleMs = 10 * 60_000
 // Concurrent live transcodes are capped separately from the global ffmpeg
 // pool: HLS jobs run for the whole video, so two dedicated slots keep several
 // viewers served while thumbnails, probes and the convert queue keep their
@@ -918,6 +948,15 @@ function hlsMaxConcurrent(): number {
   return cachedEncoders().some(encoder => encoder !== 'libx264')
     ? HLS_MAX_CONCURRENT
     : HLS_SOFTWARE_MAX_CONCURRENT
+}
+
+// How many quality rungs a software (libx264) live transcode may encode.
+// One rung is one realtime encode, so this is the CPU bill of a NAS-sized
+// machine: the default is a single rung, and the setting lets a user with
+// CPU to spare buy adaptive bitrate back.
+function softwareLadderBudget(): number {
+  const configured = Math.floor(loadData().convertSoftwareRungs ?? SOFTWARE_LADDER_DEFAULT_RUNGS)
+  return Math.min(Math.max(configured, SOFTWARE_LADDER_MIN_RUNGS), SOFTWARE_LADDER_MAX_RUNGS)
 }
 
 // ABR ladder: every tier caps the long side without upscaling and is encoded
@@ -971,6 +1010,10 @@ export interface HlsJob {
   // The most recent failure's stderr tail — preserved across the software
   // fallback so a final error message can name both attempts.
   lastErrorTail: string
+  // True while nobody watches: the job was started ahead of time (prewarm)
+  // and is kept alive by the longer prewarm budget instead of the watch
+  // clock. The first viewer flips it back.
+  prewarm: boolean
   // Manifest requests currently waiting for the first segment. One of them
   // navigating away must not abandon a job another client is still waiting on.
   manifestWaiters: number
@@ -1032,6 +1075,10 @@ interface HlsSourceFingerprint {
   mtimeMs: number
   encoder: string
   quality: number
+  // How many rungs a software transcode encoded. The ladder's shape is part of
+  // the cache identity: a ladder built with one rung must not be served to a
+  // player that expects three (and the other way round).
+  softwareRungs: number
   ladder: string
 }
 
@@ -1045,6 +1092,7 @@ function expectedHlsFingerprint(srcPath: string): HlsSourceFingerprint | null {
       mtimeMs: Math.round(stat.mtimeMs),
       encoder: data.convertEncoder ?? 'auto',
       quality: data.convertQuality ?? 19,
+      softwareRungs: data.convertSoftwareRungs ?? SOFTWARE_LADDER_DEFAULT_RUNGS,
       ladder: HLS_LADDER_POLICY,
     }
   } catch {
@@ -1058,6 +1106,7 @@ function readHlsFingerprint(dir: string): HlsSourceFingerprint | null {
     if (parsed.version !== HLS_CACHE_VERSION
       || typeof parsed.size !== 'number' || typeof parsed.mtimeMs !== 'number'
       || typeof parsed.encoder !== 'string' || typeof parsed.quality !== 'number'
+      || typeof parsed.softwareRungs !== 'number'
       || typeof parsed.ladder !== 'string') return null
     return parsed as HlsSourceFingerprint
   } catch {
@@ -1072,6 +1121,7 @@ function sameFingerprint(actual: HlsSourceFingerprint | null, expected: HlsSourc
     && actual.mtimeMs === expected.mtimeMs
     && actual.encoder === expected.encoder
     && actual.quality === expected.quality
+    && actual.softwareRungs === expected.softwareRungs
     && actual.ladder === expected.ladder
 }
 
@@ -1132,7 +1182,13 @@ function abandonHlsJob(job: HlsJob, reason: string): void {
   if (!job.launched) settleHlsJob(job, false, reason)
 }
 
-function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: number | undefined, audio: number): HlsJob {
+function startHlsTranscode(
+  videoId: string,
+  srcPath: string,
+  durationSeconds: number | undefined,
+  audio: number,
+  options: { prewarm?: boolean } = {},
+): HlsJob {
   const key = hlsJobKey(videoId, audio)
   const existing = hlsJobs.get(key)
   if (existing) return existing
@@ -1151,6 +1207,7 @@ function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: nu
     proc: null, launched: false, settled: false, abortReason: null,
     lastActivity: Date.now(), idleTimer: null,
     softwareFallback: false, lastErrorTail: '', manifestWaiters: 0,
+    prewarm: options.prewarm === true,
   }
   hlsJobs.set(key, job)
   hlsProgress.set(key, { percent: 0, speed: null, running: true })
@@ -1198,7 +1255,7 @@ function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: nu
         }
         sourceSize = { width: info.width, height: info.height }
         const software = resolveConvertEncoder(planInput.encoder, availableEncoders) === 'libx264'
-        plan = planLiveLadder(planInput, planLadderTiers(sourceSize, { software }))
+        plan = planLiveLadder(planInput, planLadderTiers(sourceSize, { software, maxRungs: softwareLadderBudget() }))
         launch()
       })().catch(err => {
         // Whatever the planning stage dies of, the job never spawns — settle
@@ -1297,7 +1354,11 @@ function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: nu
     job.proc = proc
     if (job.idleTimer) clearInterval(job.idleTimer)
     job.idleTimer = setInterval(() => {
-      if (Date.now() - job.lastActivity > hlsIdleMs) {
+      // A prewarmed job nobody joined yet lives on its own, longer budget: it
+      // has to get far enough to be worth the wait. As soon as a viewer shows
+      // up the normal watch clock applies again.
+      const budget = job.prewarm ? hlsPrewarmIdleMs : hlsIdleMs
+      if (Date.now() - job.lastActivity > budget) {
         console.log('[hls] abandoning idle transcode:', videoId)
         abandonHlsJob(job, 'Live transcoding stopped because nobody was watching')
       }
@@ -1347,7 +1408,7 @@ function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: nu
         rotateAttemptId()
         const softwarePlan = planLiveLadder(
           { ...planInput, encoder: 'libx264', availableEncoders: [] },
-          planLadderTiers(sourceSize, { software: true }),
+          planLadderTiers(sourceSize, { software: true, maxRungs: softwareLadderBudget() }),
         )
         hlsProgress.set(key, { percent: 0, speed: null, running: true, degraded: true })
         launchWithPlan(softwarePlan)
@@ -1368,6 +1429,68 @@ function startHlsTranscode(videoId: string, srcPath: string, durationSeconds: nu
   }
   launch()
   return job
+}
+
+// --- Prewarming ("提前预转") ---
+// The live transcode already plays while it encodes (the EVENT playlist grows
+// behind the viewer), but it only starts when the player asks for the master
+// playlist — on a slow software encoder the first segment arrives seconds
+// later, and a file the viewer never gets past the opening credits costs the
+// same CPU as the whole movie.
+//
+// The prewarm starts exactly the same job one step earlier, so a viewer that
+// arrives later joins the segments already on disk instead of waiting for the
+// encoder. It is strictly opportunistic: it never queues behind live traffic,
+// it is dropped when a real viewer needs the slot, and it expires on its own
+// when nobody joins it.
+
+// Codecs every mainstream browser plays from a <video> element. These never
+// need a live transcode, so the prewarm skips them instead of burning CPU.
+// (Mirrored in src/lib/types.ts — the client uses the same list to decide
+// whether asking for a prewarm is worth the round trip at all.)
+const BROWSER_NATIVE_CODECS = new Set(['h264', 'avc1', 'av1', 'vp8', 'vp9'])
+
+export type HlsPrewarmReason =
+  | 'started'
+  | 'running'
+  | 'cached'
+  | 'native'
+  | 'busy'
+  | 'unknown-codec'
+  | 'missing'
+
+export interface HlsPrewarmResult {
+  started: boolean
+  reason: HlsPrewarmReason
+  videoId: string
+}
+
+// Starts the ladder for a video ahead of its first viewer. `codecHint` is the
+// codec the client already knows (its card shows it); the server falls back
+// to its own metadata and, without a codec, declines rather than probing:
+// guessing wrong would transcode a file the browser plays perfectly well.
+export function prewarmHlsTranscode(
+  videoId: string,
+  srcPath: string,
+  durationSeconds: number | undefined,
+  codecHint?: string,
+): HlsPrewarmResult {
+  const key = hlsJobKey(videoId, 0)
+  // Somebody is already transcoding this file: their run is the prewarm.
+  if (hlsJobs.has(key)) return { started: false, reason: 'running', videoId }
+  if (!fs.existsSync(srcPath)) return { started: false, reason: 'missing', videoId }
+  ensureFreshHlsState(videoId, 0, srcPath)
+  if (hlsLadderCompleted(videoId, 0) && hlsFingerprintStillValid(videoId, 0, srcPath)) {
+    return { started: false, reason: 'cached', videoId }
+  }
+  const codec = (loadData().videoMeta[videoId]?.codec ?? codecHint ?? '').toLowerCase()
+  if (!codec) return { started: false, reason: 'unknown-codec', videoId }
+  if (BROWSER_NATIVE_CODECS.has(codec)) return { started: false, reason: 'native', videoId }
+  // Do not take a slot a viewer may need: on a software-only machine there is
+  // exactly one, and a head start is worth less than a stream that starts now.
+  if (hlsJobs.size >= hlsMaxConcurrent()) return { started: false, reason: 'busy', videoId }
+  startHlsTranscode(videoId, srcPath, durationSeconds, 0, { prewarm: true })
+  return { started: true, reason: 'started', videoId }
 }
 
 // A directory left behind by a crashed server or an abandoned run holds an
@@ -1487,6 +1610,17 @@ async function requestHlsMaster(res: express.Response, videoId: string, audio: n
     for (const job of idle.slice(0, hlsJobs.size - maxConcurrent + 1)) {
       abandonHlsJob(job, 'Evicted: concurrent live-transcode limit')
     }
+    // A prewarmed job nobody joined is the cheapest thing to give up: it
+    // holds a transcode slot that a real viewer needs right now. Dropping it
+    // frees the slot — the viewer starts its own run, which is no worse than
+    // the wait it would have faced anyway.
+    const prewarmed = [...hlsJobs.values()]
+      .filter(job => job.prewarm && job.manifestWaiters === 0)
+      .sort((a, b) => a.lastActivity - b.lastActivity)
+    for (const job of prewarmed) {
+      if (hlsJobs.size < maxConcurrent) break
+      abandonHlsJob(job, 'Preempted by a live playback request')
+    }
     if (hlsJobs.size >= maxConcurrent) {
       res.status(503).json({
         success: false,
@@ -1497,6 +1631,9 @@ async function requestHlsMaster(res: express.Response, videoId: string, audio: n
   }
   const duration = loadData().videoMeta[videoId]?.duration
   const job = startHlsTranscode(videoId, resolved.path, duration, audio)
+  // A viewer is here: this is no longer a head start but a live stream, so
+  // the job goes back on the normal watch clock.
+  job.prewarm = false
   job.manifestWaiters += 1
   try {
     touchHlsActivity(videoId, audio)
@@ -2689,6 +2826,7 @@ app.get('/api/videos/convert-settings', async (req, res) => {
       ],
       encoder,
       quality: data.convertQuality ?? 19,
+      softwareRungs: softwareLadderBudget(),
     },
   })
 })
@@ -2705,6 +2843,7 @@ app.put('/api/videos/convert-settings', (req, res) => {
   const body = req.body ?? {}
   const encoder = body.encoder
   const quality = body.quality
+  const softwareRungs = body.softwareRungs
   const validEncoders = ['auto', 'libx264', ...HW_ENCODER_CANDIDATES.map(candidate => candidate.id)]
   if (typeof encoder !== 'string' || !validEncoders.includes(encoder)) {
     res.status(400).json({ success: false, error: 'Unknown encoder' })
@@ -2714,12 +2853,31 @@ app.put('/api/videos/convert-settings', (req, res) => {
     res.status(400).json({ success: false, error: 'Quality must be an integer between 14 and 32' })
     return
   }
+  if (softwareRungs !== undefined
+    && (!Number.isInteger(softwareRungs)
+      || (softwareRungs as number) < SOFTWARE_LADDER_MIN_RUNGS
+      || (softwareRungs as number) > SOFTWARE_LADDER_MAX_RUNGS)) {
+    res.status(400).json({
+      success: false,
+      error: `Software quality tiers must be a whole number between ${SOFTWARE_LADDER_MIN_RUNGS} and ${SOFTWARE_LADDER_MAX_RUNGS}`,
+    })
+    return
+  }
   const data = loadData()
   data.convertEncoder = encoder
   data.convertQuality = quality
   persistSettingScalar('convertEncoder', encoder)
   persistSettingScalar('convertQuality', quality)
-  res.json({ success: true, data: { encoder, quality } })
+  // A client from before this setting existed simply does not send it: the
+  // stored budget then stays as it is instead of silently resetting.
+  if (softwareRungs !== undefined) {
+    data.convertSoftwareRungs = softwareRungs
+    persistSettingScalar('convertSoftwareRungs', softwareRungs)
+  }
+  res.json({
+    success: true,
+    data: { encoder, quality, softwareRungs: data.convertSoftwareRungs ?? SOFTWARE_LADDER_DEFAULT_RUNGS },
+  })
 })// --- Random preview screenshots ---
 async function handleShotsGeneration(req: express.Request, res: express.Response, regenerate: boolean) {
   const videoId = String(req.params.videoId)
@@ -2896,6 +3054,9 @@ hlsHook.forgetProgress = videoId => {
 }
 
 export function setHlsIdleMs(ms: number): void { hlsIdleMs = ms }
+// The prewarm budget lives on its own clock: a head start has to survive
+// longer than a watched stream before it is worth anything.
+export function setHlsPrewarmIdleMs(ms: number): void { hlsPrewarmIdleMs = ms }
 export function stopAllHlsJobs(): void {
   for (const job of [...hlsJobs.values()]) abandonHlsJob(job, 'Server stopped')
 }

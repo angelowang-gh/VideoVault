@@ -28,6 +28,7 @@ import { PlayerHeader } from './player/player-header'
 import { PlaylistSidebar, PlaylistStrip } from './player/playlist-sidebar'
 import { MetaEditor } from './player/meta-editor'
 import type { VideoFile, ConvertSettings, PlaybackTracks } from '@/lib/types'
+import { needsTranscode } from '@/lib/types'
 
 // True when the server has no usable hardware encoder, so a live transcode runs
 // on libx264. Mirrors the fallback rule the settings page shows: an explicit
@@ -508,6 +509,23 @@ export function VideoPlayerPage() {
     return () => { cancelled = true }
   }, [hlsMode])
   const softwareTranscode = useMemo(() => usesSoftwareEncoder(convertSettings), [convertSettings])
+
+  // Prewarm the live transcode ("提前预转"): a file the browser cannot decode
+  // needs an encoder run, and on a slow machine that run is the difference
+  // between a stream that starts now and one that starts seconds later. The
+  // server decides whether it is worth doing (browser-native codec, finished
+  // cache or a busy slot all mean "no"), so the call is safe to make early.
+  useEffect(() => {
+    const codec = video?.meta?.codec
+    if (!videoId || !codec || !needsTranscode(codec)) return
+    let cancelled = false
+    void api.prewarmHls(videoId, codec)
+      .then(result => { if (!cancelled && !result.started) { /* nothing to do */ } })
+      // A failed prewarm is not an error: the viewer can still start the
+      // transcode from the player, which is what the live path does anyway.
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [videoId, video?.meta?.codec])
 
   // Resolve a video that the paginated store has not loaded (direct link,
   // refresh, bookmark). The edit hooks below mutate the player-local copy via

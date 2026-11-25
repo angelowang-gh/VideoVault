@@ -12,6 +12,7 @@ export function ConvertSection() {
   const [settings, setSettings] = useState<ConvertSettings | null>(null)
   const [encoder, setEncoder] = useState('auto')
   const [quality, setQuality] = useState(19)
+  const [softwareRungs, setSoftwareRungs] = useState(1)
   const [busy, setBusy] = useState<'loading' | 'probing' | 'saving' | null>('loading')
 
   const load = async (refresh = false) => {
@@ -21,6 +22,7 @@ export function ConvertSection() {
       setSettings(next)
       setEncoder(next.encoder)
       setQuality(next.quality)
+      setSoftwareRungs(next.softwareRungs ?? 1)
     } catch (err) {
       toast(`Could not load convert settings: ${(err as Error).message}`, 'error')
     } finally {
@@ -33,7 +35,7 @@ export function ConvertSection() {
   const save = async () => {
     setBusy('saving')
     try {
-      const result = await api.updateConvertSettings({ encoder, quality })
+      const result = await api.updateConvertSettings({ encoder, quality, softwareRungs })
       toast(`Convert settings saved — new jobs use ${result.encoder === 'libx264' ? 'software encoding' : result.encoder}`, 'success')
       await load()
     } catch (err) {
@@ -43,7 +45,9 @@ export function ConvertSection() {
     }
   }
 
-  const dirty = !!settings && (settings.encoder !== encoder || settings.quality !== quality)
+  const dirty = !!settings && (settings.encoder !== encoder
+    || settings.quality !== quality
+    || (settings.softwareRungs ?? 1) !== softwareRungs)
 
   return (
     <section>
@@ -62,6 +66,7 @@ export function ConvertSection() {
             <select
               value={encoder}
               onChange={e => setEncoder(e.target.value)}
+              aria-label="Encoder"
               className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none"
             >
               {settings.encoders.map(option => (
@@ -94,6 +99,28 @@ export function ConvertSection() {
               />
               <span className="w-16 tabular-nums text-foreground">{quality} ({quality <= 18 ? 'high' : quality <= 23 ? 'balanced' : 'fast files'})</span>
             </label>
+          </div>
+          {/* The live-transcode ladder is the CPU bill of a software encoder:
+              every tier is another realtime encode. One tier keeps a low-power
+              NAS on top of real time, at the price of adaptive bitrate. */}
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+              Software quality tiers
+              <select
+                value={softwareRungs}
+                onChange={e => setSoftwareRungs(Number(e.target.value))}
+                aria-label="Software quality tiers"
+                title="How many quality tiers a live transcode encodes on software (libx264)"
+                className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none"
+              >
+                <option value={1}>1 — lowest CPU cost</option>
+                <option value={2}>2 — balanced</option>
+                <option value={3}>3 — full adaptive ladder</option>
+              </select>
+            </label>
+            <span className="text-[11px] text-muted-foreground">
+              Only applies to software encoding; hardware encoders always use the full ladder.
+            </span>
           </div>
           <div>
             <Button size="sm" disabled={!dirty || busy !== null} onClick={() => void save()}>Save</Button>
