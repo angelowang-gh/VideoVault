@@ -227,9 +227,10 @@ export const api = {
     body: JSON.stringify({}),
   }),
   getRemuxProgress: (videoId: string) => request<{ running: boolean; percent: number; speed: number | null; done?: boolean; error?: string }>(`/videos/${videoId}/remux-progress`),
-  // `quality` is accepted for call-site compatibility but ignored: the server
-  // encodes the whole ABR ladder in one run and keeps one status per audio
-  // track. hls.js picks the level, the status just reports the job.
+  // `quality` and `audio` are accepted for call-site compatibility but ignored:
+  // the server encodes the whole ABR ladder and every audio rendition in one
+  // run per video, so hls.js picks the level and the status just reports the
+  // job. `?a=` stays on the wire for a page loaded before the upgrade.
   getHlsStatus: (videoId: string, _quality?: HlsQuality, audio = 0) => {
     const params = new URLSearchParams()
     if (audio > 0) params.set('a', String(audio))
@@ -799,7 +800,10 @@ export function getSubtitleUrl(videoId: string, trackId: string): string {
 // The on-the-fly transcode stream for codecs the browser cannot decode. The
 // first fetch of the master playlist starts the transcode server-side, so
 // opening this URL is what kicks the conversion off. The master lists every
-// tier (one directory per audio track), which is what makes playback adaptive.
+// tier and every audio rendition (one shared run per video), which is what makes
+// playback adaptive and audio switching a level switch rather than a reload.
+// The `audio` argument is kept for call-site compatibility (`?a=` is ignored by
+// the server now that the master carries the rendition group).
 export function getHlsManifestUrl(videoId: string, audio = 0): string {
   return `/video-stream/${videoId}/hls/master.m3u8${audio > 0 ? `?a=${audio}` : ''}`
 }

@@ -158,13 +158,14 @@ async function fixture(t) {
     // stale and re-transcode the (fake) fixture.
     const stat = fs.statSync(f.videoPath)
     fs.writeFileSync(path.join(hlsDir, 'source.json'), JSON.stringify({
-      version: 2,
+      version: 3,
       size: stat.size,
       mtimeMs: Math.round(stat.mtimeMs),
       encoder: 'auto',
       quality: 19,
       softwareRungs: 1,
-      ladder: 'source-aware-v1',
+      audioTracks: 1,
+      ladder: 'shared-audio-v1',
     }))
     const remuxFile = path.join(f.dataDir, 'remuxed', `${id}.mp4`)
     fs.mkdirSync(path.dirname(remuxFile), { recursive: true })

@@ -25,7 +25,7 @@ import { ensureSubtitleVtt, listPlaybackTracks, subtitleCachePath, decodeSubtitl
 import { clearJob, journalJob, readJob } from '../core/job-journal'
 import {
   HW_ENCODER_CANDIDATES, cachedEncoders,
-  planLiveTranscode, planLiveLadder, planLadderTiers, LIVE_LADDER_TIERS, probeEncoders, probeFilterSupport, hasSettledEncoderProbe,
+  planLiveTranscode, planLiveLadder, planLadderTiers, probeEncoders, probeFilterSupport, hasSettledEncoderProbe,
   resolveConvertEncoder, videoEncoderArgs,
   SOFTWARE_LADDER_DEFAULT_RUNGS, SOFTWARE_LADDER_MAX_RUNGS, SOFTWARE_LADDER_MIN_RUNGS,
   type LiveTranscodeInput, type LiveTranscodePlan, type LiveLadderPlan,
@@ -343,15 +343,16 @@ app.get('/video-stream/:videoId/hls/master.m3u8', (req, res) => {
   // Express 4 leaves an async rejection unanswered (no error middleware hop),
   // and the fire-and-forget form below hides it as an unhandledRejection —
   // attach a terminal catch so the player gets a real 500 instead of hanging.
-  requestHlsMaster(res, req.params.videoId, parseHlsAudio(req.query.a), castToken(req.query.token)).catch(err => {
+  requestHlsMaster(res, req.params.videoId, castToken(req.query.token)).catch(err => {
     console.error('[hls-manifest] failed:', err)
     if (!res.headersSent) res.status(500).json({ success: false, error: 'HLS manifest unavailable' })
   })
 })
 
-// Media playlist for one variant (v0 is the highest tier, v3 the audio-only
-// rendition). hls.js resolves these against the master URL, so they arrive
-// without a query string.
+// Media playlist for one variant (v0 is the highest video tier; v10+n is the
+// audio rendition for track n). hls.js resolves these against the master URL,
+// so they arrive without a query string — the audio selector lives in the
+// master's EXT-X-MEDIA entries now.
 app.get('/video-stream/:videoId/hls/:variant/index.m3u8', async (req, res) => {
   const { videoId } = req.params
   const variant = parseHlsVariant(req.params.variant)
@@ -359,16 +360,15 @@ app.get('/video-stream/:videoId/hls/:variant/index.m3u8', async (req, res) => {
     res.status(404).json({ success: false, error: 'Not found' })
     return
   }
-  const audio = parseHlsAudio(req.query.a)
-  touchHlsActivity(videoId, audio)
-  const rootDir = getHlsRootDir(videoId, audio)
+  touchHlsActivity(videoId)
+  const rootDir = getHlsRootDir(videoId)
   bumpCacheAccess(rootDir)
   const playlistPath = path.join(rootDir, `v${variant}`, 'index.m3u8')
   // The playlist is rewritten in place on every segment completion; retry a
   // briefly before answering 404 to a player that is fetching it right now.
   for (let attempt = 0; ; attempt++) {
     try {
-      const text = decorateHlsUris(fs.readFileSync(playlistPath, 'utf8'), audio, castToken(req.query.token))
+      const text = appendHlsToken(fs.readFileSync(playlistPath, 'utf8'), castToken(req.query.token))
       res.writeHead(200, {
         'Content-Type': 'application/vnd.apple.mpegurl',
         'Content-Length': Buffer.byteLength(text),
@@ -406,9 +406,11 @@ app.get('/video-stream/:videoId/hls/:variant/:file', (req, res) => {
     res.status(404).json({ success: false, error: 'Not found' })
     return
   }
-  const audio = parseHlsAudio(req.query.a)
-  touchHlsActivity(videoId, audio)
-  const rootDir = getHlsRootDir(videoId, audio)
+  // `?a=` is validated and then ignored: one run holds every rendition now, so
+  // an old URL still addresses the same directory.
+  parseHlsAudio(req.query.a)
+  touchHlsActivity(videoId)
+  const rootDir = getHlsRootDir(videoId)
   const segPath = path.join(rootDir, `v${variant}`, file)
   // Defense in depth: resolve the final path and refuse anything outside the
   // HLS cache root before utimes/stat/read, even if a helper changes later.
@@ -449,9 +451,11 @@ app.get('/api/videos/:videoId/hls-status', (req, res) => {
   }
   // `q` is ignored: the ladder encodes every tier in one run. It stays accepted
   // so a page loaded before the upgrade keeps working.
-  const audio = parseHlsAudio(req.query.a)
-  const key = hlsJobKey(videoId, audio)
-  touchHlsActivity(videoId, audio)
+  // `?a=` (the old per-audio-track selector) is accepted and ignored for the
+  // same reason: every rendition lives in this one run.
+  parseHlsAudio(req.query.a)
+  const key = hlsJobKey(videoId)
+  touchHlsActivity(videoId)
   const progress = hlsProgress.get(key)
   if (progress) {
     res.json({ success: true, data: progress })
@@ -464,7 +468,7 @@ app.get('/api/videos/:videoId/hls-status', (req, res) => {
       running: false,
       percent: 0,
       speed: null,
-      done: hlsLadderCompleted(videoId, audio),
+      done: hlsLadderCompleted(videoId),
       // A cooled-down failure rides along so the player can explain why the
       // transcode button won't help right now.
       ...(cooled ? { error: cooled.error } : {}),
@@ -959,43 +963,44 @@ function softwareLadderBudget(): number {
   return Math.min(Math.max(configured, SOFTWARE_LADDER_MIN_RUNGS), SOFTWARE_LADDER_MAX_RUNGS)
 }
 
-// ABR ladder: every tier caps the long side without upscaling and is encoded
-// by the same ffmpeg run into one directory (master.m3u8 + v0/v1/v2/v3), so a
-// level switch swaps segment streams instead of restarting playback. Bitrate
-// targets are explicit so the master playlist carries real BANDWIDTH values.
-// The rungs actually encoded are chosen per source and encoder by
-// planLadderTiers() — low-resolution files and software encoders get fewer.
+// --- HLS route parameters ---
+// A ladder directory holds one variant directory per encoded video tier (v0 is
+// the highest) followed by one per audio rendition. ffmpeg numbers outputs in
+// `-var_stream_map` order, so a single-rung source publishes audio at v1 and a
+// two-rung one at v2; the indices are read from the master playlist rather than
+// assumed, and every one of them is addressable here. Older caches also had an
+// audio-only rendition at v3 (the old HLS_MAX_VARIANTS), which stays reachable
+// so a page loaded before the upgrade can finish its session.
 export type HlsQuality = '1080' | '720' | '480'
-const HLS_MAX_VARIANTS = LIVE_LADDER_TIERS.length
-// ffmpeg appends an audio-only playlist after the video variants, so the
-// highest index any request may name is one past the largest ladder. Directories
-// v0..v3 always exist; a shorter ladder simply leaves the highest ones empty.
-const HLS_AUDIO_VARIANT = HLS_MAX_VARIANTS
-// Media playlists arrive as `v0`, `v1`…; anything else (including traversal)
-// is rejected before a path is built from it.
+const HLS_MAX_VARIANTS = 16
+const HLS_MAX_AUDIO_TRACKS = 6
+// ffmpeg caps the ladder at 4 video outputs and the source at 6 audio tracks,
+// so 16 slots is already generous; the route accepts 0–15 to keep old
+// playlists working.
 function parseHlsVariant(raw: unknown): number | null {
-  const match = /^v(\d)$/.exec(String(raw))
+  const match = /^v(\d{1,2})$/.exec(String(raw))
   if (!match) return null
   const index = Number(match[1])
-  return index >= 0 && index <= HLS_AUDIO_VARIANT ? index : null
+  return index >= 0 && index < HLS_MAX_VARIANTS ? index : null
 }
-// Audio stream ordinal for `-map 0:a:<n>`. Native playback cannot switch audio
-// tracks, so a mismatch simply asks for a separate transcode tier.
+// One job per video now: every audio rendition is encoded by the same run, so
+// the audio ordinal is no longer part of the identity. It is still accepted on
+// the query string (`?a=N`) so a page loaded before the upgrade keeps working.
 function parseHlsAudio(raw: unknown): number {
   const value = Number(raw)
   return Number.isInteger(value) && value >= 0 && value <= 15 ? value : 0
 }
-// One job per (video, audio stream): every quality tier is encoded by the same
-// ffmpeg process now, so there is no per-tier key any more.
-const hlsJobKey = (videoId: string, audio: number) => `${videoId}:ladder:${audio}`
+const hlsJobKey = (videoId: string) => `${videoId}:ladder`
 
 export interface HlsProgress { percent: number; speed: number | null; running: boolean; done?: boolean; error?: string; degraded?: boolean }
 const hlsProgress = new Map<string, HlsProgress>()
 
 export interface HlsJob {
   videoId: string
-  /** Audio stream ordinal mapped by this run (`0:a:<audio>`). */
-  audio: number
+  /** Audio renditions this run encodes (one per source audio stream). */
+  audioTracks: number
+  /** Per-rendition ISO 639 codes (absent/empty when the source carries none). */
+  audioLanguages: string[]
   runId: string
   dir: string
   proc: ReturnType<typeof spawn> | null
@@ -1020,6 +1025,11 @@ export interface HlsJob {
 }
 const hlsJobs = new Map<string, HlsJob>()
 
+// Discovered audio-stream count per video, filled by the probe that starts a
+// ladder and dropped on invalidation. The fingerprint records it on disk, so a
+// cached ladder can be validated after a restart without probing.
+const hlsAudioTrackCounts = new Map<string, number>()
+
 // A source whose live transcode died inside ffmpeg (corrupt container, dead
 // stream) fails identically on every immediate retry — and every retry is a
 // full transcode attempt that the fallback panel button and hls.js manifest
@@ -1039,35 +1049,36 @@ function activeHlsFailureCooldown(key: string): { at: number; error: string } | 
   return entry
 }
 
-function hlsMasterPath(videoId: string, audio: number): string {
-  return path.join(getHlsRootDir(videoId, audio), 'master.m3u8')
+function hlsMasterPath(videoId: string): string {
+  return path.join(getHlsRootDir(videoId), 'master.m3u8')
 }
 
-function hlsVariantPlaylistPath(videoId: string, audio: number, index: number): string {
-  return path.join(getHlsRootDir(videoId, audio), `v${index}`, 'index.m3u8')
+function hlsVariantPlaylistPath(videoId: string, index: number): string {
+  return path.join(getHlsRootDir(videoId), `v${index}`, 'index.m3u8')
 }
 
 // A completed ladder is a self-contained VOD: ffmpeg writes #EXT-X-ENDLIST to
 // every variant playlist once the whole source has been converted, so the
 // highest tier is representative.
-function hlsLadderCompleted(videoId: string, audio: number): boolean {
+function hlsLadderCompleted(videoId: string): boolean {
   try {
-    return fs.readFileSync(hlsVariantPlaylistPath(videoId, audio, 0), 'utf8').includes('#EXT-X-ENDLIST')
+    return fs.readFileSync(hlsVariantPlaylistPath(videoId, 0), 'utf8').includes('#EXT-X-ENDLIST')
   } catch {
     return false
   }
 }
 
 // A completed ladder is self-describing but not self-validating: the cache key
-// is (videoId, audio) and videoId is a hash of the path, so replacing a file in
+// is the videoId and videoId is a hash of the path, so replacing a file in
 // place keeps the id. The stamp written next to the ladder records what the
 // bytes were and which settings produced them; a mismatch means the cached VOD
 // describes a different video and must never be served.
-const HLS_CACHE_VERSION = 2
+const HLS_CACHE_VERSION = 3
 const HLS_FINGERPRINT_FILE = 'source.json'
 // Bump whenever the rung policy changes: old ladders then fail the fingerprint
 // check and are rebuilt instead of serving a layout the player no longer expects.
-const HLS_LADDER_POLICY = 'source-aware-v1'
+// v2 ("one run per audio track") ladders are invalid by version alone.
+const HLS_LADDER_POLICY = 'shared-audio-v1'
 
 interface HlsSourceFingerprint {
   version: number
@@ -1079,10 +1090,13 @@ interface HlsSourceFingerprint {
   // the cache identity: a ladder built with one rung must not be served to a
   // player that expects three (and the other way round).
   softwareRungs: number
+  // How many audio renditions the run encoded. The master playlist names one
+  // per stream, so a source whose audio streams changed must rebuild too.
+  audioTracks: number
   ladder: string
 }
 
-function expectedHlsFingerprint(srcPath: string): HlsSourceFingerprint | null {
+function expectedHlsFingerprint(srcPath: string, audioTracks: number): HlsSourceFingerprint | null {
   try {
     const stat = fs.statSync(srcPath)
     const data = loadData()
@@ -1093,6 +1107,7 @@ function expectedHlsFingerprint(srcPath: string): HlsSourceFingerprint | null {
       encoder: data.convertEncoder ?? 'auto',
       quality: data.convertQuality ?? 19,
       softwareRungs: data.convertSoftwareRungs ?? SOFTWARE_LADDER_DEFAULT_RUNGS,
+      audioTracks: Math.min(Math.max(audioTracks, 0), HLS_MAX_AUDIO_TRACKS),
       ladder: HLS_LADDER_POLICY,
     }
   } catch {
@@ -1106,7 +1121,7 @@ function readHlsFingerprint(dir: string): HlsSourceFingerprint | null {
     if (parsed.version !== HLS_CACHE_VERSION
       || typeof parsed.size !== 'number' || typeof parsed.mtimeMs !== 'number'
       || typeof parsed.encoder !== 'string' || typeof parsed.quality !== 'number'
-      || typeof parsed.softwareRungs !== 'number'
+      || typeof parsed.softwareRungs !== 'number' || typeof parsed.audioTracks !== 'number'
       || typeof parsed.ladder !== 'string') return null
     return parsed as HlsSourceFingerprint
   } catch {
@@ -1122,49 +1137,61 @@ function sameFingerprint(actual: HlsSourceFingerprint | null, expected: HlsSourc
     && actual.encoder === expected.encoder
     && actual.quality === expected.quality
     && actual.softwareRungs === expected.softwareRungs
+    && actual.audioTracks === expected.audioTracks
     && actual.ladder === expected.ladder
+}
+
+// How many audio renditions the ladder for this video carries. The source is
+// probed once per play and the count lives only in memory (the fingerprint on
+// disk records it), so this never blocks a request on ffmpeg: an unknown count
+// reads as "one track", which is exactly what every single-audio source has.
+function audioTrackCountFor(videoId: string): number {
+  return hlsAudioTrackCounts.get(videoId) ?? 1
 }
 
 // True when the ladder directory (finished or still running) belongs to the
 // source file and settings as they are right now.
-function hlsFingerprintStillValid(videoId: string, audio: number, srcPath: string): boolean {
-  return sameFingerprint(readHlsFingerprint(getHlsRootDir(videoId, audio)), expectedHlsFingerprint(srcPath))
+function hlsFingerprintStillValid(videoId: string, srcPath: string): boolean {
+  return sameFingerprint(
+    readHlsFingerprint(getHlsRootDir(videoId)),
+    expectedHlsFingerprint(srcPath, audioTrackCountFor(videoId)),
+  )
 }
 
-function writeHlsFingerprint(dir: string, srcPath: string): void {
-  const fingerprint = expectedHlsFingerprint(srcPath)
+function writeHlsFingerprint(dir: string, srcPath: string, audioTracks: number): void {
+  const fingerprint = expectedHlsFingerprint(srcPath, audioTracks)
   if (!fingerprint) return
   try { fs.writeFileSync(path.join(dir, HLS_FINGERPRINT_FILE), JSON.stringify(fingerprint)) } catch { /* best effort */ }
 }
 
-function touchHlsActivity(videoId: string, audio: number): void {
-  const job = hlsJobs.get(hlsJobKey(videoId, audio))
+function touchHlsActivity(videoId: string): void {
+  const job = hlsJobs.get(hlsJobKey(videoId))
   if (job) job.lastActivity = Date.now()
 }
 
 // Wipes the only state a finished-but-never-completed run can leave: a
 // directory whose EVENT playlists have no ENDLIST. Called before a fresh
 // transcode starts and once at server startup.
-function removeUnfinishedHlsDir(videoId: string, audio: number): void {
-  try { fs.rmSync(getHlsRootDir(videoId, audio), { recursive: true, force: true }) } catch { /* best effort */ }
-  hlsProgress.delete(hlsJobKey(videoId, audio))
+function removeUnfinishedHlsDir(videoId: string): void {
+  try { fs.rmSync(getHlsRootDir(videoId), { recursive: true, force: true }) } catch { /* best effort */ }
+  hlsProgress.delete(hlsJobKey(videoId))
 }
 
 function settleHlsJob(job: HlsJob, ok: boolean, error?: string): void {
   if (job.settled) return
   job.settled = true
   if (job.idleTimer) { clearInterval(job.idleTimer); job.idleTimer = null }
-  const key = hlsJobKey(job.videoId, job.audio)
+  const key = hlsJobKey(job.videoId)
   if (hlsJobs.get(key) === job) hlsJobs.delete(key)
   const degradedFlag = job.softwareFallback ? { degraded: true } : {}
-  if (ok && hlsLadderCompleted(job.videoId, job.audio)) {
+  if (ok && hlsLadderCompleted(job.videoId)) {
     // A successful run is self-describing (the playlists carry ENDLIST), so
     // the progress entry may expire; the poll falls back to the ladder.
     setTerminalProgress(hlsProgress, key, { percent: 100, speed: null, running: false, done: true, ...degradedFlag })
     hlsFailureCooldowns.delete(key)
     enforceCacheLimitQuietly()
   } else {
-    removeUnfinishedHlsDir(job.videoId, job.audio)
+    removeUnfinishedHlsDir(job.videoId)
     setTerminalProgress(hlsProgress, key, { percent: 0, speed: null, running: false, error: error ?? 'Transcoding failed', ...degradedFlag })
     if (!job.abortReason) {
       const failure = { at: Date.now(), error: error ?? 'Transcoding failed' }
@@ -1186,24 +1213,22 @@ function startHlsTranscode(
   videoId: string,
   srcPath: string,
   durationSeconds: number | undefined,
-  audio: number,
   options: { prewarm?: boolean } = {},
 ): HlsJob {
-  const key = hlsJobKey(videoId, audio)
+  const key = hlsJobKey(videoId)
   const existing = hlsJobs.get(key)
   if (existing) return existing
-  const dir = getHlsRootDir(videoId, audio)
+  const dir = getHlsRootDir(videoId)
   fs.mkdirSync(dir, { recursive: true })
-  // ffmpeg never creates the variant subdirectories itself: create every one
-  // it will write, including the audio-only rendition.
-  for (let index = 0; index <= HLS_AUDIO_VARIANT; index += 1) {
+  // ffmpeg never creates the output subdirectories itself. Create every video
+  // variant directory the ladder can produce and every rendition slot the route
+  // can address (the audio outputs follow the video ones in ffmpeg's numbering,
+  // and a stale direct request may still name an older slot).
+  for (let index = 0; index < HLS_MAX_VARIANTS; index += 1) {
     fs.mkdirSync(path.join(dir, `v${index}`), { recursive: true })
   }
-  // Stamp the source before any segment exists: a later request can then tell
-  // this run (or the finished VOD it becomes) apart from a replaced file.
-  writeHlsFingerprint(dir, srcPath)
   const job: HlsJob = {
-    videoId, audio, runId: Date.now().toString(36), dir,
+    videoId, audioTracks: 1, audioLanguages: [], runId: Date.now().toString(36), dir,
     proc: null, launched: false, settled: false, abortReason: null,
     lastActivity: Date.now(), idleTimer: null,
     softwareFallback: false, lastErrorTail: '', manifestWaiters: 0,
@@ -1243,6 +1268,26 @@ function startHlsTranscode(
         // picks hardware acceleration up.
         const availableEncoders = hasSettledEncoderProbe() ? cachedEncoders() : []
         if (!hasSettledEncoderProbe()) void probeEncoders().catch(() => { /* next play re-probes */ })
+        // Count every audio stream the source carries: the ladder encodes one
+        // rendition per stream in this single run, so switching audio later
+        // costs a playlist switch and no video encode at all. A probe with no
+        // usable reading keeps the single-track assumption (a timeout must not
+        // silently drop an alternate language), and the fingerprint records
+        // the same number, so a later play with a real reading rebuilds.
+        const probedTracks = info.codec || info.duration
+          ? (info.audioStreams?.length ?? 0)
+          : 1
+        const audioTracks = Math.min(Math.max(probedTracks, 0), HLS_MAX_AUDIO_TRACKS)
+        job.audioTracks = audioTracks
+        job.audioLanguages = (info.audioStreams ?? [])
+          .slice(0, audioTracks)
+          .map(stream => /^[a-z]{2,3}$/i.test(stream.language ?? '') ? stream.language!.toLowerCase() : '')
+        hlsAudioTrackCounts.set(videoId, audioTracks)
+        // Stamp the source before any segment exists: a later request can then
+        // tell this run (or the finished VOD it becomes) apart from a replaced
+        // file. Writing it here (not before the probe) means the audio count is
+        // part of the stamp.
+        writeHlsFingerprint(dir, srcPath, audioTracks)
         const data = loadData()
         planInput = {
           encoder: data.convertEncoder ?? 'auto',
@@ -1307,7 +1352,10 @@ function startHlsTranscode(
       releaseFfmpegSlot()
     }
     // Every variant maps the same decoded source stream, and ffmpeg splits it
-    // internally, so the ladder costs one decode and three encodes.
+    // internally, so the ladder costs one decode and N encodes. Variants carry
+    // video only: audio lives in the separate renditions below, so the same
+    // segment bytes are shared by every audio track — switching audio is a
+    // playlist switch, never a re-encode.
     const variantArgs = activePlan.variants.flatMap((variant, index) => [
       // Capital -map 0:V:0 for the same reason as the remux path: embedded
       // cover art is a real "Video: mjpeg (attached pic)" stream, and a file
@@ -1316,19 +1364,37 @@ function startHlsTranscode(
       ...variant.videoArgs,
       `-filter:v:${index}`, variant.filterChain,
     ])
+    // One audio rendition per source stream, written after the video tiers.
+    // MPEG-TS carries AAC and MP3; a single MP3 track is copied bit-exact (the
+    // old behaviour), everything else — and every multi-track source, where one
+    // incompatible codec would force a re-encode anyway — becomes AAC stereo.
+    const copyAudio = job.audioTracks === 1 && activePlan.audioArgs.includes('copy')
+    const audioArgs = job.audioTracks > 0
+      ? Array.from({ length: job.audioTracks }, (_unused, track) => {
+          if (copyAudio) return ['-map', `0:a:${track}`, `-c:a:${track}`, 'copy']
+          return [
+            '-map', `0:a:${track}`,
+            `-c:a:${track}`, 'aac', `-b:a:${track}`, '128k', `-ac:a:${track}`, '2',
+          ]
+        }).flat()
+      : []
+    // The default tag names the first rendition so a native HLS player (Safari,
+    // a TV) starts with the original language rather than its own preference.
+    // The source's language metadata travels into the master's EXT-X-MEDIA
+    // entries, which is what the player's audio menu labels itself from.
     const streamMap = [
-      ...activePlan.variants.map((_, index) => `v:${index},agroup:aud`),
-      // The audio group entry carries the shared AAC track; without it ffmpeg
-      // reports "Unable to find mapping variant stream".
-      'a:0,agroup:aud,default:yes',
+      ...activePlan.variants.map((_, index) => `v:${index}`),
+      ...Array.from({ length: job.audioTracks }, (_unused, track) => {
+        const language = job.audioLanguages[track]
+        return `a:${track},agroup:aud${track === 0 ? ',default:yes' : ''}${language ? `,language:${language}` : ''}`
+      }),
     ].join(' ')
     const proc = spawn(ffmpegPath, [
       '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
       ...activePlan.inputColorArgs,
       '-i', toExternalPath(srcPath),
       ...variantArgs,
-      '-map', `0:a:${audio}?`,
-      ...activePlan.audioArgs,
+      ...audioArgs,
       // -sn is a hard constraint, not a preference: MPEG-TS carries only
       // bitmap subtitles (DVB), so text tracks (SRT/ASS) cannot ride along.
       // Both sidecar and embedded text subtitles reach the player as external
@@ -1341,9 +1407,11 @@ function startHlsTranscode(
       '-hls_playlist_type', 'event',
       '-hls_segment_type', 'mpegts',
       '-hls_flags', 'independent_segments+temp_file',
-      // %v is the variant index ffmpeg assigns in stream-map order, so the
-      // master playlist points at v0/index.m3u8, v1/index.m3u8, … and every
-      // level shares the same segment timeline.
+      // %v is the output index ffmpeg assigns in stream-map order: the video
+      // tiers take v0…v{variantCount-1} and the audio renditions follow them.
+      // The master playlist points at exactly those directories, so a viewer
+      // reads the rendition index from the playlist instead of assuming one.
+      // Every rendition shares the same segment timeline.
       '-var_stream_map', streamMap,
       '-master_pl_name', 'master.m3u8',
       '-hls_segment_filename', toExternalPath(path.join(dir, 'v%v', `seg${job.runId}_%05d.ts`)),
@@ -1475,12 +1543,12 @@ export function prewarmHlsTranscode(
   durationSeconds: number | undefined,
   codecHint?: string,
 ): HlsPrewarmResult {
-  const key = hlsJobKey(videoId, 0)
+  const key = hlsJobKey(videoId)
   // Somebody is already transcoding this file: their run is the prewarm.
   if (hlsJobs.has(key)) return { started: false, reason: 'running', videoId }
   if (!fs.existsSync(srcPath)) return { started: false, reason: 'missing', videoId }
-  ensureFreshHlsState(videoId, 0, srcPath)
-  if (hlsLadderCompleted(videoId, 0) && hlsFingerprintStillValid(videoId, 0, srcPath)) {
+  ensureFreshHlsState(videoId, srcPath)
+  if (hlsLadderCompleted(videoId) && hlsFingerprintStillValid(videoId, srcPath)) {
     return { started: false, reason: 'cached', videoId }
   }
   const codec = (loadData().videoMeta[videoId]?.codec ?? codecHint ?? '').toLowerCase()
@@ -1489,40 +1557,35 @@ export function prewarmHlsTranscode(
   // Do not take a slot a viewer may need: on a software-only machine there is
   // exactly one, and a head start is worth less than a stream that starts now.
   if (hlsJobs.size >= hlsMaxConcurrent()) return { started: false, reason: 'busy', videoId }
-  startHlsTranscode(videoId, srcPath, durationSeconds, 0, { prewarm: true })
+  startHlsTranscode(videoId, srcPath, durationSeconds, { prewarm: true })
   return { started: true, reason: 'started', videoId }
 }
 
 // A directory left behind by a crashed server or an abandoned run holds an
 // EVENT playlist that can never finish — wipe it so a fresh play re-transcodes.
 // Finished ladders survive only while their source fingerprint still matches.
-function ensureFreshHlsState(videoId: string, audio: number, srcPath: string): void {
-  if (hlsJobs.has(hlsJobKey(videoId, audio))) return
-  if (!fs.existsSync(getHlsRootDir(videoId, audio))) return
-  if (!hlsLadderCompleted(videoId, audio)) {
-    removeUnfinishedHlsDir(videoId, audio)
+function ensureFreshHlsState(videoId: string, srcPath: string): void {
+  if (hlsJobs.has(hlsJobKey(videoId))) return
+  if (!fs.existsSync(getHlsRootDir(videoId))) return
+  if (!hlsLadderCompleted(videoId)) {
+    removeUnfinishedHlsDir(videoId)
     return
   }
-  if (!hlsFingerprintStillValid(videoId, audio, srcPath)) removeUnfinishedHlsDir(videoId, audio)
+  if (!hlsFingerprintStillValid(videoId, srcPath)) removeUnfinishedHlsDir(videoId)
 }
 
-// Relative URIs lose the query string when a browser resolves them, so the
-// audio selector has to be re-attached to every URI the server hands out.
-// Without this an alternate audio track would ask for the default track's
-// playlists and segments (or 404) the moment hls.js resolves `v3/index.m3u8`.
 function castToken(raw: unknown): string {
   return typeof raw === 'string' ? raw : ''
 }
 
-// Appends the audio selector and/or the cast token to every URI a playlist
-// emits. The token must travel on segments too: a TV resolves them itself and
-// never carries the session cookie.
-function decorateHlsUris(text: string, audio: number, token = ''): string {
-  const params: string[] = []
-  if (audio > 0) params.push(`a=${audio}`)
-  if (token) params.push(`token=${encodeURIComponent(token)}`)
-  if (params.length === 0) return text
-  const append = (target: string) => `${target}${target.includes('?') ? '&' : '?'}${params.join('&')}`
+// Appends the cast token to every URI a playlist emits. The token must travel
+// on segments too: a TV resolves them itself and never carries the session
+// cookie. Audio is part of the master playlist now, so no selector needs to be
+// re-attached — a rendition URI is already a distinct path.
+function appendHlsToken(text: string, token = ''): string {
+  if (!token) return text
+  const query = `token=${encodeURIComponent(token)}`
+  const append = (target: string) => `${target}${target.includes('?') ? '&' : '?'}${query}`
   return text
     .split('\n')
     .map(line => {
@@ -1538,17 +1601,16 @@ function decorateHlsUris(text: string, audio: number, token = ''): string {
     .join('\n')
 }
 
-async function answerHlsMaster(res: express.Response, videoId: string, audio: number, token = ''): Promise<void> {
-  bumpCacheAccess(getHlsRootDir(videoId, audio))
+async function answerHlsMaster(res: express.Response, videoId: string, token = ''): Promise<void> {
+  bumpCacheAccess(getHlsRootDir(videoId))
   // The master is written once, before the first segment; reading it can still
   // race that write, so retry briefly before giving up.
   for (let attempt = 0; ; attempt++) {
     try {
       // ffmpeg writes the variant URIs with Windows separators on Windows.
       // Browsers resolve them as URLs, where a backslash is not a separator.
-      const text = decorateHlsUris(
-        fs.readFileSync(hlsMasterPath(videoId, audio), 'utf8').replace(/\\/g, '/'),
-        audio,
+      const text = appendHlsToken(
+        fs.readFileSync(hlsMasterPath(videoId), 'utf8').replace(/\\/g, '/'),
         token,
       )
       res.writeHead(200, {
@@ -1570,22 +1632,27 @@ async function answerHlsMaster(res: express.Response, videoId: string, audio: nu
   }
 }
 
-async function requestHlsMaster(res: express.Response, videoId: string, audio: number, token = ''): Promise<void> {
+async function requestHlsMaster(res: express.Response, videoId: string, token = ''): Promise<void> {
   const resolved = lookupVideoRaw(videoId)
   if (!resolved) {
     res.status(404).json({ success: false, error: 'Video not found' })
     return
   }
-  const key = hlsJobKey(videoId, audio)
+  const key = hlsJobKey(videoId)
   // A run started under the old bytes/settings cannot be trusted either: stop
-  // it before the checks below, which would otherwise just join it.
+  // it before the checks below, which would otherwise just join it. The stamp
+  // is written by the planning stage, after the probe that counts the audio
+  // tracks — a brand-new job may legitimately have no stamp yet (a second
+  // viewer arriving during that window must not abandon the first one's run).
   const runningJob = hlsJobs.get(key)
-  if (runningJob && !hlsFingerprintStillValid(videoId, audio, resolved.path)) {
+  if (runningJob
+    && readHlsFingerprint(getHlsRootDir(videoId)) !== null
+    && !hlsFingerprintStillValid(videoId, resolved.path)) {
     abandonHlsJob(runningJob, 'The source file or the transcode settings changed')
   }
-  ensureFreshHlsState(videoId, audio, resolved.path)
-  if (hlsLadderCompleted(videoId, audio)) {
-    await answerHlsMaster(res, videoId, audio, token)
+  ensureFreshHlsState(videoId, resolved.path)
+  if (hlsLadderCompleted(videoId)) {
+    await answerHlsMaster(res, videoId, token)
     return
   }
   // A recent genuine failure (ffmpeg died on the source) blocks immediate
@@ -1630,13 +1697,13 @@ async function requestHlsMaster(res: express.Response, videoId: string, audio: n
     }
   }
   const duration = loadData().videoMeta[videoId]?.duration
-  const job = startHlsTranscode(videoId, resolved.path, duration, audio)
+  const job = startHlsTranscode(videoId, resolved.path, duration)
   // A viewer is here: this is no longer a head start but a live stream, so
   // the job goes back on the normal watch clock.
   job.prewarm = false
   job.manifestWaiters += 1
   try {
-    touchHlsActivity(videoId, audio)
+    touchHlsActivity(videoId)
     // A player that navigates away while this request still waits for the first
     // segment must not keep the job alive: the 200ms touch below would otherwise
     // refresh the idle clock for the full 30 seconds and hold one of the two HLS
@@ -1662,12 +1729,12 @@ async function requestHlsMaster(res: express.Response, videoId: string, audio: n
       // highest tier, encoded first in the same pass as the others.
       const firstSegment = path.join(job.dir, 'v0', `seg${job.runId}_00000.ts`)
       if (fs.existsSync(firstSegment)) {
-        await answerHlsMaster(res, videoId, audio, token)
+        await answerHlsMaster(res, videoId, token)
         return
       }
       // The player is right here waiting for the stream — that is activity too,
       // or a slow-to-start run would be abandoned mid-startup.
-      touchHlsActivity(videoId, audio)
+      touchHlsActivity(videoId)
       if (job.settled) {
         const reason = hlsProgress.get(key)?.error ?? 'The live transcode could not start'
         res.status(503).json({ success: false, error: reason })
@@ -2991,13 +3058,13 @@ app.get('/api/shots/:videoId/:index', (req, res) => {
 // The startup sweep and shutdown kill live here because the HLS state they
 // touch is module-private; the entry point calls them at the same spots the
 // single-file version did.
-// One ladder directory per (video, audio stream): `<id>` or `<id>-a<n>`.
-// Per-tier directories from older builds (`<id>-p720`) are deliberately not
-// recognised here — the startup sweep deletes them, because the ladder replaced
-// them and nothing can serve them any more.
-function hlsDirTier(name: string): { videoId: string; audio: number } | null {
-  const match = /^(v_[a-z0-9]{1,16})(?:-a(\d{1,2}))?$/.exec(name)
-  return match ? { videoId: match[1], audio: Number(match[2] ?? 0) } : null
+// One ladder directory per video: `<id>`. Alternate-audio directories
+// (`<id>-a<n>`) belong to the pre-shared-audio builds, and per-tier directories
+// (`<id>-p720`) to even older ones. Neither can be served any more, so the
+// sweep removes them instead of leaving gigabytes of stale segments behind.
+function hlsDirTier(name: string): { videoId: string } | null {
+  const match = /^(v_[a-z0-9]{1,16})(?:-a\d{1,2})?$/.exec(name)
+  return match ? { videoId: match[1] } : null
 }
 
 export function cleanupStaleHlsDirs(): number {
@@ -3011,8 +3078,14 @@ export function cleanupStaleHlsDirs(): number {
         try { fs.rmSync(dir, { recursive: true, force: true }); wiped++ } catch { /* best effort */ }
         continue
       }
+      // An old per-audio directory is unreachable now that the master carries
+      // every rendition: a play rebuilds the shared ladder in one run.
+      if (/^v_[a-z0-9]{1,16}-a\d{1,2}$/.test(entry.name)) {
+        try { fs.rmSync(dir, { recursive: true, force: true }); wiped++ } catch { /* best effort */ }
+        continue
+      }
       const tier = hlsDirTier(entry.name)
-      if (tier && !hlsLadderCompleted(tier.videoId, tier.audio)) {
+      if (tier && !hlsLadderCompleted(tier.videoId)) {
         try { fs.rmSync(dir, { recursive: true, force: true }); wiped++ } catch { /* best effort */ }
       }
     }

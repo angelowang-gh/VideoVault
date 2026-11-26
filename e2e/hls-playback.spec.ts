@@ -48,7 +48,7 @@ test.describe('HLS playback', () => {
 
     // The menu advertises the heights the master actually published: a 320x240
     // source trims the ladder to one 240p rung, never a cosmetic 1080p.
-    await expect(qualityButton(page)).toHaveText(/^Auto · 240p/)
+    await expect(qualityButton(page)).toHaveText(/^Auto \u00b7 240p/)
 
     await expectPlaybackToAdvance(page)
   })
@@ -61,7 +61,7 @@ test.describe('HLS playback', () => {
     // that is also the real flow (watching, then locking a quality).
     await qualityButton(page).click()
     await page.getByRole('button', { name: /^Auto/ }).click()
-    await expect(qualityButton(page)).toHaveText(/^Auto · 240p/)
+    await expect(qualityButton(page)).toHaveText(/^Auto \u00b7 240p/)
 
     await qualityButton(page).click()
     const impossibleRungs = await page.getByRole('button', { name: /^(1080|720|480)p/ }).count()
@@ -72,19 +72,62 @@ test.describe('HLS playback', () => {
     await expectPlaybackToAdvance(page)
   })
 
-  test('switching audio restarts the ladder on the chosen track', async ({ page, request }) => {
-    await waitForLibrary(request)
+  test('switching audio reuses the shared ladder instead of re-encoding the video', async ({ page, request }) => {
+    const videos = await waitForLibrary(request)
+    const bilingual = videos.find(video => video.name === 'e2e-bilingual.mp4')
+    expect(bilingual, 'the seeded bilingual clip must exist').toBeTruthy()
+
+    // The request listener has to be attached *before* the player opens: hls.js
+    // starts buffering immediately and a short clip may be fully fetched by the
+    // time track discovery finishes.
+    const videoSegments: string[] = []
+    const renditionPlaylists: string[] = []
+    let audioRenditions: string[] = []
+    // The master names the rendition directories, and it arrives before hls.js
+    // asks for them — read them out of the response instead of probing with an
+    // extra server request (which would start a second job on a cold server).
+    page.on('response', response => {
+      if (!/\/hls\/master\.m3u8/.test(response.url())) return
+      void response.text().then(text => {
+        audioRenditions = [
+          ...text.matchAll(/#EXT-X-MEDIA:TYPE=AUDIO[^\n]*URI="(v\d+)\/index\.m3u8"/g),
+        ].map(match => match[1])
+      }).catch(() => {})
+    })
+    page.on('request', req => {
+      const url = req.url()
+      if (/\/hls\/v\d+\/seg[a-z0-9]+_\d{5}\.ts/.test(url)) videoSegments.push(new URL(url).pathname)
+      const playlist = url.match(/\/hls\/(v\d+)\/index\.m3u8/)
+      if (playlist && audioRenditions.includes(playlist[1])) renditionPlaylists.push(playlist[1])
+    })
+
     await openPlayer(page, 'e2e-bilingual.mp4')
 
     const audioButton = page.locator('button[title="Audio track"]')
     // Track discovery is an async ffprobe behind /tracks; the menu renders once
-    // it lands.
+    // it lands. Until a track is picked, the source's own MP4 plays natively —
+    // picking a non-default track is what hands playback to the live ladder
+    // (its master carries every rendition of the source).
     await expect(audioButton).toHaveText(/en/, { timeout: 30_000 })
     await audioButton.click()
     await page.getByRole('button', { name: /^Japanese/ }).click()
 
     await expect(audioButton).toHaveText(/ja/)
     await expectPlaybackToAdvance(page)
+
+    // The menu really drove hls.js: the chosen audio rendition playlist was
+    // fetched in place.
+    await expect.poll(() => renditionPlaylists.length, { timeout: 30_000 }).toBeGreaterThan(0)
+    expect(new Set(renditionPlaylists).size).toBe(1)
+
+    // The ladder reuses one run: every video segment belongs to the same
+    // transcode. A regression that restarted the transcode per audio track
+    // (or reloaded the stream into a second ladder) shows up as a second run
+    // token — or as a fresh set of segment names nobody asked for.
+    await expect.poll(() => videoSegments.length, { timeout: 30_000 }).toBeGreaterThan(0)
+    await page.waitForTimeout(1500)
+    const runTokens = new Set(videoSegments.map(url => url.match(/seg([a-z0-9]+)_\d{5}\.ts/)?.[1]))
+    expect(runTokens.size, `all segments must come from one transcode run (got ${JSON.stringify([...runTokens])})`).toBe(1)
   })
 
   test('a failing HLS manifest falls back to native playback', async ({ page, request }) => {
@@ -118,3 +161,4 @@ test.describe('HLS playback', () => {
     await expectPlaybackToAdvance(page)
   })
 })
+

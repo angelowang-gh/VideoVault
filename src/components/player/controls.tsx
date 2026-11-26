@@ -444,13 +444,17 @@ export function SubtitleMenu({ tracks, value, onPick, offset, onNudgeOffset, onR
   )
 }
 
-// Audio picker for multi-track sources. Native playback cannot switch tracks,
-// so a non-default choice starts the live transcode where the server maps that
-// audio stream; the caller owns that decision.
-export function AudioMenu({ tracks, value, onPick }: {
+// Audio picker for multi-track sources. The tracks are HLS renditions now, so a
+// choice switches the running stream in place (no reload, no second transcode).
+// Safari's native HLS path cannot pin a rendition through the element, so the
+// menu is disabled there with the reason in its tooltip rather than pretending
+// the click did something.
+export function AudioMenu({ tracks, value, onPick, disabled = false, disabledReason }: {
   tracks: AudioTrackInfo[]
   value: number
-  onPick: (audioIndex: number) => void
+  onPick: (audioIndex: number, language?: string) => void
+  disabled?: boolean
+  disabledReason?: string
 }) {
   const [open, setOpen] = useState(false)
   if (tracks.length < 2) return null
@@ -458,10 +462,11 @@ export function AudioMenu({ tracks, value, onPick }: {
     <div className="relative" onKeyDown={e => { if (e.key === 'Escape' && open) { e.stopPropagation(); setOpen(false) } }}>
       <button
         onClick={() => setOpen(!open)}
-        title="Audio track"
+        disabled={disabled}
+        title={disabled ? (disabledReason ?? 'Switching audio is not available in this player') : 'Audio track'}
         aria-haspopup="menu"
         aria-expanded={open}
-        className="flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
+        className="flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:text-muted-foreground"
       >
         <Languages className="h-4 w-4" />
         {tracks[value]?.language ?? value + 1}
@@ -474,7 +479,7 @@ export function AudioMenu({ tracks, value, onPick }: {
             {tracks.map(track => (
               <button
                 key={track.index}
-                onClick={() => { onPick(track.index); setOpen(false) }}
+                onClick={() => { onPick(track.index, track.language ?? undefined); setOpen(false) }}
                 className={MENU_ITEM_CLS(value === track.index)}
               >
                 <span className="truncate">{track.label}</span>

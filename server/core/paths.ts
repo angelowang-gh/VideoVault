@@ -96,18 +96,21 @@ function getRemuxPath(videoId: string): string {
 function getSubtitleDir(videoId: string): string {
   return path.join(SUBTITLE_DIR, videoId)
 }
-// One directory per (video, audio stream) holds the whole ABR ladder:
-// master.m3u8 plus v0/…v2/ variant playlists and segments (and v3/ for the
-// audio-only rendition). Every tier is encoded by a single ffmpeg run, so a
-// viewer can switch levels mid-playback without restarting from zero.
-// Older builds cached one directory per tier (-p720, -p480); those names are
-// still discovered so purge/move code cleans them up, but nothing writes them.
+// One directory per video holds the whole ABR ladder: master.m3u8 plus
+// v0/…v2/ video variant playlists and segments, and v10+n/ audio renditions
+// (one per source audio stream). Every rendition is encoded by a single ffmpeg
+// run, so a viewer can switch levels or audio tracks mid-playback without
+// restarting from zero — and an alternate audio track shares the video bytes
+// instead of re-encoding them.
+// Older builds cached one directory per tier (-p720, -p480) and one per audio
+// stream (<id>-a<n>); those names are still discovered so purge/move code
+// cleans them up, but nothing writes them.
 const HLS_LEGACY_TIER_SUFFIXES = ['-p720', '-p480']
-function getHlsRootDir(videoId: string, audio = 0): string {
-  return path.join(HLS_DIR, audio > 0 ? `${videoId}-a${audio}` : videoId)
+function getHlsRootDir(videoId: string): string {
+  return path.join(HLS_DIR, videoId)
 }
 function getAllHlsDirs(videoId: string): string[] {
-  const dirs = [getHlsRootDir(videoId, 0)]
+  const dirs = [getHlsRootDir(videoId)]
   // Alternate-audio and legacy per-tier directories are only discoverable on
   // disk (their count depends on the source), so purge/move operations gather
   // them here as well.

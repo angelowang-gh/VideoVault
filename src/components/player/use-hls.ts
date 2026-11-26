@@ -13,6 +13,21 @@ import type { HlsTranscodeStatus } from '@/lib/types'
 // Levels are addressed by their real height: the server trims the ladder per
 // source (a 480p file may publish a single 854x480 rung, a software encoder
 // only two), so a fixed 1080/720/480 list would offer levels that do not exist.
+//
+// Audio is a rendition group in that same master playlist: every source audio
+// stream is encoded next to the video tiers, in the one run, over the same
+// segment timeline. Switching tracks is therefore an in-place hls.js operation
+// — no reload, no seek, and no second video encode server-side.
+
+// The event names this hook listens to, mirrored from hls.js' Events enum. The
+// real instance carries the full API; keeping the surface small here is what
+// lets the module stay lazily imported.
+const EVENTS = {
+  MANIFEST_PARSED: 'hlsManifestParsed',
+  AUDIO_TRACKS_UPDATED: 'hlsAudioTracksUpdated',
+  LEVEL_SWITCHED: 'hlsLevelSwitched',
+  ERROR: 'hlsError',
+} as const
 
 // Minimal shape of the hls.js instance this hook touches; the module is loaded
 // lazily, so importing its class type here would pull it into the main bundle.
@@ -20,7 +35,15 @@ interface HlsHandle {
   currentLevel: number
   startLevel: number
   levels: Array<{ height: number }>
+  audioTracks: Array<{ name?: string; lang?: string }>
+  audioTrack: number
   destroy: () => void
+  on: (event: string, listener: (event: string, data: { level?: number; fatal?: boolean }) => void) => void
+}
+
+interface HlsAudioTrack {
+  name?: string
+  lang?: string
 }
 
 // Index of the highest level at or below `height`, falling back to the lowest.
@@ -31,6 +54,19 @@ function levelIndexForHeight(levels: Array<{ height: number }>, height: number):
     if (levelHeight > 0 && levelHeight <= height && (best < 0 || levelHeight > levels[best].height)) best = index
   }
   return best >= 0 ? best : Math.max(0, levels.length - 1)
+}
+
+// hls.js lists the renditions in master-playlist order, which is the source's
+// `-map 0:a:<n>` order — the same ordinal the audio menu uses. A track without
+// a matching index (a master built before the shared ladder, or a rendition
+// group hls.js filtered) falls back to the language tag, then to no switch.
+function audioIndexForTracks(tracks: HlsAudioTrack[], ordinal: number, language?: string): number {
+  if (ordinal < tracks.length) return ordinal
+  if (language) {
+    const byLanguage = tracks.findIndex(track => track.lang?.toLowerCase() === language.toLowerCase())
+    if (byLanguage >= 0) return byLanguage
+  }
+  return -1
 }
 
 export function useHlsPlayback(
@@ -50,12 +86,17 @@ export function useHlsPlayback(
   const qualityRef = useRef(720)
   // Kept for the retarget effect: the level list only changes on manifest parse.
   const levelsRef = useRef<Array<{ height: number }>>([])
-  // Audio stream ordinal mapped by the server-side transcode. Switching tracks
-  // means a different ffmpeg mapping, so it gets its own cache and reload.
+  // Audio stream ordinal selected in the menu. The renditions all live in the
+  // master playlist now, so this is a selection, not a cache key.
   const [audio, setAudioState] = useState(0)
+  // A pick that arrives before MANIFEST_PARSED (the menu is rendered from the
+  // server-side track list, the master may still be in flight) is remembered
+  // and applied once hls.js knows its renditions.
+  const pendingAudioRef = useRef<number | null>(null)
+  const audioLanguageRef = useRef<string | undefined>(undefined)
   const [hlsStatus, setHlsStatus] = useState<HlsTranscodeStatus | null>(null)
   // The tier hls.js is actually playing right now. Under Auto it moves as ABR
-  // reacts to the buffer, so the menu can show "Auto · 720p" instead of only
+  // reacts to the buffer, so the menu can show "Auto 路 720p" instead of only
   // the tier the session started on.
   const [activeTier, setActiveTier] = useState<number | null>(null)
   // The server's reason for the last transcode failure (cooldown text rides
@@ -64,11 +105,19 @@ export function useHlsPlayback(
   const [lastError, setLastError] = useState<string | null>(null)
   const onUnplayableRef = useRef(onUnplayable)
   onUnplayableRef.current = onUnplayable
-  // Only an audio switch reloads the stream (a different ffmpeg mapping); this
-  // resumes at the moment of the switch instead of restarting from zero.
+  // Only a source-level reload (a new video) needs the resume position now;
+  // audio and quality both switch in place.
   const pendingSeekRef = useRef<number | null>(null)
-  // The live hls.js instance, so a quality change can retarget it in place.
+  // The live hls.js instance, so a quality or audio change can retarget it.
   const hlsRef = useRef<HlsHandle | null>(null)
+  // True when the master published more than one audio rendition: the menu can
+  // switch tracks in place. Safari's native HLS path cannot, and a single-audio
+  // source has nothing to switch to.
+  const [audioSwitchable, setAudioSwitchable] = useState(false)
+  // True while the element itself is playing the master (Safari's native HLS).
+  // hls.js never sets this, so the audio menu can tell "no switch by design"
+  // apart from "the rendition list has not parsed yet".
+  const [nativeHls, setNativeHls] = useState(false)
 
   const markUnplayable = useCallback(() => {
     setHlsMode(false)
@@ -85,6 +134,9 @@ export function useHlsPlayback(
     setLevels([])
     levelsRef.current = []
     setAudioState(0)
+    pendingAudioRef.current = null
+    audioLanguageRef.current = undefined
+    setAudioSwitchable(false)
     setHlsStatus(null)
     setActiveTier(null)
     setLastError(null)
@@ -92,14 +144,15 @@ export function useHlsPlayback(
 
   // Live-transcode status: drives the progress chip, and the polling itself is
   // what keeps the server-side transcode alive (it stops when nobody watches).
-  // One job per (video, audio track) now, so the tier is not part of the key.
+  // One job per video now, so neither the tier nor the audio track is part of
+  // the key.
   const [hlsSettled, setHlsSettled] = useState(false)
-  useEffect(() => { setHlsSettled(false) }, [hlsMode, videoId, audio])
+  useEffect(() => { setHlsSettled(false) }, [hlsMode, videoId])
   useEffect(() => { if (!hlsMode || !videoId) setHlsStatus(null) }, [hlsMode, videoId])
 
   const pollHlsStatus = () => {
     if (!hlsMode || !videoId) return
-    api.getHlsStatus(videoId, undefined, audio)
+    api.getHlsStatus(videoId)
       .then(s => {
         setHlsStatus(s)
         if (s.done) setHlsSettled(true)
@@ -121,14 +174,15 @@ export function useHlsPlayback(
   // Attach hls.js once the ladder exists. The first manifest fetch both starts
   // the server-side transcode and waits for the first segment, so hls.js
   // receives a playable master instead of an empty live manifest it would have
-  // to stall and retry on. Re-runs only when the audio track changes.
+  // to stall and retry on. Re-runs on a new video or after a failed start; an
+  // audio pick is applied in place and never re-runs this effect.
   useEffect(() => {
     if (!hlsMode || !videoId) return
     const el = videoRef.current
     if (!el) return
     let cancelled = false
     let instance: HlsHandle | null = null
-    const manifestUrl = getHlsManifestUrl(videoId, audio)
+    const manifestUrl = getHlsManifestUrl(videoId, 0)
     // The level list is only known after parsing the master, so the initial
     // pick is resolved there (see MANIFEST_PARSED) instead of guessed here.
     const startLevel = -1
@@ -164,11 +218,14 @@ export function useHlsPlayback(
           backBufferLength: 30,
           startLevel: startLevel >= 0 ? startLevel : -1,
         })
-        instance = hls
-        hlsRef.current = hls
+        // The real instance is richer than HlsHandle (every event, every
+        // config field); the cast narrows the view this hook needs.
+        const handle = hls as unknown as HlsHandle
+        instance = handle
+        hlsRef.current = handle
         hls.loadSource(manifestUrl)
         hls.attachMedia(el)
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        handle.on(EVENTS.MANIFEST_PARSED, () => {
           const published = hls.levels.map(level => ({ height: level.height }))
           levelsRef.current = published
           setLevels(published.map(level => level.height).filter(height => height > 0))
@@ -176,25 +233,50 @@ export function useHlsPlayback(
           // and then hands control to ABR.
           if (autoRef.current) hls.startLevel = levelIndexForHeight(published, qualityRef.current)
           else hls.currentLevel = levelIndexForHeight(published, qualityRef.current)
+          // Audio renditions are part of this master. hls.js exposes them as
+          // soon as MANIFEST_PARSED fires; a pick recorded before the master
+          // arrived is applied here instead of being lost.
+          const tracks = hls.audioTracks ?? []
+          setAudioSwitchable(tracks.length > 1)
+          const wanted = pendingAudioRef.current
+          pendingAudioRef.current = null
+          if (wanted != null) {
+            const index = audioIndexForTracks(tracks, wanted, audioLanguageRef.current)
+            if (index >= 0) handle.audioTrack = index
+          }
           resumeFromPendingSeek()
           el.play().catch(() => {})
         })
-        hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
-          const height = hls.levels[data.level]?.height
+        handle.on(EVENTS.AUDIO_TRACKS_UPDATED, () => {
+          // Some manifests grow their rendition list only after the first
+          // media playlist loads; keep the menu honest and apply a pending pick.
+          const tracks = handle.audioTracks ?? []
+          setAudioSwitchable(tracks.length > 1)
+          if (pendingAudioRef.current != null) {
+            const index = audioIndexForTracks(tracks, pendingAudioRef.current, audioLanguageRef.current)
+            if (index >= 0) {
+              handle.audioTrack = index
+              pendingAudioRef.current = null
+            }
+          }
+        })
+        handle.on(EVENTS.LEVEL_SWITCHED, (_event, data) => {
+          const height = handle.levels[data.level ?? -1]?.height
           if (height) setActiveTier(height)
         })
-        hls.on(Hls.Events.ERROR, (_event, data) => {
+        handle.on(EVENTS.ERROR, (_event, data) => {
           if (!data.fatal) return
           // Any fatal stream error funnels back to the decode-failure panel,
           // which offers another transcode attempt plus the system player.
-          hls.destroy()
+          handle.destroy()
           instance = null
           hlsRef.current = null
           markUnplayable()
         })
       } else if (el.canPlayType('application/vnd.apple.mpegurl')) {
-        // Safari plays the master natively and adapts by itself; the manual
-        // tier menu cannot pin a level there.
+        // Safari plays the master natively and adapts by itself; neither a
+        // manual tier nor an audio rendition can be pinned through the element.
+        setNativeHls(true)
         const start = () => { resumeFromPendingSeek(); el.play().catch(() => {}) }
         if (el.readyState >= 1) start()
         else el.addEventListener('loadedmetadata', start, { once: true })
@@ -208,10 +290,10 @@ export function useHlsPlayback(
       if (hlsRef.current === instance) hlsRef.current = null
       instance?.destroy()
     }
-    // `quality` is intentionally absent: switching tiers retargets the live
-    // instance in the effect below instead of reloading the stream.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hlsMode, videoId, audio, videoRef, markUnplayable])
+    // `quality` and `audio` are intentionally absent: both retarget the live
+    // instance instead of reloading the stream. The lint rule cannot see that
+    // the refs (not the state) are what the effect reads.
+  }, [hlsMode, videoId, videoRef, markUnplayable])
 
   // Retarget the running instance when the viewer picks a level (or Auto).
   useEffect(() => {
@@ -245,7 +327,7 @@ export function useHlsPlayback(
     pendingSeekRef.current = null
   }, [])
   // No seek needed for a tier change any more: hls.js switches variants at the
-  // current position. `seekFrom` is kept for the audio path only.
+  // current position. `seekFrom` is kept for the source-level fallback path.
   const setQuality = useCallback((next: number | 'auto') => {
     if (next === 'auto') {
       autoRef.current = true
@@ -262,11 +344,20 @@ export function useHlsPlayback(
     setQualityState(next)
     setActiveTier(next)
   }, [pickAutoQuality])
-  // Audio switching restarts the transcode on the same ladder; the position is
-  // carried over exactly like a reload.
-  const setAudio = useCallback((next: number, seekFrom?: number) => {
-    pendingSeekRef.current = seekFrom ?? null
+  // Audio is a rendition switch inside the running stream: no reload, no
+  // re-encode, and the position is untouched. `language` disambiguates the
+  // ordinal if the server's track list and hls.js' rendition list ever drift.
+  const setAudio = useCallback((next: number, language?: string) => {
     setAudioState(next)
+    audioLanguageRef.current = language
+    const hls = hlsRef.current
+    const index = hls ? audioIndexForTracks(hls.audioTracks ?? [], next, language) : -1
+    if (hls && index >= 0) {
+      hls.audioTrack = index
+      return
+    }
+    // No instance yet (or hls.js has not parsed the master): remember the pick.
+    pendingAudioRef.current = next
   }, [])
 
   return {
@@ -278,9 +369,12 @@ export function useHlsPlayback(
     levels,
     activeTier,
     audio,
+    audioSwitchable,
+    nativeHls,
     start,
     stop,
     setQuality,
     setAudio,
   }
 }
+

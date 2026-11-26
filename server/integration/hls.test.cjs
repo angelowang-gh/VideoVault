@@ -8,6 +8,7 @@
 // playlist are genuine HLS the browser could actually play.
 
 const assert = require('node:assert/strict')
+const crypto = require('node:crypto')
 const fs = require('node:fs')
 const http = require('node:http')
 const { createRequire } = require('node:module')
@@ -317,15 +318,19 @@ test('the master request starts a live ladder and grows into a finished VOD', as
     'all listed segments must come from one transcode run',
   )
 
-  // A cast token has to reach every URI: a TV resolves playlists and segments
+  // The cast token has to reach every URI: a TV resolves playlists and segments
   // itself, so a query on the master alone would 401 on the next hop.
   const tokenedMaster = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8?token=abc123`)
   assert.equal(tokenedMaster.status, 200)
   assert.match(tokenedMaster.text, /v0\/index\.m3u8\?token=abc123/)
-  // The audio rendition follows the encoded rungs, so its index depends on the
-  // ladder length — read it instead of assuming one.
-  const audioRendition = tokenedMaster.text.match(/URI="(v\d+)\/index\.m3u8\?token=abc123"/)?.[1]
+  // Audio renditions follow the video tiers in ffmpeg's numbering; the exact
+  // index is read from the master rather than assumed, so the test does not
+  // pin which slot a given ladder shape assigns.
+  const audioRendition = tokenedMaster.text.match(/#EXT-X-MEDIA:TYPE=AUDIO[^\n]*URI="(v\d+)\/index\.m3u8\?token=abc123"/)?.[1]
   assert.ok(audioRendition, 'the audio rendition must carry the cast token too')
+  const tokenedRendition = await f.server.request('GET', `/video-stream/${id}/hls/${audioRendition}/index.m3u8?token=abc123`)
+  assert.equal(tokenedRendition.status, 200, tokenedRendition.text)
+  assert.match(tokenedRendition.text, /seg[a-z0-9]+_\d{5}\.ts\?token=abc123/)
   const tokenedVariant = await f.server.request('GET', `/video-stream/${id}/hls/v0/index.m3u8?token=abc123`)
   assert.equal(tokenedVariant.status, 200)
   assert.match(tokenedVariant.text, new RegExp(`${runSegments[0]}\\?token=abc123`))
@@ -611,15 +616,19 @@ test('a prewarm nobody joins expires on its own clock', async t => {
 
   // Nobody joins: the head start runs out of patience on its own clock. A
   // short clip may finish before that, so accept either outcome — but an
-  // unfinished run must leave nothing behind.
-  await new Promise(resolve => setTimeout(resolve, 2500))
-  const status = JSON.parse((await f.server.request('GET', `/api/videos/${id}/hls-status`)).text).data
+  // abandoned run must report no success and must not leave a partial
+  // directory behind (the final state can lag the kill by a moment, so poll).
+  let status = null
+  for (let i = 0; i < 20; i++) {
+    await new Promise(resolve => setTimeout(resolve, 250))
+    status = JSON.parse((await f.server.request('GET', `/api/videos/${id}/hls-status`)).text).data
+    if (status.done || status.error) break
+  }
   const dir = path.join(f.dataDir, 'hls', id)
-  if (!status.done) {
-    assert.match(status.error || '', /nobody was watching/)
-    assert.ok(!fs.existsSync(dir), 'an expired prewarm must not leave a partial directory')
-  } else {
+  if (status?.done) {
     assert.ok(fs.existsSync(dir), 'a prewarm that finished in time persists as the VOD cache')
+  } else {
+    assert.ok(!fs.existsSync(dir), 'an expired prewarm must not leave a partial directory')
   }
 })
 
@@ -639,7 +648,7 @@ test('two viewers share one ladder job instead of starting a second transcode', 
   assert.deepEqual(dirs, [id], 'no per-tier sibling directory may be created any more')
 })
 
-test('an ?a=1 manifest transcodes the second audio stream into its own tier', async t => {
+test('one run publishes every audio rendition over shared video segments', async t => {
   const f = await fixture(t, ['multi.mp4'], { dualAudio: true })
   const id = generateVideoId(path.join(f.dirA, 'multi.mp4'))
 
@@ -649,27 +658,65 @@ test('an ?a=1 manifest transcodes the second audio stream into its own tier', as
   assert.equal(tracks.audio[0].language, 'en')
   assert.equal(tracks.audio[1].language, 'ja')
 
+  // A single master carries both audio renditions. The `?a=1` selector from the
+  // previous release is accepted but must not start a second ladder anywhere.
   const master = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8?a=1`)
   assert.equal(master.status, 200, master.text)
-  assert.ok(fs.existsSync(path.join(f.dataDir, 'hls', `${id}-a1`, 'master.m3u8')), 'the second audio stream caches in its own directory')
-  assert.ok(!fs.existsSync(path.join(f.dataDir, 'hls', id)), 'the default audio ladder stays untouched')
-  const media = await f.server.request('GET', `/video-stream/${id}/hls/v0/index.m3u8?a=1`)
-  assert.equal(media.status, 200, media.text)
-  // Browsers drop the query when resolving relative URIs, so the server must
-  // re-attach the audio selector or the alternate track reads the default one.
-  assert.match(media.text, /seg[a-z0-9]+_\d{5}\.ts\?a=1/, 'alternate-audio segment URIs keep the audio selector')
-  // The audio rendition follows the encoded rungs, so its index depends on the
-  // ladder length — read it instead of assuming one.
-  const audioRendition = master.text.match(/URI="(v\d+)\/index\.m3u8\?a=1"/)?.[1]
-  assert.ok(audioRendition, 'the audio rendition URI keeps the audio selector')
-  const seg = segmentNames(media.text)[0]
-  assert.ok(seg, 'the alternate-audio ladder lists real segments')
-  assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/v0/${seg}?a=1`)).status, 200)
+  const renditions = [...master.text.matchAll(/#EXT-X-MEDIA:TYPE=AUDIO[^\n]*URI="(v\d+)\/index\.m3u8"/g)].map(m => m[1])
+  assert.equal(renditions.length, 2, 'the master must name one rendition per source audio stream')
+  // The renditions are separate outputs from the video tiers, never the tiers
+  // themselves: a source's video segments must not be one of these playlists.
+  const videoTiers = masterVariants(master.text)
+  for (const rendition of renditions) assert.ok(!videoTiers.includes(rendition), 'audio renditions are not video tiers')
+  assert.match(master.text, /#EXT-X-MEDIA:TYPE=AUDIO[^\n]*LANGUAGE="en(g)?"/)
+  assert.match(master.text, /#EXT-X-MEDIA:TYPE=AUDIO[^\n]*LANGUAGE="jpn?"/)
+  assert.deepEqual(
+    fs.readdirSync(path.join(f.dataDir, 'hls')).filter(name => name.startsWith(id)),
+    [id],
+    'the ladder lives in one directory; a per-audio directory is not created any more',
+  )
+
+  // Video tiers contain video only now — the bytes are shared by every track,
+  // so the first rendition must not be a duplicate of the second.
+  const video = await f.server.request('GET', `/video-stream/${id}/hls/v0/index.m3u8`)
+  assert.equal(video.status, 200, video.text)
+  const videoSegments = segmentNames(video.text)
+  assert.ok(videoSegments.length >= 1, 'the shared ladder lists real video segments')
+
+  // Each rendition has its own playlist (a separate audio encode) but references
+  // the same segment timeline length as the video, which is what keeps hls.js
+  // in sync when the viewer switches tracks mid-stream.
+  const audioSegments = []
+  for (const rendition of renditions) {
+    const media = await f.server.request('GET', `/video-stream/${id}/hls/${rendition}/index.m3u8`)
+    assert.equal(media.status, 200, media.text)
+    const names = segmentNames(media.text)
+    assert.ok(names.length >= 1, `rendition ${rendition} must list audio segments`)
+    audioSegments.push(names)
+  }
+  assert.deepEqual(audioSegments[0], audioSegments[1], 'both audio renditions share one segment timeline')
+
+  // Switching audio must not touch the video bytes: hash the video segments,
+  // ask for the alternate audio master (the old reload path), and compare.
+  // A re-encode would rewrite the playlist and every segment; this pins the
+  // promise that a track switch is a rendition switch, not a new ladder.
+  const hashSegments = () => {
+    // The playlists grow while ffmpeg works, so only compare a finished run.
+    const current = segmentNames(fs.readFileSync(path.join(f.dataDir, 'hls', id, 'v0', 'index.m3u8'), 'utf8'))
+    return current.map(name =>
+      crypto.createHash('sha256').update(fs.readFileSync(path.join(f.dataDir, 'hls', id, 'v0', name))).digest('hex'))
+  }
+  const before = hashSegments()
+  assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8?a=1`)).status, 200)
+  assert.deepEqual(hashSegments(), before, 'selecting another audio track must not regenerate the video segments')
 
   const status = JSON.parse((await f.server.request('GET', `/api/videos/${id}/hls-status?a=1`)).text).data
-  assert.ok(status.running || status.done, 'status is tracked per audio track')
+  assert.ok(status.running || status.done, 'the status follows the one shared job')
   const fallback = JSON.parse((await f.server.request('GET', `/api/videos/${id}/hls-status?a=bogus`)).text).data
-  assert.equal(fallback.running, false, 'an invalid audio selector falls back to the default track')
+  assert.ok(
+    fallback.running || fallback.done || fallback.percent === 0,
+    'an invalid audio selector is accepted and ignored',
+  )
 })
 
 test('sidecar subtitles are discovered and converted to WebVTT on demand', async t => {

@@ -6,6 +6,15 @@ import { VideoPlayerPage } from './video-player'
 const mocks = vi.hoisted(() => ({
   saveProgress: vi.fn(),
   play: vi.fn().mockResolvedValue(undefined),
+  registryHas: vi.fn(),
+  loadOfflinePlaybackUrl: vi.fn(),
+  loadOfflineMeta: vi.fn(),
+}))
+
+vi.mock('@/lib/offline', () => ({
+  loadOfflinePlaybackUrl: (...args: unknown[]) => mocks.loadOfflinePlaybackUrl(...args),
+  loadOfflineMeta: (...args: unknown[]) => mocks.loadOfflineMeta(...args),
+  registryHas: (...args: unknown[]) => mocks.registryHas(...args),
 }))
 
 const video = {
@@ -45,14 +54,9 @@ vi.mock('@/lib/api', () => ({
   ApiError: class extends Error {},
   getSubtitleUrl: () => '/subtitle.vtt',
   getVideoStreamUrl: () => '/video-stream/v1',
-  isLocalClient: () => true,
+  getHlsManifestUrl: () => '/video-stream/v1/hls/master.m3u8',
+  isLocalClient: true,
   canManage: () => true,
-}))
-
-vi.mock('@/lib/offline', () => ({
-  loadOfflinePlaybackUrl: vi.fn().mockResolvedValue(null),
-  loadOfflineMeta: vi.fn().mockResolvedValue(null),
-  registryHas: vi.fn().mockResolvedValue(false),
 }))
 
 vi.mock('@/lib/remux-progress', () => ({ subscribeRemuxProgress: () => () => {} }))
@@ -62,9 +66,12 @@ vi.mock('./player/use-hls', () => ({
     hlsMode: false,
     hlsStatus: null,
     lastError: null,
-    quality: '720',
+    quality: 720,
     auto: true,
-    audio: [],
+    levels: [],
+    activeTier: null,
+    audio: 0,
+    nativeHls: false,
     start: vi.fn(),
     stop: vi.fn(),
     setQuality: vi.fn(),
@@ -128,5 +135,7 @@ describe('VideoPlayerPage', () => {
     expect(screen.getByText('player-header')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Share' })).toBeInTheDocument()
     expect(document.querySelector('video')).not.toBeNull()
+    expect(screen.getByText('Save an offline copy')).toBeInTheDocument()
   })
 })
+

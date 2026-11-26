@@ -407,7 +407,7 @@ export function VideoPlayerPage() {
   // quality tier, live status (whose polling keeps the server transcode alive)
   // and hls.js attachment. Every fatal path drops back to the decode-failure
   // panel via onUnplayable.
-  const { hlsMode, hlsStatus, lastError: hlsLastError, quality: hlsQuality, auto: hlsAuto, levels: hlsLevels, activeTier: hlsActiveTier, audio: hlsAudio, start: startHls, stop: stopHls, setQuality: setHlsQuality, setAudio: setHlsAudio } = useHlsPlayback(videoId, videoRef, markDecodeFailed, video?.meta?.height)
+  const { hlsMode, hlsStatus, lastError: hlsLastError, quality: hlsQuality, auto: hlsAuto, levels: hlsLevels, activeTier: hlsActiveTier, audio: hlsAudio, nativeHls: hlsNative, start: startHls, stop: stopHls, setQuality: setHlsQuality, setAudio: setHlsAudio } = useHlsPlayback(videoId, videoRef, markDecodeFailed, video?.meta?.height)
   // Lock screen / headset / car-screen control (no-op on browsers without the
   // API). The element key mirrors the <video> remount key below.
   useMediaSession(
@@ -481,15 +481,13 @@ export function VideoPlayerPage() {
     if (!hlsMode) startHls()
   }
   // Browsers expose no audio-track switch on a native <video> (only Safari's
-  // audioTracks API), so picking a non-default track hands the job to the live
-  // transcode, which maps that stream server-side. HLS mode merely reloads with
-  // the same position.
-  const handleAudioPick = (index: number) => {
-    const el = videoRef.current
-    const time = el && Number.isFinite(el.currentTime) ? el.currentTime : 0
-    const resumeFrom = time > 3 ? time : null
-    setHlsAudio(index, resumeFrom ?? undefined)
-    if (!hlsMode && index > 0) startHls()
+  // audioTracks API, which the element does not expose portably), so choosing a
+  // track hands playback to the live transcode. Its master playlist carries
+  // every audio rendition next to the video tiers, encoded in one run — a pick
+  // is an in-place rendition switch, and the video segments are never rebuilt.
+  const handleAudioPick = (index: number, language?: string) => {
+    setHlsAudio(index, language)
+    if (!hlsMode) startHls()
   }
   useEffect(() => {
     clearDecodeFailed()
@@ -1202,7 +1200,19 @@ export function VideoPlayerPage() {
                 if (file) void uploadSubtitle(file)
               }}
             />
-            {!isOfflinePlayback && <AudioMenu tracks={playbackTracks?.audio ?? []} value={hlsAudio} onPick={handleAudioPick} />}
+            {!isOfflinePlayback && (
+              <AudioMenu
+                tracks={playbackTracks?.audio ?? []}
+                value={hlsAudio}
+                onPick={handleAudioPick}
+                // Picking a track hands playback to the live ladder; hls.js
+                // then switches renditions in place. Safari's native HLS path
+                // cannot, so once it is the active player the control is
+                // disabled and explains why instead of no-op'ing.
+                disabled={hlsMode && hlsNative}
+                disabledReason="Safari plays the HLS stream natively and cannot switch audio renditions from the page — use Download and a player such as VLC to pick a track."
+              />
+            )}
             <ChapterMenu times={chapterTimes} onSeek={seekToTime} />
             <SpeedMenu rate={playbackRate} onRate={changePlaybackRate} />
             {!isOfflinePlayback && <QualityMenu value={hlsMode ? (hlsAuto ? 'auto' : hlsQuality) : 'source'} onPick={handleQualityPick} software={softwareTranscode} activeTier={hlsActiveTier} tiers={hlsLevels} />}
