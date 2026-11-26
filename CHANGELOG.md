@@ -2,8 +2,42 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-26
+
+### Fixed
+
+- **Offline copies no longer promise a playback they cannot deliver.** Saving a
+  copy works on any engine with a Cache API; decoding it does not, because the
+  player points `<video>` at a service-worker URL and WebKit does not route a
+  media element's fetches through the worker. Playwright's WebKit reproduces
+  this deterministically: a plain `fetch()` of `/offline-stream/<id>` returns the
+  correct ranged 206, while the same URL on the element fails with
+  `MEDIA_ERR_SRC_NOT_SUPPORTED` and no frame is ever decoded. The app now
+  detects the engine once (`detectOfflinePlaybackSupport`) and says so before
+  the download — the save button carries a warning badge and a label naming
+  Chromium, the success toast repeats it, and Settings → Offline shows the
+  limitation above the copy list. Chrome, Edge and other Chromium browsers are
+  unchanged and remain verified by the decode assertion in
+  `e2e/offline-replay.spec.ts`. On WebKit, chunked copies now take the in-page
+  blob path when they are small enough for it (the worker URL cannot decode
+  there), so the fallback no longer depends on an engine that will reject the
+  stream.
+
 ### Changed
 
+- **One live transcode now encodes every audio track of a source.** Selecting a
+  different language used to start a second ladder in its own `-a1` directory —
+  the same video re-encoded tier by tier for a different audio stream. The
+  ladder is now video-only renditions plus one audio rendition per source
+  stream, all produced by a single ffmpeg run over one segment timeline: the
+  master playlist carries the `EXT-X-MEDIA` group (with the source's language
+  codes), hls.js switches renditions in place, and the video segments on disk
+  are never rebuilt. A single MP3 track is still copied bit-exact; multi-track
+  sources and non-MP3/AAC codecs become AAC stereo renditions. The old per-audio
+  directories are swept on startup, and the cache fingerprint version (3)
+  rebuilds every ladder written by the previous layout. Safari's native HLS path
+  still cannot pin a rendition, so the audio menu says so instead of no-op'ing
+  there.
 - Software live transcodes encode a **single** quality rung by default. One rung
   is one realtime libx264 encode, which is what a low-power NAS can actually
   sustain — the previous two-rung ladder was the main reason a software
@@ -27,13 +61,23 @@
 
 ### Tests
 
-- The component suite grew from 4 to 21 files (13 → 114 cases) and covers the
-  UI primitives, the error boundary, the tag badge, the shortcuts and offline
-  dialogs, the sidebar folder tree, the security banner, the convert-queue
-  indicator, the player header and overlays, and the transcoding, about, DLNA,
-  offline, list-management and settings-nav sections. Measured coverage is
-  now 26.78% statements / 60.16% branches / 30.33% functions, and the coverage
-  thresholds ratcheted up to match (25 / 58 / 28 / 25).
+- The component suite grew from 21 to 24 files and now covers the **library
+  card**, the **virtualized grid** (sort, month grouping, selection) and the
+  **app chrome** alongside the existing primitives and sections. Measured
+  coverage rose to 31.84% statements/lines, 61.27% branches and 33.75%
+  functions over every `src/**/*.tsx`, and the ratchet went from 25/58/28/25 to
+  **30/60/32/30**. The heaviest pages (people, history, tags, the large settings
+  sections) still carry no coverage, so the complexity-heavy half of the
+  denominator is not yet measured — that is the next ratchet, not a claim.
+- `e2e/offline-replay.spec.ts` gained a second case: on Chromium the save
+  control is offered plainly, on WebKit it is offered with the limitation in
+  its label and tooltip, so the warning cannot regress out of the UI.
+- The audio-switch E2E case now proves the shared ladder: it reads the master's
+  rendition directories, switches tracks, and asserts every video segment still
+  comes from one transcode run — a regression that restarts the transcode shows
+  up as a second run token. The server integration suite pins the same property
+  on disk (identical segment hashes before and after an audio switch) plus the
+  two-rendition master and its language tags.
 
 ## [0.3.0] - 2026-11-24
 
