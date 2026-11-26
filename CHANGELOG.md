@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The shared-audio ladder was treated as stale on the first request after every
+  server restart. The cache fingerprint records how many audio renditions a
+  ladder carries, but validation compared it against the in-memory probe result,
+  which is empty after a boot — so a multi-audio source looked like a
+  single-audio one, the finished ladder was deleted, and the whole file was
+  re-encoded (tier by tier) the next time someone pressed play. Validation now
+  falls back to the count recorded in the fingerprint; a real source change
+  still fails the size/mtime part of the same check. Covered by the new
+  "a finished multi-audio ladder survives a restart without re-transcoding"
+  integration test.
+
 ## [0.3.1] - 2026-11-26
 
 ### Fixed

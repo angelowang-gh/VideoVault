@@ -1141,21 +1141,15 @@ function sameFingerprint(actual: HlsSourceFingerprint | null, expected: HlsSourc
     && actual.ladder === expected.ladder
 }
 
-// How many audio renditions the ladder for this video carries. The source is
-// probed once per play and the count lives only in memory (the fingerprint on
-// disk records it), so this never blocks a request on ffmpeg: an unknown count
-// reads as "one track", which is exactly what every single-audio source has.
-function audioTrackCountFor(videoId: string): number {
-  return hlsAudioTrackCounts.get(videoId) ?? 1
-}
-
 // True when the ladder directory (finished or still running) belongs to the
-// source file and settings as they are right now.
+// source file and settings as they are right now. The audio-track count is part
+// of the stamp, so validation reads it from the stamp when the in-memory probe
+// result is gone: after a restart, assuming "one track" made every multi-audio
+// ladder look stale and wiped it on the first request after every boot.
 function hlsFingerprintStillValid(videoId: string, srcPath: string): boolean {
-  return sameFingerprint(
-    readHlsFingerprint(getHlsRootDir(videoId)),
-    expectedHlsFingerprint(srcPath, audioTrackCountFor(videoId)),
-  )
+  const actual = readHlsFingerprint(getHlsRootDir(videoId))
+  const audioTracks = hlsAudioTrackCounts.get(videoId) ?? actual?.audioTracks ?? 1
+  return sameFingerprint(actual, expectedHlsFingerprint(srcPath, audioTracks))
 }
 
 function writeHlsFingerprint(dir: string, srcPath: string, audioTracks: number): void {

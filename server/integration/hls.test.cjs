@@ -235,7 +235,20 @@ async function fixture(t, files, { dualAudio = false, embeddedSubtitles = false,
   assert.equal(scan.status, 200, scan.text)
   const warm = await server.request('GET', '/api/videos')
   assert.equal(warm.status, 200)
-  return { root, server, dirA, dataDir: path.join(root, 'data') }
+  const f = {
+    root,
+    server,
+    dirA,
+    dataDir: path.join(root, 'data'),
+    // A cold restart: the in-memory HLS state is gone, the data directory is
+    // not. Tests use this to prove what a cache survives.
+    async restart() {
+      await server.stop()
+      server = await startServer(root)
+      f.server = server
+    },
+  }
+  return f
 }
 
 function segmentNames(manifestText) {
@@ -719,6 +732,28 @@ test('one run publishes every audio rendition over shared video segments', async
   )
 })
 
+test('a finished multi-audio ladder survives a restart without re-transcoding', async t => {
+  const f = await fixture(t, ['multi.mp4'], { dualAudio: true })
+  const id = generateVideoId(path.join(f.dirA, 'multi.mp4'))
+
+  const first = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
+  assert.equal(first.status, 200, first.text)
+  await waitForHlsDone(f.server, id)
+  const playlist = () => fs.readFileSync(path.join(f.dataDir, 'hls', id, 'v0', 'index.m3u8'), 'utf8')
+  const before = segmentNames(playlist())
+  assert.ok(before.length >= 1, 'the finished ladder lists segments')
+
+  // The in-memory audio-track count is gone after a restart. The fingerprint on
+  // disk is the only record of how many renditions the ladder carries; a fresh
+  // process must validate against it instead of assuming a single track, or it
+  // wipes and re-encodes every multi-audio ladder on every boot.
+  await f.restart()
+
+  const master = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
+  assert.equal(master.status, 200, master.text)
+  const after = segmentNames(playlist())
+  assert.deepEqual(after, before, 'the cached shared ladder must be served after a restart, not rebuilt')
+})
 test('sidecar subtitles are discovered and converted to WebVTT on demand', async t => {
   const f = await fixture(t, ['clip.mp4'])
   const id = generateVideoId(path.join(f.dirA, 'clip.mp4'))
