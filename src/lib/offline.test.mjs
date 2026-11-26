@@ -186,6 +186,45 @@ test('decideOfflineStrategy: undecodable sources transcode, friendly ones downlo
   assert.equal(offline.decideOfflineStrategy({ codec: '' }, 'mp4'), 'original', 'an unprobed codec is trusted')
 })
 
+// --- Playback capability: is a saved copy actually decodable here? ---
+// Saving needs a Cache API, playback needs the engine to route media requests
+// through the service worker. WebKit does not (verified in Playwright's
+// WebKit), so the guard must refuse it even though the download would work.
+function capabilityFor(userAgent) {
+  const bundle = esbuild.buildSync({
+    entryPoints: [path.join(projectRoot, 'src/lib/offline.ts')],
+    bundle: true,
+    format: 'cjs',
+    platform: 'node',
+    write: false,
+    logLevel: 'silent',
+  })
+  const scope = { exports: {} }
+  const fakeNavigator = { userAgent, serviceWorker: { controller: {} } }
+  new Function('module', 'exports', 'navigator', 'window', 'caches', 'URL', bundle.outputFiles[0].text)(
+    scope, scope.exports, fakeNavigator, { location: {} }, {}, URL,
+  )
+  return scope.exports.detectOfflinePlaybackSupport()
+}
+
+test('offline playback is only claimed for Chromium engines', () => {
+  const chrome = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+  const edge = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0'
+  const safari = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15'
+  const iosChrome = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1'
+  const firefox = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0'
+  assert.deepEqual(capabilityFor(chrome), { supported: true })
+  assert.deepEqual(capabilityFor(edge), { supported: true })
+  assert.deepEqual(capabilityFor(safari), { supported: false, reason: 'webkit-media' })
+  // iOS Chrome is WebKit under the hood and cannot get the media path either.
+  assert.deepEqual(capabilityFor(iosChrome), { supported: false, reason: 'webkit-media' })
+  assert.deepEqual(capabilityFor(firefox), { supported: false, reason: 'webkit-media' })
+  // A realm with no navigator/window (SSR, this test file's own module copy)
+  // must fail closed rather than claim support.
+  assert.deepEqual(offline.detectOfflinePlaybackSupport(), { supported: false, reason: 'no-service-worker' })
+  assert.ok(offline.OFFLINE_PLAYBACK_UNSUPPORTED_HINT.includes('Chrome'))
+})
+
 // --- Chunked storage ---
 
 test('chunk geometry, keys and Content-Range parsing', () => {

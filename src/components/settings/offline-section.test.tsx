@@ -9,12 +9,15 @@ const listOfflineVideos = vi.fn()
 const removeOfflineVideo = vi.fn()
 const clearOfflineVideos = vi.fn()
 const offlineStorageEstimate = vi.fn()
+const detectOfflinePlaybackSupport = vi.fn()
 
 vi.mock('@/lib/offline', () => ({
   listOfflineVideos: (...args: unknown[]) => listOfflineVideos(...args),
   removeOfflineVideo: (...args: unknown[]) => removeOfflineVideo(...args),
   clearOfflineVideos: (...args: unknown[]) => clearOfflineVideos(...args),
   offlineStorageEstimate: (...args: unknown[]) => offlineStorageEstimate(...args),
+  detectOfflinePlaybackSupport: () => detectOfflinePlaybackSupport(),
+  OFFLINE_PLAYBACK_UNSUPPORTED_HINT: 'Offline copies are only verified to play in Chromium browsers.',
 }))
 
 const toast = vi.fn()
@@ -22,6 +25,7 @@ vi.mock('../ui/toast', () => ({ toast: (...args: unknown[]) => toast(...args) })
 
 beforeEach(() => {
   vi.clearAllMocks()
+  detectOfflinePlaybackSupport.mockReturnValue({ supported: true })
   listOfflineVideos.mockResolvedValue([
     { videoId: 'v1', name: 'sunrise.mp4', size: 5 * 1024 * 1024, present: true },
     { videoId: 'v2', name: 'gone.mp4', size: 1024 * 1024, present: false },
@@ -84,5 +88,19 @@ describe('OfflineSection', () => {
     await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
 
     await waitFor(() => expect(toast).toHaveBeenCalledWith('cache is locked', 'error'))
+  })
+
+  it('warns that playback is unverified off Chromium', async () => {
+    detectOfflinePlaybackSupport.mockReturnValue({ supported: false, reason: 'webkit-media' })
+    render(<OfflineSection />)
+
+    expect(await screen.findByTestId('offline-playback-unsupported')).toBeInTheDocument()
+  })
+
+  it('stays quiet on a browser where playback was verified', async () => {
+    render(<OfflineSection />)
+
+    expect(await screen.findByText('sunrise.mp4')).toBeInTheDocument()
+    expect(screen.queryByTestId('offline-playback-unsupported')).not.toBeInTheDocument()
   })
 })

@@ -13,7 +13,9 @@ test('a saved copy streams from the service worker while offline', async ({ page
   const videoId = page.url().match(/\/video\/([^/]+)$/)![1]
   await expect(page.locator('video')).toBeVisible()
 
-  await page.getByRole('button', { name: 'Save an offline copy' }).click()
+  // Saving is allowed on every engine (the button's label carries the caveat
+  // where the copy may not decode); this test proves the worker path itself.
+  await page.getByRole('button', { name: /^Save an offline copy/ }).click()
   await expect(page.getByRole('button', { name: 'Offline copy saved' })).toBeVisible({ timeout: 60_000 })
 
   // The first visit registers the worker but may not control the page yet.
@@ -40,9 +42,13 @@ test('a saved copy streams from the service worker while offline', async ({ page
     // Presence of a 206 is not playback: point the element at the offline
     // stream and let it decode for real. Advancing time plus a decoded frame
     // size proves the worker served a seekable stream the demuxer accepted.
-    // WebKit routes media-element fetches around the service worker, so the
-    // in-page decode loop only applies to Chromium — the 206 above already
-    // proves the worker itself answers ranges on both engines.
+    //
+    // This is the one place WebKit genuinely differs: the worker itself answers
+    // ranges correctly there (the 206 above), but a WebKit media element does
+    // not route its fetches through the service worker, so the same URL fails
+    // with MEDIA_ERR_SRC_NOT_SUPPORTED. Reproduced deterministically in
+    // Playwright's WebKit, which is why the save control warns off Chromium
+    // (see src/lib/offline.ts and the second test below).
     if (browserName === 'chromium') {
       const playback = await page.evaluate(async (id) => {
         const el = document.querySelector('video') as HTMLVideoElement
@@ -64,5 +70,26 @@ test('a saved copy streams from the service worker while offline', async ({ page
     }
   } finally {
     await page.context().setOffline(false)
+  }
+})
+
+// The other half of "honest about offline": a browser that cannot decode a
+// saved copy must say so up front (and still let the user save if they want a
+// copy anyway — a copy is still a copy), rather than failing silently at
+// playback time.
+test('a browser that cannot decode a saved copy warns before saving one', async ({ page, request, browserName }) => {
+  await waitForLibrary(request)
+  await page.goto('/')
+  await page.getByRole('link', { name: 'e2e-sunrise.mp4' }).click()
+  await expect(page.locator('video')).toBeVisible()
+
+  const save = page.getByRole('button', { name: /Save an offline copy/ })
+  if (browserName === 'chromium') {
+    await expect(save).toBeEnabled()
+    await expect(save).not.toHaveAttribute('title', /may not play offline/)
+  } else {
+    await expect(save).toBeEnabled()
+    await expect(save).toHaveAttribute('aria-label', 'Save an offline copy (may not play offline in this browser)')
+    await expect(save).toHaveAttribute('title', /may not play offline/)
   }
 })

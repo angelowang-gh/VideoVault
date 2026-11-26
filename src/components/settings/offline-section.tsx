@@ -2,8 +2,11 @@ import { useEffect, useState } from 'react'
 import { toast } from '../ui/toast'
 import { Button } from '../ui/button'
 import { useConfirm } from '../ui/confirm'
-import { Loader2, Trash2 } from 'lucide-react'
-import { listOfflineVideos, removeOfflineVideo, clearOfflineVideos, offlineStorageEstimate } from '@/lib/offline'
+import { Loader2, Trash2, ShieldAlert } from 'lucide-react'
+import {
+  listOfflineVideos, removeOfflineVideo, clearOfflineVideos, offlineStorageEstimate,
+  detectOfflinePlaybackSupport, OFFLINE_PLAYBACK_UNSUPPORTED_HINT,
+} from '@/lib/offline'
 
 // Offline content management: the list of downloaded copies with sizes, the
 // origin storage estimate and one-click removal. This section renders
@@ -13,6 +16,10 @@ export function OfflineSection() {
   const [estimate, setEstimate] = useState<{ usageBytes: number; quotaBytes: number } | null>(null)
   const [busy, setBusy] = useState(false)
   const { confirm, dialog } = useConfirm()
+  // Saving works in every browser with a Cache API; playback does not. The
+  // section states which case this device is in before the user spends an hour
+  // downloading, not after.
+  const playback = detectOfflinePlaybackSupport()
 
   const load = () => {
     listOfflineVideos().then(setItems).catch(() => setItems([]))
@@ -67,6 +74,12 @@ export function OfflineSection() {
         browser's Cache API</strong> — no server disk usage — and are <strong>visible to every member on this
         device</strong> (switching members does not isolate the offline list).
       </p>
+      {!playback.supported && (
+        <p className="mb-3 flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+          <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span data-testid="offline-playback-unsupported">{OFFLINE_PLAYBACK_UNSUPPORTED_HINT}</span>
+        </p>
+      )}
       {items === null ? (
         <div className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading…</div>
       ) : items.length === 0 ? (

@@ -5,10 +5,11 @@ import { OfflineSaveButton, saveManyOffline } from './offline-button'
 
 // The offline helper owns the Cache API work; the suite replaces it and only
 // checks what the button does with the result.
-const { registryHas, downloadVideoOffline, downloadOfflineExtras } = vi.hoisted(() => ({
+const { registryHas, downloadVideoOffline, downloadOfflineExtras, detectOfflinePlaybackSupport } = vi.hoisted(() => ({
   registryHas: vi.fn(),
   downloadVideoOffline: vi.fn(),
   downloadOfflineExtras: vi.fn(),
+  detectOfflinePlaybackSupport: vi.fn(),
 }))
 
 vi.mock('@/lib/offline', () => ({
@@ -17,6 +18,8 @@ vi.mock('@/lib/offline', () => ({
   downloadOfflineExtras: (...args: unknown[]) => downloadOfflineExtras(...(args as [])),
   progressFraction: () => 0.5,
   OFFLINE_MAX_FILE_BYTES: 1024 * 1024 * 1024,
+  detectOfflinePlaybackSupport: () => detectOfflinePlaybackSupport(),
+  OFFLINE_PLAYBACK_UNSUPPORTED_HINT: 'Offline copies are only verified to play in Chromium browsers.',
 }))
 
 const toast = vi.fn()
@@ -29,6 +32,7 @@ beforeEach(() => {
   registryHas.mockReturnValue(false)
   downloadVideoOffline.mockResolvedValue(undefined)
   downloadOfflineExtras.mockResolvedValue(undefined)
+  detectOfflinePlaybackSupport.mockReturnValue({ supported: true })
 })
 
 describe('OfflineSaveButton', () => {
@@ -66,6 +70,24 @@ describe('OfflineSaveButton', () => {
 
     await userEvent.click(screen.getByRole('button', { name: 'Save an offline copy' }))
     await waitFor(() => expect(toast).toHaveBeenCalledWith('network died', 'error'))
+  })
+
+  it('warns in the label, not in a failed download, where the copy may not decode', async () => {
+    detectOfflinePlaybackSupport.mockReturnValue({ supported: false, reason: 'webkit-media' })
+    render(<OfflineSaveButton video={video} />)
+
+    const button = screen.getByRole('button', { name: 'Save an offline copy (may not play offline in this browser)' })
+    // Still actionable — a copy is still a copy — but the caveat is announced
+    // before the click and repeated once the download finishes.
+    expect(button).toBeEnabled()
+    expect(button).toHaveAttribute('title', expect.stringContaining('may not play offline'))
+
+    await userEvent.click(button)
+    await waitFor(() => expect(downloadVideoOffline).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(
+      expect.stringContaining('may not play it offline'),
+      'success',
+    ))
   })
 })
 

@@ -512,6 +512,45 @@ export async function clearOfflineVideos(): Promise<void> {
   writeRegistry([])
 }
 
+// --- Browser capability: can a saved copy actually decode? ---
+// Saving works everywhere the Cache API exists, but playback is a separate
+// question. The player points <video> at /offline-stream/<id> and the service
+// worker answers it with ranged 206s from the cache. Chromium routes a media
+// element's fetches through the worker, so that URL decodes. WebKit does not:
+// in Playwright's WebKit (the engine Safari uses) the same URL fails with
+// MEDIA_ERR_SRC_NOT_SUPPORTED even though a plain fetch() of it returns a
+// correct 206, and we have no evidence that real Safari differs. Until that is
+// verified, the honest answer is "Chromium only" — this helper is the single
+// place that decides it, so the button and the settings section can say so
+// instead of silently saving a copy that will not play.
+export type OfflinePlaybackSupport =
+  | { supported: true }
+  | { supported: false; reason: 'no-service-worker' | 'no-cache-api' | 'webkit-media' }
+
+// Chromium (Chrome, Edge, Opera, Brave…) all carry the `Chrome/` token. iOS
+// Chrome/Firefox are WebKit under the hood and report the Safari token, so they
+// correctly fail this check; Firefox on desktop reports `Firefox/` and does not
+// claim Chromium support — its media path has not been verified here either.
+function isChromiumEngine(userAgent: string): boolean {
+  return /Chrome\//.test(userAgent)
+}
+
+export function detectOfflinePlaybackSupport(): OfflinePlaybackSupport {
+  if (typeof navigator === 'undefined' || typeof window === 'undefined') {
+    return { supported: false, reason: 'no-service-worker' }
+  }
+  if (!('serviceWorker' in navigator)) return { supported: false, reason: 'no-service-worker' }
+  if (typeof caches === 'undefined') return { supported: false, reason: 'no-cache-api' }
+  if (!isChromiumEngine(navigator.userAgent ?? '')) return { supported: false, reason: 'webkit-media' }
+  return { supported: true }
+}
+
+// One sentence a user can act on, shared by every surface that mentions the
+// limitation so the wording cannot drift. The list is the set of engines where
+// this was actually verified, not an attempt to enumerate every failing one.
+export const OFFLINE_PLAYBACK_UNSUPPORTED_HINT =
+  'Offline copies are only verified to play in Chrome, Edge or another Chromium browser. Safari and other engines do not route video playback through the service worker, so a saved copy downloads but may not decode offline.'
+
 // A saved copy plays back through the service worker's Range handler when the
 // page is controlled, so seeking reads only the chunks it needs. Without a
 // controller (first visit, no SW yet) a chunked copy is assembled into a blob;
@@ -522,8 +561,15 @@ export async function loadOfflinePlaybackUrl(videoId: string): Promise<string | 
     const cache = await caches.open(OFFLINE_CACHE_NAME)
     const index = await readChunkIndex(videoId, cache)
     if (index?.complete) {
+      // A controlled page can hand <video> the worker URL — on Chromium. On a
+      // WebKit engine that URL fetches fine but fails to decode, so the copy
+      // takes the blob path instead: the same bytes, no worker in the loop.
+      // Copies above the blob cap cannot be played there at all (returning
+      // null lets the player show its decode-failure panel rather than a
+      // black element).
       const controlled = typeof navigator !== 'undefined' && Boolean(navigator.serviceWorker?.controller)
-      return controlled ? offlineStreamUrlFor(videoId) : await assembleChunkedBlobUrl(cache, index)
+      if (controlled && detectOfflinePlaybackSupport().supported) return offlineStreamUrlFor(videoId)
+      return await assembleChunkedBlobUrl(cache, index)
     }
     const match = await cache.match(offlineUrlFor(videoId))
     if (!match) return null
