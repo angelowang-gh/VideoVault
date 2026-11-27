@@ -364,8 +364,9 @@ export async function verifyInRecycleBinBatch(
   return verifyInAppTrash(items, trashRoot)
 }
 
-// Restore a recycled file to its original path. Windows works directly with
-// the on-disk `$I`/`$R` pair format; macOS/Linux read the app-owned trash index.
+// Restore a recycled file to its original path. Windows reads the on-disk
+// `$I` metadata to IDENTIFY the record and then hands the move to the shell's
+// own restore verb; macOS/Linux read the app-owned trash index.
 // Exported for the batch-delete compensation: an interrupted or rolled-back
 // batch leaves recycled files whose database side must be undone by moving
 // them back out of the trash, exactly like a manual trash restore.
@@ -387,6 +388,9 @@ function restoreFromWindowsRecycleBin(name: string, size: number, targetPath: st
     "$name = '" + esc(name) + "'",
     "$size = [long]" + size,
     "$target = '" + esc(targetPath) + "'",
+    "if (Test-Path -LiteralPath $target) { exit 4 }",
+    "$exactR = ''",
+    "$leafR = ''",
     "foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {",
     "  if (-not $drive.IsReady) { continue }",
     "  $binRoot = Join-Path $drive.RootDirectory.FullName '$Recycle.Bin'",
@@ -400,30 +404,46 @@ function restoreFromWindowsRecycleBin(name: string, size: number, targetPath: st
     "        if ($nameLen -le 0 -or $nameLen -gt 4096) { continue }",
     "        if ($bytes.Length -lt 28 + $nameLen * 2) { continue }",
     "        $origName = [System.Text.Encoding]::Unicode.GetString($bytes, 28, $nameLen * 2).TrimEnd([char]0)",
-    "        $origSize = [BitConverter]::ToInt64($bytes, 8)",
-    "        if ($origSize -ne $size) { continue }",
-    "        # v1 records carry the bare name, v2 records the full original path.",
-    "        if ($origName.Contains('')) { if ($origName -ine $target) { continue } } elseif ($origName -cne $name) { continue }",
+    "        if ([BitConverter]::ToInt64($bytes, 8) -ne $size) { continue }",
     "        $rPath = $metaFile.FullName.Replace('$I', '$R')",
     "        if (-not (Test-Path -LiteralPath $rPath)) { continue }",
-    "        $targetDir = Split-Path -Parent $target",
-    "        if (-not (Test-Path -LiteralPath $targetDir)) { New-Item -ItemType Directory -Path $targetDir -Force | Out-Null }",
-    "        if (Test-Path -LiteralPath $target) { exit 4 }",
-    "        Move-Item -Force -LiteralPath $rPath -Destination $target",
-    "        Remove-Item -Force -LiteralPath $metaFile.FullName",
-    "        exit 0",
+    "        # The name field holds the full original path (plus a trailing NUL) on",
+    "        # Vista-and-later records and the bare file name in the legacy case, so",
+    "        # compare the whole path first and the leaf name only as a fallback.",
+    "        if ($origName -ieq $target) { $exactR = $rPath; break }",
+    "        if (-not $leafR -and ($origName -ieq $name -or (Split-Path -Leaf $origName) -ieq $name)) { $leafR = $rPath }",
     "      } catch { continue }",
     "    }",
+    "    if ($exactR) { break }",
     "  }",
+    "  if ($exactR) { break }",
     "}",
-    "exit 3",
+    "$rPath = if ($exactR) { $exactR } else { $leafR }",
+    "if (-not $rPath) { exit 3 }",
+    "try {",
+    "  $bin = (New-Object -ComObject Shell.Application).Namespace(0xA)",
+    "  $item = $bin.ParseName($rPath)",
+    "  if (-not $item) {",
+    "    foreach ($candidate in $bin.Items()) { if ($candidate.Path -ieq $rPath) { $item = $candidate; break } }",
+    "  }",
+    "  if (-not $item) { exit 3 }",
+    "  $item.InvokeVerb('undelete')",
+    "} catch { exit 5 }",
+    "for ($pass = 0; $pass -lt 60; $pass++) {",
+    "  if (Test-Path -LiteralPath $target) { exit 0 }",
+    "  Start-Sleep -Milliseconds 500",
+    "}",
+    "if (Test-Path -LiteralPath $target) { exit 0 }",
+    "exit 5",
   ].join('\r\n')
   return new Promise((resolve, reject) => {
     const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true })
     const timer = setTimeout(() => {
       child.kill()
       reject(new Error('recycle-bin restore timed out'))
-    }, 30000)
+    // Scanning a large bin takes a few seconds and the restore verb itself is
+    // asynchronous, so the script polls the target path for up to 30s.
+    }, 90000)
     let stderr = ''
     child.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
     child.once('error', err => { clearTimeout(timer); reject(err) })
@@ -432,6 +452,11 @@ function restoreFromWindowsRecycleBin(name: string, size: number, targetPath: st
       if (code === 0) resolve(true)
       else reject(new Error(code === 3 ? 'No matching file found in the recycle bin (matched by name and size — it may have been emptied or permanently deleted)'
         : code === 4 ? 'A file with the same name already exists at the original location. Resolve the conflict or restore manually from the recycle bin.'
+        // The record was found but the shell would not (or did not yet) put the
+        // file back: a locked target, a bin that ignores the verb, or a restore
+        // still in flight. Distinct from "not in the bin", which sends the user
+        // looking in the wrong place.
+        : code === 5 ? 'The recycle bin did not put the file back. Try Restore again, or restore it from the recycle bin window.'
         : `recycle-bin restore failed (${code}): ${stderr.trim().slice(0, 200)}`))
     })
   })

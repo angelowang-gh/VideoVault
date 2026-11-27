@@ -45,6 +45,26 @@ export async function setWatched(request: APIRequestContext, videoId: string, wa
   expect(response.ok(), `setting the watched flag failed: ${response.status()} ${await response.text()}`).toBe(true)
 }
 
+// Recycling through the public route is what the library's delete action calls, so
+// the trash spec stays independent of the grid's multi-select mechanics while
+// still writing a real restore record and a real recycle-bin entry.
+export async function recycleVideo(request: APIRequestContext, videoId: string): Promise<void> {
+  const response = await request.post('/api/videos/batch-delete', {
+    data: { videoIds: [videoId] },
+    headers: { 'X-VideoVault-Client': '1' },
+  })
+  expect(response.ok(), `recycling the clip failed: ${response.status()} ${await response.text()}`).toBe(true)
+}
+
+// Used by the trash spec's teardown: a run that failed on an assertion must not
+// leave the clip sitting in the system recycle bin.
+export async function restoreVideoIfStillTrashed(request: APIRequestContext, videoId: string): Promise<void> {
+  const listed = await request.get('/api/trash')
+  const items = ((await listed.json())?.data?.items ?? []) as Array<{ videoId: string }>
+  if (!items.some(item => item.videoId === videoId)) return
+  await request.post(`/api/trash/${videoId}/restore`, { headers: { 'X-VideoVault-Client': '1' } })
+}
+
 // Projects share one server, so the Chromium pass would consume the tag before
 // WebKit runs and the dialog would legitimately say "nothing to suggest". Remove
 // the tags this suite creates first; deleting a tag requires the impact token.

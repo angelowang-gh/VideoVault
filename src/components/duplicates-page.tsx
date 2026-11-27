@@ -58,11 +58,15 @@ export function DuplicatesPage() {
     return () => { cancelled = true }
   }, [missingIds])
 
-  const resolveAt = (video: typeof videos[number] | undefined) => details[video?.id ?? ''] ?? video
+  // Look a member up by id: the batch fetch above is keyed by id, and a member
+  // outside the grid's loaded window has no row in `byId` at all — resolving
+  // through `byId.get(id)` first made every such member fall back to the
+  // loading placeholder forever.
+  const resolveAt = (id: string) => details[id] ?? byId.get(id)
 
   const resolveGroup = async (group: string[]) => {
     const [keep, ...rest] = group
-    const keeper = resolveAt(byId.get(keep))
+    const keeper = resolveAt(keep)
     const merging = [
       migrate.tags && 'tags', migrate.rating && 'ratings', migrate.favorite && 'favorites', migrate.watch && 'watch progress',
     ].filter(Boolean).join(', ') || 'nothing'
@@ -123,7 +127,7 @@ export function DuplicatesPage() {
                 </div>
                 <div className="grid gap-3 p-3" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(240px, 1fr))` }}>
                   {group.map(id => {
-                    const video = resolveAt(byId.get(id))
+                    const video = resolveAt(id)
                     if (!video) {
                       return (
                         <div key={id} className="rounded-md border border-border p-3 text-xs text-muted-foreground">

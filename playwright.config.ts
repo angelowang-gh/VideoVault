@@ -2,8 +2,10 @@ import { defineConfig, devices } from '@playwright/test'
 
 // The suite drives the production build (dist/) on a fixed loopback port; see
 // scripts/e2e-server.mjs for the throwaway data directory and sample clips.
-// Windows-only capabilities (Explorer reveal, recycle bin) are out of scope
-// here, so the specs assert only cross-platform UI paths.
+// The specs assert cross-platform UI paths; `trash.spec.ts` is the deliberate
+// exception — restoring a recycled file is implemented per OS (the shell on
+// Windows, the app trash on macOS/Linux) and its failure modes are OS-bound, so
+// it belongs where a real browser drives a real server.
 const port = Number(process.env.E2E_PORT ?? 3179)
 const baseURL = `http://127.0.0.1:${port}`
 // A second, never-seeded instance: the onboarding spec needs a genuinely empty

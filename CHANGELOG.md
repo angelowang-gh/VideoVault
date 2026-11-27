@@ -15,6 +15,58 @@
   "a finished multi-audio ladder survives a restart without re-transcoding"
   integration test.
 
+- A duplicate copy outside the grid's loaded window never appeared on the
+  Duplicates page. The batch-ids fetch stored its rows by video id, but the
+  lookup asked for `details[byId.get(id)?.id]` — undefined for exactly the
+  members that fetch exists to resolve — so every such copy sat on its loading
+  spinner, and the keeper named in the confirmation dialog was the bare id.
+  Members now resolve by id. Found by the new `duplicates-page` component suite,
+  which is also what pins the behaviour.
+
+- **Restore from the Windows recycle bin always failed** (500 "No matching file
+  found in the recycle bin") for every recycled video, and the error sent users
+  to the wrong place — the entry was in the bin all along. The restore script
+  matched the record correctly, then tried to `Move-Item` the `$R` file out of
+  `C:\$Recycle.Bin`, which a non-elevated process may not do: the move throws
+  "Access to the path is denied", the loop's `catch { continue }` swallows it,
+  and the script exits 3 — which reads as "not in the bin". Deletion looked
+  healthy because its verifier only needs read access. The script now identifies
+  the record from its `$I` metadata and hands the actual move to the shell's own
+  restore verb (`Shell.Application` → `InvokeVerb('undelete')`), which performs
+  the operation with the rights the shell has; a record found but not restored is
+  reported separately instead of masquerading as a missing entry. Measured with
+  this machine's bin at 2083 entries: old path 100% failure, new path restores in
+  under 3s end-to-end. The existing `server/trash.test.cjs` case is what caught
+  it: it asserts the restore, and fails on a token that lacks the right (this
+  machine) while the same call can succeed where the move is permitted — which is
+  the likely reason an ACL-dependent path survived review. The rewritten script
+  also drops a dead branch: the legacy-vs-current record test asked whether the
+  decoded name `Contains('')`, which is always true, so its fallback arm was
+  unreachable.
+
+### Added
+
+- Component coverage for nine previously untested surfaces: `people-page`,
+  `collections-page`, `history-page`, `tags-page`, `trash-page`,
+  `duplicates-page` and the `cache`, `scan-paths` and `overview` settings
+  sections. Each suite walks one user path (load → primary action → one
+  failure branch) and asserts behaviour rather than markup. Zero-coverage
+  `*.tsx` files: 25 → 14; measured coverage: 31.84 → 50.34% statements/lines,
+  61.27 → 69% branches, 33.75 → 43.72% functions.
+- The component coverage gate moved from 30/60/32/30 to 48/66/41/48
+  (statements/branches/functions/lines), keeping the usual two-point margin
+  below the measured baseline.
+- E2E now covers the recycle-bin round trip (`e2e/trash.spec.ts`): recycle a
+  clip, see the Trash tab appear, press Restore, and confirm the toast, the
+  consumed record and the clip back in the library — driven through the real
+  server, so it runs the OS-level restore rather than a mocked call. It had been
+  declared out of scope (`playwright.config.ts` excluded "Windows-only
+  capabilities (Explorer reveal, recycle bin)"), which is exactly the blind spot
+  that let the ACL failure ship. A dedicated `e2e-trash.mp4` sample keeps the
+  path off the clips other specs assert on, and a teardown restores the file even
+  when an assertion fails, so a red run leaves nothing in the real bin. Suite:
+  33 → 35 passed (chromium + webkit), 5 pre-existing skips unchanged.
+
 ## [0.3.1] - 2026-11-26
 
 ### Fixed

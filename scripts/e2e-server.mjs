@@ -43,6 +43,10 @@ const SAMPLES = [
     languages: ['eng', 'jpn'],
     seconds: 30,
   },
+  // A fourth clip exists so the trash spec can delete and restore something that
+  // no other spec asserts on: a recycle-bin round trip should not make the
+  // library/player specs race a missing file when it fails.
+  { file: 'e2e-trash.mp4', source: 'testsrc=size=320x240:rate=25', tone: 880, seconds: 20 },
 ]
 
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-e2e-'))
