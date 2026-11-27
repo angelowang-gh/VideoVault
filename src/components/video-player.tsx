@@ -18,12 +18,16 @@ import { canManage } from '@/lib/api'
 import { castSource } from '@/lib/cast-source'
 import type { FitMode, RatioOption, QualityChoice } from './player/controls'
 import type { OnlineSubtitleCandidate, OnlineSubtitleLanguageOption } from '@/lib/types'
-import { pickRecommendations, ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, RecommendationsOverlay } from './player/overlays'
+import { ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, RecommendationsOverlay } from './player/overlays'
 import { useHlsPlayback } from './player/use-hls'
 import { subscribeRemuxProgress } from '@/lib/remux-progress'
 import { useChromecast } from './player/use-chromecast'
 import { useTimelinePreview } from './player/use-timeline-preview'
 import { usePlaybackShortcuts } from './player/use-playback-shortcuts'
+import { usePip } from './player/use-pip'
+import { useRecommendations } from './player/use-recommendations'
+import { useUpNext } from './player/use-upnext'
+import { useResume } from './player/use-resume'
 import { PlayerHeader } from './player/player-header'
 import { PlaylistSidebar, PlaylistStrip } from './player/playlist-sidebar'
 import { MetaEditor } from './player/meta-editor'
@@ -42,7 +46,6 @@ function usesSoftwareEncoder(settings: ConvertSettings | null): boolean {
   return chosen ? chosen.available === false : false
 }
 
-const AUTO_NEXT_SECONDS = 10
 const SUBTITLE_STORAGE_PREFIX = 'videovault-subtitle:'
 // Mirrors the server's OpenSubtitles language list so the picker is usable
 // before the first search response arrives.
@@ -177,13 +180,11 @@ export function VideoPlayerPage() {
   const suppressSurfaceClick = useRef(false)
 
   // Random recommendations shown after playback ends
-  const [recommendList, setRecommendList] = useState<VideoFile[]>([])
-  const [showRecommend, setShowRecommend] = useState(false)
-
-  // Auto-advance in a collection/series context: the next item counts down on
-  // the end screen until played or cancelled.
-  const [upNext, setUpNext] = useState<VideoFile | null>(null)
-  const [countdown, setCountdown] = useState(AUTO_NEXT_SECONDS)
+  const {
+    recommendList, setRecommendList,
+    showRecommend, setShowRecommend, showRecommendRef,
+    refreshRecommendationsRef,
+  } = useRecommendations(videos, faceClusters)
 
   // Display fit / aspect ratio state
   const [fitMode, setFitMode] = useState<FitMode>('contain')
@@ -196,17 +197,11 @@ export function VideoPlayerPage() {
     const stored = Number(localStorage.getItem(PLAYBACK_RATE_STORAGE_KEY))
     return SPEED_OPTIONS.includes(stored) ? stored : 1
   })
-  const showRecommendRef = useRef(false)
-  showRecommendRef.current = showRecommend
-
   const changePlaybackRate = (rate: number) => {
     setPlaybackRate(rate)
     try { localStorage.setItem(PLAYBACK_RATE_STORAGE_KEY, String(rate)) } catch { /* private mode */ }
   }
 
-  // Resume prompt: pause on load when the video was previously left mid-way.
-  const [resumeInfo, setResumeInfo] = useState<{ position: number; duration: number } | null>(null)
-  const resumePendingRef = useRef(false)
   const videoId = video?.id
 
   // Offline playback: when the network is down (or the online stream just
@@ -418,31 +413,7 @@ export function VideoPlayerPage() {
   // Picture-in-picture: Chrome/Edge/Safari desktop and Android Chrome. The
   // floating window plays even when the tab is hidden, so it is offered
   // regardless of offline/online playback.
-  const [pipActive, setPipActive] = useState(false)
-  const pipSupported = typeof document !== 'undefined' && document.pictureInPictureEnabled === true
-  // React's types have no pictureinpicture event props; track the state with
-  // native listeners bound to the current element (same remount deps as the
-  // other element-bound effects).
-  useEffect(() => {
-    const el = videoRef.current
-    if (!el) return
-    const enter = () => setPipActive(true)
-    const leave = () => setPipActive(false)
-    el.addEventListener('enterpictureinpicture', enter)
-    el.addEventListener('leavepictureinpicture', leave)
-    return () => {
-      el.removeEventListener('enterpictureinpicture', enter)
-      el.removeEventListener('leavepictureinpicture', leave)
-    }
-  }, [videoId, decodeRetry, hlsMode, isOfflinePlayback])
-  const togglePip = async () => {
-    const el = videoRef.current
-    if (!el) return
-    try {
-      if (document.pictureInPictureElement) await document.exitPictureInPicture()
-      else await el.requestPictureInPicture()
-    } catch { /* the element may not have metadata yet; the native button still works */ }
-  }
+  const { pipActive, pipSupported, togglePip } = usePip(videoRef, videoId, decodeRetry, hlsMode, isOfflinePlayback)
   // Chromecast sender: the Cast button only appears in Chrome (the only
   // browser with the Cast SDK), and pushes a LAN-reachable absolute URL to the
   // Default Media Receiver. Files it cannot demux/decode are sent as the same
@@ -610,70 +581,36 @@ export function VideoPlayerPage() {
     return () => el.removeEventListener('loadedmetadata', apply)
   }, [subtitleId, videoId, decodeRetry, hlsMode, playbackTracks])
 
+  const contextQuery = collectionId
+    ? `?collection=${encodeURIComponent(collectionId)}`
+    : seriesKey ? `?series=${encodeURIComponent(seriesKey)}` : ''
+
+  // Auto-advance in a collection/series context: the next item counts down on
+  // the end screen until played or cancelled. Dismissing it falls back to the
+  // similarity-ranked picks; `videos` is only the loaded window, so the current
+  // video is resolved here (deep-link caveat) rather than inside the hook.
+  const {
+    upNext, setUpNext, countdown,
+    cancelUpNext, cancelUpNextRef, upNextRef,
+    playUpNextNow, playUpNextNowRef,
+  } = useUpNext({
+    contextQuery,
+    navigate,
+    onCancelled: () => {
+      const current = video
+      if (current) {
+        refreshRecommendationsRef.current(current)
+        setShowRecommend(true)
+      }
+    },
+  })
+
   useEffect(() => {
     setShowRecommend(false)
     setRecommendList([])
     setNaturalAspect(16 / 9)
     setUpNext(null)
-  }, [id])
-
-  // One fresh cancel closure per render; the keydown effect (registered once)
-  // reaches it through the ref below.
-  // Recommendation list refresh: the window-based client ranking answers
-  // instantly (and is the offline answer); the server-wide ranking then
-  // overrides it for libraries far beyond the loaded 500-row window.
-  const refreshRecommendations = (current: VideoFile) => {
-    setRecommendList(pickRecommendations(current, videos, faceClusters))
-    api.getRecommendations(current.id)
-      .then(list => { if (list.length > 0) setRecommendList(list) })
-      .catch(() => { /* offline or transient: the window answer stands */ })
-  }
-  const refreshRecommendationsRef = useRef(refreshRecommendations)
-  refreshRecommendationsRef.current = refreshRecommendations
-  const cancelUpNext = () => {
-    setUpNext(null)
-    // Same deep-link caveat as the resume prompt: `videos` is only the loaded
-    // window, so fall back to the by-id fetch or there are no recommendations.
-    const current = video
-    if (current) {
-      refreshRecommendationsRef.current(current)
-      setShowRecommend(true)
-    }
-  }
-  const cancelUpNextRef = useRef(cancelUpNext)
-  cancelUpNextRef.current = cancelUpNext
-
-  // The up-next overlay must stay reachable from the once-registered handler.
-  const upNextRef = useRef<VideoFile | null>(null)
-  upNextRef.current = upNext
-
-  const contextQuery = collectionId
-    ? `?collection=${encodeURIComponent(collectionId)}`
-    : seriesKey ? `?series=${encodeURIComponent(seriesKey)}` : ''
-
-  const playUpNextNow = () => {
-    if (!upNext) return
-    navigate(`/video/${upNext.id}${contextQuery}`)
-  }
-  const playUpNextNowRef = useRef(playUpNextNow)
-  playUpNextNowRef.current = playUpNextNow
-
-  useEffect(() => {
-    if (!upNext) return
-    setCountdown(AUTO_NEXT_SECONDS)
-    const timer = setInterval(() => {
-      // A countdown that keeps ticking in a hidden tab jumps to the next video
-      // without anyone watching. It resumes when the tab comes back.
-      if (typeof document !== 'undefined' && document.hidden) return
-      setCountdown(c => (c <= 1 ? (clearInterval(timer), 0) : c - 1))
-    }, 1000)
-    return () => clearInterval(timer)
-  }, [upNext])
-
-  useEffect(() => {
-    if (!upNext || countdown > 0) return
-    navigate(`/video/${upNext.id}${contextQuery}`)
-  }, [upNext, countdown, contextQuery, navigate])
+  }, [id, setShowRecommend, setRecommendList, setUpNext])
 
   const { chapterTimes, hoverPreview, hoverShot, handleTimelineHover, clearHoverPreview } = useTimelinePreview(videoId, videoRef, isOfflinePlayback ? (offlineMeta?.chapters ?? null) : undefined)
 
@@ -697,23 +634,9 @@ export function VideoPlayerPage() {
   const jumpChapterRef = useRef(jumpChapter)
   jumpChapterRef.current = jumpChapter
 
-  useEffect(() => {
-    if (!videoId) return
-    // Read the resolved record, not the store window: on a deep link (refresh,
-    // bookmark, new tab) the video is the by-id fetch and `videos` does not
-    // contain it, so a store lookup silently drops the saved position.
-    const watch = video?.watch
-    if (watch && !watch.watched && watch.position >= 15) {
-      resumePendingRef.current = true
-      setResumeInfo({ position: watch.position, duration: watch.duration })
-      videoRef.current?.pause()
-    } else {
-      resumePendingRef.current = false
-      setResumeInfo(null)
-    }
-    // Runs once per video; the saved position must not reopen after dismissal.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [videoId])
+  // Resume prompt: pause on load when the video was previously left mid-way.
+  // The pending ref is shared with the progress saver below and the shortcuts.
+  const { resumeInfo, resumePendingRef, resumePlayback, startFromBeginning } = useResume(videoRef, videoId, video?.watch)
 
   // Periodically persist playback progress; keepalive covers tab close and route changes.
   // The <video> element is remounted whenever its key changes — decode retry or
@@ -754,24 +677,7 @@ export function VideoPlayerPage() {
       document.removeEventListener('visibilitychange', onVisibility)
       onHide()
     }
-  }, [videoId, saveProgress, decodeRetry, hlsMode])
-
-  const resumePlayback = () => {
-    const el = videoRef.current
-    const position = resumeInfo?.position ?? 0
-    resumePendingRef.current = false
-    setResumeInfo(null)
-    if (!el) return
-    const seek = () => { el.currentTime = position; el.play().catch(() => {}) }
-    if (el.readyState >= 1) seek()
-    else el.addEventListener('loadedmetadata', seek, { once: true })
-  }
-
-  const startFromBeginning = () => {
-    resumePendingRef.current = false
-    setResumeInfo(null)
-    videoRef.current?.play().catch(() => {})
-  }
+  }, [videoId, saveProgress, decodeRetry, hlsMode, resumePendingRef])
 
   // Video-site convention: single tap toggles playback, double tap seeks
   // ±10s on the left/right thirds and toggles fullscreen in the middle. The
