@@ -45,8 +45,12 @@ export function useModalA11y<T extends HTMLElement = HTMLDivElement>(onClose: ()
     first?.focus()
 
     const onKeyDown = (event: KeyboardEvent) => {
-      // A nested native <dialog> (the enlarged shot preview) owns Escape.
-      if (root?.querySelector('dialog[open]')) return
+      // A native <dialog> opened on top owns Escape: the enlarged shot preview,
+      // a confirm prompt. Such a dialog is often a SIBLING of this overlay
+      // rather than a descendant (the shots preview is portalled next to the
+      // shell), so the check must look at the document. Closing the shell
+      // underneath it would orphan the pending decision.
+      if (document.querySelector('dialog[open]')) return
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
