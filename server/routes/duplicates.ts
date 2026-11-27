@@ -1,34 +1,23 @@
 import fs from 'fs'
-import path from 'path'
 import { createHash } from 'crypto'
 import { app } from '../app'
 import { v4 as uuidv4 } from 'uuid'
-import { loadData, execSql, selectSql, getSettingValue, persistSettingScalar, stashDeletedVideo, reloadData, withDbTransaction, persistVideoTags, persistProfileMeta, persistWatch, saveLibrarySnapshot, readLibrarySnapshotRows, watchKey, parseWatchKey } from '../core/data'
-import { VIDEO_EXTENSIONS } from '../core/paths'
-import { generateVideoId, purgeVideoData, invalidateScanCache } from '../core/scan'
-import { isLocalControlRequest, isTrustedWriteRequest } from '../core/access'
+import { loadData, getSettingValue, persistSettingScalar } from '../core/data'
+import { isTrustedWriteRequest } from '../core/access'
 import { capabilityAtLeast } from '../core/capability'
-import { deleteToRecycleBin, verifyInRecycleBinBatch } from '../core/recycle'
-import { resolveVideosForFileOps } from './library'
-import { restoreFromRecycleBin } from './trash'
 import { compareStableIds } from './people'
-import type { VideoInfo } from '../core/types'
+import { DUPLICATE_PREFIX_SETTING, MAX_DUPLICATE_PREFIX_MB, normalizeDuplicatePrefixMb,
+  duplicateHashes, lookupCachedHashes, hashWriteQueue } from './duplicates/hash-cache'
+import { isInsideVideoRoot, videoStatKey, scanPathsKey, validateDuplicateFile, scanDuplicateSnapshot } from './duplicates/snapshot'
+import { registerDuplicateResolveRoute } from './duplicates/resolve'
+import type { DuplicateFile, DuplicateSnapshot } from './duplicates/snapshot'
 
-// --- Read-only duplicate detection ---
-export interface DuplicateFile {
-  id: string
-  path: string
-  root: string
-  size: number
-  key: string
-}
+// Public surface stays here: server/index.ts and routes/library.ts keep
+// importing these names from './duplicates' exactly as before.
+export { flushHashWrites } from './duplicates/hash-cache'
+export type { DuplicateFile, DuplicateSnapshot } from './duplicates/snapshot'
 
-export interface DuplicateSnapshot {
-  files: DuplicateFile[]
-  rejected: string[]
-  signature: string
-}
-
+// --- Read-only duplicate detection: run state, hashing engine and routes ---
 export interface DuplicateRun {
   snapshot: DuplicateSnapshot
   generation: string
@@ -57,80 +46,12 @@ export interface DuplicateRun {
   stream?: fs.ReadStream
   resume?: () => void
 }
-
 let duplicatePaused = process.env.VIDEOVAULT_DUPLICATES_PAUSED === '1'
 let duplicateCheckAll = false
 let duplicateAllowedIds: Set<string> | null = null
 const duplicateRequestedIds = new Set<string>()
 const DUPLICATE_SAMPLE_BYTES = 64 * 1024
-// A large library can hold dozens of multi-GB same-size files; hashing every
-// byte is the dominant cost. "Compare the first N MB" trades certainty for
-// speed and, unlike the sample hash, still catches same-size files whose first
-// bytes differ. 0 keeps the historical full-file comparison.
-const DUPLICATE_PREFIX_SETTING = 'duplicatesPrefixMb'
-const MAX_DUPLICATE_PREFIX_MB = 4096
-function normalizeDuplicatePrefixMb(value: unknown): number {
-  const mb = typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : 0
-  return Math.min(MAX_DUPLICATE_PREFIX_MB, Math.max(0, mb))
-}
 let duplicatePrefixMb = normalizeDuplicatePrefixMb(getSettingValue<number>(DUPLICATE_PREFIX_SETTING, 0))
-const duplicateHashes = new Map<string, { sample?: string; full?: string }>()
-// Memory map is the hot cache; the database survives restarts so large
-// libraries do not re-hash unchanged files after every relaunch. The key
-// already encodes path + size + mtime/ctime + inode, which is exactly the
-// invalidation rule: a changed file hashes to a new key.
-function lookupCachedHashes(key: string): { sample?: string; full?: string } | undefined {
-  return duplicateHashes.get(key)
-}
-
-// Writes never happen during a request — duplicate detection is read-only.
-// Queue them and flush on a slow idle timer plus process exit; a crash loses
-// at most the queue, and re-hashing is the harmless fallback. A null entry is
-// a tombstone deleting an untrustworthy row.
-const hashWriteQueue = new Map<string, { sample?: string; full?: string } | null>()
-export function flushHashWrites(): void {
-  if (hashWriteQueue.size === 0) return
-  const entries = [...hashWriteQueue.entries()]
-  hashWriteQueue.clear()
-  try {
-    for (const [key, entry] of entries) {
-      if (entry === null) {
-        execSql('DELETE FROM duplicate_hashes WHERE stat_key = ?', key)
-        continue
-      }
-      execSql(
-        `INSERT INTO duplicate_hashes (stat_key, sample, full, updated_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT(stat_key) DO UPDATE SET
-           sample = COALESCE(excluded.sample, sample),
-           full = COALESCE(excluded.full, full),
-           updated_at = excluded.updated_at`,
-        key, entry.sample ?? null, entry.full ?? null, Date.now())
-    }
-  } catch { /* persistence is best-effort; the memory cache still works */ }
-}
-const hashFlushTimer = setInterval(flushHashWrites, 30_000)
-if (typeof hashFlushTimer.unref === 'function') hashFlushTimer.unref()
-process.on('exit', flushHashWrites)
-
-// Rows for files that changed or vanished are keyed by their old stat identity
-// and never looked up again — drop them after 90 days of disuse. Both this and
-// the startup load run once before any request, so check flows never touch the
-// database: duplicate detection stays read-only end to end.
-function primePersistedHashes(): void {
-  try {
-    const rows = selectSql<{ stat_key: string; sample: string | null; full: string | null }>(
-      'SELECT stat_key, sample, full FROM duplicate_hashes')
-    for (const row of rows) {
-      if (!row.sample && !row.full) continue
-      const entry: { sample?: string; full?: string } = {}
-      if (row.sample) entry.sample = row.sample
-      if (row.full) entry.full = row.full
-      duplicateHashes.set(row.stat_key, entry)
-    }
-    execSql('DELETE FROM duplicate_hashes WHERE updated_at < ?', Date.now() - 90 * 24 * 60 * 60 * 1000)
-  } catch { /* table missing on very old databases */ }
-}
-primePersistedHashes()
 let duplicatePathsKey = ''
 let duplicatePathVersion = 0
 // Generation handed to a client while no run exists. It carries no snapshot and
@@ -140,27 +61,6 @@ let duplicatePendingGeneration = uuidv4()
 let duplicateRun: DuplicateRun | null = null
 let duplicateWorker: Promise<void> | null = null
 let duplicateSnapshotJob: { version: number; promise: Promise<DuplicateSnapshot> } | null = null
-
-function canonicalVideoPath(filePath: string): string {
-  const resolved = path.resolve(filePath)
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
-}
-
-function isInsideVideoRoot(filePath: string, root: string): boolean {
-  const relative = path.relative(root, filePath)
-  return !!relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
-}
-
-function videoStatKey(filePath: string, stat: fs.BigIntStats): string {
-  // ctime catches replacements whose size and restored mtime would otherwise reuse a digest.
-  return JSON.stringify([canonicalVideoPath(filePath), ...[
-    stat.size, stat.mtimeNs, stat.ctimeNs, stat.ino, stat.dev, stat.mode,
-  ].map(value => value.toString())])
-}
-
-function scanPathsKey(scanPaths: string[]): string {
-  return JSON.stringify(scanPaths)
-}
 
 function cancelDuplicateRun() {
   duplicateRun?.stream?.destroy(new DuplicateRunCancelled())
@@ -183,74 +83,11 @@ function syncDuplicatePaths(scanPaths: string[]) {
   duplicateAllowedIds = null
 }
 
-async function validateDuplicateFile(file: DuplicateFile): Promise<void> {
-  const realPath = await fs.promises.realpath(file.path)
-  if (canonicalVideoPath(realPath) !== canonicalVideoPath(file.path)
-    || !isInsideVideoRoot(realPath, file.root)) throw new Error('Unsafe video path')
-  await fs.promises.access(file.path, fs.constants.R_OK)
-  const stat = await fs.promises.lstat(file.path, { bigint: true })
-  if (stat.isSymbolicLink() || !stat.isFile() || videoStatKey(file.path, stat) !== file.key
-    || !VIDEO_EXTENSIONS.has(path.extname(file.path).toLowerCase())) throw new Error('Video changed')
-}
-
-async function scanDuplicateSnapshot(scanPaths: string[], version: number): Promise<DuplicateSnapshot> {
-  const files = new Map<string, DuplicateFile>()
-  const rejected = new Set<string>()
-  const seen = new Set<string>()
-  const visited = new Set<string>()
-  const current = () => version === duplicatePathVersion
-  async function walk(directory: string, root: string): Promise<void> {
-    if (!current() || visited.has(directory)) return
-    visited.add(directory)
-    try {
-      const stat = await fs.promises.lstat(directory)
-      const realDirectory = await fs.promises.realpath(directory)
-      if (!current()) return
-      if (stat.isSymbolicLink() || !stat.isDirectory()
-        || canonicalVideoPath(realDirectory) !== canonicalVideoPath(directory)) throw new Error('Unsafe directory')
-      const entries = await fs.promises.readdir(directory, { withFileTypes: true })
-      for (const entry of entries) {
-        if (!current()) return
-        const filePath = path.join(directory, entry.name)
-        if (entry.isDirectory()) {
-          await walk(filePath, root)
-        } else if (VIDEO_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
-          const id = generateVideoId(filePath)
-          if (seen.has(id)) continue
-          seen.add(id)
-          try {
-            const stat = await fs.promises.lstat(filePath, { bigint: true })
-            if (!current()) return
-            if (!entry.isFile() || !stat.isFile() || stat.isSymbolicLink()
-              || stat.size > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('Unsafe video')
-            await fs.promises.access(filePath, fs.constants.R_OK)
-            const absolutePath = path.resolve(filePath)
-            files.set(id, { id, path: absolutePath, root, size: Number(stat.size), key: videoStatKey(absolutePath, stat) })
-          } catch {
-            rejected.add(filePath)
-          }
-        } else if (entry.isSymbolicLink()) {
-          rejected.add(filePath)
-        }
-      }
-    } catch {
-      rejected.add(directory)
-    }
-  }
-  for (const scanPath of scanPaths) await walk(scanPath, path.resolve(scanPath))
-  const sortedFiles = [...files.values()].sort((a, b) => compareStableIds(a.id, b.id))
-  const sortedRejected = [...rejected].sort(compareStableIds)
-  return {
-    files: sortedFiles,
-    rejected: sortedRejected,
-    signature: JSON.stringify([sortedFiles.map(file => [file.id, file.key]), sortedRejected]),
-  }
-}
-
 function getDuplicateSnapshot(scanPaths: string[]): Promise<DuplicateSnapshot> {
   if (duplicateSnapshotJob?.version === duplicatePathVersion) return duplicateSnapshotJob.promise
   // Share metadata traversal across simultaneous polls; no media is read by the request.
-  const job = { version: duplicatePathVersion, promise: scanDuplicateSnapshot(scanPaths, duplicatePathVersion) }
+  const version = duplicatePathVersion
+  const job = { version, promise: scanDuplicateSnapshot(scanPaths, () => version === duplicatePathVersion) }
   duplicateSnapshotJob = job
   void job.promise.finally(() => {
     if (duplicateSnapshotJob === job) duplicateSnapshotJob = null
@@ -843,167 +680,6 @@ app.post('/api/video-duplicates/state', (req, res) => {
 export { syncDuplicatePaths, isInsideVideoRoot, videoStatKey, scanPathsKey, validateDuplicateFile, cancelDuplicateRun }
 
 // --- Resolution: keep one copy, merge its data, recycle the rest ---
-// The resolver closes the loop the detector opens: pick a keeper inside a
-// confirmed group, optionally pull the donors' tags / per-profile ratings /
-// favorites / watch progress into it, and send the donors to the recycle bin
-// through the same stash+purge pipeline as a batch delete (restorable).
-// Host-only like every other file-mutating endpoint.
-
-interface ResolveMigrate {
-  tags?: boolean
-  rating?: boolean
-  favorite?: boolean
-  watch?: boolean
-}
-
-function mergeDuplicateData(data: ReturnType<typeof loadData>, keeperId: string, donorId: string, migrate: ResolveMigrate): void {
-  if (migrate.tags) {
-    const donorTags = data.videoTags[donorId] ?? []
-    if (donorTags.length > 0) {
-      data.videoTags[keeperId] = [...new Set([...(data.videoTags[keeperId] ?? []), ...donorTags])]
-      persistVideoTags(keeperId)
-    }
-  }
-  // Rating / favorite / watch rows exist per profile. A keeper row the member
-  // already has always wins (their own choice beats the donor copy); an
-  // absent one is filled from the donor. Watch progress keeps whichever copy
-  // sits further into the video.
-  for (const [key, override] of Object.entries(data.profileVideoMeta)) {
-    const parsed = parseWatchKey(key)
-    if (!parsed || parsed.videoId !== donorId) continue
-    if (migrate.rating && override.rating !== undefined) {
-      const keeperKey = watchKey(parsed.profileId, keeperId)
-      if (data.profileVideoMeta[keeperKey]?.rating === undefined) {
-        data.profileVideoMeta[keeperKey] = { ...data.profileVideoMeta[keeperKey], rating: override.rating }
-        persistProfileMeta(parsed.profileId, keeperId)
-      }
-    }
-    if (migrate.favorite && override.favorite !== undefined) {
-      const keeperKey = watchKey(parsed.profileId, keeperId)
-      const current = data.profileVideoMeta[keeperKey] ?? {}
-      if (current.favorite === undefined) {
-        data.profileVideoMeta[keeperKey] = { ...current, favorite: override.favorite }
-        persistProfileMeta(parsed.profileId, keeperId)
-      }
-    }
-  }
-  if (migrate.watch) {
-    for (const [key, donorWatch] of Object.entries(data.watchState)) {
-      const parsed = parseWatchKey(key)
-      if (!parsed || parsed.videoId !== donorId) continue
-      const keeperKey = watchKey(parsed.profileId, keeperId)
-      const keeperWatch = data.watchState[keeperKey]
-      if (!keeperWatch || donorWatch.position > keeperWatch.position) {
-        data.watchState[keeperKey] = donorWatch
-        persistWatch(parsed.profileId, keeperId)
-      }
-    }
-  }
-}
-
-app.post('/api/video-duplicates/resolve', async (req, res) => {
-  if (!isLocalControlRequest(req)) {
-    res.status(403).json({ success: false, error: 'Resolving duplicates is only available to local clients' })
-    return
-  }
-  if (!req.is('application/json')) {
-    res.status(415).json({ success: false, error: 'A JSON request is required' })
-    return
-  }
-  const body = req.body ?? {}
-  const { keepVideoId, deleteVideoIds } = body as { keepVideoId?: unknown; deleteVideoIds?: unknown }
-  const validId = (value: unknown): value is string => typeof value === 'string' && /^v_[a-z0-9]{1,16}$/.test(value)
-  if (!validId(keepVideoId)) {
-    res.status(400).json({ success: false, error: 'A valid keepVideoId is required' })
-    return
-  }
-  if (!Array.isArray(deleteVideoIds) || deleteVideoIds.length === 0 || deleteVideoIds.length > 100 || !deleteVideoIds.every(validId)) {
-    res.status(400).json({ success: false, error: 'deleteVideoIds must list 1-100 valid video ids' })
-    return
-  }
-  if (deleteVideoIds.includes(keepVideoId)) {
-    res.status(400).json({ success: false, error: 'The keeper cannot also be a deletion target' })
-    return
-  }
-  // Every id must belong to one confirmed duplicate group: the resolver is a
-  // duplicates-review action, not a generic delete. The validated groups are
-  // the detector's own confirmed output (size + full-hash equality).
-  const run = duplicateRun
-  const groups = run?.validatedGroups ?? []
-  const group = groups.find(candidate => candidate.includes(keepVideoId))
-  if (!group) {
-    res.status(409).json({ success: false, error: 'The keeper is not part of a confirmed duplicate group — refresh the scan and try again' })
-    return
-  }
-  const outside = deleteVideoIds.filter(id => !group.includes(id))
-  if (outside.length > 0) {
-    res.status(409).json({ success: false, error: `These ids are not confirmed duplicates of the keeper: ${outside.join(', ')}` })
-    return
-  }
-  const migrate: ResolveMigrate = {
-    tags: (body as { migrate?: ResolveMigrate }).migrate?.tags === true,
-    rating: (body as { migrate?: ResolveMigrate }).migrate?.rating === true,
-    favorite: (body as { migrate?: ResolveMigrate }).migrate?.favorite === true,
-    watch: (body as { migrate?: ResolveMigrate }).migrate?.watch === true,
-  }
-
-  const videos: VideoInfo[] | null = resolveVideosForFileOps(res, [keepVideoId, ...deleteVideoIds as string[]])
-  if (!videos) return
-  const keeper = videos.find(video => video.id === keepVideoId)!
-  const donors = videos.filter(video => video.id !== keepVideoId)
-
-  // Merge first: the donors' contributions must already sit on the keeper
-  // when the purge wipes the donor rows.
-  const data = loadData()
-  for (const donor of donors) mergeDuplicateData(data, keeper.id, donor.id, migrate)
-
-  try {
-    await deleteToRecycleBin(donors.map(video => path.resolve(video.path)))
-  } catch (err) {
-    reloadData()
-    res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Recycle bin deletion failed' })
-    return
-  }
-
-  const deleted: string[] = []
-  const kept: Array<{ id: string; error: string }> = []
-  const snapshot = readLibrarySnapshotRows()
-  let snapshotChanged = false
-  // Same presence proof as the batch-delete route: a donor that Windows really
-  // deleted (full-bin dialog answered with Yes) must not get a restorable
-  // record. A donor is redundant by definition, so an unverified one is simply
-  // purged without a trash entry.
-  let verified: boolean[]
-  try {
-    verified = await verifyInRecycleBinBatch(donors.map(donor => ({ name: donor.name, size: donor.size, path: donor.path })))
-  } catch {
-    verified = donors.map(() => false)
-  }
-  try {
-    withDbTransaction(() => {
-      for (const [index, donor] of donors.entries()) {
-        if (fs.existsSync(donor.path)) {
-          kept.push({ id: donor.id, error: 'file still exists (locked or cancelled)' })
-          continue
-        }
-        deleted.push(donor.id)
-        if (verified[index]) stashDeletedVideo(data, donor)
-        purgeVideoData(data, donor.id)
-        if (snapshot[donor.id]) { delete snapshot[donor.id]; snapshotChanged = true }
-      }
-      if (snapshotChanged) saveLibrarySnapshot(snapshot)
-    })
-  } catch (err) {
-    reloadData()
-    const restored = await Promise.all(donors.map(donor =>
-      restoreFromRecycleBin(donor.name, donor.size, path.resolve(donor.path)).catch(() => false)))
-    res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'Resolving duplicates failed',
-      data: { restoredFiles: restored.filter(Boolean).length },
-    })
-    return
-  }
-  invalidateScanCache()
-  res.json({ success: true, data: { kept: keeper.id, deleted, keptFiles: kept } })
-})
+// The route itself lives in ./duplicates/resolve; it reads the current run
+// through this getter so all mutable detection state stays in this module.
+registerDuplicateResolveRoute(() => duplicateRun)
