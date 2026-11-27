@@ -7,16 +7,17 @@ import react from '@vitejs/plugin-react'
 //
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
-// catch a regression. The numbers below sit under the measured baseline
-// (66.18% statements/lines, 72.2% branches, 51.3% functions after the
-// zero-coverage rounds added metadata-fields, share-dialog, face-cluster-manager,
-// meta-editor, access/faces settings, the online-metadata dialog, the face engine
-// panel, tag suggestions, orphans, backup, appearance, the playlist sidebar and
-// the main.tsx boot path) and are meant to ratchet upwards as the component
-// suite grows — they are deliberately not a target.
+// catch a regression. The numbers below sit under the measured baseline (76.25% statements/lines,
+// 75.81% branches, 61.68% functions after the depth rounds added shots-modal,
+// face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
+// menus, the batch action bar, the card's tag dialog + duplicate and folder
+// shortcuts, and the household profile switcher) and are meant to ratchet
+// upwards as the component suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
 // mounted by at least one suite. What to watch next is depth, not breadth — the
-// untested branches inside the heavy interactive surfaces.
+// untested branches inside the heavy interactive surfaces (people-page,
+// person-collection, smart-filters, video-player and the app shell still sit
+// between 27% and 60%).
 export default defineConfig({
   plugins: [react()],
   resolve: {
@@ -34,7 +35,7 @@ export default defineConfig({
       // A small margin below the measured baseline keeps the gate meaningful
       // without failing on OS-specific code paths (media queries, storage
       // shims) that only one CI platform exercises.
-      thresholds: { statements: 64, branches: 70, functions: 49, lines: 64 },
+      thresholds: { statements: 73, branches: 73, functions: 59, lines: 73 },
     },
   },
 })
