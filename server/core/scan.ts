@@ -1,11 +1,16 @@
 import fs from 'fs'
 import fsp from 'fs/promises'
 import path from 'path'
-import chokidar, { type FSWatcher } from 'chokidar'
-import type { AppData, ScanPathDefault, VideoInfo, VideoMeta, WatchState } from './types'
+import type { AppData, VideoInfo } from './types'
 import { VIDEO_EXTENSIONS, SHOTS_DIR, THUMB_DIR, getFaceThumbPath, getMetadataDir, getRemuxPath, getAllHlsDirs, getSubtitleDir } from './paths'
-import { defaultMeta, loadData, persistVideoPurge, persistScanSnapshot, loadScanSnapshot, persistVideoMetas, purgeVideoProfileRows } from './data'
+import { defaultMeta, loadData, persistVideoPurge, persistScanSnapshot, loadScanSnapshot, purgeVideoProfileRows } from './data'
 import { getMetaVersion, getCollectionsVersion } from './library-version'
+// Cross-module wiring (symbols moved with their owning state).
+import { scanPathsHealth } from './scan/scan-health'
+// Cross-module wiring (symbols moved with their owning state).
+import { isScanComplete, scanPathStatus, scanPathsHealthAsync, scanPathsHealthCached } from './scan/scan-health'
+import { applyScanPathDefaults, inferVideoYear, seedScanPathDefaults } from './scan/scan-meta'
+import { closeLibraryWatchers, noteLibraryStructureChanged, productionListening, scanDirectory, structureVersion, syncLibraryWatchers, bumpStructureVersion } from './scan/scan-watch'
 
 // --- Helpers ---
 
@@ -89,96 +94,6 @@ function classifyDuration(seconds: number): string {
   if (minutes < 60) return '30-60min'
   return '>60min'
 }
-// --- Scan-path metadata defaults ---
-// A standalone 19xx/20xx in a filename is almost always a release year. The
-// last occurrence wins (matching the frontend parser in meta-suggest.ts), and
-// the digits must not be part of a longer number, so "1080p" never qualifies.
-function inferVideoYear(fileName: string): number | null {
-  const matches = [...fileName.matchAll(/(?:^|[^\d])(19\d{2}|20\d{2})(?![\d])/g)]
-  if (matches.length === 0) return null
-  return Number(matches[matches.length - 1][1])
-}
-
-// Fills blank fields of `meta` from the folder template and the filename year.
-// The filename year outranks the template year: it is evidence about this one
-// file, not a folder-wide guess. Returns true when anything changed.
-function fillMetaDefaults(meta: VideoMeta, fileName: string, defaults?: ScanPathDefault): boolean {
-  let changed = false
-  const year = inferVideoYear(fileName) ?? defaults?.year
-  if (year !== undefined && year !== null && (meta.year === undefined || meta.year === null)) {
-    meta.year = year
-    changed = true
-  }
-  if (defaults) {
-    if (defaults.country && !meta.country) { meta.country = defaults.country; changed = true }
-    if (defaults.scene && !meta.scene) { meta.scene = defaults.scene; changed = true }
-    // rating 0 means "unrated", so a template rating only ever fills that
-    // blank — a video someone actually rated keeps its stars. The source mark
-    // keeps folder defaults distinguishable from hand-set ratings.
-    if (defaults.rating && defaults.rating > 0 && meta.rating === 0) {
-      meta.rating = defaults.rating
-      meta.ratingSource = 'folder'
-      changed = true
-    }
-  }
-  return changed
-}
-
-// Videos without a stored metadata row have never been edited, probed or
-// filled: the folder template plus a filename year is strictly better than the
-// bare default they would otherwise project. Runs from the videos list request
-// so a freshly dropped file picks its folder's baseline up on first sight.
-// Videos that already have a row are deliberately untouched — their values are
-// user-curated or probe-written, and applyScanPathDefaults owns backfilling.
-function seedScanPathDefaults(data: AppData, scanPath: string): number {
-  const defaults = data.scanPathDefaults?.[scanPath]
-  const touched: string[] = []
-  for (const entry of scanDirectoryRaw(scanPath)) {
-    if (data.videoMeta[entry.id]) continue
-    const meta = { ...defaultMeta }
-    if (fillMetaDefaults(meta, entry.name, defaults)) {
-      data.videoMeta[entry.id] = meta
-      touched.push(entry.id)
-    }
-  }
-  if (touched.length) persistVideoMetas(touched)
-  return touched.length
-}
-
-// Explicit user action for one scan path: walk every video, fill blank fields
-// from the template and filename years, and never overwrite a set value. With
-// no template configured this degenerates to a pure filename-year backfill.
-function applyScanPathDefaults(data: AppData, scanPath: string): { updated: number; fields: { country: number; scene: number; year: number; rating: number } } {
-  const defaults = data.scanPathDefaults?.[scanPath]
-  const fields = { country: 0, scene: 0, year: 0, rating: 0 }
-  const touched: string[] = []
-  for (const entry of scanDirectoryRaw(scanPath)) {
-    const existing = data.videoMeta[entry.id]
-    if (existing) {
-      const before = { country: existing.country, scene: existing.scene, year: existing.year ?? null, rating: existing.rating }
-      const meta = { ...existing }
-      if (!fillMetaDefaults(meta, entry.name, defaults)) continue
-      data.videoMeta[entry.id] = meta
-      touched.push(entry.id)
-      if (meta.country !== before.country) fields.country++
-      if (meta.scene !== before.scene) fields.scene++
-      if ((meta.year ?? null) !== before.year) fields.year++
-      if (meta.rating !== before.rating) fields.rating++
-    } else {
-      const meta = { ...defaultMeta }
-      if (!fillMetaDefaults(meta, entry.name, defaults)) continue
-      data.videoMeta[entry.id] = meta
-      touched.push(entry.id)
-      if (meta.country) fields.country++
-      if (meta.scene) fields.scene++
-      if (meta.year !== null && meta.year !== undefined) fields.year++
-      if (meta.rating > 0) fields.rating++
-    }
-  }
-  if (touched.length) persistVideoMetas(touched)
-  return { updated: touched.length, fields }
-}
-
 // --- Library scan cache ---
 // A recursive scan stats every file below a scan path. Repeating it on every
 // request blocked the event loop for seconds on larger libraries, and the video
@@ -202,13 +117,13 @@ export interface ScanCacheEntry {
 const scanCache = new Map<string, ScanCacheEntry>()
 
 let scanCacheGeneration = 0
-const scanCacheInvalidatedPaths = new Set<string>()
+export const scanCacheInvalidatedPaths = new Set<string>()
 // Directories the last walk of each scan path could not enumerate. Root-level
 // failures already surface as 'failed'/'offline', but a subtree that becomes
 // unreadable (permissions, a dropped mount, a file vanished mid-walk) would
 // otherwise look like an empty folder and make "the videos are gone" actions
 // (orphan cleanup, snapshot rebuilds) proceed on partial data.
-const scanUnreadableDirs = new Map<string, Set<string>>()
+export const scanUnreadableDirs = new Map<string, Set<string>>()
 // Global invalidation disables cold-start snapshots for the rest of this process.
 let scanSnapshotsAllowed = true
 
@@ -535,7 +450,7 @@ export function startScanJob(scanPath: string): ScanJobState | null {
         videoRawIndex = null
         try { persistScanSnapshot(target, entries) } catch { /* the next scan persists again */ }
         // Only a committed scan notifies clients; a cancelled one must not.
-        structureVersion++
+        bumpStructureVersion()
       }
       job.state = 'done'
       job.finishedAt = Date.now()
@@ -580,14 +495,14 @@ export function getScanJobs(scanPaths: string[]): ScanJobState[] {
 // Revalidation bookkeeping: at most one background refresh per scan path, and
 // at most one start per interval, so a burst of requests costs one walk.
 const scanRevalidateInFlight = new Map<string, Promise<void>>()
-const scanRevalidateStartedAt = new Map<string, number>()
+export const scanRevalidateStartedAt = new Map<string, number>()
 // A watcher `change` is an in-place edit (overwrite, re-encode) that can leave
 // directory mtimes untouched; consume this flag to force one rewalk even if
 // the signature happens to compare equal (coarse mtime resolution).
-const forceScanRevalidate = new Set<string>()
+export const forceScanRevalidate = new Set<string>()
 const SCAN_REVALIDATE_MIN_INTERVAL_MS = 2000
 
-function scheduleScanRevalidate(dirPath: string): void {
+export function scheduleScanRevalidate(dirPath: string): void {
   // An explicit scan job owns this path while it runs; the watcher will
   // revalidate again after it commits.
   if (scanJobs.get(dirPath)?.state === 'scanning') return
@@ -605,7 +520,7 @@ function scheduleScanRevalidate(dirPath: string): void {
     if (scanCache.get(dirPath) !== cached) return
     if (signature === null) {
       invalidateScanCache(dirPath)
-      structureVersion++
+      bumpStructureVersion()
       return
     }
     if (!force && cached && cached.rootSignature === signature) return
@@ -618,14 +533,14 @@ function scheduleScanRevalidate(dirPath: string): void {
     videoRawIndex = null
     try { persistScanSnapshot(dirPath, entries) } catch { /* the next scan persists again */ }
     // Notify without invalidating the fresh cache and forcing a second scan.
-    structureVersion++
+    bumpStructureVersion()
   })()
   const tracked = work.catch(() => { /* best effort; the next request revalidates again */ })
     .finally(() => { scanRevalidateInFlight.delete(dirPath) })
   scanRevalidateInFlight.set(dirPath, tracked)
 }
 
-function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
+export function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
   const cached = scanCache.get(dirPath)
   // A running explicit scan serves whatever was cached before it; blocking the
   // request on a second synchronous walk would defeat the progress/cancel UI.
@@ -756,7 +671,7 @@ function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
 }
 
 // Drop cached entries for one scan path (or all of them when omitted).
-function invalidateScanCache(dirPath?: string): void {
+export function invalidateScanCache(dirPath?: string): void {
   if (dirPath) {
     scanCache.delete(dirPath)
     scanUnreadableDirs.delete(dirPath)
@@ -785,315 +700,6 @@ function invalidateScanCache(dirPath?: string): void {
 function restoreScanSnapshots(): void {
   scanSnapshotsAllowed = true
 }
-// --- Library watching ---
-// The scan signature already catches tree changes lazily, but clients only
-// refetch when told to. Structure bumps (add/delete/move) restart the client's
-// paged library load; meta bumps live in core/library-version.ts and merge in
-// place through /api/videos/meta-delta.
-let structureVersion = 0
-let libraryWatchedKey = ''
-let libraryWatcher: FSWatcher | null = null
-let libraryChangeTimer: NodeJS.Timeout | null = null
-
-// Bursts (a move, a batch delete, a download finishing) settle before the
-// version bumps, so one change window costs a single client refresh.
-// Events are attributed to the scan path that contains them and only that path
-// is refreshed: the old unconditional global invalidation made the first list
-// request after a single download walk every scan path synchronously, stalling
-// playback and thumbnails on network drives or ten-thousand-file libraries.
-const pendingScanRefreshes = new Set<string>()
-let pendingGlobalRefresh = false
-
-// Longest matching root wins, so nested scan paths stay independent.
-// Both sides are resolved and case-folded first: the watcher reports paths in
-// whatever casing the filesystem event carried, while the configured root may
-// be a differently-cased/relative string. On a NAS that mismatch fell back to
-// a global cold scan; the prefix table also keeps this off the hot path.
-function normaliseScanPath(value: string): string {
-  const resolved = path.resolve(value)
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
-}
-
-let scanPathPrefixMemo: { key: string; prefixes: Array<{ root: string; scanPath: string }> } | null = null
-function scanPathPrefixes(): Array<{ root: string; scanPath: string }> {
-  const scanPaths = loadData().scanPaths
-  const key = JSON.stringify(scanPaths)
-  if (scanPathPrefixMemo?.key === key) return scanPathPrefixMemo.prefixes
-  const prefixes = scanPaths.map(scanPath => {
-    const root = normaliseScanPath(scanPath)
-    return { root: root.endsWith(path.sep) ? root : root + path.sep, scanPath }
-  })
-  scanPathPrefixMemo = { key, prefixes }
-  return prefixes
-}
-
-function scanPathForChange(changedPath: string): string | null {
-  const target = normaliseScanPath(changedPath)
-  let match: { root: string; scanPath: string } | null = null
-  for (const entry of scanPathPrefixes()) {
-    if (target !== entry.root.slice(0, -path.sep.length) && !target.startsWith(entry.root)) continue
-    if (!match || entry.root.length > match.root.length) match = entry
-  }
-  return match?.scanPath ?? null
-}
-
-// Keep the current entries (requests stay non-blocking) and let the background
-// revalidation replace them; a cold path loads its persisted snapshot and is
-// revalidated in the same way.
-function refreshScanPathInBackground(dirPath: string): void {
-  scanCacheInvalidatedPaths.delete(dirPath)
-  scanRevalidateStartedAt.delete(dirPath)
-  scheduleScanRevalidate(dirPath)
-}
-
-function noteLibraryStructureChanged(changedPath?: string): void {
-  if (changedPath) {
-    const scanPath = scanPathForChange(changedPath)
-    if (scanPath) pendingScanRefreshes.add(scanPath)
-    else pendingGlobalRefresh = true
-  } else {
-    pendingGlobalRefresh = true
-  }
-  if (libraryChangeTimer) return
-  const timer = setTimeout(() => {
-    libraryChangeTimer = null
-    const global = pendingGlobalRefresh
-    const paths = [...pendingScanRefreshes]
-    pendingGlobalRefresh = false
-    pendingScanRefreshes.clear()
-    if (global) {
-      invalidateScanCache()
-      // The cache is gone, so the next request rescans synchronously; bumping
-      // here is the only notification needed.
-      structureVersion++
-    } else {
-      // Targeted refresh: the bump must wait until the background walk has
-      // actually replaced the cached entries. Bumping here made clients fetch
-      // the pre-change list, then reload again seconds later.
-      for (const dirPath of paths) refreshScanPathInBackground(dirPath)
-    }
-  }, 800)
-  // The bump must never delay shutdown or test exit by itself.
-  timer.unref?.()
-  libraryChangeTimer = timer
-}
-
-// Watching starts only once the production listener is up. The VM-based tests
-// stub app.listen, so the chokidar handles never exist in test runners (and
-// with persistent handles they would otherwise keep those runners alive).
-let productionListening = false
-
-// Browser and download-client partial files grow for as long as the download
-// runs; every write would bump the library version and make every open client
-// restart its paged library load. The watcher never tracks them — the rename
-// to the final extension still arrives as a normal add.
-const DOWNLOAD_TEMP_EXTENSIONS = ['.opdownload', '.crdownload', '.part', '.!ut', '.tmp']
-function isDownloadTempPath(p: string): boolean {
-  const lower = p.toLowerCase()
-  return DOWNLOAD_TEMP_EXTENSIONS.some(ext => lower.endsWith(ext))
-}
-
-function syncLibraryWatchers(scanPaths: string[]): void {
-  if (!productionListening) return
-  const key = JSON.stringify(scanPaths)
-  if (key === libraryWatchedKey) return
-  libraryWatchedKey = key
-  const closing = libraryWatcher
-  libraryWatcher = null
-  void closing?.close().catch(() => {})
-  if (!scanPaths.length) return
-  const watcher = chokidar.watch(scanPaths, {
-    ignoreInitial: true,
-    depth: 16,
-    // Express already holds the event loop, so the watcher does not need to
-    // keep it alive; persistent handles would otherwise pin test runners.
-    persistent: false,
-    awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 100 },
-    ignored: isDownloadTempPath,
-  })
-  const relevant = new Set(['add', 'change', 'unlink', 'addDir', 'unlinkDir'])
-  watcher.on('all', (event: string, changedPath: string) => {
-    if (!relevant.has(event)) return
-    // An in-place change may keep both the name and the directory mtime; mark
-    // its root so the revalidation rewalks instead of trusting the signature.
-    if (event === 'change') {
-      const root = scanPathForChange(changedPath)
-      if (root) forceScanRevalidate.add(root)
-    }
-    noteLibraryStructureChanged(changedPath)
-  })
-  watcher.on('error', (err: unknown) => console.error('[watch]', err instanceof Error ? err.message : err))
-  libraryWatcher = watcher
-}
-
-// Shutdown: release the chokidar handles and the debounced version bump, so
-// nothing fires against a draining server. The next syncLibraryWatchers()
-// rebuilds the watch from scratch (the key is reset below on purpose).
-function closeLibraryWatchers(): void {
-  const closing = libraryWatcher
-  libraryWatcher = null
-  libraryWatchedKey = ''
-  if (libraryChangeTimer) { clearTimeout(libraryChangeTimer); libraryChangeTimer = null }
-  void closing?.close().catch(() => {})
-}
-// Watch rows are per profile, so callers pass a resolver for the slice they
-// need instead of a raw map (whose keys stopped being bare video ids when
-// household profiles arrived).
-function scanDirectory(
-  dirPath: string,
-  videoTags: Record<string, string[]>,
-  videoMeta: Record<string, VideoMeta>,
-  watchFor?: (videoId: string) => WatchState | null,
-): VideoInfo[] {
-  return scanDirectoryRaw(dirPath).map(entry => ({
-    id: entry.id,
-    name: entry.name,
-    path: entry.path,
-    size: entry.size,
-    extension: entry.extension,
-    lastModified: entry.lastModified,
-    tagIds: videoTags[entry.id] || [],
-    meta: videoMeta[entry.id] || { ...defaultMeta },
-    watch: watchFor?.(entry.id) ?? null,
-  }))
-}
-
-// --- Scan path health ---
-// The scan itself cannot distinguish an unplugged external drive from an
-// empty folder — both yield zero entries because readdir errors are swallowed
-// per directory. Anything that concludes "the videos are gone" from a scan
-// (orphan cleanup, move detection, snapshot rebuilds) must check this verdict
-// first: 'offline' means the path is not there right now, 'failed' means it
-// exists but cannot be enumerated.
-export type ScanPathStatus = 'online' | 'offline' | 'failed'
-
-export interface ScanPathHealth {
-  path: string
-  status: ScanPathStatus
-  // Subdirectories the last completed walk could not enumerate. The root can
-  // answer while a nested folder is unreadable, so this is the only signal
-  // that the entry list is incomplete rather than the folder being empty.
-  unreadableDirs: number
-}
-
-function scanPathStatus(scanPath: string): ScanPathStatus {
-  let stat: fs.Stats
-  try {
-    stat = fs.statSync(scanPath)
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'offline' : 'failed'
-  }
-  if (!stat.isDirectory()) return 'failed'
-  try { fs.readdirSync(scanPath, { withFileTypes: true }) } catch { return 'failed' }
-  return 'online'
-}
-
-// --- Async health verdicts ---
-// A sync stat on a dead network share blocks the event loop for the whole SMB
-// connect timeout — the async twin answers off the request thread with a hard
-// timeout, so a hanging stat can never freeze playback and thumbnails. The
-// underlying fs promise may outlive the timeout (nothing can cancel a hung
-// SMB stat); the in-flight map keeps one job per path so the abandoned
-// promises do not pile up, and each job still settles within the budget.
-const SCAN_HEALTH_TIMEOUT_MS = 3000
-const healthInFlight = new Map<string, Promise<ScanPathStatus>>()
-
-function withHealthTimeout<T>(promise: Promise<T>, what: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`${what} timed out`)), SCAN_HEALTH_TIMEOUT_MS)
-      timer.unref?.()
-    }),
-  ]).finally(() => clearTimeout(timer))
-}
-
-async function scanPathStatusAsync(scanPath: string): Promise<ScanPathStatus> {
-  const existing = healthInFlight.get(scanPath)
-  if (existing) return existing
-  const job = (async () => {
-    try {
-      const stat = await withHealthTimeout(fsp.stat(scanPath), `stat ${scanPath}`)
-      if (!stat.isDirectory()) return 'failed'
-      await withHealthTimeout(fsp.readdir(scanPath), `readdir ${scanPath}`)
-      return 'online'
-    } catch (err) {
-      if (err instanceof Error && err.message.endsWith('timed out')) return 'failed'
-      return (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'offline' : 'failed'
-    } finally {
-      healthInFlight.delete(scanPath)
-    }
-  })()
-  healthInFlight.set(scanPath, job)
-  return job
-}
-
-async function scanPathsHealthAsync(scanPaths: string[]): Promise<ScanPathHealth[]> {
-  return Promise.all(scanPaths.map(async scanPath => ({
-    path: scanPath,
-    status: await scanPathStatusAsync(scanPath),
-    unreadableDirs: scanUnreadableDirs.get(scanPath)?.size ?? 0,
-  })))
-}
-
-function scanPathsHealth(scanPaths: string[]): ScanPathHealth[] {
-  return scanPaths.map(scanPath => ({
-    path: scanPath,
-    status: scanPathStatus(scanPath),
-    unreadableDirs: scanUnreadableDirs.get(scanPath)?.size ?? 0,
-  }))
-}
-
-// The directories under a scan root that the last walk could not enumerate.
-// Anything that reads an absence as a deletion (snapshot pruning, move
-// detection, orphan cleanup) must carry these subtrees forward instead.
-export function scanUnreadableDirPaths(scanPath: string): string[] {
-  return [...(scanUnreadableDirs.get(scanPath) ?? [])]
-}
-
-// The per-call verdict costs a stat + readdir on every scan root. Pointed at a
-// slow or unplugged network drive, one call used to block the event loop for
-// the whole connect timeout — and the video-list endpoint paid that on EVERY
-// page request. In production the answer is therefore served from a short-TTL
-// cache that is refreshed OFF the event loop: the cached (possibly stale)
-// verdict answers instantly and the async twin re-probes in the background.
-// Until the first verdict arrives the answer fails closed ('offline'), which
-// only briefly gates destructive operations — never a wrong delete. The test
-// harness never marks production listening, so it keeps the live per-call
-// freshness its assertions rely on.
-const SCAN_HEALTH_CACHE_TTL_MS = 2000
-let scanHealthCache: { key: string; at: number; health: ScanPathHealth[] } | null = null
-let scanHealthRefresh: Promise<void> | null = null
-// `unknownVerdict` decides what a folder with no verdict yet answers:
-// - 'offline' (default, fail-closed): destructive gates and status displays
-//   prefer refusing over guessing.
-// - 'online': the library row builder walks the folder anyway — the walk
-//   itself records unreadable roots, so a dead share costs one slow walk and
-//   the snapshot machinery carries its videos forward; answering 'offline'
-//   here would blank the whole listing on the first request after boot.
-function scanPathsHealthCached(scanPaths: string[], unknownVerdict: 'offline' | 'online' = 'offline'): ScanPathHealth[] {
-  if (!productionListening) return scanPathsHealth(scanPaths)
-  const key = JSON.stringify(scanPaths)
-  const cached = scanHealthCache
-  if (cached && cached.key === key && Date.now() - cached.at < SCAN_HEALTH_CACHE_TTL_MS) return cached.health
-  if (!scanHealthRefresh) {
-    scanHealthRefresh = scanPathsHealthAsync(scanPaths)
-      .then(health => { scanHealthCache = { key, at: Date.now(), health } })
-      .catch(() => { /* keep the previous verdict; the next TTL expiry retries */ })
-      .finally(() => { scanHealthRefresh = null })
-  }
-  if (cached && cached.key === key) return cached.health
-  // No verdict for this folder set yet: answer the provisional health instead
-  // of blocking on a hanging SMB stat.
-  return scanPaths.map(scanPath => ({ path: scanPath, status: unknownVerdict, unreadableDirs: 0 }))
-}
-
-// True only when every loaded folder was fully readable for this scan.
-function isScanComplete(health: ScanPathHealth[]): boolean {
-  return health.every(entry => entry.status === 'online' && entry.unreadableDirs === 0)
-}
-
 function getActiveVideoIds(data: AppData): Set<string> {
   const ids = new Set<string>()
   for (const scanPath of data.scanPaths) {
@@ -1258,12 +864,6 @@ export const hlsHook: {
   forgetProgress: (videoId: string) => void
 } = { abandon: () => {}, forgetProgress: () => {} }
 
-export function markProductionListening(): void { productionListening = true }
-// True once the real HTTP listener is up. Background workers (the face
-// pipeline) gate on this so the VM test harness — which stubs app.listen and
-// would otherwise see every tick scan folders, fork ffmpeg or start network
-// downloads — stays completely idle.
-export function isProductionListening(): boolean { return productionListening }
 export function getLibraryVersion(): { structureVersion: number; metaVersion: number; collectionsVersion: number } {
   return { structureVersion, metaVersion: getMetaVersion(), collectionsVersion: getCollectionsVersion() }
 }
@@ -1275,8 +875,13 @@ export function getScanFreshnessStamp(scanPaths: string[]): string {
 }
 
 export {
-  generateVideoId, pathFingerprint, classifyDuration, classifyResolution, classifyOrientation, scanDirectoryRaw, invalidateScanCache, restoreScanSnapshots, scanDirectory,
+  generateVideoId, pathFingerprint, classifyDuration, classifyResolution, classifyOrientation, restoreScanSnapshots, scanDirectory,
   getActiveVideoIds, noteLibraryStructureChanged, syncLibraryWatchers, closeLibraryWatchers, purgeVideoData,
-  lookupVideoRaw, findVideo, scanPathStatus, scanPathsHealth, scanPathsHealthAsync, scanPathsHealthCached, isScanComplete, scheduleScanRevalidate,
+  lookupVideoRaw, findVideo, scanPathStatus, scanPathsHealth, scanPathsHealthAsync, scanPathsHealthCached, isScanComplete,
   inferVideoYear, seedScanPathDefaults, applyScanPathDefaults,
 }
+
+// Public surface unchanged: existing importers keep resolving these from the entry.
+export { scanUnreadableDirPaths } from './scan/scan-health'
+export { isProductionListening, markProductionListening } from './scan/scan-watch'
+export type { ScanPathHealth, ScanPathStatus } from './scan/scan-health'
