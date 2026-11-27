@@ -7,16 +7,15 @@ import react from '@vitejs/plugin-react'
 //
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
-// catch a regression. The numbers below sit about two points under the measured
-// baseline (50.34% statements/lines, 69% branches, 43.72% functions after the
-// round-21 stage-1 suites added people, collections, history, tags, trash,
-// duplicates and the cache / scan-paths / overview settings sections) and are
+// catch a regression. The numbers below sit under the measured baseline
+// (60.96% statements/lines, 71.23% branches, 49.34% functions after the
+// zero-coverage rounds added metadata-fields, share-dialog, face-cluster-manager,
+// meta-editor, access/faces settings and the online-metadata dialog) and are
 // meant to ratchet upwards as the component suite grows — they are deliberately
 // not a target.
-// The metric to watch next is the zero-coverage file count (25 → 14), not the
-// percentage: what remains untested is the set of heavy interactive surfaces
-// (metadata-fields, face-cluster-manager, face-engine-panel, access-section,
-// meta-editor, share-dialog, faces-section).
+// The metric to watch next is the zero-coverage file count (25 → 14 → 7): what
+// remains untested is face-engine-panel, tag-suggestions-dialog, playlist-sidebar,
+// the appearance / backup / orphans settings sections and main.tsx.
 export default defineConfig({
   plugins: [react()],
   resolve: {
@@ -34,7 +33,7 @@ export default defineConfig({
       // A small margin below the measured baseline keeps the gate meaningful
       // without failing on OS-specific code paths (media queries, storage
       // shims) that only one CI platform exercises.
-      thresholds: { statements: 48, branches: 66, functions: 41, lines: 48 },
+      thresholds: { statements: 52, branches: 70, functions: 46, lines: 52 },
     },
   },
 })
