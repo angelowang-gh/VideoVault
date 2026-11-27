@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { BackupSection } from './backup-section'
-import type { ImportAppDataResult } from '@/lib/types'
+import type { AppDataImportResult } from '@/lib/api'
 
 // Both endpoints dump or replace the whole database, so the section is
 // host-only and every call is replaced here.
@@ -40,13 +40,15 @@ vi.mock('@/lib/store', () => ({
 const toast = vi.fn()
 vi.mock('../ui/toast', () => ({ toast: (...args: unknown[]) => toast(...args) }))
 
-function importResult(overrides: Partial<ImportAppDataResult> = {}): ImportAppDataResult {
+function importResult(overrides: Partial<AppDataImportResult> = {}): AppDataImportResult {
   return {
     counts: { tags: 4, videos: 40, faces: 12, watchRecords: 9 },
+    datasets: null,
     backup: 'data/db-backup-1.sqlite',
     dropped: { total: 0, bySection: {}, details: [] },
+    warning: null,
     ...overrides,
-  } as unknown as ImportAppDataResult
+  }
 }
 
 beforeEach(() => {
@@ -107,7 +109,7 @@ describe('BackupSection', () => {
         bySection: { tags: 2, faces: 1 },
         details: [{ section: 'tags', key: 'Broken', reason: 'unknown colour' }],
       },
-    } as Partial<ImportAppDataResult>))
+    }))
     render(<BackupSection />)
     const file = new File(['{}'], 'backup.json', { type: 'application/json' })
     await userEvent.upload(document.querySelector('input[type=file]') as HTMLInputElement, file)
