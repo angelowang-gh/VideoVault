@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { defaultFilters } from '@/lib/store/types'
 import { RESOLUTION_OPTIONS, DURATION_OPTIONS, DURATION_LABELS } from '@/lib/types'
@@ -345,6 +345,49 @@ describe('Sidebar tags, years and numeric facets', () => {
     expect(screen.getByText('No persons assigned')).toBeInTheDocument()
     expect(screen.getByText('No codecs probed yet')).toBeInTheDocument()
   })
+
+  it('writes the scene, person, star and portrait filters', async () => {
+    store.sceneCounts = { Beach: 2 }
+    store.personCounts = { Ada: 1 }
+    store.ratingCounts = { 5: 1 }
+    store.orientationCounts = { portrait: 2 }
+    store.durationCounts = { [DURATION_OPTIONS[DURATION_OPTIONS.length - 1]]: 3 }
+    renderSidebar()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Scene' }))
+    await userEvent.click(screen.getByRole('button', { name: /^Beach/ }))
+    expect(store.setFilter).toHaveBeenCalledWith('scene', 'Beach')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Person' }))
+    await userEvent.click(screen.getByRole('button', { name: /^Ada/ }))
+    expect(store.setFilter).toHaveBeenCalledWith('person', 'Ada')
+
+    // The five-star rows are icon-only buttons; the count sits beside them.
+    await userEvent.click(screen.getByRole('button', { name: 'Rating' }))
+    const stars = screen.getAllByRole('button').filter(b => b.getAttribute('aria-pressed') === null && b.querySelectorAll('svg').length === 5)
+    expect(stars).toHaveLength(5)
+    await userEvent.click(stars[0])
+    expect(store.setFilter).toHaveBeenCalledWith('rating', 5)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Orientation' }))
+    await userEvent.click(screen.getByRole('button', { name: /Portrait/ }))
+    expect(store.setFilter).toHaveBeenCalledWith('orientation', 'portrait')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Duration' }))
+    const last = DURATION_OPTIONS[DURATION_OPTIONS.length - 1]
+    await userEvent.click(screen.getByRole('button', { name: new RegExp(DURATION_LABELS[last]) }))
+    expect(store.setFilter).toHaveBeenCalledWith('duration', last)
+  })
+
+  it('switches the tag match back to any', async () => {
+    store.tags = [{ id: 't1', name: 'Action', color: '#f00' }]
+    store.filters = { ...defaultFilters, selectedTagIds: ['t1', 't2'], tagMatch: 'all' }
+    renderSidebar()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Tags' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Any' }))
+    expect(store.setFilter).toHaveBeenCalledWith('tagMatch', 'any')
+  })
 })
 
 describe('Sidebar active filters', () => {
@@ -397,6 +440,56 @@ describe('Sidebar active filters', () => {
     // The watch-view row is also highlighted while that view is on.
     expect(screen.getByRole('button', { name: /^Recently Played/ })).toHaveClass('bg-surface')
   })
+
+  it('renders a chip for every filter key and removes each on its own', async () => {
+    const duration = DURATION_OPTIONS[0]
+    store.tags = [{ id: 't1', name: 'Action', color: '#f00' }, { id: 't2', name: 'Drama', color: '#0f0' }]
+    store.collections = [{ id: 'c1', name: 'Trip' }]
+    store.seriesNavGroups = [{ key: 's1', name: 'Season 1', count: 6 }]
+    store.faceClusters = [{ id: 'f1', name: 'Alice', repFaceUrl: '/a.jpg', videoIds: ['v1'] }]
+    store.filters = {
+      ...defaultFilters,
+      selectedPath: 'C:\\Media\\Sub\\clip.mp4',
+      year: 'unknown',
+      duplicateYear: 'unknown',
+      watchFilter: 'continue',
+      resolution: RESOLUTION_OPTIONS[0],
+      orientation: 'portrait',
+      duration,
+      rating: 3,
+      country: 'Japan',
+      scene: 'Beach',
+      person: 'Ada',
+      selectedTagIds: ['t1', 't2'],
+      tagMatch: 'all',
+      faceClusterId: 'f1',
+      collectionId: 'c1',
+      seriesKey: 's1',
+    }
+    renderSidebar()
+
+    const removals: Array<[string, string, unknown]> = [
+      ['clip.mp4', 'selectedPath', null],
+      ['Unknown Date', 'year', null],
+      [RESOLUTION_OPTIONS[0], 'resolution', null],      ['Portrait', 'orientation', null],
+      [DURATION_LABELS[duration], 'duration', null],
+      ['3 star', 'rating', null],
+      ['Japan', 'country', null],
+      ['Beach', 'scene', null],
+      ['Ada', 'person', null],
+      ['All: Action', 'selectedTagIds', ['t2']],
+      ['Alice', 'faceClusterId', null],
+      ['Season 1', 'seriesKey', null],
+    ]
+    for (const [label, key, value] of removals) {
+      await userEvent.click(screen.getByRole('button', { name: `Remove ${label} filter` }))
+      expect(store.setFilter).toHaveBeenLastCalledWith(key, value)
+    }
+
+    // Continue Watching and the collection keep their existing chip labels.
+    await userEvent.click(screen.getByRole('button', { name: 'Remove Continue Watching filter' }))
+    expect(store.setFilter).toHaveBeenLastCalledWith('watchFilter', null)
+  })
 })
 
 describe('Sidebar as a mobile drawer', () => {
@@ -444,5 +537,31 @@ describe('Sidebar as a mobile drawer', () => {
     await userEvent.click(collapse)
     expect(navValue.toggleCollapsed).toHaveBeenCalled()
     expect(screen.getByRole('button', { name: 'Close navigation' })).toBeInTheDocument()
+  })
+
+  it('closes the drawer from its header button', async () => {
+    const { nav: navValue } = renderSidebar({ mobileOpen: true })
+    await userEvent.click(screen.getByRole('button', { name: 'Close navigation' }))
+
+    expect(navValue.closeMobile).toHaveBeenCalled()
+  })
+
+  it('re-inerts the drawer when the viewport crosses into mobile', async () => {
+    let listener: (() => void) | null = null
+    const query = {
+      matches: false,
+      media: '(max-width: 767px)',
+      addEventListener: (_: string, fn: () => void) => { listener = fn },
+      removeEventListener: () => {},
+    }
+    vi.stubGlobal('matchMedia', () => query)
+    renderSidebar({ mobileOpen: false })
+
+    // Desktop first: a closed-but-false mobileOpen must not hide the rail.
+    expect(aside()).not.toHaveAttribute('inert')
+
+    query.matches = true
+    listener!()
+    await waitFor(() => expect(aside()).toHaveAttribute('inert'))
   })
 })

@@ -201,6 +201,8 @@ describe('SubtitleMenu', () => {
     expect(screen.getByRole('button', { name: '+0.5s' })).toBeInTheDocument()
     await userEvent.click(screen.getByTitle('Subtitles 0.5s earlier'))
     expect(onNudgeOffset).toHaveBeenCalledWith(-0.5)
+    await userEvent.click(screen.getByTitle('Subtitles 0.5s later'))
+    expect(onNudgeOffset).toHaveBeenLastCalledWith(0.5)
     await userEvent.click(screen.getByRole('button', { name: 'Reset' }))
     expect(onResetOffset).toHaveBeenCalled()
     await userEvent.click(screen.getByRole('button', { name: 'L' }))
@@ -333,6 +335,12 @@ describe('AudioMenu', () => {
     expect(screen.getByTitle('Audio track')).toHaveTextContent('2')
   })
 
+  it('falls back to a generic reason when the caller gives none', () => {
+    render(<AudioMenu tracks={audioTracks} value={0} onPick={() => {}} disabled />)
+
+    expect(screen.getByTitle('Switching audio is not available in this player')).toBeDisabled()
+  })
+
   it('closes on Escape and on the backdrop', async () => {
     const { container } = render(<AudioMenu tracks={audioTracks} value={0} onPick={() => {}} />)
     await userEvent.click(screen.getByTitle('Audio track'))
@@ -461,8 +469,18 @@ describe('subtitle menu corners', () => {
     expect(onLanguage).toHaveBeenCalledWith('zh')
   })
 
-  it('marks the candidate that is already downloading', async () => {
-    const candidate = { fileId: 7, language: 'en', release: 'Sunrise', downloads: 12, hearingImpaired: true }
+  it('shows the background as on and the upload as in flight', async () => {
+    const onUpload = vi.fn()
+    render(subtitle({ backgroundOn: true, canUpload: true, onUpload, uploading: true }))
+    await userEvent.click(screen.getByTitle('Subtitles'))
+
+    expect(screen.getByRole('button', { name: 'On' })).toBeInTheDocument()
+    const upload = screen.getByRole('button', { name: /Uploading…/ })
+    expect(upload).toBeDisabled()
+    expect(onUpload).not.toHaveBeenCalled()
+  })
+
+  it('marks the candidate that is already downloading', async () => {    const candidate = { fileId: 7, language: 'en', release: 'Sunrise', downloads: 12, hearingImpaired: true }
     render(subtitle({
       tracks: [],
       online: {
