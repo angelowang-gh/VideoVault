@@ -322,4 +322,159 @@ describe('AudioMenu', () => {
     const toggle = screen.getByTitle('Not available in Safari')
     expect(toggle).toBeDisabled()
   })
+
+  it('falls back to the one-based track number when a track has no language', () => {
+    const silent: AudioTrackInfo[] = [
+      { index: 0, label: 'Main', language: null, codec: 'aac', channels: 2, default: true },
+      { index: 1, label: 'Commentary', language: null, codec: 'aac', channels: 2, default: false },
+    ]
+    render(<AudioMenu tracks={silent} value={1} onPick={() => {}} />)
+
+    expect(screen.getByTitle('Audio track')).toHaveTextContent('2')
+  })
+
+  it('closes on Escape and on the backdrop', async () => {
+    const { container } = render(<AudioMenu tracks={audioTracks} value={0} onPick={() => {}} />)
+    await userEvent.click(screen.getByTitle('Audio track'))
+    expect(screen.getByText('Audio')).toBeInTheDocument()
+
+    await userEvent.keyboard('{Escape}')
+    expect(screen.queryByText('Audio')).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByTitle('Audio track'))
+    await userEvent.click(container.querySelector('[aria-hidden="true"]') as Element)
+    expect(screen.queryByText('Audio')).not.toBeInTheDocument()
+  })
+})
+
+describe('menu dismissal', () => {
+  it('closes the ratio menu on Escape', async () => {
+    render(<RatioMenu fitMode="contain" aspectRatio="auto" onFitMode={() => {}} onAspectRatio={() => {}} />)
+    await userEvent.click(screen.getByTitle('Aspect ratio / fit mode'))
+    await userEvent.keyboard('{Escape}')
+
+    expect(screen.queryByText('Aspect ratio')).not.toBeInTheDocument()
+  })
+
+  it('closes the speed menu on Escape', async () => {
+    render(<SpeedMenu rate={1} onRate={() => {}} />)
+    await userEvent.click(screen.getByRole('button', { name: '1x' }))
+    await userEvent.keyboard('{Escape}')
+
+    expect(screen.queryByRole('button', { name: '1.5x' })).not.toBeInTheDocument()
+  })
+
+  it('closes the quality menu on Escape and on the backdrop', async () => {
+    const { container } = render(<QualityMenu value="auto" onPick={() => {}} tiers={[720]} />)
+    await userEvent.click(screen.getByTitle(/Playback quality/))
+    await userEvent.keyboard('{Escape}')
+    expect(screen.queryByRole('button', { name: 'Source (original)' })).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByTitle(/Playback quality/))
+    await userEvent.click(container.querySelector('[aria-hidden="true"]') as Element)
+    expect(screen.queryByRole('button', { name: 'Source (original)' })).not.toBeInTheDocument()
+  })
+
+  it('picks the source stream and auto from the quality menu', async () => {
+    const onPick = vi.fn()
+    render(<QualityMenu value={720} onPick={onPick} tiers={[720]} />)
+
+    await userEvent.click(screen.getByTitle(/Playback quality/))
+    await userEvent.click(screen.getByRole('button', { name: 'Source (original)' }))
+    expect(onPick).toHaveBeenLastCalledWith('source')
+
+    await userEvent.click(screen.getByTitle(/Playback quality/))
+    await userEvent.click(screen.getByRole('button', { name: /^Auto/ }))
+    expect(onPick).toHaveBeenLastCalledWith('auto')
+  })
+
+  it('closes the chapter menu on Escape and on the backdrop', async () => {
+    const { container } = render(<ChapterMenu times={[10, 200]} onSeek={() => {}} />)
+    await userEvent.click(screen.getByRole('button', { name: '2' }))
+    await userEvent.keyboard('{Escape}')
+    expect(screen.queryByText('Scene chapters (2)')).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: '2' }))
+    await userEvent.click(container.querySelector('[aria-hidden="true"]') as Element)
+    expect(screen.queryByText('Scene chapters (2)')).not.toBeInTheDocument()
+  })
+
+  it('closes the subtitle menu on Escape and on the backdrop', async () => {
+    const { container } = render(
+      <SubtitleMenu
+        tracks={[track('s1', 'English')]} value="s1" onPick={() => {}} offset={0} onNudgeOffset={() => {}}
+        onResetOffset={() => {}} setSize="md" onSetSize={() => {}} backgroundOn={false}
+        onToggleBackground={() => {}} defaultLanguage={null} onRememberLanguage={() => {}}
+      />,
+    )
+    await userEvent.click(screen.getByTitle('Subtitles'))
+    await userEvent.keyboard('{Escape}')
+    expect(screen.queryByText('Offset')).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByTitle('Subtitles'))
+    await userEvent.click(container.querySelector('[aria-hidden="true"]') as Element)
+    expect(screen.queryByText('Offset')).not.toBeInTheDocument()
+  })
+})
+
+describe('subtitle menu corners', () => {
+  function subtitle(props: Partial<React.ComponentProps<typeof SubtitleMenu>> = {}) {
+    return (
+      <SubtitleMenu
+        tracks={[track('s1', 'English')]} value="s1" onPick={() => {}} offset={0} onNudgeOffset={() => {}}
+        onResetOffset={() => {}} setSize="md" onSetSize={() => {}} backgroundOn={false}
+        onToggleBackground={() => {}} defaultLanguage={null} onRememberLanguage={() => {}}
+        {...props}
+      />
+    )
+  }
+
+  it('turns subtitles off from the menu', async () => {
+    const onPick = vi.fn()
+    render(subtitle({ onPick }))
+    await userEvent.click(screen.getByTitle('Subtitles'))
+    await userEvent.click(screen.getAllByRole('button', { name: 'Off' })[0])
+
+    expect(onPick).toHaveBeenCalledWith(null)
+  })
+
+  it('shows the remember action disabled until a track with a language is selected', async () => {
+    render(subtitle({ value: null }))
+    await userEvent.click(screen.getByTitle('Subtitles'))
+
+    expect(screen.getByRole('button', { name: /Remember language as default/ })).toBeDisabled()
+  })
+
+  it('reports the chosen online language', async () => {
+    const onLanguage = vi.fn()
+    render(subtitle({
+      tracks: [], canUpload: true,
+      online: {
+        languages: [{ code: 'en', label: 'English' }, { code: 'zh', label: 'Chinese' }],
+        language: 'en', onLanguage, searching: false, results: null, error: null,
+        downloadingFileId: null, canDownload: true, onSearch: () => {}, onDownload: () => {},
+      },
+    }))
+    await userEvent.click(screen.getByTitle('Subtitles'))
+    await userEvent.selectOptions(screen.getByLabelText('Online subtitle language'), 'zh')
+
+    expect(onLanguage).toHaveBeenCalledWith('zh')
+  })
+
+  it('marks the candidate that is already downloading', async () => {
+    const candidate = { fileId: 7, language: 'en', release: 'Sunrise', downloads: 12, hearingImpaired: true }
+    render(subtitle({
+      tracks: [],
+      online: {
+        languages: [{ code: 'en', label: 'English' }], language: 'en', onLanguage: () => {},
+        searching: false, results: [candidate], error: null,
+        downloadingFileId: 7, canDownload: true, onSearch: () => {}, onDownload: () => {},
+      },
+    }))
+    await userEvent.click(screen.getByTitle('Subtitles'))
+
+    const row = screen.getByRole('button', { name: /Sunrise/ })
+    expect(row).toBeDisabled()
+    expect(row).toHaveTextContent('en · SDH · 12 downloads')
+  })
 })
