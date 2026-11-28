@@ -171,4 +171,80 @@ describe('AddToCollectionButton', () => {
     window.dispatchEvent(new Event('scroll'))
     await waitFor(() => expect(screen.queryByText('Add to collection')).not.toBeInTheDocument())
   })
+
+  it('opens the panel below the anchor by default', async () => {
+    seed([{ id: 'c1', name: 'Trips', items: [] }])
+    render(<AddToCollectionButton videoIds={['v1']} />)
+    await openPanel()
+
+    const panel = document.querySelector('div[style*="position: fixed"]') as HTMLElement
+    expect(panel.style.top).toBe('4px')
+    expect(panel.style.transform).toBe('')
+  })
+
+  it('flips the panel above the anchor when asked', async () => {
+    seed([{ id: 'c1', name: 'Trips', items: [] }])
+    render(<AddToCollectionButton videoIds={['v1']} openUp />)
+    await openPanel()
+
+    const panel = document.querySelector('div[style*="position: fixed"]') as HTMLElement
+    expect(panel.style.top).toBe('-4px')
+    // The panel grows upward instead of running past the fold.
+    expect(panel.style.transform).toBe('translateY(-100%)')
+  })
+
+  it('stays open while the panel itself scrolls, and closes on a resize', async () => {
+    seed([{ id: 'c1', name: 'Trips', items: [] }])
+    render(<AddToCollectionButton videoIds={['v1']} />)
+    await openPanel()
+    const panel = document.querySelector('div.z-\\[70\\]') as HTMLElement
+
+    panel.dispatchEvent(new Event('scroll', { bubbles: true }))
+    expect(screen.getByText('Add to collection')).toBeInTheDocument()
+
+    window.dispatchEvent(new Event('resize'))
+    await waitFor(() => expect(screen.queryByText('Add to collection')).not.toBeInTheDocument())
+  })
+
+  it('creates a collection without adding anything when no video was picked', async () => {
+    seed([])
+    render(<AddToCollectionButton videoIds={[]} />)
+    expect(screen.getByRole('button', { name: 'Add 0 videos to a collection' })).toBeInTheDocument()
+    await openPanel()
+
+    await userEvent.type(screen.getByPlaceholderText('New collection name'), 'Empty')
+    await userEvent.click(screen.getByRole('button', { name: 'Create' }))
+
+    await waitFor(() => expect(mocks.createCollection).toHaveBeenCalledWith('Empty'))
+    expect(mocks.addToCollection).not.toHaveBeenCalled()
+    expect(mocks.toast).toHaveBeenCalledWith('Created collection "Fresh" with 0 video(s)', 'success')
+  })
+
+  it('spins on the row being written and locks the other controls', async () => {
+    let finish!: (value?: unknown) => void
+    mocks.addToCollection.mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    seed([{ id: 'c1', name: 'Trips', items: [] }])
+    render(<AddToCollectionButton videoIds={['v1']} />)
+    await openPanel()
+
+    const row = screen.getByRole('button', { name: /Trips/ })
+    await userEvent.click(row)
+
+    expect(row).toBeDisabled()
+    expect(row.querySelector('.animate-spin')).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled()
+
+    finish()
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Added to collection "Trips"', 'success'))
+    expect(row).toBeEnabled()
+  })
+
+  it('closes from the footer button', async () => {
+    seed([{ id: 'c1', name: 'Trips', items: [] }])
+    render(<AddToCollectionButton videoIds={['v1']} />)
+    await openPanel()
+
+    await userEvent.click(screen.getByRole('button', { name: /Close/ }))
+    expect(screen.queryByText('Add to collection')).not.toBeInTheDocument()
+  })
 })
