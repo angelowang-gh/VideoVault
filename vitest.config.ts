@@ -7,8 +7,8 @@ import react from '@vitejs/plugin-react'
 //
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
-// catch a regression. The numbers below sit under the measured baseline (95.55% statements/lines,
-// 84.94% branches, 80.21% functions after the depth rounds added shots-modal,
+// catch a regression. The numbers below sit under the measured baseline (97.75% statements/lines,
+// 85.77% branches, 82.06% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
 // shortcuts, the household profile switcher, the people trio, the two page
@@ -31,7 +31,12 @@ import react from '@vitejs/plugin-react'
 // encryption and restore flow, the duplicate bar 78.35→100 / 7.27→95.3
 // branches (the lowest arm in the tree), and the app shell 75→94.85 /
 // 36.36→90.9 functions — the settings round-trip, the duplicates/cleanup
-// cross-link, the trash page, the three filter jumps and the player route)
+// cross-link, the trash page, the three filter jumps and the player route,
+// and the video card 77.52→99.23 / 78.45→88.16 / 70→89.23 across the
+// thumbnail scheduler (slot queue, exactly-one generation retry), the hover
+// shot preview loop and the legacy-codec conversion badge, plus the grid
+// 80.61→99.23 / 78.75→85.11 / 70→93.33 for its scroll memory, range selection,
+// fill-to-edge paging and first-run scan card)
 // and are meant to ratchet upwards as the component
 // suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
@@ -59,7 +64,7 @@ export default defineConfig({
       // A small margin below the measured baseline keeps the gate meaningful
       // without failing on OS-specific code paths (media queries, storage
       // shims) that only one CI platform exercises.
-      thresholds: { statements: 93, branches: 82, functions: 77, lines: 93 },
+      thresholds: { statements: 95, branches: 83, functions: 79, lines: 95 },
     },
   },
 })
