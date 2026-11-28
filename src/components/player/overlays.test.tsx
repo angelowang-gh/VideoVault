@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { DecodeFailedPanel, RemuxOverlay, ResumeOverlay, UpNextOverlay, folderOf, pickRecommendations } from './overlays'
+import { DecodeFailedPanel, RecommendationsOverlay, RemuxOverlay, ResumeOverlay, UpNextOverlay, folderOf, pickRecommendations } from './overlays'
 import type { VideoFile, FaceClusterInfo } from '@/lib/types'
 
 // The overlays pull the card thumbnail in; that is a heavy module with its
@@ -122,5 +122,127 @@ describe('pickRecommendations', () => {
     const current = video('current')
     const result = pickRecommendations(current, [current], [])
     expect(result).toEqual([])
+  })
+
+  it('boosts the same person and the same face cluster above plain similarity', () => {
+    const current = video('current', { meta: { rating: 0, country: '', scene: '', person: 'Ada', title: null, year: null } })
+    const samePerson = video('person', { meta: { rating: 0, country: '', scene: '', person: 'Ada', title: null, year: null } })
+    const plain = video('plain')
+    const clusters: FaceClusterInfo[] = [
+      { id: 'f1', name: 'Ada', faceCount: 1, videoIds: ['current', 'cluster'], repFaceUrl: '/a.jpg' },
+    ]
+    const sameCluster = video('cluster')
+
+    const result = pickRecommendations(current, [current, plain, sameCluster, samePerson], clusters)
+    // person (+4) outranks the cluster (+2) and both outrank nothing (0).
+    expect(result.map(entry => entry.id).slice(0, 3)).toEqual(
+      expect.arrayContaining(['person', 'cluster']),
+    )
+    expect(result[0].id).toBe('person')
+    expect(result.indexOf(result.find(entry => entry.id === 'plain')!)).toBeGreaterThan(
+      result.indexOf(result.find(entry => entry.id === 'cluster')!),
+    )
+  })
+
+  it('adds the same folder, country and scene as weak signals', () => {
+    const current = video('current', {
+      path: 'C:\\Media\\Trips\\current.mp4',
+      meta: { rating: 0, country: 'Japan', scene: 'Beach', person: '', title: null, year: null },
+    })
+    const everywhere = video('everywhere', {
+      path: 'C:\\Media\\Trips\\everywhere.mp4',
+      meta: { rating: 0, country: 'Japan', scene: 'Beach', person: '', title: null, year: null },
+    })
+    const nothing = video('nothing', { path: 'D:\\Other\\nothing.mp4' })
+
+    const result = pickRecommendations(current, [current, nothing, everywhere], [])
+    expect(result.map(entry => entry.id)).toEqual(['everywhere', 'nothing'])
+  })
+
+  it('prefers an unwatched video over a watched one with the same score', () => {
+    const current = video('current')
+    const watched = video('watched', { watch: { position: 100, duration: 100, watched: true, lastPlayedAt: 0 } })
+    const unwatched = video('unwatched')
+
+    const result = pickRecommendations(current, [current, watched, unwatched], [])
+    expect(result[0].id).toBe('unwatched')
+    expect(result[1].id).toBe('watched')
+  })
+
+  it('caps the list at fifteen picks', () => {
+    const current = video('current')
+    const candidates = Array.from({ length: 20 }, (_, index) => video(`v${index}`))
+    const result = pickRecommendations(current, [current, ...candidates], [])
+    expect(result).toHaveLength(15)
+  })
+})
+
+describe('RemuxOverlay progress wording', () => {
+  it('shows a speed even at zero percent', () => {
+    render(<RemuxOverlay remuxStatus={{ percent: 0, speed: 1.5 }} />)
+    expect(screen.getByText(/Remuxing to MP4 \(no re-encoding\) — 0% · 1\.5x speed/)).toBeInTheDocument()
+  })
+
+  it('omits the speed suffix when the server reports none', () => {
+    render(<RemuxOverlay remuxStatus={{ percent: 80, speed: null }} />)
+    expect(screen.getByText(/— 80%$/)).toBeInTheDocument()
+    expect(screen.queryByText(/x speed/)).not.toBeInTheDocument()
+  })
+})
+
+describe('ResumeOverlay wording', () => {
+  it('omits the total when the duration is unknown', () => {
+    render(<ResumeOverlay resumeInfo={{ position: 90, duration: 0 }} onResume={() => {}} onStartOver={() => {}} />)
+    expect(screen.getByText(/You stopped at 1:30\./)).toBeInTheDocument()
+    expect(screen.queryByText(/total/)).not.toBeInTheDocument()
+  })
+})
+
+describe('DecodeFailedPanel fallback copy', () => {
+  it('explains the container without naming a codec', () => {
+    render(<DecodeFailedPanel isLocal onTranscode={() => {}} onRetry={() => {}} onReveal={() => {}} />)
+    expect(screen.getByText(/The container or codec \(e\.g\. HEVC, AVI, WMV\) isn't supported here/)).toBeInTheDocument()
+  })
+})
+
+describe('UpNextOverlay actions', () => {
+  it('reports play-now and cancel', async () => {
+    const onCancel = vi.fn()
+    const onPlayNow = vi.fn()
+    render(<UpNextOverlay upNext={video('v2')} countdown={5} isCollection onCancel={onCancel} onPlayNow={onPlayNow} />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Play now/ }))
+    expect(onPlayNow).toHaveBeenCalled()
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel, show picks' }))
+    expect(onCancel).toHaveBeenCalled()
+  })
+})
+
+describe('RecommendationsOverlay', () => {
+  it('lists the picks, plays one on click and re-rolls on Shuffle', async () => {
+    const onPlay = vi.fn()
+    const onClose = vi.fn()
+    const onShuffle = vi.fn()
+    render(
+      <RecommendationsOverlay
+        videos={[video('v1'), video('v2')]}
+        onClose={onClose}
+        onShuffle={onShuffle}
+        onPlay={onPlay}
+      />,
+    )
+
+    expect(screen.getByRole('heading', { name: /Finished · recommended/ })).toBeInTheDocument()
+    expect(screen.getAllByTestId('thumbnail').length).toBe(2)
+
+    await userEvent.click(screen.getByText('v1.mp4'))
+    expect(onPlay).toHaveBeenCalledWith(expect.objectContaining({ id: 'v1' }))
+
+    await userEvent.click(screen.getByTitle('Re-roll the recommendations'))
+    expect(onShuffle).toHaveBeenCalled()
+
+    // The close button is the icon-only one in the header.
+    await userEvent.click(screen.getAllByRole('button')[0])
+    expect(onClose).toHaveBeenCalled()
   })
 })
