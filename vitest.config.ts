@@ -7,8 +7,8 @@ import react from '@vitejs/plugin-react'
 //
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
-// catch a regression. The numbers below sit under the measured baseline (98.58% statements/lines,
-// 86.46% branches, 84.11% functions after the depth rounds added shots-modal,
+// catch a regression. The numbers below sit under the measured baseline (98.95% statements/lines,
+// 87.12% branches, 85.29% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
 // shortcuts, the household profile switcher, the people trio, the two page
@@ -48,7 +48,13 @@ import react from '@vitejs/plugin-react'
 // the remux progress feed, the thumbnail tap, the contain letterbox and the
 // throttled five-second save) plus the trash page 94.79→100 / 76.74→88 /
 // 84.61→100 (open-folder, discard, purge-with-preview and the bulk restore
-// rejection)
+// rejection), the rename-merge dialog 79.46→100 / 74.07→97.5 / 71.42→100 (the
+// duplicate-name hand-off, the radio target list, the rename-only and merge
+// arms plus both close paths), the face engine panel 90.47→100 / 75.67→97.32 /
+// 61.9→100 (night window, model download and re-analysis failures, the thread
+// cap, every clustering bar and the last-error cell) and the top bar
+// 95.61→100 / 76.92→95.12 / 83.33→100 (the ? shortcut, the drawer and reopen
+// controls, refresh spin, selection toggle, shuffle scope and view switch)
 // and are meant to ratchet upwards as the component
 // suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
@@ -76,7 +82,7 @@ export default defineConfig({
       // A small margin below the measured baseline keeps the gate meaningful
       // without failing on OS-specific code paths (media queries, storage
       // shims) that only one CI platform exercises.
-      thresholds: { statements: 95.5, branches: 83, functions: 81, lines: 95.5 },
+      thresholds: { statements: 96, branches: 84, functions: 82, lines: 96 },
     },
   },
 })
