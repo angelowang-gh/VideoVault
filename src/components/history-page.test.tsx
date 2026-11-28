@@ -36,11 +36,21 @@ vi.mock('./ui/confirm', () => ({ useConfirm: () => ({ confirm: mocks.confirm, di
 vi.mock('./video-card', () => ({ Thumbnail: () => <span data-testid="thumb" /> }))
 vi.mock('./player/offline-button', () => ({ saveManyOffline: mocks.saveManyOffline }))
 vi.mock('@tanstack/react-virtual', () => ({
-  useVirtualizer: ({ count }: { count: number }) => ({
-    getVirtualItems: () => Array.from({ length: count }, (_unused, index) => ({ index, start: index * 76, key: index })),
-    getTotalSize: () => count * 76,
-    measureElement: () => {},
-  }),
+  useVirtualizer: ({ count, estimateSize, getItemKey, getScrollElement }: {
+    count: number
+    estimateSize: (index: number) => number
+    getItemKey: (index: number) => string
+    getScrollElement: () => unknown
+  }) => {
+    // Drive the callbacks the page hands in, the way the real hook would.
+    getScrollElement()
+    const rowHeight = estimateSize(0)
+    return {
+      getVirtualItems: () => Array.from({ length: count }, (_unused, index) => ({ index, start: index * rowHeight, key: getItemKey(index) })),
+      getTotalSize: () => count * rowHeight,
+      measureElement: () => {},
+    }
+  },
 }))
 
 function entry(id: string, name: string, watch: Record<string, unknown>) {
@@ -215,4 +225,116 @@ describe('HistoryPage', () => {
     // Prefetching for offline viewing is still allowed: it writes only this device.
     expect(screen.getByRole('button', { name: /Cache recent plays/ })).toBeEnabled()
   })
+
+  it('stays usable when the statistics request fails', async () => {
+    mocks.getWatchStats.mockRejectedValueOnce(new Error('stats log offline'))
+    renderPage()
+
+    expect(await screen.findByText('2 entries')).toBeInTheDocument()
+    // Without stats there is nothing to reset, and no chart to show.
+    expect(screen.getByRole('button', { name: /Clear stats only/ })).toBeDisabled()
+    expect(screen.queryByRole('region', { name: 'Watch statistics' })).not.toBeInTheDocument()
+  })
+
+  it('falls back to the loaded window, newest first, when the history request fails', async () => {
+    mocks.getWatchHistory.mockRejectedValueOnce(new Error('offline'))
+    state.videos = [
+      { id: 'v1', name: 'Concert.mp4', size: 1024, meta: {}, watch: { lastPlayedAt: 100, position: 5, duration: 10, watched: false } },
+      { id: 'v2', name: 'Later.mp4', size: 1024, meta: {}, watch: { lastPlayedAt: 200, position: 0, duration: 0, watched: false } },
+    ] as unknown as VideoFile[]
+    renderPage()
+
+    expect(await screen.findByText('2 entries')).toBeInTheDocument()
+    const buttons = screen.getAllByTitle('Remove from history (clears progress and watched flag)')
+    expect(buttons[0].closest('div.group')).toHaveTextContent('Later.mp4')
+    expect(buttons[1].closest('div.group')).toHaveTextContent('Concert.mp4')
+  })
+
+  it('reports a non-error rejection when the log cannot be cleared', async () => {
+    mocks.clearWatchLog.mockRejectedValueOnce('boom')
+    renderPage()
+    await userEvent.click(await screen.findByRole('button', { name: /Clear stats only/ }))
+
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith("Couldn't clear the log", 'error'))
+    // The reset button comes back rather than staying stuck in the busy state.
+    expect(screen.getByRole('button', { name: /Clear stats only/ })).toBeEnabled()
+  })
+
+  it('reports a non-error rejection when the history cannot be cleared', async () => {
+    mocks.clearWatchHistory.mockRejectedValueOnce('nope')
+    renderPage()
+    await userEvent.click(await screen.findByRole('button', { name: 'Clear history' }))
+
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith("Couldn't clear history", 'error'))
+    expect(screen.getByRole('button', { name: 'Clear history' })).toBeEnabled()
+  })
+
+  it('renders a row that stopped before any duration was known', async () => {
+    mocks.getWatchHistory.mockResolvedValue({
+      entries: [entry('v5', 'Untimed.mkv', { position: 0, duration: 0, watched: false })],
+    })
+    renderPage()
+
+    const row = (await screen.findByText('Untimed.mkv')).closest('div.group') as HTMLElement
+    expect(within(row).getByText('Stopped at 0:00')).toBeInTheDocument()
+    // No total, no percentage and no progress bar without a duration.
+    expect(within(row).queryByText(/（/)).not.toBeInTheDocument()
+    expect(row.querySelector('[style*="width: 0%"]')).toBeNull()
+  })
+
+  it('renders the statistics block with no days and no top list', async () => {
+    mocks.getWatchStats.mockResolvedValue(stats({
+      daily: [], top: [],
+      totals: { week: 0, month: 0, all: 0, plays: 1 },
+    }))
+    renderPage()
+
+    expect(await screen.findByText(/Last 0 days/)).toBeInTheDocument()
+    expect(screen.getAllByText('0 sec')).toHaveLength(3)
+    expect(screen.queryByText(/Top .* by watch time/)).not.toBeInTheDocument()
+  })
+
+  it('shows the running cache label and keeps the button disabled', async () => {    let release!: (value: { saved: number; failed: string[] }) => void
+    let report!: (done: number, total: number) => void
+    mocks.saveManyOffline.mockImplementation((_rows: unknown, onProgress: typeof report) => {
+      report = onProgress
+      return new Promise(resolve => { release = resolve })
+    })
+    renderPage()
+    await userEvent.click(await screen.findByRole('button', { name: /Cache recent plays/ }))
+    await waitFor(() => expect(mocks.saveManyOffline).toHaveBeenCalled())
+
+    report(1, 2)
+    const running = await screen.findByRole('button', { name: /Caching recent plays 1\/2/ })
+    expect(running).toBeDisabled()
+
+    release({ saved: 2, failed: [] })
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Cached 2/2 recently played', 'success'))
+    expect(screen.getByRole('button', { name: /Cache recent plays/ })).toBeEnabled()
+  })
+
+  it('labels every seventh bar and drops sub-second and unnamed top entries', async () => {
+    state.videos = [{ id: 'v1', name: 'Concert.mp4', size: 1, meta: {}, watch: null }] as unknown as VideoFile[]
+    const daily = Array.from({ length: 8 }, (_unused, i) => ({
+      day: `2026-11-${String(18 + i).padStart(2, '0')}`,
+      seconds: i === 0 ? 0 : 60,
+      plays: 1,
+    }))
+    mocks.getWatchStats.mockResolvedValue(stats({
+      daily,
+      top: [
+        { videoId: 'v1', seconds: 90, plays: 1 },
+        { videoId: 'v9', seconds: 0, plays: 2 },
+      ],
+      totals: { week: 1, month: 1, all: 1, plays: 5 },
+    }))
+    renderPage()
+
+    // Only the first bar and today keep their date; the six in between stay blank.
+    expect(await screen.findByText('11/18')).toBeInTheDocument()
+    expect(screen.getByText('11/25')).toBeInTheDocument()
+    // A zero-second session is below the one-second floor, so only one row is left.
+    expect(await screen.findByText('Top 1 by watch time')).toBeInTheDocument()
+  })
 })
+

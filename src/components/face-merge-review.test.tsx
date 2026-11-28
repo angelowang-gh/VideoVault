@@ -75,6 +75,17 @@ describe('FaceMergeImpactList', () => {
     expect(screen.getByText(/repeated targets must not be added together/)).toBeInTheDocument()
     expect(screen.getAllByText(/This source \+ target before batch \(not a final batch total\)/)).toHaveLength(2)
   })
+
+  it('omits the reference face when the snapshot has none', () => {
+    // The server sends an empty string, not a missing key, when a person has
+    // no representative face left.
+    const merge = impact('Ada', 'Grace')
+    merge.source = { ...merge.source, faceUrl: '' }
+    render(<FaceMergeImpactList merges={[merge]} />)
+
+    expect(screen.queryByAltText('Ada reference face')).not.toBeInTheDocument()
+    expect(screen.getByAltText('Grace reference face')).toBeInTheDocument()
+  })
 })
 
 describe('useReviewedFaceMerge', () => {
@@ -164,5 +175,110 @@ describe('useReviewedFaceMerge', () => {
     expect(onResult).not.toHaveBeenCalled()
     expect(commit).not.toHaveBeenCalled()
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('ignores a second request while a review is already open', async () => {
+    render(<Harness onResult={onResult} commit={() => Promise.resolve()} />)
+    await userEvent.click(screen.getByRole('button', { name: 'start merge' }))
+    await screen.findByRole('dialog')
+
+    await userEvent.click(screen.getByRole('button', { name: 'start merge' }))
+
+    await waitFor(() => expect(onResult).toHaveBeenCalledWith(false))
+    expect(mocks.previewFaceMerge).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+  })
+
+  it('resolves null when the dialog unmounts while the preview is still loading', async () => {
+    let deliver!: (value: FaceMergePreview) => void
+    mocks.previewFaceMerge.mockReturnValue(new Promise(resolve => { deliver = resolve }))
+    const { unmount } = render(<Harness onResult={onResult} commit={vi.fn()} />)
+    await userEvent.click(screen.getByRole('button', { name: 'start merge' }))
+
+    unmount()
+    deliver(preview([impact('Ada', 'Grace')]))
+
+    await waitFor(() => expect(onResult).toHaveBeenCalledWith(false))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('rejects the caller when the apply fails after the dialog unmounted', async () => {
+    let fail!: (error: Error) => void
+    const commit = vi.fn(() => new Promise<void>((_resolve, reject) => { fail = reject }))
+    const onRejected = vi.fn()
+    const { unmount } = render(<Harness onResult={onResult} onRejected={onRejected} commit={commit} />)
+    await userEvent.click(screen.getByRole('button', { name: 'start merge' }))
+    await screen.findByRole('dialog')
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm merge' }))
+    await waitFor(() => expect(commit).toHaveBeenCalled())
+
+    unmount()
+    fail(new Error('tab closed mid-write'))
+
+    await waitFor(() => expect(onRejected).toHaveBeenCalledWith(new Error('tab closed mid-write')))
+    expect(onResult).not.toHaveBeenCalled()
+  })
+
+  it('cancels with Escape', async () => {
+    render(<Harness onResult={onResult} commit={vi.fn()} />)
+    await userEvent.click(screen.getByRole('button', { name: 'start merge' }))
+    const dialog = await screen.findByRole('dialog')
+
+    dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+
+    await waitFor(() => expect(onResult).toHaveBeenCalledWith(false))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('closes on a backdrop click but not on a click inside the panel', async () => {
+    render(<Harness onResult={onResult} commit={vi.fn()} />)
+    await userEvent.click(screen.getByRole('button', { name: 'start merge' }))
+    const dialog = await screen.findByRole('dialog')
+
+    await userEvent.click(screen.getByText('Review merge'))
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(onResult).not.toHaveBeenCalled()
+
+    await userEvent.click(dialog)
+    await waitFor(() => expect(onResult).toHaveBeenCalledWith(false))
+  })
+
+  it('locks every control while the commit is writing', async () => {
+    let done!: () => void
+    const commit = vi.fn(() => new Promise<void>(resolve => { done = resolve }))
+    render(<Harness onResult={onResult} commit={commit} />)
+    await userEvent.click(screen.getByRole('button', { name: 'start merge' }))
+    await screen.findByRole('dialog')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm merge' }))
+
+    const wait = await screen.findByRole('button', { name: 'Please wait…' })
+    expect(wait).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Reload preview' })).toBeDisabled()
+
+    done()
+    await waitFor(() => expect(onResult).toHaveBeenCalledWith(true))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('downgrades to a name-only apply when a reload finds no albums left', async () => {
+    mocks.previewFaceMerge
+      .mockResolvedValueOnce(preview([impact('Ada', 'Grace')]))
+      .mockResolvedValueOnce(preview([]))
+    const commit = vi.fn().mockResolvedValue(undefined)
+    render(<Harness onResult={onResult} commit={commit} />)
+    await userEvent.click(screen.getByRole('button', { name: 'start merge' }))
+    await screen.findByRole('dialog')
+    expect(screen.getByRole('button', { name: 'Confirm merge' })).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Reload preview' }))
+
+    const nameOnly = await screen.findByRole('button', { name: 'Apply name' })
+    expect(nameOnly).toBeEnabled()
+    expect(screen.getByText(/No albums will merge/)).toBeInTheDocument()
+
+    await userEvent.click(nameOnly)
+    await waitFor(() => expect(onResult).toHaveBeenCalledWith(true))
   })
 })
