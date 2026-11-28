@@ -7,8 +7,8 @@ import react from '@vitejs/plugin-react'
 //
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
-// catch a regression. The numbers below sit under the measured baseline (97.75% statements/lines,
-// 85.77% branches, 82.06% functions after the depth rounds added shots-modal,
+// catch a regression. The numbers below sit under the measured baseline (97.89% statements/lines,
+// 85.88% branches, 82.35% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
 // shortcuts, the household profile switcher, the people trio, the two page
@@ -36,7 +36,10 @@ import react from '@vitejs/plugin-react'
 // thumbnail scheduler (slot queue, exactly-one generation retry), the hover
 // shot preview loop and the legacy-codec conversion badge, plus the grid
 // 80.61→99.23 / 78.75→85.11 / 70→93.33 for its scroll memory, range selection,
-// fill-to-edge paging and first-run scan card)
+// fill-to-edge paging and first-run scan card, the DLNA section 85.84→100 /
+// 87.5→97.29 branches (profile switching plus the LAN client's read-only
+// state) and the confirm dialog 92.59→100 / 60→80 functions (its Escape and
+// backdrop cancel paths)
 // and are meant to ratchet upwards as the component
 // suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
