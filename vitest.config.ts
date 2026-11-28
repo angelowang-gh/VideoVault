@@ -7,8 +7,8 @@ import react from '@vitejs/plugin-react'
 //
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
-// catch a regression. The numbers below sit under the measured baseline (99.28% statements/lines,
-// 88.21% branches, 90.06% functions after the depth rounds added shots-modal,
+// catch a regression. The numbers below sit under the measured baseline (99.31% statements/lines,
+// 88.48% branches, 90.45% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
 // shortcuts, the household profile switcher, the people trio, the two page
@@ -76,7 +76,14 @@ import react from '@vitejs/plugin-react'
 // 77.27→98.38 / 75→100 (re-checking a row, the declined confirmation, the
 // apply poll with its progress line, the failure list cap with the id fallback,
 // the skipped-count toast, three proposal shapes and the cancel/backdrop
-// guards plus a response that lands after unmount)
+// guards plus a response that lands after unmount), then the merge review
+// 98.36→100 / 78.78→87.5 / 84.61→100 (a second request while one is open,
+// unmount during the load and during the write, Escape, the backdrop, the
+// locked controls while applying and the downgrade to a name-only apply) and
+// the history page 99.66→100 / 77.31→87.6 / 80→100 (a failed stats request,
+// the loaded-window fallback ordered newest first, non-error rejections from
+// both clear paths, a row with no known duration, an empty day series, the
+// cache progress label and every-seventh-bar labelling)
 // and are meant to ratchet upwards as the component
 // suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
