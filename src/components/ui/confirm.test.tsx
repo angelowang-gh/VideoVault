@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { render, screen, fireEvent } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ConfirmDialog, useConfirm } from './confirm'
 
@@ -46,6 +46,37 @@ describe('ConfirmDialog', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(onCancel).toHaveBeenCalledTimes(1)
     expect(onConfirm).toHaveBeenCalledTimes(1)
+  })
+
+  it('cancels on Escape even when the native cancel event never arrives', () => {
+    const onConfirm = vi.fn()
+    const onCancel = vi.fn()
+    render(<ConfirmDialog open message="Delete?" onConfirm={onConfirm} onCancel={onCancel} />)
+
+    // Belt-and-braces path: the dialog's own key handler, not the cancel event.
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+    expect(onCancel).toHaveBeenCalledTimes(1)
+    expect(onConfirm).not.toHaveBeenCalled()
+  })
+
+  it('cancels on a backdrop click but not on a click inside the panel', async () => {
+    const onCancel = vi.fn()
+    render(<ConfirmDialog open message="Delete?" onConfirm={() => {}} onCancel={onCancel} />)
+    const dialog = screen.getByRole('dialog')
+
+    await userEvent.click(screen.getByText('Delete?'))
+    expect(onCancel).not.toHaveBeenCalled()
+
+    await userEvent.click(dialog)
+    expect(onCancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores other keys while open', () => {
+    const onCancel = vi.fn()
+    render(<ConfirmDialog open message="Delete?" onConfirm={() => {}} onCancel={onCancel} />)
+
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'a' })
+    expect(onCancel).not.toHaveBeenCalled()
   })
 })
 
