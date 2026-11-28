@@ -7,8 +7,8 @@ import react from '@vitejs/plugin-react'
 //
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
-// catch a regression. The numbers below sit under the measured baseline (99.31% statements/lines,
-// 88.76% branches, 90.84% functions after the depth rounds added shots-modal,
+// catch a regression. The numbers below sit under the measured baseline (99.38% statements/lines,
+// 89.06% branches, 91.04% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
 // shortcuts, the household profile switcher, the people trio, the two page
@@ -88,7 +88,15 @@ import react from '@vitejs/plugin-react'
 // locked, the libx264 save wording, every quality band, a server response with
 // no tier budget and the remote client's missing Re-probe button) and the toast
 // container 100 / 62.5→100 / 75→100 (a toast before mount, the three live-region
-// types, the 3.5s expiry, single-row dismissal and the detach on unmount)
+// types, the 3.5s expiry, single-row dismissal and the detach on unmount), then
+// the player's metadata fields 97.18→100 / 79.35→90.38 / 83.78→89.18 (the empty
+// category list with Escape and the backdrop, the manual person name winning
+// over the detected cluster, known names typed straight in, the empty roster,
+// the suggestion dialog, Escape and an unchanged draft in the synopsis, plus
+// the cast field's cancel and empty-name paths) and the offline section
+// 97.92→100 / 80.77→100 / 100 (a list that cannot be read, a cancelled bulk
+// removal, both non-error rejections, the kilobyte/gigabyte formatting and a
+// missing storage estimate)
 // and are meant to ratchet upwards as the component
 // suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
@@ -116,8 +124,9 @@ export default defineConfig({
       // A small margin below the measured baseline keeps the gate meaningful
       // without failing on OS-specific code paths (media queries, storage
       // shims) that only one CI platform exercises.
-      thresholds: { statements: 96, branches: 85, functions: 88, lines: 96 },
+      thresholds: { statements: 96, branches: 86, functions: 88, lines: 96 },
     },
   },
 })
+
 
