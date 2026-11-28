@@ -156,8 +156,12 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     }
   }
 
+  // The two destructive-ish actions are mutually exclusive: a delete takes the
+  // file out from under a regeneration (and scrubs the shot cache the new run
+  // would repopulate), so a running delete blocks regenerate the same way a
+  // running regeneration blocks delete.
   const handleRegenerate = async () => {
-    if (regenerating || coverSavingRef.current) return
+    if (regenerating || coverSavingRef.current || deleting) return
     setRegenerating(true)
     setSelectedIndex(null)
     setCoverError(null)
@@ -309,7 +313,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
             {isLocalClient && (
               <button
                 onClick={handleRegenerate}
-                disabled={regenerating || savingCoverIndex !== null || (!shots && !error)}
+                disabled={regenerating || savingCoverIndex !== null || deleting || (!shots && !error)}
                 className="flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground transition-smooth disabled:pointer-events-none disabled:opacity-50"
               >
                 <RefreshCw className={cn('h-3.5 w-3.5', regenerating && 'animate-spin')} />
