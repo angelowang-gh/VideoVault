@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
-import { render, screen } from '@testing-library/react'
+import { act, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { SettingsPanel } from './settings-modal'
 
@@ -37,8 +37,10 @@ vi.mock('./settings/orphans-section', () => ({ OrphanDataSection: () => <div>sec
 vi.mock('./settings/scan-paths-section', () => ({ ScanPathsSection: () => <div>section:folders</div> }))
 vi.mock('./settings/faces-section', () => ({ FaceManagementSection: () => <div>section:faces</div> }))
 vi.mock('./settings/list-management-section', () => ({ ListManagementSection: () => <div>section:lists</div> }))
+// 'ghost' deliberately has no matching section element: the shell must skip ids
+// it cannot resolve instead of observing nothing and throwing on the jump.
 vi.mock('./settings/settings-nav', () => ({
-  SETTINGS_SECTION_IDS: ['stats', 'caches'],
+  SETTINGS_SECTION_IDS: ['settings-stats', 'settings-ghost', 'settings-caches'],
   NavSection: ({ id, children }: { id: string; children: ReactNode }) => (
     <section id={`settings-${id}`}>{children}</section>
   ),
@@ -46,20 +48,29 @@ vi.mock('./settings/settings-nav', () => ({
     <nav>
       <span data-testid="active">{active}</span>
       <button onClick={() => onJump('caches')}>jump-caches</button>
+      <button onClick={() => onJump('ghost')}>jump-ghost</button>
     </nav>
   ),
 }))
 
+let observerCallback: ((entries: { isIntersecting: boolean; target: { id: string } }[]) => void) | null = null
+const observed: string[] = []
+const disconnectSpy = vi.fn()
+
 describe('SettingsPanel', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    observerCallback = null
+    observed.length = 0
     Object.defineProperty(window.HTMLElement.prototype, 'scrollIntoView', {
       configurable: true,
       value: vi.fn(),
     })
     vi.stubGlobal('IntersectionObserver', class {
-      observe() {}
-      disconnect() {}
+      constructor(cb: typeof observerCallback) { observerCallback = cb }
+      observe(el: Element) { observed.push(el.id) }
+      disconnect() { disconnectSpy() }
+      unobserve() {}
     })
   })
 
@@ -77,4 +88,39 @@ describe('SettingsPanel', () => {
     expect(screen.getByTestId('active')).toHaveTextContent('caches')
     expect(document.getElementById('settings-caches')!.scrollIntoView).toHaveBeenCalled()
   })
+
+  it('jumps to a section that has no element yet without throwing', async () => {
+    render(<SettingsPanel />)
+    await userEvent.click(screen.getByRole('button', { name: 'jump-ghost' }))
+
+    // The rail highlight follows the click even though there is nothing to
+    // scroll to; the jump goes through the optional-chain, not a crash.
+    expect(screen.getByTestId('active')).toHaveTextContent('ghost')
+    expect(document.getElementById('settings-ghost')).toBeNull()
+  })
+
+  it('observes only sections that exist', () => {
+    render(<SettingsPanel />)
+    // 'settings-ghost' has no element, so the shell must skip it rather than
+    // hand a null target to the observer.
+    expect(observed).toEqual(['settings-stats', 'settings-caches'])
+  })
+
+  it('follows the observer into a section and ignores entries leaving the band', () => {
+    render(<SettingsPanel />)
+    act(() => {
+      observerCallback!([
+        { isIntersecting: false, target: { id: 'settings-stats' } },
+        { isIntersecting: true, target: { id: 'settings-caches' } },
+      ])
+    })
+    expect(screen.getByTestId('active')).toHaveTextContent('caches')
+  })
+
+  it('stops observing when the panel unmounts', () => {
+    const { unmount } = render(<SettingsPanel />)
+    unmount()
+    expect(disconnectSpy).toHaveBeenCalled()
+  })
 })
+

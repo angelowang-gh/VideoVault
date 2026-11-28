@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { OnlineMetadataDialog } from './online-metadata-dialog'
 import type { OnlineMetadataProposal } from '@/lib/types'
@@ -130,5 +130,151 @@ describe('OnlineMetadataDialog', () => {
 
     expect(await screen.findByText(/No pending matches/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Apply to 0' })).toBeDisabled()
+  })
+
+  it('lets an unchecked row be checked again', async () => {
+    render(<OnlineMetadataDialog onClose={onClose} />)
+    await screen.findByText('A.mp4')
+
+    const second = screen.getAllByRole('checkbox')[1]
+    await userEvent.click(second)
+    expect(screen.getByText('1 / 2 rows checked')).toBeInTheDocument()
+    await userEvent.click(second)
+    expect(screen.getByText('2 / 2 rows checked')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Apply to 2' })).toBeEnabled()
+  })
+
+  it('stops before applying when the confirmation is declined', async () => {
+    render(<OnlineMetadataDialog onClose={onClose} />)
+    await screen.findByText('A.mp4')
+    await userEvent.click(screen.getByRole('button', { name: 'Apply to 2' }))
+    const prompt = await screen.findByRole('dialog', { name: 'Confirm action' })
+
+    await userEvent.click(within(prompt).getByRole('button', { name: 'Cancel' }))
+
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Confirm action' })).toBeNull())
+    expect(mocks.applyOnlineMetadata).not.toHaveBeenCalled()
+    expect(mocks.refreshVideos).not.toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Apply to 2' })).toBeEnabled()
+  })
+
+  it('reports progress while the server keeps working', async () => {
+    mocks.getOnlineMetadataStatus
+      .mockResolvedValueOnce(applyStatus({ running: true, total: 3, processed: 1, applied: 1, posters: 1 }))
+      .mockResolvedValueOnce(applyStatus())
+    render(<OnlineMetadataDialog onClose={onClose} />)
+    await screen.findByText('A.mp4')
+    await userEvent.click(screen.getByRole('button', { name: 'Apply to 2' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    expect(await screen.findByText('Applying 1/3 · 1 updated · 1 poster(s)')).toBeInTheDocument()
+    await waitFor(() => expect(mocks.getOnlineMetadataStatus).toHaveBeenCalledTimes(2), { timeout: 4000 })
+    await waitFor(() => expect(onClose).toHaveBeenCalled())
+  })
+
+  it('renders a row with a known title and no poster or reasons', async () => {
+    mocks.getOnlineMetadataProposals.mockResolvedValue({
+      proposals: [
+        {
+          ...proposal('v3', 'C.mkv'),
+          currentTitle: 'Old', currentYear: 2019,
+          candidateTitle: 'Old', candidateYear: null,
+          hasPoster: false, reasons: [], score: 0.42,
+        },
+        {
+          ...proposal('v4', 'D.mkv'),
+          currentTitle: 'Old', currentYear: null,
+          candidateTitle: 'New', candidateYear: 2001,
+          reasons: ['year differs'],
+        },
+      ],
+    })
+    render(<OnlineMetadataDialog onClose={onClose} />)
+    await screen.findByText('C.mkv')
+
+    expect(screen.getByText('Old (2019)')).toBeInTheDocument()
+    // Two bare "Old" labels: row A's candidate (same title, so it stays muted)
+    // and row B's current title, which has no year to put in parentheses.
+    expect(screen.getAllByText('Old')).toHaveLength(2)
+    expect(screen.getByText('New (2001)')).toBeInTheDocument()
+    expect(screen.getByText('42%')).toBeInTheDocument()
+    expect(screen.getByText('year differs')).toBeInTheDocument()
+    // Only the second row carries a poster badge.
+    expect(screen.getAllByText('poster')).toHaveLength(1)
+  })
+
+  it('caps the failure list at five rows and falls back to the video id', async () => {
+    const failures = [
+      { videoId: 'f1', name: '', error: 'err 1' },
+      ...Array.from({ length: 5 }, (_, i) => ({ videoId: `f${i + 2}`, name: `bad ${i + 2}.mp4`, error: `err ${i + 2}` })),
+    ]
+    mocks.getOnlineMetadataStatus.mockResolvedValue(applyStatus({ applied: 0, posters: 0, failed: 6, processed: 6, total: 6, failures }))
+    render(<OnlineMetadataDialog onClose={onClose} />)
+    await screen.findByText('A.mp4')
+    await userEvent.click(screen.getByRole('button', { name: 'Apply to 2' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(
+      'Applied to 0 video(s) · 6 failed — the failed rows stay listed for a retry', 'error'))
+    expect(screen.getByText('Failed (6)')).toBeInTheDocument()
+    expect(screen.getByText('f1: err 1')).toBeInTheDocument()
+    expect(screen.queryByText('bad 6.mp4: err 6')).toBeNull()
+  })
+
+  it('mentions skipped rows in the success toast', async () => {
+    mocks.getOnlineMetadataStatus.mockResolvedValue(applyStatus({ skipped: 1 }))
+    render(<OnlineMetadataDialog onClose={onClose} />)
+    await screen.findByText('A.mp4')
+    await userEvent.click(screen.getByRole('button', { name: 'Apply to 2' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(
+      'Applied to 2 video(s) · 2 poster(s) · 1 unchanged', 'success'))
+  })
+
+  it('closes on cancel and on a backdrop click', async () => {
+    render(<OnlineMetadataDialog onClose={onClose} />)
+    await screen.findByText('A.mp4')
+    const dialog = screen.getByRole('dialog')
+
+    dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+    expect(onClose).toHaveBeenCalledTimes(1)
+
+    await userEvent.click(dialog)
+    expect(onClose).toHaveBeenCalledTimes(2)
+  })
+
+  it('refuses cancel and backdrop dismissal while applying', async () => {
+    mocks.applyOnlineMetadata.mockImplementation(() => new Promise(() => {}))
+    render(<OnlineMetadataDialog onClose={onClose} />)
+    await screen.findByText('A.mp4')
+    await userEvent.click(screen.getByRole('button', { name: 'Apply to 2' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled())
+    const dialog = screen.getByRole('dialog')
+    dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+    await userEvent.click(dialog)
+
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('ignores a proposal load that settles after unmount', async () => {
+    let resolve!: (value: { proposals: OnlineMetadataProposal[] }) => void
+    mocks.getOnlineMetadataProposals.mockReturnValue(new Promise(r => { resolve = r }))
+    const first = render(<OnlineMetadataDialog onClose={onClose} />)
+    first.unmount()
+    resolve({ proposals: [] })
+
+    let reject!: (err: Error) => void
+    mocks.getOnlineMetadataProposals.mockReturnValue(new Promise((_, r) => { reject = r }))
+    const second = render(<OnlineMetadataDialog onClose={onClose} />)
+    second.unmount()
+    reject(new Error('late failure'))
+
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(toast).not.toHaveBeenCalled()
   })
 })
