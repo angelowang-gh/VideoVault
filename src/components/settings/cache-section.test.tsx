@@ -14,9 +14,13 @@ const mocks = vi.hoisted(() => ({
   getDbBackups: vi.fn(),
   createDbBackup: vi.fn(),
   restoreDbBackup: vi.fn(),
+  setDbBackupDir: vi.fn(),
   drillDbBackup: vi.fn(),
+  createEncryptedDbBackup: vi.fn(),
+  restoreEncryptedDbBackup: vi.fn(),
   confirm: vi.fn(),
   toast: vi.fn(),
+  host: { value: true },
 }))
 
 vi.mock('@/lib/api', () => ({
@@ -30,13 +34,19 @@ vi.mock('@/lib/api', () => ({
     getDbBackups: mocks.getDbBackups,
     createDbBackup: mocks.createDbBackup,
     restoreDbBackup: mocks.restoreDbBackup,
+    setDbBackupDir: mocks.setDbBackupDir,
     drillDbBackup: mocks.drillDbBackup,
+    createEncryptedDbBackup: mocks.createEncryptedDbBackup,
+    restoreEncryptedDbBackup: mocks.restoreEncryptedDbBackup,
   },
-  isLocalClient: true,
+  get isLocalClient() { return mocks.host.value },
 }))
 vi.mock('../ui/toast', () => ({ toast: mocks.toast }))
 vi.mock('../ui/confirm', () => ({ useConfirm: () => ({ confirm: mocks.confirm, dialog: null }) }))
-vi.mock('../folder-picker', () => ({ FolderPicker: () => null }))
+vi.mock('../folder-picker', () => ({
+  FolderPicker: ({ open, onPick }: { open: boolean; onPick: (dir: string) => void }) =>
+    open ? <div role="dialog"><button onClick={() => onPick('E:\\Backups')}>pick backup dir</button></div> : null,
+}))
 
 const GB = 1024 ** 3
 const MB = 1024 ** 2
@@ -73,9 +83,30 @@ function backupEntry(name: string, createdAtMs: number, manifest: unknown) {
 
 const manifest = { createdAt: 1, caches: { hls: { files: 40, bytes: 6 * GB } } }
 
+function restoredResult(overrides: Record<string, unknown> = {}) {
+  return {
+    restoredFrom: 'new.db',
+    safetyBackup: 'before-restore.db',
+    counts: { videos: 350, tags: 20, faces: 900, watchRecords: 40, collections: 3 },
+    cacheDiff: {},
+    missingTiers: [],
+    ...overrides,
+  }
+}
+
+function encryptedEntry(name: string, createdAtMs: number) {
+  return { name, createdAtMs, sizeBytes: 2 * MB }
+}
+
+// Whole-node text match: the panels compose their copy from several children.
+function exactParagraph(text: string) {
+  return (_content: string, element: Element | null) => element?.tagName === 'P' && element.textContent === text
+}
+
 describe('CacheSection', () => {
   beforeEach(() => {
     vi.resetAllMocks()
+    mocks.host.value = true
     mocks.getCacheStats.mockResolvedValue(stats())
     mocks.getCacheRebuildProgress.mockResolvedValue(progress())
     mocks.updateCacheLimit.mockResolvedValue({ limitBytes: 0, shotsCacheLimitBytes: 1 * GB })
@@ -222,5 +253,269 @@ describe('CacheSection', () => {
     render(<CacheSection />)
 
     await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Could not load backups: EACCES: backup dir', 'error'))
+  })
+
+  it('writes a snapshot on demand and reloads the list', async () => {
+    mocks.createDbBackup.mockResolvedValue({ name: 'manual.db' })
+    render(<CacheSection />)
+
+    await userEvent.click(await screen.findByRole('button', { name: /Back up now/ }))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Snapshot written: manual.db', 'success'))
+    // A new snapshot means the list is re-read, not patched locally.
+    await waitFor(() => expect(mocks.getDbBackups).toHaveBeenCalledTimes(2))
+  })
+
+  it('reports a snapshot the server refused to write', async () => {
+    mocks.createDbBackup.mockRejectedValue(new Error('disk is full'))
+    render(<CacheSection />)
+
+    await userEvent.click(await screen.findByRole('button', { name: /Back up now/ }))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Backup failed: disk is full', 'error'))
+  })
+
+  it('moves the backup directory through the picker and resets it', async () => {
+    const list = (dir: string) => ({ backups: [], encryptedBackups: [], backupDir: dir })
+    // Mount reads the old location, the change re-reads the new one, the reset
+    // re-reads the default again — the banner always reflects the server.
+    mocks.getDbBackups
+      .mockResolvedValueOnce(list('D:\\Backups'))
+      .mockResolvedValueOnce(list('E:\\Backups'))
+      .mockResolvedValue(list('D:\\Backups'))
+    mocks.setDbBackupDir
+      .mockResolvedValueOnce({ backupDir: 'E:\\Backups' })
+      .mockResolvedValueOnce({ backupDir: 'D:\\Backups' })
+    render(<CacheSection />)
+
+    await userEvent.click(await screen.findByRole('button', { name: /Change/ }))
+    await userEvent.click(await screen.findByRole('button', { name: 'pick backup dir' }))
+    await waitFor(() => expect(mocks.setDbBackupDir).toHaveBeenCalledWith('E:\\Backups'))
+    expect(mocks.toast).toHaveBeenCalledWith('Backups are now written to E:\\Backups', 'success')
+    expect(await screen.findByText('E:\\Backups')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Reset' }))
+    await waitFor(() => expect(mocks.setDbBackupDir).toHaveBeenLastCalledWith(null))
+    expect(mocks.toast).toHaveBeenCalledWith('Backups are written to the default data/ location again', 'success')
+  })
+
+  it('reports a directory change the server refused', async () => {
+    mocks.setDbBackupDir.mockRejectedValue(new Error('not a writable share'))
+    render(<CacheSection />)
+
+    await userEvent.click(await screen.findByRole('button', { name: /Change/ }))
+    await userEvent.click(await screen.findByRole('button', { name: 'pick backup dir' }))
+
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(
+      'Could not change the backup directory: not a writable share', 'error'))
+  })
+
+  it('verifies the newest snapshot and shows what it found', async () => {
+    mocks.drillDbBackup.mockResolvedValue({
+      ok: true,
+      file: 'new.db',
+      quickCheck: 'ok',
+      counts: { videos: 350, tags: 20, collections: 3, watchRecords: 40 },
+      encrypted: true,
+    })
+    render(<CacheSection />)
+
+    await userEvent.click(await screen.findByRole('button', { name: /Verify latest backup/ }))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Backup verified: quick_check ok', 'success'))
+    // Only the first three tables are quoted, and the decryption is called out.
+    expect(screen.getByText(exactParagraph(
+      'new.db: quick_check ok · videos 350 · tags 20 · collections 3 · decrypted for verification',
+    ))).toBeInTheDocument()
+  })
+
+  it('reports a verification that failed', async () => {
+    mocks.drillDbBackup.mockRejectedValue(new Error('snapshot is truncated'))
+    render(<CacheSection />)
+
+    await userEvent.click(await screen.findByRole('button', { name: /Verify latest backup/ }))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(
+      'Verification failed: snapshot is truncated', 'error'))
+  })
+
+  it('refuses a short or mismatched passphrase for the encrypted copy', async () => {
+    render(<CacheSection />)
+
+    await userEvent.click(await screen.findByRole('button', { name: /Create encrypted copy/ }))
+    const passphrase = screen.getByPlaceholderText('Passphrase (min 8 characters)')
+    const repeat = screen.getByPlaceholderText('Repeat passphrase')
+
+    await userEvent.type(passphrase, 'short')
+    await userEvent.type(repeat, 'short')
+    await userEvent.click(screen.getByRole('button', { name: /^Create$/ }))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(
+      'The passphrase must be at least 8 characters', 'error'))
+    expect(mocks.createEncryptedDbBackup).not.toHaveBeenCalled()
+
+    await userEvent.clear(passphrase)
+    await userEvent.type(passphrase, 'longenough')
+    await userEvent.clear(repeat)
+    await userEvent.type(repeat, 'longenough2')
+    await userEvent.click(screen.getByRole('button', { name: /^Create$/ }))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('The passphrases do not match', 'error'))
+    expect(mocks.createEncryptedDbBackup).not.toHaveBeenCalled()
+  })
+
+  it('writes the encrypted copy, closing the form and clearing the fields', async () => {
+    mocks.createEncryptedDbBackup.mockResolvedValue({ encrypted: 'library-2026.enc', sizeBytes: 2 * MB })
+    render(<CacheSection />)
+
+    await userEvent.click(await screen.findByRole('button', { name: /Create encrypted copy/ }))
+    await userEvent.type(screen.getByPlaceholderText('Passphrase (min 8 characters)'), 'longenough')
+    await userEvent.type(screen.getByPlaceholderText('Repeat passphrase'), 'longenough')
+    await userEvent.click(screen.getByRole('button', { name: /^Create$/ }))
+
+    await waitFor(() => expect(mocks.createEncryptedDbBackup).toHaveBeenCalledWith('longenough'))
+    expect(mocks.toast).toHaveBeenCalledWith('Encrypted copy written: library-2026.enc (2 MB)', 'success')
+    await waitFor(() => expect(screen.queryByPlaceholderText('Passphrase (min 8 characters)')).not.toBeInTheDocument())
+  })
+
+  it('refuses an encrypted restore without a long enough passphrase', async () => {
+    mocks.getDbBackups.mockResolvedValue({
+      backups: [backupEntry('new.db', Date.UTC(2026, 10, 25), null)],
+      encryptedBackups: [encryptedEntry('library-2026.enc', Date.UTC(2026, 10, 26))],
+      backupDir: 'D:\\Backups',
+    })
+    render(<CacheSection />)
+
+    // The plain snapshot has one Restore; the encrypted copy has the second.
+    const restoreButtons = await screen.findAllByRole('button', { name: 'Restore' })
+    expect(restoreButtons).toHaveLength(2)
+    await userEvent.click(restoreButtons[1])
+
+    const passphrase = screen.getByPlaceholderText('Passphrase')
+    await userEvent.type(passphrase, 'short')
+    await userEvent.click(within(passphrase.closest('div.rounded-md') as HTMLElement).getByRole('button', { name: 'Restore' }))
+
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(
+      'The passphrase must be at least 8 characters', 'error'))
+    expect(mocks.confirm).not.toHaveBeenCalled()
+    expect(mocks.restoreEncryptedDbBackup).not.toHaveBeenCalled()
+  })
+
+  it('restores from an encrypted copy and says the manifest is absent', async () => {
+    mocks.getDbBackups.mockResolvedValue({
+      backups: [backupEntry('new.db', Date.UTC(2026, 10, 25), null)],
+      encryptedBackups: [encryptedEntry('library-2026.enc', Date.UTC(2026, 10, 26))],
+      backupDir: 'D:\\Backups',
+    })
+    mocks.restoreEncryptedDbBackup.mockResolvedValue(restoredResult({ restoredFrom: undefined, encryptedSource: 'library-2026.enc' }))
+    render(<CacheSection />)
+
+    const restoreButtons = await screen.findAllByRole('button', { name: 'Restore' })
+    await userEvent.click(restoreButtons[1])
+    const passphrase = screen.getByPlaceholderText('Passphrase')
+    await userEvent.type(passphrase, 'longenough')
+    await userEvent.click(within(passphrase.closest('div.rounded-md') as HTMLElement).getByRole('button', { name: 'Restore' }))
+
+    await waitFor(() => expect(mocks.restoreEncryptedDbBackup).toHaveBeenCalledWith('library-2026.enc', 'longenough'))
+    expect(mocks.toast).toHaveBeenCalledWith(
+      'Database restored from encrypted copy library-2026.enc', 'success')
+    expect(await screen.findByText(exactParagraph(
+      'Restored from library-2026.enc (encrypted copy) — the previous state is saved as before-restore.db',
+    ))).toBeInTheDocument()
+    // An empty diff is not a silent empty panel.
+    expect(screen.getByText('This backup carries no cache manifest, so no cache comparison is available.'))
+      .toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByPlaceholderText('Passphrase')).not.toBeInTheDocument())
+  })
+
+  it('does not overwrite the database when the restore is dismissed', async () => {
+    mocks.confirm.mockResolvedValue(false)
+    render(<CacheSection />)
+
+    const restoreButtons = await screen.findAllByRole('button', { name: 'Restore' })
+    await userEvent.click(restoreButtons[0])
+    await waitFor(() => expect(mocks.confirm).toHaveBeenCalled())
+    expect(mocks.restoreDbBackup).not.toHaveBeenCalled()
+  })
+
+  it('reports a rebuild that never starts', async () => {
+    mocks.startCacheRebuild.mockRejectedValue(new Error('ffmpeg missing'))
+    render(<CacheSection />)
+
+    await userEvent.click(await screen.findByRole('button', { name: /Rebuild missing thumbnails/ }))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(
+      'Rebuild failed to start: ffmpeg missing', 'error'))
+  })
+
+  it('says the last rebuild finished', async () => {
+    mocks.getCacheRebuildProgress.mockResolvedValue(
+      progress({ total: 350, done: 350, finishedAt: Date.UTC(2026, 10, 25) }))
+    render(<CacheSection />)
+
+    expect(await screen.findByText('Last rebuild finished')).toBeInTheDocument()
+    expect(screen.queryByText(/interrupted by a server restart/)).not.toBeInTheDocument()
+  })
+
+  it('hides the host-only panels from a LAN client', async () => {
+    mocks.host.value = false
+    render(<CacheSection />)
+
+    expect(await screen.findByRole('heading', { name: 'Derived caches' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Clean now' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Rebuild missing thumbnails/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Database backups' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Remove' })).not.toBeInTheDocument()
+    expect(screen.getByText(/removal is available on the host machine/)).toBeInTheDocument()
+  })
+
+  it('reports a cleanup that failed', async () => {
+    mocks.evictCaches.mockRejectedValue(new Error('cache dir is busy'))
+    render(<CacheSection />)
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Clean now' }))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Cache cleanup failed: cache dir is busy', 'error'))
+    expect(screen.getByRole('button', { name: 'Clean now' })).toBeEnabled()
+  })
+
+  it('reports a restore the server refused', async () => {
+    mocks.restoreDbBackup.mockRejectedValue(new Error('database is locked'))
+    render(<CacheSection />)
+
+    const restoreButtons = await screen.findAllByRole('button', { name: 'Restore' })
+    await userEvent.click(restoreButtons[0])
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Restore failed: database is locked', 'error'))
+    // No result panel claiming success.
+    expect(screen.queryByText(/Restored from/)).not.toBeInTheDocument()
+  })
+
+  it('keeps the encryption form open and clears it after a failure', async () => {
+    mocks.createEncryptedDbBackup.mockRejectedValue(new Error('no space left on device'))
+    render(<CacheSection />)
+
+    await userEvent.click(await screen.findByRole('button', { name: /Create encrypted copy/ }))
+    const passphrase = screen.getByPlaceholderText('Passphrase (min 8 characters)')
+    await userEvent.type(passphrase, 'longenough')
+    await userEvent.type(screen.getByPlaceholderText('Repeat passphrase'), 'longenough')
+    await userEvent.click(screen.getByRole('button', { name: /^Create$/ }))
+
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(
+      'Encryption failed: no space left on device', 'error'))
+    // The passphrase never stays around after an attempt, successful or not.
+    expect(passphrase).toHaveValue('')
+    expect(screen.getByPlaceholderText('Repeat passphrase')).toHaveValue('')
+  })
+
+  it('reports an encrypted restore that was rejected', async () => {
+    mocks.getDbBackups.mockResolvedValue({
+      backups: [backupEntry('new.db', Date.UTC(2026, 10, 25), null)],
+      encryptedBackups: [encryptedEntry('library-2026.enc', Date.UTC(2026, 10, 26))],
+      backupDir: 'D:\\Backups',
+    })
+    mocks.restoreEncryptedDbBackup.mockRejectedValue(new Error('wrong passphrase or damaged file'))
+    render(<CacheSection />)
+
+    const restoreButtons = await screen.findAllByRole('button', { name: 'Restore' })
+    await userEvent.click(restoreButtons[1])
+    const passphrase = screen.getByPlaceholderText('Passphrase')
+    await userEvent.type(passphrase, 'longenough')
+    await userEvent.click(within(passphrase.closest('div.rounded-md') as HTMLElement).getByRole('button', { name: 'Restore' }))
+
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(
+      'Restore failed: wrong passphrase or damaged file', 'error'))
+    expect(screen.getByPlaceholderText('Passphrase')).toBeInTheDocument()
   })
 })

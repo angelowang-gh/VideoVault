@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { render, screen, waitFor, within, fireEvent } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ScanPathsSection } from './scan-paths-section'
 
@@ -11,10 +11,15 @@ const mocks = vi.hoisted(() => ({
   cancelScan: vi.fn(),
   updateScanPathDefaults: vi.fn(),
   applyScanPathDefaults: vi.fn(),
+  startScanPathRemap: vi.fn(),
+  pollScanPathRemap: vi.fn(),
   onAdd: vi.fn(),
   onRemove: vi.fn(),
   confirm: vi.fn(),
   toast: vi.fn(),
+  // Host vs LAN client is decided per test through a getter, so the same
+  // module mock can switch both ways.
+  host: { value: true },
 }))
 
 vi.mock('@/lib/api', () => ({
@@ -26,8 +31,10 @@ vi.mock('@/lib/api', () => ({
     cancelScan: mocks.cancelScan,
     updateScanPathDefaults: mocks.updateScanPathDefaults,
     applyScanPathDefaults: mocks.applyScanPathDefaults,
+    startScanPathRemap: mocks.startScanPathRemap,
+    pollScanPathRemap: mocks.pollScanPathRemap,
   },
-  isLocalClient: true,
+  get isLocalClient() { return mocks.host.value },
 }))
 vi.mock('../ui/toast', () => ({ toast: mocks.toast }))
 vi.mock('../ui/confirm', () => ({ useConfirm: () => ({ confirm: mocks.confirm, dialog: null }) }))
@@ -69,6 +76,7 @@ function renderSection(scanPaths: string[] = [LOCAL, NAS]) {
 describe('ScanPathsSection', () => {
   beforeEach(() => {
     vi.resetAllMocks()
+    mocks.host.value = true
     mocks.getScanHealth.mockResolvedValue({ paths: [] })
     mocks.getScanPathDefaults.mockResolvedValue({})
     mocks.getScanProgress.mockResolvedValue({ jobs: [] })
@@ -202,5 +210,351 @@ describe('ScanPathsSection', () => {
     expect(await screen.findByText('Scan failed: disk offline')).toBeInTheDocument()
     await userEvent.click(await screen.findByRole('button', { name: /Scan now/ }))
     await waitFor(() => expect(mocks.startScan).toHaveBeenCalled())
+  })
+})
+
+function rowFor(path: string): HTMLElement {
+  return screen.getByText(path).closest('div.rounded-lg') as HTMLElement
+}
+
+async function openDefaults(): Promise<HTMLElement> {
+  // Row actions in order: remap, defaults, remove.
+  await userEvent.click(within(rowFor(LOCAL)).getAllByRole('button')[1])
+  return screen.findByRole('dialog', { name: /Default metadata for new videos/ })
+}
+
+async function openRemap(): Promise<HTMLElement> {
+  await userEvent.click(within(rowFor(LOCAL)).getByTitle(/Folder renamed or moved on disk/))
+  return screen.findByRole('dialog', { name: /Re-attach metadata to a moved folder/ })
+}
+
+async function pickNewLocation(dialog: HTMLElement): Promise<void> {
+  await userEvent.click(within(dialog).getByRole('button', { name: /Pick new location/ }))
+  await userEvent.click(await screen.findByRole('button', { name: 'pick folder' }))
+}
+
+describe('ScanPathsSection failure paths', () => {
+  beforeEach(() => {
+    vi.resetAllMocks()
+    mocks.host.value = true
+    mocks.getScanHealth.mockResolvedValue({ paths: [] })
+    mocks.getScanPathDefaults.mockResolvedValue({})
+    mocks.getScanProgress.mockResolvedValue({ jobs: [] })
+    mocks.confirm.mockResolvedValue(true)
+    mocks.onAdd.mockResolvedValue(undefined)
+    mocks.onRemove.mockResolvedValue(undefined)
+    mocks.updateScanPathDefaults.mockResolvedValue({ defaults: { year: 2024 } })
+  })
+
+  it('leaves the folder in place when the removal is dismissed', async () => {
+    mocks.confirm.mockResolvedValue(false)
+    renderSection([LOCAL])
+
+    await userEvent.click(within(rowFor(LOCAL)).getAllByRole('button')[2])
+    await waitFor(() => expect(mocks.confirm).toHaveBeenCalled())
+    expect(mocks.onRemove).not.toHaveBeenCalled()
+    expect(mocks.toast).not.toHaveBeenCalled()
+  })
+
+  it('reports a removal the server refused', async () => {
+    mocks.onRemove.mockRejectedValue(new Error('folder is locked'))
+    renderSection([LOCAL])
+
+    await userEvent.click(within(rowFor(LOCAL)).getAllByRole('button')[2])
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('folder is locked', 'error'))
+  })
+
+  it('reports a scan that never starts', async () => {
+    mocks.startScan.mockRejectedValue(new Error('already scanning'))
+    renderSection([LOCAL])
+
+    await userEvent.click(await screen.findByRole('button', { name: /Scan now/ }))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('already scanning', 'error'))
+    expect(screen.getByRole('button', { name: /Scan now/ })).toBeEnabled()
+  })
+
+  it('adds a folder when Enter is pressed in the input', async () => {
+    renderSection([])
+
+    const input = await screen.findByPlaceholderText('Enter folder path, e.g. D:\\Videos')
+    await userEvent.type(input, `${LOCAL}{Enter}`)
+    await waitFor(() => expect(mocks.onAdd).toHaveBeenCalledWith(LOCAL))
+    expect(mocks.toast).toHaveBeenCalledWith('Folder added — scanning in the background', 'success')
+  })
+
+  it('labels a failed folder as unreadable', async () => {
+    mocks.getScanHealth.mockResolvedValue({ paths: [{ path: LOCAL, status: 'failed', unreadableDirs: 0 }] })
+    renderSection([LOCAL])
+
+    expect(await screen.findByText('unreadable')).toBeInTheDocument()
+    expect(screen.getByTitle('Videos in this folder are temporarily missing from the library')).toBeInTheDocument()
+  })
+
+  it('confirms a healthy folder is readable', async () => {
+    mocks.getScanHealth.mockResolvedValue({ paths: [{ path: LOCAL, status: 'online', unreadableDirs: 0 }] })
+    renderSection([LOCAL])
+
+    expect(await screen.findByText('online')).toBeInTheDocument()
+    expect(screen.getByTitle('Folder is readable')).toBeInTheDocument()
+    expect(screen.queryByText(/subfolder\(s\) unreadable/)).not.toBeInTheDocument()
+  })
+
+  it('skips the estimate and the bar while the folder count is unknown', async () => {
+    mocks.getScanProgress.mockResolvedValue({
+      jobs: [scanningJob({ dirsDone: 3, dirsTotal: 0 })],
+    })
+    renderSection([LOCAL])
+
+    const status = await screen.findByRole('status')
+    expect(status).toHaveTextContent('Scanning 3/? folders · 42 video(s)')
+    expect(status).not.toHaveTextContent(/about/)
+    expect(status.querySelector('[style*="width"]')).toBeNull()
+  })
+
+  it('shows a full bar and no estimate on the last folder', async () => {
+    mocks.getScanProgress.mockResolvedValue({
+      jobs: [scanningJob({ dirsDone: 10, dirsTotal: 10 })],
+    })
+    renderSection([LOCAL])
+
+    const status = await screen.findByRole('status')
+    expect(status).toHaveTextContent('Scanning 10/10 folders · 42 video(s)')
+    expect(status).not.toHaveTextContent(/about/)
+    expect(status.querySelector('[style*="width: 100%"]')).not.toBeNull()
+  })
+
+  it('rounds an hour-scale estimate instead of printing thousands of minutes', async () => {
+    // One folder in about a second, 3999 folders left → ~67 minutes, printed
+    // as "1h 7m" rather than "4000m". The minute itself drifts with real time.
+    mocks.getScanProgress.mockResolvedValue({
+      jobs: [scanningJob({ dirsDone: 1, dirsTotal: 4000, startedAt: Date.now() - 1000 })],
+    })
+    renderSection([LOCAL])
+
+    const status = await screen.findByRole('status')
+    expect(status).toHaveTextContent(/· about 1h (7|8)m left/)
+  })
+
+  it('hides every write control from a LAN client', async () => {
+    mocks.host.value = false
+    renderSection([LOCAL])
+
+    expect(await screen.findByText(LOCAL)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Scan now/ })).not.toBeInTheDocument()
+    expect(screen.queryByPlaceholderText(/Enter folder path/)).not.toBeInTheDocument()
+    expect(within(rowFor(LOCAL)).queryAllByRole('button')).toHaveLength(0)
+  })
+})
+
+describe('ScanPathsSection default metadata', () => {
+  beforeEach(() => {
+    vi.resetAllMocks()
+    mocks.host.value = true
+    mocks.getScanHealth.mockResolvedValue({ paths: [] })
+    mocks.getScanPathDefaults.mockResolvedValue({})
+    mocks.getScanProgress.mockResolvedValue({ jobs: [] })
+    mocks.confirm.mockResolvedValue(true)
+    mocks.onAdd.mockResolvedValue(undefined)
+    mocks.onRemove.mockResolvedValue(undefined)
+    mocks.updateScanPathDefaults.mockResolvedValue({ defaults: { year: 2024 } })
+  })
+
+  it('opens with what is stored and marks the row as configured', async () => {
+    mocks.getScanPathDefaults.mockResolvedValue({ [LOCAL]: { country: 'Japan', year: 2024 } })
+    renderSection([LOCAL])
+
+    expect(await screen.findByTitle('Default metadata: country Japan, year 2024')).toBeInTheDocument()
+
+    const dialog = await openDefaults()
+    expect(within(dialog).getByPlaceholderText('e.g. 2024')).toHaveValue('2024')
+    expect(within(dialog).getByLabelText(/Country/)).toHaveValue('Japan')
+    expect(within(dialog).getByLabelText(/Scene/)).toHaveValue('')
+  })
+
+  it('clears the stored defaults', async () => {
+    mocks.getScanPathDefaults.mockResolvedValue({ [LOCAL]: { year: 2024 } })
+    mocks.updateScanPathDefaults.mockResolvedValue({ defaults: null })
+    renderSection([LOCAL])
+
+    const dialog = await openDefaults()
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Clear' }))
+
+    await waitFor(() => expect(mocks.updateScanPathDefaults).toHaveBeenCalledWith(LOCAL, null))
+    expect(mocks.toast).toHaveBeenCalledWith('Default metadata cleared', 'info')
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /Default metadata/ })).not.toBeInTheDocument())
+  })
+
+  it('says nothing was filled when the backfill has no blanks left', async () => {
+    mocks.applyScanPathDefaults.mockResolvedValue({
+      updated: 0, fields: { country: 0, scene: 0, year: 0, rating: 0 },
+    })
+    renderSection([LOCAL])
+
+    const dialog = await openDefaults()
+    await userEvent.type(within(dialog).getByPlaceholderText('e.g. 2024'), '2024')
+    await userEvent.click(within(dialog).getByRole('button', { name: /Save & apply to existing/ }))
+
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(
+      'Nothing to fill — every video in this folder already has these values set', 'info'))
+  })
+
+  it('keeps the dialog open and reports a rejected save', async () => {
+    mocks.updateScanPathDefaults.mockRejectedValue(new Error('folder is offline'))
+    renderSection([LOCAL])
+
+    const dialog = await openDefaults()
+    await userEvent.type(within(dialog).getByPlaceholderText('e.g. 2024'), '2024')
+    await userEvent.click(within(dialog).getByRole('button', { name: /^Save$/ }))
+
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('folder is offline', 'error'))
+    expect(screen.getByRole('dialog', { name: /Default metadata/ })).toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: /^Save$/ })).toBeEnabled()
+  })
+})
+
+describe('ScanPathsSection remap', () => {
+  beforeEach(() => {
+    vi.resetAllMocks()
+    mocks.host.value = true
+    mocks.getScanHealth.mockResolvedValue({ paths: [] })
+    mocks.getScanPathDefaults.mockResolvedValue({})
+    mocks.getScanProgress.mockResolvedValue({ jobs: [] })
+    mocks.confirm.mockResolvedValue(true)
+    mocks.onAdd.mockResolvedValue(undefined)
+    mocks.onRemove.mockResolvedValue(undefined)
+  })
+
+  it('will not start without a chosen location', async () => {
+    renderSection([LOCAL])
+    const dialog = await openRemap()
+
+    expect(within(dialog).getByRole('button', { name: /^Remap$/ })).toBeDisabled()
+    await pickNewLocation(dialog)
+    expect(within(dialog).getByText('D:\\Picked')).toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: /^Remap$/ })).toBeEnabled()
+  })
+
+  it('walks the job to done and refreshes the folders from the server', async () => {
+    mocks.startScanPathRemap.mockResolvedValue({ jobId: 'j1' })
+    mocks.pollScanPathRemap.mockResolvedValue({ state: 'done', migratedCount: 2, total: 2, unmatched: [] })
+    renderSection([LOCAL])
+
+    const dialog = await openRemap()
+    await pickNewLocation(dialog)
+    await userEvent.click(within(dialog).getByRole('button', { name: /^Remap$/ }))
+
+    expect(await within(dialog).findByText('Remapped 2 of 2 video(s) to the new location.')).toBeInTheDocument()
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Done' }))
+    await waitFor(() => expect(mocks.onAdd).toHaveBeenCalledWith('D:\\Picked'))
+    expect(mocks.startScanPathRemap).toHaveBeenCalledWith(LOCAL, 'D:\\Picked')
+  })
+
+  it('shows progress, the files left behind, then the verdict', async () => {
+    mocks.startScanPathRemap.mockResolvedValue({ jobId: 'j1' })
+    mocks.pollScanPathRemap
+      .mockResolvedValueOnce({
+        state: 'running',
+        migratedCount: 1,
+        total: 3,
+        current: 'b.mp4',
+        unmatched: [{ path: 'D:\\new\\x.mp4', name: 'x.mp4' }],
+      })
+      .mockResolvedValue({ state: 'done', migratedCount: 3, total: 3, unmatched: [] })
+    renderSection([LOCAL])
+
+    const dialog = await openRemap()
+    await pickNewLocation(dialog)
+    await userEvent.click(within(dialog).getByRole('button', { name: /^Remap$/ }))
+
+    expect(await within(dialog).findByText('Remapping 1/3 — b.mp4…')).toBeInTheDocument()
+    expect(within(dialog).getByText(/1 file\(s\) were not found at the new location/)).toBeInTheDocument()
+    expect(within(dialog).getByTitle('D:\\new\\x.mp4')).toHaveTextContent('x.mp4')
+    // The next poll lands 800ms later.
+    expect(await within(dialog).findByText('Remapped 3 of 3 video(s) to the new location.', {}, { timeout: 3000 }))
+      .toBeInTheDocument()
+  })
+
+  it('reports a rollback and never claims the folders moved', async () => {
+    mocks.startScanPathRemap.mockResolvedValue({ jobId: 'j1' })
+    mocks.pollScanPathRemap.mockResolvedValue({
+      state: 'failed', migratedCount: 0, total: 2, unmatched: [], error: 'disk full',
+    })
+    renderSection([LOCAL])
+
+    const dialog = await openRemap()
+    await pickNewLocation(dialog)
+    await userEvent.click(within(dialog).getByRole('button', { name: /^Remap$/ }))
+
+    expect(await within(dialog).findByText('Remap failed: disk full')).toBeInTheDocument()
+    expect(within(dialog).getByText('Nothing was changed — the operation rolls back as a whole.')).toBeInTheDocument()
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Close' }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /Re-attach/ })).not.toBeInTheDocument())
+    expect(mocks.onAdd).not.toHaveBeenCalled()
+  })
+
+  it('reports a start rejection and re-arms the button', async () => {
+    mocks.startScanPathRemap.mockRejectedValue(new Error('source folder gone'))
+    renderSection([LOCAL])
+
+    const dialog = await openRemap()
+    await pickNewLocation(dialog)
+    await userEvent.click(within(dialog).getByRole('button', { name: /^Remap$/ }))
+
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('source folder gone', 'error'))
+    expect(within(dialog).getByRole('button', { name: /^Remap$/ })).toBeEnabled()
+    expect(mocks.pollScanPathRemap).not.toHaveBeenCalled()
+  })
+
+  it('treats a dropped poll as transient and keeps going', async () => {
+    mocks.startScanPathRemap.mockResolvedValue({ jobId: 'j1' })
+    mocks.pollScanPathRemap
+      .mockRejectedValueOnce(new Error('network blip'))
+      .mockResolvedValue({ state: 'done', migratedCount: 1, total: 1, unmatched: [] })
+    renderSection([LOCAL])
+
+    const dialog = await openRemap()
+    await pickNewLocation(dialog)
+    await userEvent.click(within(dialog).getByRole('button', { name: /^Remap$/ }))
+
+    expect(await within(dialog).findByText('Remapped 1 of 1 video(s) to the new location.', {}, { timeout: 3000 }))
+      .toBeInTheDocument()
+  })
+
+  it('dismisses on a backdrop click before a job starts', async () => {
+    renderSection([LOCAL])
+    const dialog = await openRemap()
+
+    fireEvent.click(dialog)
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /Re-attach/ })).not.toBeInTheDocument())
+    expect(mocks.startScanPathRemap).not.toHaveBeenCalled()
+  })
+
+  it('keeps the finished verdict on screen when the backdrop is clicked', async () => {
+    mocks.startScanPathRemap.mockResolvedValue({ jobId: 'j1' })
+    mocks.pollScanPathRemap.mockResolvedValue({ state: 'done', migratedCount: 1, total: 1, unmatched: [] })
+    renderSection([LOCAL])
+
+    const dialog = await openRemap()
+    await pickNewLocation(dialog)
+    await userEvent.click(within(dialog).getByRole('button', { name: /^Remap$/ }))
+    await within(dialog).findByText('Remapped 1 of 1 video(s) to the new location.')
+
+    fireEvent.click(dialog)
+    expect(screen.getByRole('dialog', { name: /Re-attach/ })).toBeInTheDocument()
+  })
+
+  it('still closes when the refresh after a remap fails', async () => {
+    mocks.startScanPathRemap.mockResolvedValue({ jobId: 'j1' })
+    mocks.pollScanPathRemap.mockResolvedValue({ state: 'done', migratedCount: 1, total: 1, unmatched: [] })
+    mocks.onAdd.mockRejectedValue(new Error('refresh failed'))
+    renderSection([LOCAL])
+
+    const dialog = await openRemap()
+    await pickNewLocation(dialog)
+    await userEvent.click(within(dialog).getByRole('button', { name: /^Remap$/ }))
+    await within(dialog).findByText('Remapped 1 of 1 video(s) to the new location.')
+
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Done' }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /Re-attach/ })).not.toBeInTheDocument())
   })
 })
