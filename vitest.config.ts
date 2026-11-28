@@ -7,8 +7,8 @@ import react from '@vitejs/plugin-react'
 //
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
-// catch a regression. The numbers below sit under the measured baseline (98.96% statements/lines,
-// 87.49% branches, 88.31% functions after the depth rounds added shots-modal,
+// catch a regression. The numbers below sit under the measured baseline (99.22% statements/lines,
+// 87.98% branches, 89.77% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
 // shortcuts, the household profile switcher, the people trio, the two page
@@ -60,7 +60,16 @@ import react from '@vitejs/plugin-react'
 // select, the downloading spinner, the subtitle offset/size/background and
 // upload corners) and the sidebar 100 / 83.74→87.66 / 60.86→95.65 (scene,
 // person, star and portrait filters, the tag match switch, a chip per filter
-// key with its own removal, the drawer close button and the breakpoint flip)
+// key with its own removal, the drawer close button and the breakpoint flip),
+// and then the shots modal 95.76→99.57 / 68.14→83.92 / 67.85→96.42 (every
+// failure arm of re-analysis, move, new-person, delete and set-cover, the
+// polling loop driven through to completion, both preview pages with the
+// cover save/delete in-flight labels, and the delete-vs-regenerate mutual
+// exclusion) and the face cluster manager 93.15→100 / 83.13→90 / 68.18→100
+// (merge-in / merge-into / exclude across success, refusal and reviewed-decline,
+// the false-positive partial-failure aggregation, select-all and clear, the
+// split-into-a-new-person arm, the unnamed-group ordering and the cancel
+// and backdrop guards while a batch is in flight)
 // and are meant to ratchet upwards as the component
 // suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
@@ -88,7 +97,7 @@ export default defineConfig({
       // A small margin below the measured baseline keeps the gate meaningful
       // without failing on OS-specific code paths (media queries, storage
       // shims) that only one CI platform exercises.
-      thresholds: { statements: 96, branches: 84, functions: 85, lines: 96 },
+      thresholds: { statements: 96, branches: 85, functions: 87, lines: 96 },
     },
   },
 })
