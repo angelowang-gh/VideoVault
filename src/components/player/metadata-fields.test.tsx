@@ -62,6 +62,19 @@ describe('MetaSelect', () => {
     await userEvent.click(screen.getByRole('button', { name: '-- Clear --' }))
     expect(onChange).toHaveBeenCalledWith('')
   })
+
+  it('says there are no options yet and closes on Escape and on the backdrop', async () => {
+    const { container } = render(<MetaSelect value="" options={[]} placeholder="Category" onChange={vi.fn()} onAddOption={vi.fn()} />)
+    await userEvent.click(screen.getByRole('button', { name: /Category/ }))
+    expect(screen.getByText('No options yet')).toBeInTheDocument()
+
+    await userEvent.type(screen.getByPlaceholderText('New category'), '{Escape}')
+    expect(screen.queryByText('No options yet')).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: /Category/ }))
+    await userEvent.click(container.querySelector('.fixed.inset-0') as HTMLElement)
+    expect(screen.queryByText('No options yet')).not.toBeInTheDocument()
+  })
 })
 
 describe('PersonSelect', () => {
@@ -87,6 +100,57 @@ describe('PersonSelect', () => {
 
     await waitFor(() => expect(onAddPersons).toHaveBeenCalledWith(['Ada', 'Grace']))
     expect(onChange).toHaveBeenCalledWith('Grace')
+  })
+
+  it('shows the manual name over the detected cluster, with its own avatar', async () => {
+    const onChange = vi.fn()
+    const manual = { id: 'v1', meta: { person: 'Grace' } } as unknown as VideoFile
+    const clusters = [cluster(), cluster({ id: 'c2', name: 'Grace', videoIds: [], repFaceUrl: '/faces/grace.jpg' })]
+    render(<PersonSelect video={manual} clusters={clusters} customPersons={['Solo']} onChange={onChange} />)
+
+    expect(screen.getByRole('button', { name: 'Grace' })).toBeInTheDocument()
+    // The avatar comes from the cluster matching the manual name, not from the
+    // detected one (Ada).
+    expect(document.querySelector('button img')?.getAttribute('src')).toBe('/faces/grace.jpg')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Grace' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Solo' }))
+    expect(onChange).toHaveBeenCalledWith('Solo')
+  })
+
+  it('selects known names by typing them without persisting them again', async () => {
+    const onChange = vi.fn()
+    const onAddPersons = vi.fn().mockResolvedValue(undefined)
+    const clusters = [cluster({ id: 'c2', name: 'Grace', videoIds: [] })]
+    render(<PersonSelect video={video} clusters={clusters} customPersons={['Solo']} onChange={onChange} onAddPersons={onAddPersons} />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Person/ }))
+    await userEvent.type(screen.getByPlaceholderText('New person'), 'Grace')
+    await userEvent.click(screen.getByRole('button', { name: 'Add' }))
+    expect(onChange).toHaveBeenCalledWith('Grace')
+
+    // A custom name already in the list takes the same shortcut.
+    await userEvent.click(screen.getByRole('button', { name: /Person/ }))
+    await userEvent.type(screen.getByPlaceholderText('New person'), 'Solo')
+    await userEvent.click(screen.getByRole('button', { name: 'Add' }))
+    expect(onChange).toHaveBeenCalledWith('Solo')
+
+    expect(onAddPersons).not.toHaveBeenCalled()
+  })
+
+  it('shows an empty roster with no avatar when nothing is known', async () => {
+    render(<PersonSelect video={video} clusters={[]} customPersons={[]} onChange={vi.fn()} />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Person/ }))
+    expect(screen.getByText('No people yet')).toBeInTheDocument()
+    expect(document.querySelector('button img')).toBeNull()
+  })
+
+  it('opens the name suggestions dialog', async () => {
+    render(<PersonSelect video={video} clusters={[cluster()]} customPersons={[]} onChange={vi.fn()} />)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Name suggestions' }))
+    expect(screen.getByTestId('name-suggestions')).toBeInTheDocument()
   })
 })
 
@@ -123,6 +187,22 @@ describe('CastField', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Remove Ada' }))
     expect(onChange).toHaveBeenCalledWith(['Grace'])
   })
+
+  it('cancels the inline input on Escape and ignores an empty name', async () => {
+    const onChange = vi.fn()
+    render(<CastField cast={[]} onChange={onChange} />)
+    expect(screen.getByText('No cast')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: '+ Add cast' }))
+    await userEvent.keyboard('{Escape}')
+    expect(onChange).not.toHaveBeenCalled()
+    // Escape leaves the field collapsed, so the empty-state hint comes back.
+    expect(screen.getByText('No cast')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: '+ Add cast' }))
+    await userEvent.type(screen.getByPlaceholderText('Name'), '   {Enter}')
+    expect(onChange).not.toHaveBeenCalled()
+  })
 })
 
 describe('SynopsisField', () => {
@@ -146,6 +226,24 @@ describe('SynopsisField', () => {
     await userEvent.keyboard('{Escape}')
 
     expect(onSave).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: /Original/ })).toBeInTheDocument()
+  })
+
+  it('skips the save when nothing changed and commits with Cmd+Enter', async () => {
+    const onSave = vi.fn()
+    render(<SynopsisField synopsis="Original" onSave={onSave} />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Original/ }))
+    await userEvent.tab()
+    expect(onSave).not.toHaveBeenCalled()
+
+    await userEvent.click(screen.getByRole('button', { name: /Original/ }))
+    await userEvent.type(screen.getByPlaceholderText('Synopsis'), '!')
+    await userEvent.keyboard('{Meta>}{Enter}{/Meta}')
+    // Cmd+Enter blurs the textarea, which is what commits the draft.
+    expect(onSave).toHaveBeenCalledWith('Original!')
+    // The field is controlled: the parent owns the value, so the collapsed
+    // preview still shows the old prop until it rerenders.
     expect(screen.getByRole('button', { name: /Original/ })).toBeInTheDocument()
   })
 })

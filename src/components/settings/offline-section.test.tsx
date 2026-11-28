@@ -97,6 +97,66 @@ describe('OfflineSection', () => {
     expect(await screen.findByTestId('offline-playback-unsupported')).toBeInTheDocument()
   })
 
+  it('falls back to the empty state when the offline list cannot be read', async () => {
+    listOfflineVideos.mockRejectedValueOnce(new Error('cache api blocked'))
+    render(<OfflineSection />)
+
+    expect(await screen.findByText(/No offline copies yet/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Remove all' })).not.toBeInTheDocument()
+  })
+
+  it('reports a non-error rejection while clearing everything', async () => {
+    clearOfflineVideos.mockRejectedValueOnce('cache stuck')
+    render(<OfflineSection />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Remove all' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Clearing failed', 'error'))
+    // The button comes back after the failure instead of staying disabled.
+    expect(screen.getByRole('button', { name: 'Remove all' })).toBeEnabled()
+  })
+
+  it('formats an estimate in kilobytes and gigabytes', async () => {
+    offlineStorageEstimate.mockResolvedValue({ usageBytes: 512 * 1024, quotaBytes: 3 * 1024 ** 3 })
+    render(<OfflineSection />)
+
+    expect(await screen.findByText(/Browser storage used 512 KB \/ quota ≈ 3.0 GB/)).toBeInTheDocument()
+  })
+
+  it('keeps every copy when the bulk confirmation is cancelled', async () => {
+    render(<OfflineSection />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Remove all' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Cancel' }))
+
+    expect(clearOfflineVideos).not.toHaveBeenCalled()
+  })
+
+  it('reports a non-error rejection from a single removal', async () => {
+    removeOfflineVideo.mockRejectedValueOnce('cache locked')
+    render(<OfflineSection />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Remove sunrise.mp4' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Removal failed', 'error'))
+  })
+
+  it('surfaces the error message when clearing everything fails', async () => {
+    clearOfflineVideos.mockRejectedValueOnce(new Error('cache is locked'))
+    render(<OfflineSection />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Remove all' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('cache is locked', 'error'))
+  })
+
+  it('omits the storage line while the estimate is unavailable', async () => {
+    offlineStorageEstimate.mockResolvedValueOnce(undefined as never)
+    render(<OfflineSection />)
+
+    expect(await screen.findByText('sunrise.mp4')).toBeInTheDocument()
+    expect(screen.queryByText(/Browser storage used/)).not.toBeInTheDocument()
+  })
+
   it('stays quiet on a browser where playback was verified', async () => {
     render(<OfflineSection />)
 
