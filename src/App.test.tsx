@@ -11,6 +11,7 @@ const stub = {
   videos: [] as VideoFile[],
   scanPaths: [] as string[],
   failVideos: false,
+  trash: [] as unknown[],
 }
 
 function video(id: string, name: string): VideoFile {
@@ -46,7 +47,7 @@ function route(url: string) {
     case '/api/faces': return { clusters: [], processedVideoIds: [] }
     case '/api/tags': return []
     case '/api/collections': return []
-    case '/api/trash': return { items: [] }
+    case '/api/trash': return { items: stub.trash }
     case '/api/countries':
     case '/api/scenes':
     case '/api/persons': return []
@@ -67,6 +68,7 @@ beforeEach(() => {
   stub.videos = []
   stub.scanPaths = []
   stub.failVideos = false
+  stub.trash = []
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => ok(route(String(input)))))
 })
 
@@ -120,5 +122,35 @@ describe('App shell', () => {
 
     await waitFor(() => expect(screen.queryByText(/Could not load the library/)).not.toBeInTheDocument())
     expect(screen.getByText('No videos found in the scanned folders')).toBeInTheDocument()
+  })
+
+  it('routes every library tab and comes back to the grid', async () => {
+    stub.scanPaths = ['C:\\Media']
+    render(<App />)
+    expect(await screen.findByText('No videos found in the scanned folders')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'People' }))
+    expect(await screen.findByText('No faces detected yet')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Tags' }))
+    expect(await screen.findByText('No tags yet')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Collections' }))
+    expect(await screen.findByText('No collections yet')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'History' }))
+    expect(await screen.findByText('No play history yet')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Videos' }))
+    expect(await screen.findByText('No videos found in the scanned folders')).toBeInTheDocument()
+  })
+
+  it('offers the trash tab only while the recycle bin holds records', async () => {
+    stub.scanPaths = ['C:\\Media']
+    stub.trash = [{ id: 't1', name: 'Old.mp4', path: 'C:\\Media\\Old.mp4', size: 1024, deletedAt: 1_700_000_000_000, kind: 'video' }]
+    render(<App />)
+
+    expect(await screen.findByText('No videos found in the scanned folders')).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Trash' })).toBeInTheDocument()
   })
 })
