@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { VideoFile } from '@/lib/types'
+import { applyClientContext } from '@/lib/api'
 import App from './App'
 
 // The shell test drives the real store and layout against a fetch stub, so a
@@ -12,6 +13,9 @@ const stub = {
   scanPaths: [] as string[],
   failVideos: false,
   trash: [] as unknown[],
+  faces: [] as unknown[],
+  tags: [] as unknown[],
+  collections: [] as unknown[],
 }
 
 function video(id: string, name: string): VideoFile {
@@ -21,6 +25,7 @@ function video(id: string, name: string): VideoFile {
     path: `C:\\Media\\${name}`,
     folder: 'C:\\Media',
     size: 1024,
+    extension: 'mp4',
     lastModified: Date.UTC(2024, 4, 1),
     meta: { height: 720, width: 1280 },
     tagIds: [],
@@ -43,10 +48,11 @@ function route(url: string) {
         : stub.videos
       return { videos, total: videos.length, nextCursor: null }
     }
+    case '/api/videos/v1': return stub.videos[0] ?? null
     case '/api/scan-paths': return stub.scanPaths
-    case '/api/faces': return { clusters: [], processedVideoIds: [] }
-    case '/api/tags': return []
-    case '/api/collections': return []
+    case '/api/faces': return { clusters: stub.faces, processedVideoIds: [] }
+    case '/api/tags': return stub.tags
+    case '/api/collections': return stub.collections
     case '/api/trash': return { items: stub.trash }
     case '/api/countries':
     case '/api/scenes':
@@ -69,6 +75,10 @@ beforeEach(() => {
   stub.scanPaths = []
   stub.failVideos = false
   stub.trash = []
+  // main.tsx normally applies the client context before App mounts; the shell
+  // test renders App directly, so the tabs that need manager rights are
+  // unlocked explicitly where a case asks for them.
+  applyClientContext(false, 'viewer')
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => ok(route(String(input)))))
 })
 
@@ -152,5 +162,78 @@ describe('App shell', () => {
 
     expect(await screen.findByText('No videos found in the scanned folders')).toBeInTheDocument()
     expect(await screen.findByRole('button', { name: 'Trash' })).toBeInTheDocument()
+  })
+
+  it('opens the settings tab from the top bar and returns to the previous tab', async () => {
+    stub.scanPaths = ['C:\\Media']
+    render(<App />)
+    expect(await screen.findByText('No videos found in the scanned folders')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Add Folder' }))
+    expect(await screen.findByRole('button', { name: 'Close settings' })).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Close settings' }))
+    expect(await screen.findByText('No videos found in the scanned folders')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Close settings' })).not.toBeInTheDocument()
+  })
+
+  it('jumps from a person, a tag and a collection back to the filtered grid', async () => {
+    stub.scanPaths = ['C:\\Media']
+    stub.videos = [video('v1', 'Sunrise.mp4')]
+    stub.faces = [{ id: 'c1', name: 'Ada', faceCount: 1, videoIds: ['v1'], repFaceUrl: '/a.jpg' }]
+    stub.tags = [{ id: 't1', name: 'Trip', color: '#38bdf8' }]
+    stub.collections = [{ id: 'col1', name: 'Trip list', createdAt: 0, items: [{ videoId: 'v1', addedAt: 0 }] }]
+    render(<App />)
+    // "Add Folder" is rendered by the landing tab's top bar only, so its
+    // presence proves a filter jump landed back on the grid.
+    await screen.findByRole('button', { name: 'Add Folder' })
+
+    await userEvent.click(screen.getByRole('button', { name: 'People' }))
+    await userEvent.click(await screen.findByText('Ada'))
+    await screen.findByRole('button', { name: 'Add Folder' })
+
+    // Tab names collide with the sidebar entries once tags exist, so the strip
+    // is located through the landing tab and then queried inside it.
+    const tabStrip = screen.getByRole('button', { name: 'Videos' }).parentElement as HTMLElement
+    await userEvent.click(within(tabStrip).getByRole('button', { name: 'Tags' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Filter videos by tag Trip' }))
+    await screen.findByRole('button', { name: 'Add Folder' })
+
+    await userEvent.click(within(tabStrip).getByRole('button', { name: 'Collections' }))
+    await userEvent.click((await screen.findAllByText('Trip list'))[0])
+    await screen.findByRole('button', { name: 'Add Folder' })
+  })
+
+  it('routes the duplicates tab and crosses there from cleanup', async () => {
+    applyClientContext(true, 'manager')
+    stub.scanPaths = ['C:\\Media']
+    render(<App />)
+    expect(await screen.findByText('No videos found in the scanned folders')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Duplicates' }))
+    expect(await screen.findByText('No identical files found.')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Cleanup' }))
+    await userEvent.click(await screen.findByRole('button', { name: /Review in Duplicates/ }))
+    expect(await screen.findByText('No identical files found.')).toBeInTheDocument()
+  })
+
+  it('renders the trash page itself while records exist', async () => {
+    stub.scanPaths = ['C:\\Media']
+    stub.trash = [{ id: 't1', name: 'Old.mp4', path: 'C:\\Media\\Old.mp4', size: 1024, deletedAt: 1_700_000_000_000, kind: 'video' }]
+    render(<App />)
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Trash' }))
+    expect(await screen.findByRole('heading', { name: 'Trash' })).toBeInTheDocument()
+  })
+
+  it('mounts the deep-linked player route with its own chrome', async () => {
+    window.history.replaceState({}, '', '/video/v1')
+    stub.videos = [video('v1', 'Sunrise.mp4')]
+    render(<App />)
+
+    // The player page is a separate route with its own Suspense boundary and
+    // toast container; the header's icon-only back button identifies it.
+    expect(await screen.findByRole('button', { name: 'Back' })).toBeInTheDocument()
   })
 })
