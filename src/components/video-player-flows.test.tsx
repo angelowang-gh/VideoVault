@@ -1,0 +1,1026 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import type { PlaybackTracks, VideoFile } from '@/lib/types'
+import { PLAYBACK_RATE_STORAGE_KEY } from './player/controls'
+import { VideoPlayerPage } from './video-player'
+
+// The player page is a wiring layer: every playback capability lives in a hook
+// under ./player. This suite stubs those hooks and the menu components so it can
+// pin the page's own decisions — deep-link resolution, progress reporting, the
+// decode-failure ladder, offline switch-over and the context/playlist plumbing.
+const mocks = vi.hoisted(() => {
+  class FakeApiError extends Error {
+    constructor(message: string, readonly status: number, readonly code?: string) {
+      super(message)
+      this.name = 'ApiError'
+    }
+  }
+  const state: Record<string, any> = {
+    id: 'v1',
+    params: new URLSearchParams(),
+    app: {
+      videos: [] as unknown[],
+      filteredVideos: [] as unknown[],
+      loading: false,
+      saveProgress: vi.fn(),
+      collections: [] as unknown[],
+      seriesGroups: [] as unknown[],
+      faceClusters: [] as unknown[],
+    },
+    hls: {
+      hlsMode: false,
+      hlsStatus: null as { running?: boolean; percent: number; speed: number | null; done?: boolean } | null,
+      lastError: null as string | null,
+      quality: 720,
+      auto: true,
+      levels: [] as unknown[],
+      activeTier: null as number | null,
+      audio: 0,
+      nativeHls: false,
+      start: vi.fn(),
+      stop: vi.fn(),
+      setQuality: vi.fn(),
+      setAudio: vi.fn(),
+    },
+    cast: { available: false, connected: false, deviceName: null, requestConnect: vi.fn(), stop: vi.fn() },
+    pip: { pipActive: false, pipSupported: false, togglePip: vi.fn() },
+    recommend: {
+      recommendList: [] as unknown[],
+      setRecommendList: vi.fn(),
+      showRecommend: false,
+      setShowRecommend: vi.fn(),
+      showRecommendRef: { current: false },
+      refreshRecommendationsRef: { current: vi.fn() },
+    },
+    upnext: {
+      upNext: null as unknown,
+      setUpNext: vi.fn(),
+      countdown: 0,
+      cancelUpNext: vi.fn(),
+      cancelUpNextRef: { current: vi.fn() },
+      upNextRef: { current: null },
+      playUpNextNow: vi.fn(),
+      playUpNextNowRef: { current: vi.fn() },
+    },
+    resume: {
+      resumeInfo: null as { position: number } | null,
+      resumePendingRef: { current: false },
+      resumePlayback: vi.fn(),
+      startFromBeginning: vi.fn(),
+    },
+    timeline: {
+      chapterTimes: [] as number[],
+      hoverPreview: null,
+      hoverShot: null,
+      handleTimelineHover: vi.fn(),
+      clearHoverPreview: vi.fn(),
+    },
+    prefs: {
+      offset: 0, size: 100, backgroundOn: false, defaultLanguage: null as string | null,
+      nudgeOffset: vi.fn(), setOffset: vi.fn(), setSetSize: vi.fn(), setSize: vi.fn(),
+      setBackgroundOn: vi.fn(), setDefaultLanguage: vi.fn(),
+    },
+    nav: vi.fn(),
+    mediaSession: vi.fn(),
+    shortcuts: vi.fn(),
+    getVideo: vi.fn(),
+    getVideos: vi.fn(),
+    getVideosByIds: vi.fn(),
+    getPlaybackTracks: vi.fn(),
+    getConvertSettings: vi.fn(),
+    prewarmHls: vi.fn(),
+    revealVideoFile: vi.fn(),
+    uploadSubtitle: vi.fn(),
+    searchOnlineSubtitles: vi.fn(),
+    downloadOnlineSubtitle: vi.fn(),
+    saveProgressKeepalive: vi.fn(),
+    toast: vi.fn(),
+    registryHas: vi.fn(),
+    loadOfflinePlaybackUrl: vi.fn(),
+    loadOfflineMeta: vi.fn(),
+    remuxSubscribe: vi.fn(),
+    online: { value: true },
+    local: { value: true },
+    manage: { value: true },
+  }
+  return { state, FakeApiError, ...state }
+})
+
+vi.mock('react-router-dom', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react-router-dom')>()
+  return {
+    ...actual,
+    useParams: () => ({ id: mocks.state.id }),
+    useNavigate: () => mocks.state.nav,
+    useSearchParams: () => [mocks.state.params, vi.fn()],
+  }
+})
+vi.mock('@/lib/store', () => ({ useApp: () => mocks.state.app }))
+vi.mock('@/lib/api', () => ({
+  api: {
+    getVideo: (...args: unknown[]) => mocks.state.getVideo(...args),
+    getVideos: (...args: unknown[]) => mocks.state.getVideos(...args),
+    getVideosByIds: (...args: unknown[]) => mocks.state.getVideosByIds(...args),
+    getPlaybackTracks: (...args: unknown[]) => mocks.state.getPlaybackTracks(...args),
+    getConvertSettings: (...args: unknown[]) => mocks.state.getConvertSettings(...args),
+    prewarmHls: (...args: unknown[]) => mocks.state.prewarmHls(...args),
+    revealVideoFile: (...args: unknown[]) => mocks.state.revealVideoFile(...args),
+    uploadSubtitle: (...args: unknown[]) => mocks.state.uploadSubtitle(...args),
+    searchOnlineSubtitles: (...args: unknown[]) => mocks.state.searchOnlineSubtitles(...args),
+    downloadOnlineSubtitle: (...args: unknown[]) => mocks.state.downloadOnlineSubtitle(...args),
+    saveProgressKeepalive: (...args: unknown[]) => mocks.state.saveProgressKeepalive(...args),
+  },
+  ApiError: mocks.FakeApiError,
+  getSubtitleUrl: (videoId: string, trackId: string) => `/subtitle/${videoId}/${trackId}.vtt`,
+  getVideoStreamUrl: (videoId: string) => `/video-stream/${videoId}`,
+  get isLocalClient() { return mocks.state.local.value },
+  canManage: () => mocks.state.manage.value,
+}))
+vi.mock('@/lib/offline', () => ({
+  registryHas: (...args: unknown[]) => mocks.state.registryHas(...args),
+  loadOfflinePlaybackUrl: (...args: unknown[]) => mocks.state.loadOfflinePlaybackUrl(...args),
+  loadOfflineMeta: (...args: unknown[]) => mocks.state.loadOfflineMeta(...args),
+}))
+vi.mock('@/lib/remux-progress', () => ({
+  subscribeRemuxProgress: (...args: unknown[]) => mocks.state.remuxSubscribe(...args),
+}))
+vi.mock('@/lib/cast-source', () => ({ castSource: (video: VideoFile) => ({ contentUrl: `/cast/${video.id}` }) }))
+vi.mock('./ui/toast', () => ({ toast: (...args: unknown[]) => mocks.state.toast(...args) }))
+vi.mock('./player/use-media-session', () => ({
+  useMediaSession: (...args: unknown[]) => mocks.state.mediaSession(...args),
+}))
+vi.mock('./player/use-playback-shortcuts', () => ({
+  usePlaybackShortcuts: (...args: unknown[]) => mocks.state.shortcuts(...args),
+}))
+vi.mock('./player/use-hls', () => ({ useHlsPlayback: () => mocks.state.hls }))
+vi.mock('./player/use-chromecast', () => ({ useChromecast: () => mocks.state.cast }))
+vi.mock('./player/use-timeline-preview', () => ({ useTimelinePreview: (...args: unknown[]) => { mocks.state.timelineArgs = args; return mocks.state.timeline } }))
+vi.mock('./player/use-pip', () => ({ usePip: () => mocks.state.pip }))
+vi.mock('./player/use-recommendations', () => ({ useRecommendations: () => mocks.state.recommend }))
+vi.mock('./player/use-upnext', () => ({ useUpNext: () => mocks.state.upnext }))
+vi.mock('./player/use-resume', () => ({ useResume: () => mocks.state.resume }))
+vi.mock('./player/use-subtitle-settings', () => ({
+  useSubtitleSettings: () => mocks.state.prefs,
+  useSubtitlePreferenceEffects: () => {},
+  pickDefaultTrack: (tracks: Array<{ id: string; language?: string }>, language: string | null) =>
+    tracks.find(track => track.language === (language ?? 'zh'))?.id ?? tracks[0]?.id ?? null,
+}))
+vi.mock('./player/controls', () => ({
+  RATIO_VALUES: { auto: 16 / 9, '16:9': 16 / 9, '4:3': 4 / 3 },
+  SPEED_OPTIONS: [0.5, 0.75, 1, 1.25, 1.5, 2],
+  PLAYBACK_RATE_STORAGE_KEY: 'vv-playback-rate',
+  RatioMenu: ({ fitMode, aspectRatio, onFitMode, onAspectRatio }: any) => (
+    <div data-testid="ratio">{`${fitMode}/${aspectRatio}`}
+      <button onClick={() => onFitMode('cover')}>fit-cover</button>
+      <button onClick={() => onAspectRatio('4:3')}>ratio-43</button>
+    </div>
+  ),
+  SpeedMenu: ({ rate, onRate }: any) => (
+    <div data-testid="speed">{rate}<button onClick={() => onRate(1.5)}>speed-15</button></div>
+  ),
+  QualityMenu: ({ value, onPick, software, activeTier, tiers }: any) => (
+    <div data-testid="quality">{`${value}/${software ? 'software' : 'hardware'}/${activeTier ?? 'none'}/${tiers.length}`}
+      <button onClick={() => onPick('source')}>q-source</button>
+      <button onClick={() => onPick(720)}>q-720</button>
+    </div>
+  ),
+  ChapterMenu: ({ times, onSeek }: any) => (
+    <div data-testid="chapters">{times.join(',')}<button onClick={() => onSeek(30)}>seek-30</button></div>
+  ),
+  SubtitleMenu: (props: any) => (
+    <div
+      data-testid="subtitles"
+      data-value={props.value ?? 'none'}
+      data-canupload={String(props.canUpload)}
+      data-offline={String(!props.online)}
+      data-error={props.online?.error ?? ''}
+      data-results={props.online?.results === null ? 'none' : String(props.online?.results?.length ?? 'n/a')}
+      data-searching={String(props.online?.searching ?? false)}
+      data-downloading={String(props.online?.downloadingFileId ?? 'none')}
+      data-default-language={props.defaultLanguage ?? 'none'}
+    >
+      <button onClick={() => props.onPick('t1')}>pick-t1</button>
+      <button onClick={() => props.onPick(null)}>pick-none</button>
+      <button onClick={() => props.onUpload()}>sub-upload</button>
+      <button onClick={() => props.online?.onSearch()}>sub-search</button>
+      <button onClick={() => props.online?.onDownload(props.online?.results?.[0])}>sub-download</button>
+      <button onClick={() => props.onNudgeOffset(0.1)}>sub-nudge</button>
+      <button onClick={() => props.onResetOffset()}>sub-reset</button>
+      <button onClick={() => props.onRememberLanguage('en')}>sub-language</button>
+    </div>
+  ),
+  AudioMenu: ({ tracks, value, onPick, disabled, disabledReason }: any) => (
+    <div data-testid="audio" data-disabled={String(disabled)} data-reason={disabledReason ?? ''}>
+      {`${tracks.length}/${value}`}
+      <button onClick={() => onPick(1, 'en')}>audio-en</button>
+    </div>
+  ),
+}))
+vi.mock('./player/overlays', () => ({
+  ResumeOverlay: ({ resumeInfo, onResume, onStartOver }: any) => (
+    <div data-testid="resume">{`resume:${resumeInfo.position}`}
+      <button onClick={onResume}>resume</button>
+      <button onClick={onStartOver}>start-over</button>
+    </div>
+  ),
+  RemuxOverlay: ({ remuxStatus }: any) => (
+    <div data-testid="remux">{remuxStatus ? `${remuxStatus.percent}%` : 'starting'}</div>
+  ),
+  DecodeFailedPanel: ({ codec, transcodeError, onTranscode, onRetry, onReveal }: any) => (
+    <div data-testid="decode-failed" data-codec={codec ?? 'none'} data-error={transcodeError ?? ''}>
+      <button onClick={onTranscode}>transcode</button>
+      <button onClick={onRetry}>decode-retry</button>
+      <button onClick={onReveal}>decode-reveal</button>
+    </div>
+  ),
+  UpNextOverlay: ({ upNext, countdown, isCollection, onCancel, onPlayNow }: any) => (
+    <div data-testid="upnext" data-collection={String(isCollection)}>{`${upNext.id}:${countdown}`}
+      <button onClick={onCancel}>upnext-cancel</button>
+      <button onClick={onPlayNow}>upnext-play</button>
+    </div>
+  ),
+  RecommendationsOverlay: ({ videos, onClose, onShuffle, onPlay }: any) => (
+    <div data-testid="recommend">{videos.length}
+      <button onClick={onClose}>rec-close</button>
+      <button onClick={onShuffle}>rec-shuffle</button>
+      <button onClick={() => onPlay(videos[0])}>rec-play</button>
+    </div>
+  ),
+}))
+vi.mock('./player/player-header', () => ({
+  PlayerHeader: ({ video, contextName, collectionId }: any) => (
+    <header data-testid="header">{`${video.name}/${contextName ?? '-'}/${collectionId ?? '-'}`}</header>
+  ),
+}))
+vi.mock('./player/playlist-sidebar', () => ({
+  PlaylistSidebar: ({ playlist, activeId, contextName, onSelect }: any) => (
+    <aside data-testid="sidebar">{`${activeId}/${contextName ?? '-'}/${playlist.map((v: VideoFile) => v.id).join(',')}`}
+      <button onClick={() => onSelect(playlist[0].id)}>side-select</button>
+    </aside>
+  ),
+  PlaylistStrip: ({ playlist, onSelect }: any) => (
+    <div data-testid="strip">{playlist.length}<button onClick={() => onSelect(playlist[0].id)}>strip-select</button></div>
+  ),
+}))
+vi.mock('./player/meta-editor', () => ({
+  MetaEditor: ({ video, onUnwatch }: any) => (
+    <div data-testid="meta">{video.id}<button onClick={onUnwatch}>meta-unwatch</button></div>
+  ),
+}))
+vi.mock('./player/offline-button', () => ({ OfflineSaveButton: () => <button>offline-copy</button> }))
+vi.mock('./player/share-dialog', () => ({ ShareButton: () => <button>share</button> }))
+
+function video(overrides: Partial<VideoFile> = {}): VideoFile {
+  return {
+    id: 'v1',
+    name: 'Sunrise.mp4',
+    path: 'C:\\Media\\Sunrise.mp4',
+    size: 1024,
+    folder: 'C:\\Media',
+    duration: 40,
+    meta: { height: 720, width: 1280, rating: 4, cover: undefined },
+    watch: { position: 0, watched: false },
+    ...overrides,
+  } as unknown as VideoFile
+}
+
+function tracks(): PlaybackTracks {
+  return {
+    subtitles: [
+      { id: 't1', label: 'English', language: 'en', source: 'sidecar' },
+      { id: 't2', label: '中文', language: 'zh', source: 'embedded' },
+    ],
+    audio: [
+      { id: 'a1', label: 'English 5.1', language: 'en', index: 0 },
+      { id: 'a2', label: 'Japanese', language: 'ja', index: 1 },
+    ],
+  } as unknown as PlaybackTracks
+}
+
+function player(overrides: Partial<VideoFile> = {}) {
+  const v = video(overrides)
+  mocks.state.app.videos = [v]
+  mocks.state.app.filteredVideos = [v]
+  return v
+}
+
+function media(): HTMLVideoElement {
+  return document.querySelector('video') as HTMLVideoElement
+}
+
+function setMedia(videoEl: HTMLVideoElement, values: { duration?: number; currentTime?: number; paused?: boolean }) {
+  if (values.duration !== undefined) {
+    Object.defineProperty(videoEl, 'duration', { configurable: true, value: values.duration })
+  }
+  if (values.currentTime !== undefined) {
+    Object.defineProperty(videoEl, 'currentTime', { configurable: true, writable: true, value: values.currentTime })
+  }
+  if (values.paused !== undefined) {
+    Object.defineProperty(videoEl, 'paused', { configurable: true, value: values.paused })
+  }
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  vi.unstubAllGlobals()
+  localStorage.clear()
+  mocks.state.id = 'v1'
+  mocks.state.params = new URLSearchParams()
+  mocks.state.app.videos = []
+  mocks.state.app.filteredVideos = []
+  mocks.state.app.loading = false
+  mocks.state.app.collections = []
+  mocks.state.app.seriesGroups = []
+  mocks.state.online.value = true
+  mocks.state.local.value = true
+  mocks.state.manage.value = true
+  mocks.state.hls = {
+    hlsMode: false,
+    hlsStatus: null,
+    lastError: null,
+    quality: 720,
+    auto: true,
+    levels: [],
+    activeTier: null,
+    audio: 0,
+    nativeHls: false,
+    start: vi.fn(),
+    stop: vi.fn(),
+    setQuality: vi.fn(),
+    setAudio: vi.fn(),
+  }
+  mocks.state.cast = { available: false, connected: false, deviceName: null, requestConnect: vi.fn(), stop: vi.fn() }
+  mocks.state.pip = { pipActive: false, pipSupported: false, togglePip: vi.fn() }
+  mocks.state.recommend = {
+    recommendList: [],
+    setRecommendList: vi.fn(),
+    showRecommend: false,
+    setShowRecommend: vi.fn(),
+    showRecommendRef: { current: false },
+    refreshRecommendationsRef: { current: vi.fn() },
+  }
+  mocks.state.upnext = {
+    upNext: null,
+    setUpNext: vi.fn(),
+    countdown: 0,
+    cancelUpNext: vi.fn(),
+    cancelUpNextRef: { current: vi.fn() },
+    upNextRef: { current: null },
+    playUpNextNow: vi.fn(),
+    playUpNextNowRef: { current: vi.fn() },
+  }
+  mocks.state.resume = { resumeInfo: null, resumePendingRef: { current: false }, resumePlayback: vi.fn(), startFromBeginning: vi.fn() }
+  mocks.state.timeline = { chapterTimes: [], hoverPreview: null, hoverShot: null, handleTimelineHover: vi.fn(), clearHoverPreview: vi.fn() }
+  mocks.state.app.saveProgress.mockResolvedValue(undefined)
+  mocks.state.getVideo.mockResolvedValue(null)
+  mocks.state.registryHas.mockReturnValue(false)
+  mocks.state.loadOfflinePlaybackUrl.mockResolvedValue(null)
+  mocks.state.loadOfflineMeta.mockResolvedValue(null)
+  mocks.state.getPlaybackTracks.mockResolvedValue(tracks())
+  mocks.state.getConvertSettings.mockResolvedValue({ encoder: 'libx264', encoders: [] })
+  mocks.state.prewarmHls.mockResolvedValue({ started: false })
+  mocks.state.revealVideoFile.mockResolvedValue(undefined)
+  mocks.state.getVideosByIds.mockResolvedValue([])
+  mocks.state.getVideos.mockResolvedValue({ videos: [], nextCursor: null })
+  mocks.state.remuxSubscribe.mockReturnValue(() => {})
+  Object.defineProperty(navigator, 'onLine', { configurable: true, value: true })
+  Object.defineProperty(window.HTMLMediaElement.prototype, 'play', { configurable: true, value: vi.fn().mockResolvedValue(undefined) })
+  Object.defineProperty(window.HTMLMediaElement.prototype, 'pause', { configurable: true, value: vi.fn() })
+  Object.defineProperty(window.HTMLTrackElement.prototype, 'track', {
+    configurable: true,
+    get(this: HTMLTrackElement & { __track?: { mode: string } }) { return (this.__track ??= { mode: 'disabled' }) },
+  })
+  Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:object-url'), revokeObjectURL: vi.fn() })
+  Object.defineProperty(window, 'ResizeObserver', {
+    configurable: true,
+    value: class {
+      observe() {}
+      disconnect() {}
+    },
+  })
+})
+
+describe('deep-link resolution', () => {
+  it('shows the loading shell while the store is still loading', () => {
+    mocks.state.app.loading = true
+    render(<VideoPlayerPage />)
+    expect(screen.getByText('Loading...')).toBeInTheDocument()
+    expect(screen.queryByRole('video')).not.toBeInTheDocument()
+  })
+
+  it('fetches a video the paginated store has not loaded', async () => {
+    mocks.state.getVideo.mockResolvedValue(video())
+    render(<VideoPlayerPage />)
+    expect(screen.getByText('Loading...')).toBeInTheDocument()
+
+    expect(await screen.findByTestId('header')).toHaveTextContent('Sunrise.mp4')
+    expect(mocks.state.getVideo).toHaveBeenCalledWith('v1')
+  })
+
+  it('separates a deleted video from a transient fetch failure', async () => {
+    mocks.state.getVideo.mockRejectedValue(new mocks.FakeApiError('gone', 404))
+    render(<VideoPlayerPage />)
+    expect(await screen.findByText('Video not found')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Back' }))
+    expect(mocks.state.nav).toHaveBeenCalledWith('/')
+  })
+
+  it('keeps the failure message and retries the fetch instead of giving up', async () => {
+    mocks.state.getVideo.mockRejectedValueOnce(new Error('server unreachable')).mockResolvedValue(video())
+    render(<VideoPlayerPage />)
+
+    expect(await screen.findByText('Could not load this video')).toBeInTheDocument()
+    expect(screen.getByText('server unreachable')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByTestId('header')).toHaveTextContent('Sunrise.mp4')
+    expect(mocks.state.getVideo).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not fetch when the store already has the record', () => {
+    player()
+    render(<VideoPlayerPage />)
+    expect(mocks.state.getVideo).not.toHaveBeenCalled()
+    expect(screen.getByTestId('header')).toHaveTextContent('Sunrise.mp4')
+  })
+})
+
+describe('progress reporting', () => {
+  it('reports the position on pause with a monotonically increasing sequence', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    const el = media()
+    setMedia(el, { duration: 100, currentTime: 42 })
+
+    act(() => { el.dispatchEvent(new Event('pause')) })
+    await waitFor(() => expect(mocks.state.app.saveProgress).toHaveBeenCalledTimes(1))
+    const [id, position, duration, meta] = mocks.state.app.saveProgress.mock.calls[0]
+    expect(id).toBe('v1')
+    expect(position).toBe(42)
+    expect(duration).toBe(100)
+    expect(meta.session).toBeTruthy()
+    expect(meta.seq).toBe(1)
+
+    setMedia(el, { currentTime: 55 })
+    act(() => { el.dispatchEvent(new Event('pause')) })
+    await waitFor(() => expect(mocks.state.app.saveProgress).toHaveBeenCalledTimes(2))
+    expect(mocks.state.app.saveProgress.mock.calls[1][3].seq).toBe(2)
+    expect(mocks.state.app.saveProgress.mock.calls[1][1]).toBe(55)
+  })
+
+  it('never overwrites the stored position while a resume prompt is pending', async () => {
+    player()
+    mocks.state.resume.resumePendingRef = { current: true }
+    mocks.state.resume.resumeInfo = { position: 30 }
+    render(<VideoPlayerPage />)
+    const el = media()
+    setMedia(el, { duration: 100, currentTime: 42 })
+
+    act(() => { el.dispatchEvent(new Event('pause')) })
+    expect(mocks.state.app.saveProgress).not.toHaveBeenCalled()
+    expect(screen.getByTestId('resume')).toHaveTextContent('resume:30')
+  })
+
+  it('ignores a position at zero', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    const el = media()
+    setMedia(el, { duration: 100, currentTime: 0 })
+
+    act(() => { el.dispatchEvent(new Event('pause')) })
+    expect(mocks.state.app.saveProgress).not.toHaveBeenCalled()
+  })
+
+  it('uses the keepalive channel on pagehide', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    const el = media()
+    setMedia(el, { duration: 100, currentTime: 42 })
+
+    act(() => { window.dispatchEvent(new Event('pagehide')) })
+    expect(mocks.state.saveProgressKeepalive).toHaveBeenCalledWith('v1', 42, 100, expect.objectContaining({ session: expect.any(String) }))
+  })
+
+  it('records a finished watch as fully watched and then offers picks', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    const el = media()
+    setMedia(el, { duration: 100, currentTime: 100 })
+
+    act(() => { el.dispatchEvent(new Event('ended')) })
+    await waitFor(() => expect(mocks.state.app.saveProgress).toHaveBeenCalledWith('v1', 100, 100))
+    expect(mocks.state.recommend.refreshRecommendationsRef.current).toHaveBeenCalled()
+    expect(mocks.state.recommend.setShowRecommend).toHaveBeenCalledWith(true)
+  })
+})
+
+describe('decode failure ladder', () => {
+  it('retries through the server remux before declaring a decode failure', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    const el = media()
+
+    act(() => { el.dispatchEvent(new Event('error')) })
+    await waitFor(() => expect(media().getAttribute('src')).toBe('/video-stream/v1?remux=1'))
+    expect(screen.getByTestId('remux')).toBeInTheDocument()
+    expect(screen.queryByTestId('decode-failed')).not.toBeInTheDocument()
+  })
+
+  it('raises the fallback panel when the remuxed stream fails too', async () => {
+    player()
+    render(<VideoPlayerPage />)
+
+    act(() => { media().dispatchEvent(new Event('error')) })
+    await waitFor(() => expect(media().getAttribute('src')).toBe('/video-stream/v1?remux=1'))
+    act(() => { media().dispatchEvent(new Event('error')) })
+
+    await waitFor(() => expect(screen.getByTestId('decode-failed')).toBeInTheDocument())
+    expect(screen.queryByTestId('remux')).not.toBeInTheDocument()
+    // The remounted element must not start a remux that cannot succeed.
+    act(() => { media().dispatchEvent(new Event('error')) })
+    expect(mocks.state.hls.start).not.toHaveBeenCalled()
+  })
+
+  it('switches to a saved offline copy instead of the failure panel', async () => {
+    player()
+    mocks.state.registryHas.mockReturnValue(true)
+    mocks.state.loadOfflinePlaybackUrl.mockResolvedValue('blob:offline-1')
+    mocks.state.loadOfflineMeta.mockResolvedValue({ tracks: { subtitles: [], audio: [] }, trackTexts: {}, chapters: [] })
+    render(<VideoPlayerPage />)
+
+    act(() => { media().dispatchEvent(new Event('error')) })
+    await waitFor(() => expect(media().getAttribute('src')).toBe('blob:offline-1'))
+    // Offline playback hides the online-only menus.
+    expect(screen.queryByTestId('quality')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('audio')).not.toBeInTheDocument()
+  })
+
+  it('falls through to the panel when the saved copy cannot be loaded', async () => {
+    player()
+    mocks.state.registryHas.mockReturnValue(true)
+    mocks.state.loadOfflinePlaybackUrl.mockResolvedValue(null)
+    render(<VideoPlayerPage />)
+
+    act(() => { media().dispatchEvent(new Event('error')) })
+    await waitFor(() => expect(screen.getByTestId('decode-failed')).toBeInTheDocument())
+  })
+
+  it('starts playback from an offline copy when the network is down', async () => {
+    player()
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: false })
+    mocks.state.loadOfflinePlaybackUrl.mockResolvedValue('blob:offline-2')
+    mocks.state.loadOfflineMeta.mockResolvedValue({
+      tracks: { subtitles: [{ id: 't9', label: 'Cached', language: 'en', source: 'sidecar' }], audio: [] },
+      trackTexts: { t9: 'WEBVTT\n' },
+      chapters: [0, 10],
+    })
+    render(<VideoPlayerPage />)
+
+    await waitFor(() => expect(media().getAttribute('src')).toBe('blob:offline-2'))
+    const track = media().querySelector('track')!
+    expect(track.getAttribute('src')?.startsWith('blob:')).toBe(true)
+    // Cached chapter times replace the network lookup.
+    expect(mocks.state.timelineArgs[2]).toEqual([0, 10])
+    expect(screen.queryByTestId('quality')).not.toBeInTheDocument()
+  })
+
+  it('lets the failure panel start a live transcode from a clean state', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    act(() => { media().dispatchEvent(new Event('error')) })
+    await waitFor(() => expect(media().getAttribute('src')).toBe('/video-stream/v1?remux=1'))
+    act(() => { media().dispatchEvent(new Event('error')) })
+    await waitFor(() => expect(screen.getByTestId('decode-failed')).toBeInTheDocument())
+
+    await userEvent.click(screen.getByRole('button', { name: 'transcode' }))
+    expect(mocks.state.hls.start).toHaveBeenCalled()
+    expect(screen.queryByTestId('decode-failed')).not.toBeInTheDocument()
+  })
+
+  it('remounts the native element without the remux hint on a retry', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    act(() => { media().dispatchEvent(new Event('error')) })
+    await waitFor(() => expect(media().getAttribute('src')).toBe('/video-stream/v1?remux=1'))
+    act(() => { media().dispatchEvent(new Event('error')) })
+    await waitFor(() => expect(screen.getByTestId('decode-failed')).toBeInTheDocument())
+
+    await userEvent.click(screen.getByRole('button', { name: 'decode-retry' }))
+    await waitFor(() => expect(media().getAttribute('src')).toBe('/video-stream/v1'))
+    expect(screen.queryByTestId('decode-failed')).not.toBeInTheDocument()
+  })
+})
+
+describe('surface gestures', () => {
+  it('seeks forward and back on the outer thirds of a double tap', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    const el = media()
+    setMedia(el, { duration: 100, currentTime: 40 })
+    Object.defineProperty(el, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ width: 300, left: 0, top: 0, right: 300, bottom: 200, height: 200, x: 0, y: 0, toJSON: () => {} }),
+    })
+
+    // Two taps inside the 250ms window: the first arms the timer, the second
+    // turns it into a seek (userEvent.dblClick fires its own extra pair).
+    act(() => {
+      fireEvent.click(el, { clientX: 250, clientY: 100 })
+      fireEvent.click(el, { clientX: 250, clientY: 100 })
+    })
+    expect(el.currentTime).toBe(50)
+    expect(screen.getByText('10s »')).toBeInTheDocument()
+
+    setMedia(el, { currentTime: 40 })
+    act(() => {
+      fireEvent.click(el, { clientX: 50, clientY: 100 })
+      fireEvent.click(el, { clientX: 50, clientY: 100 })
+    })
+    expect(el.currentTime).toBe(30)
+    expect(screen.getByText('« 10s')).toBeInTheDocument()
+  })
+
+  it('toggles fullscreen on a double tap in the middle', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    const el = media()
+    setMedia(el, { duration: 100, currentTime: 40 })
+    Object.defineProperty(el, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ width: 300, left: 0, top: 0, right: 300, bottom: 200, height: 200, x: 0, y: 0, toJSON: () => {} }),
+    })
+    const requestFullscreen = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(document.querySelector('div.relative.flex-1')!, 'requestFullscreen', {
+      configurable: true,
+      value: requestFullscreen,
+    })
+
+    act(() => {
+      fireEvent.click(el, { clientX: 150, clientY: 100 })
+      fireEvent.click(el, { clientX: 150, clientY: 100 })
+    })
+    expect(requestFullscreen).toHaveBeenCalled()
+    expect(el.currentTime).toBe(40)
+  })
+
+  it('seeks by the swipe distance and keeps a vertical drag as scrolling', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    const el = media()
+    setMedia(el, { duration: 300, currentTime: 40 })
+    const surface = el.parentElement!
+
+    act(() => {
+      fireEvent.touchStart(surface, { touches: [{ clientX: 200, clientY: 100 }] })
+      fireEvent.touchEnd(surface, { changedTouches: [{ clientX: 100, clientY: 100 }] })
+    })
+    // 100px left scales to a 25s jump, capped at 90s on very long swipes.
+    expect(el.currentTime).toBe(65)
+    expect(screen.getByText('10s »')).toBeInTheDocument()
+
+    setMedia(el, { currentTime: 40 })
+    act(() => {
+      fireEvent.touchStart(surface, { touches: [{ clientX: 200, clientY: 100 }] })
+      fireEvent.touchEnd(surface, { changedTouches: [{ clientX: 190, clientY: -100 }] })
+    })
+    expect(el.currentTime).toBe(40)
+  })
+})
+
+describe('subtitle wiring', () => {
+  it('restores the subtitle the viewer chose last time', async () => {
+    player()
+    localStorage.setItem('videovault-subtitle:v1', 't1')
+    render(<VideoPlayerPage />)
+
+    await waitFor(() => expect(screen.getByTestId('subtitles')).toHaveAttribute('data-value', 't1'))
+    expect(media().querySelectorAll('track')).toHaveLength(2)
+    expect(media().querySelector('track')?.getAttribute('src')).toBe('/subtitle/v1/t1.vtt')
+  })
+
+  it('forgets a remembered subtitle that no longer exists', async () => {
+    player()
+    localStorage.setItem('videovault-subtitle:v1', 't-gone')
+    render(<VideoPlayerPage />)
+
+    await waitFor(() => expect(localStorage.getItem('videovault-subtitle:v1')).toBeNull())
+    // The preference chain then picks a track instead of leaving subtitles off.
+    expect(screen.getByTestId('subtitles')).toHaveAttribute('data-value', 't2')
+  })
+
+  it('clears the remembered choice when subtitles are switched off', async () => {
+    player()
+    localStorage.setItem('videovault-subtitle:v1', 't1')
+    render(<VideoPlayerPage />)
+    await waitFor(() => expect(screen.getByTestId('subtitles')).toHaveAttribute('data-value', 't1'))
+
+    await userEvent.click(screen.getByRole('button', { name: 'pick-none' }))
+    expect(localStorage.getItem('videovault-subtitle:v1')).toBeNull()
+  })
+
+  it('uploads a sidecar subtitle and re-reads the track list', async () => {
+    player()
+    mocks.state.uploadSubtitle.mockResolvedValue({ filename: 'sub.srt' })
+    const { container } = render(<VideoPlayerPage />)
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement
+
+    await userEvent.click(screen.getByRole('button', { name: 'sub-upload' }))
+    const file = new File(['WEBVTT\n'], 'sub.srt', { type: 'application/x-subrip' })
+    await act(async () => {
+      fireEvent.change(input, { target: { files: [file] } })
+    })
+
+    await waitFor(() => expect(mocks.state.uploadSubtitle).toHaveBeenCalledWith('v1', { filename: 'sub.srt', contentBase64: 'V0VCVlRUCg==' }))
+    expect(mocks.state.toast).toHaveBeenCalledWith('Subtitle saved as sub.srt')
+    expect(mocks.state.getPlaybackTracks).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a failed upload as an error toast', async () => {
+    player()
+    mocks.state.uploadSubtitle.mockRejectedValue(new Error('bad encoding'))
+    const { container } = render(<VideoPlayerPage />)
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement
+
+    await act(async () => {
+      fireEvent.change(input, { target: { files: [new File(['x'], 'x.srt')] } })
+    })
+    await waitFor(() => expect(mocks.state.toast).toHaveBeenCalledWith('bad encoding', 'error'))
+  })
+
+  it('reports online subtitles as not configured instead of failing', async () => {
+    player()
+    mocks.state.searchOnlineSubtitles.mockResolvedValue({ configured: false, results: [] })
+    render(<VideoPlayerPage />)
+
+    await userEvent.click(screen.getByRole('button', { name: 'sub-search' }))
+    await waitFor(() => expect(screen.getByTestId('subtitles')).toHaveAttribute('data-error', expect.stringContaining('not configured')))
+    expect(screen.getByTestId('subtitles')).toHaveAttribute('data-results', '0')
+  })
+
+  it('downloads a candidate and selects the matching sidecar', async () => {
+    player()
+    mocks.state.searchOnlineSubtitles.mockResolvedValue({
+      configured: true,
+      results: [{ fileId: 7, language: 'en', title: 'Sunrise', downloads: 100 }],
+    })
+    mocks.state.downloadOnlineSubtitle.mockResolvedValue({ filename: 'sunrise.en.srt', language: 'en' })
+    mocks.state.getPlaybackTracks
+      .mockResolvedValueOnce(tracks())
+      .mockResolvedValueOnce({
+        subtitles: [
+          { id: 't1', label: 'English', language: 'en', source: 'sidecar' },
+          { id: 't3', label: 'English (online)', language: 'en', source: 'sidecar' },
+        ],
+        audio: [],
+      })
+    render(<VideoPlayerPage />)
+
+    await userEvent.click(screen.getByRole('button', { name: 'sub-search' }))
+    await waitFor(() => expect(screen.getByTestId('subtitles')).toHaveAttribute('data-results', '1'))
+    await userEvent.click(screen.getByRole('button', { name: 'sub-download' }))
+
+    await waitFor(() => expect(mocks.state.downloadOnlineSubtitle).toHaveBeenCalledWith('v1', 7, 'zh-cn'))
+    // The first sidecar in the saved language wins, so the download is visible
+    // immediately instead of silently joining an unselected list.
+    await waitFor(() => expect(screen.getByTestId('subtitles')).toHaveAttribute('data-value', 't1'))
+    expect(localStorage.getItem('videovault-subtitle:v1')).toBe('t1')
+    expect(mocks.state.toast).toHaveBeenCalledWith('Subtitle saved as sunrise.en.srt')
+  })
+})
+
+describe('quality, audio and speed wiring', () => {
+  it('picks an HLS tier in place and switches the source back to the original', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    const el = media()
+    setMedia(el, { duration: 100, currentTime: 5 })
+
+    await userEvent.click(screen.getByRole('button', { name: 'q-720' }))
+    expect(mocks.state.hls.setQuality).toHaveBeenCalledWith(720)
+    expect(mocks.state.hls.start).toHaveBeenCalled()
+
+    await userEvent.click(screen.getByRole('button', { name: 'q-source' }))
+    expect(mocks.state.hls.stop).toHaveBeenCalled()
+    // Leaving a tier resumes where the viewer was, not from the beginning.
+    act(() => { fireEvent.loadedMetadata(el) })
+    expect(el.currentTime).toBe(5)
+  })
+
+  it('hands an audio track choice to the live transcode', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    await waitFor(() => expect(screen.getByTestId('audio')).toHaveTextContent('2/0'))
+
+    await userEvent.click(screen.getByRole('button', { name: 'audio-en' }))
+    expect(mocks.state.hls.setAudio).toHaveBeenCalledWith(1, 'en')
+    expect(mocks.state.hls.start).toHaveBeenCalled()
+  })
+
+  it('marks an encoder fallback and lets Safari explain the disabled audio picker', async () => {
+    player()
+    mocks.state.hls.hlsMode = true
+    mocks.state.hls.nativeHls = true
+    mocks.state.hls.quality = 720
+    mocks.state.hls.activeTier = 1080
+    mocks.state.hls.hlsStatus = { running: true, percent: 42, speed: 1.2 }
+    mocks.state.getConvertSettings.mockResolvedValue({ encoder: 'libx264', encoders: [] })
+    render(<VideoPlayerPage />)
+
+    const quality = await screen.findByTestId('quality')
+    expect(quality).toHaveTextContent('auto/software/1080/')
+    expect(screen.getByTestId('audio')).toHaveAttribute('data-disabled', 'true')
+    expect(screen.getByTestId('audio')).toHaveAttribute('data-reason', expect.stringContaining('Safari'))
+    expect(screen.getByText('Live transcode 1080p 42% · 1.2x')).toBeInTheDocument()
+  })
+
+  it('shows the pre-first-status state while the transcode starts', async () => {
+    player()
+    mocks.state.hls.hlsMode = true
+    mocks.state.hls.hlsStatus = null
+    render(<VideoPlayerPage />)
+    expect(await screen.findByText('Starting live transcode…')).toBeInTheDocument()
+  })
+
+  it('remembers the playback speed across videos', async () => {
+    player()
+    localStorage.setItem(PLAYBACK_RATE_STORAGE_KEY, '2')
+    render(<VideoPlayerPage />)
+    expect(screen.getByTestId('speed')).toHaveTextContent('2')
+
+    await userEvent.click(screen.getByRole('button', { name: 'speed-15' }))
+    expect(localStorage.getItem(PLAYBACK_RATE_STORAGE_KEY)).toBe('1.5')
+    expect(media().playbackRate).toBe(1.5)
+  })
+
+  it('ignores a remembered rate that is not an offered speed', () => {
+    player()
+    localStorage.setItem(PLAYBACK_RATE_STORAGE_KEY, '3')
+    render(<VideoPlayerPage />)
+    expect(screen.getByTestId('speed')).toHaveTextContent('1')
+  })
+})
+
+describe('chrome: local actions, PiP, cast and recommendations', () => {
+  it('reveals the file folder on the host and reports a failure', async () => {
+    player()
+    render(<VideoPlayerPage />)
+
+    await userEvent.click(screen.getByTitle("Open this file's folder in Explorer"))
+    await waitFor(() => expect(mocks.state.revealVideoFile).toHaveBeenCalledWith('v1'))
+    expect(mocks.state.toast).toHaveBeenCalledWith("Opened the file's folder in Explorer", 'success')
+
+    mocks.state.revealVideoFile.mockRejectedValue(new Error('no shell'))
+    await userEvent.click(screen.getByTitle("Open this file's folder in Explorer"))
+    await waitFor(() => expect(mocks.state.toast).toHaveBeenCalledWith('Could not open the folder: no shell', 'error'))
+  })
+
+  it('hides host-only actions from a remote client', () => {
+    player()
+    mocks.state.local.value = false
+    render(<VideoPlayerPage />)
+    expect(screen.queryByTitle("Open this file's folder in Explorer")).not.toBeInTheDocument()
+    // Sharing stays available; only the file-system action is host-only.
+    expect(screen.getByRole('button', { name: 'share' })).toBeInTheDocument()
+  })
+
+  it('offers picture-in-picture only when the browser supports it', async () => {
+    player()
+    mocks.state.pip.pipSupported = true
+    render(<VideoPlayerPage />)
+
+    await userEvent.click(screen.getByTitle('Picture-in-picture'))
+    expect(mocks.state.pip.togglePip).toHaveBeenCalled()
+  })
+
+  it('switches the picture-in-picture control to an exit action while floating', () => {
+    player()
+    mocks.state.pip = { pipActive: true, pipSupported: true, togglePip: vi.fn() }
+    render(<VideoPlayerPage />)
+    expect(screen.getByTitle('Exit picture-in-picture')).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('shows the active cast session and lets the viewer stop it', async () => {
+    player()
+    mocks.state.cast = { available: true, connected: true, deviceName: 'Living Room', requestConnect: vi.fn(), stop: vi.fn() }
+    render(<VideoPlayerPage />)
+
+    expect(await screen.findByText('Casting to Living Room')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    expect(mocks.state.cast.stop).toHaveBeenCalled()
+  })
+
+  it('stops local playback while a cast receiver owns the screen', async () => {
+    player()
+    mocks.state.cast = { available: true, connected: true, deviceName: null, requestConnect: vi.fn(), stop: vi.fn() }
+    const pause = window.HTMLMediaElement.prototype.pause as ReturnType<typeof vi.fn>
+    render(<VideoPlayerPage />)
+
+    await waitFor(() => expect(screen.getByText('Casting to Chromecast')).toBeInTheDocument())
+    expect(pause).toHaveBeenCalled()
+  })
+
+  it('closes and reshuffles the end-of-playback picks', async () => {
+    player()
+    mocks.state.recommend.showRecommend = true
+    mocks.state.recommend.recommendList = [video({ id: 'v2', name: 'Other.mp4' })]
+    render(<VideoPlayerPage />)
+
+    expect(screen.getByTestId('recommend')).toHaveTextContent('1')
+    await userEvent.click(screen.getByRole('button', { name: 'rec-shuffle' }))
+    expect(mocks.state.recommend.refreshRecommendationsRef.current).toHaveBeenCalled()
+    await userEvent.click(screen.getByRole('button', { name: 'rec-close' }))
+    expect(mocks.state.recommend.setShowRecommend).toHaveBeenCalledWith(false)
+    await userEvent.click(screen.getByRole('button', { name: 'rec-play' }))
+    expect(mocks.state.nav).toHaveBeenCalledWith('/video/v2')
+  })
+
+  it('marks a video unwatched by rewinding the element', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    const el = media()
+    setMedia(el, { duration: 100, currentTime: 42 })
+    const pause = window.HTMLMediaElement.prototype.pause as ReturnType<typeof vi.fn>
+
+    await userEvent.click(screen.getByRole('button', { name: 'meta-unwatch' }))
+    expect(pause).toHaveBeenCalled()
+    expect(el.currentTime).toBe(0)
+    expect(mocks.state.recommend.setShowRecommend).toHaveBeenCalledWith(false)
+  })
+})
+
+describe('collection and series context', () => {
+  const v0 = video({ id: 'v0', name: 'A.mp4' })
+  const v1 = video({ id: 'v1', name: 'B.mp4' })
+  const v2 = video({ id: 'v2', name: 'C.mp4' })
+
+  it('rebuilds the collection order from the server window', async () => {
+    mocks.state.id = 'v1'
+    mocks.state.params = new URLSearchParams('collection=c1')
+    mocks.state.app.videos = [v0, v1, v2]
+    mocks.state.app.collections = [{ id: 'c1', name: 'Trip', items: [{ videoId: 'v0' }, { videoId: 'v1' }, { videoId: 'v2' }] }]
+    mocks.state.getVideosByIds.mockResolvedValue([v0, v1, v2])
+    render(<VideoPlayerPage />)
+
+    expect(await screen.findByTestId('header')).toHaveTextContent('/Trip/c1')
+    await waitFor(() => expect(mocks.state.getVideosByIds).toHaveBeenCalledWith(['v0', 'v1', 'v2']))
+    expect(screen.getByTestId('sidebar')).toHaveTextContent('v1/Trip/v0,v1,v2')
+
+    await userEvent.click(screen.getByRole('button', { name: 'side-select' }))
+    expect(mocks.state.nav).toHaveBeenCalledWith('/video/v0?collection=c1')
+  })
+
+  it('reads a series page by page until the current episode shows up', async () => {
+    mocks.state.id = 'v1'
+    mocks.state.params = new URLSearchParams('series=s1')
+    mocks.state.app.videos = [v0, v1, v2]
+    mocks.state.app.seriesGroups = [{ key: 's1', name: 'Season 1', episodes: [{ video: v2 }, { video: v1 }] }]
+    mocks.state.getVideos.mockResolvedValue({ videos: [v2, v1], nextCursor: null })
+    render(<VideoPlayerPage />)
+
+    expect(await screen.findByTestId('header')).toHaveTextContent('/Season 1/-')
+    await waitFor(() => expect(mocks.state.getVideos).toHaveBeenCalledWith({ cursor: undefined, limit: 200, query: { seriesKey: 's1' } }))
+    expect(screen.getByTestId('strip')).toHaveTextContent('2')
+  })
+
+  it('keeps the playlist to six neighbours around the current video', async () => {
+    const list = Array.from({ length: 8 }, (_unused, index) => video({ id: `v${index}`, name: `${index}.mp4` }))
+    mocks.state.id = 'v4'
+    mocks.state.app.videos = list
+    mocks.state.app.filteredVideos = list
+    render(<VideoPlayerPage />)
+
+    expect(screen.getByTestId('sidebar')).toHaveTextContent('v4/-/v1,v2,v3,v4,v5,v6')
+  })
+
+  it('chains the next episode after the countdown in a context', async () => {
+    mocks.state.id = 'v0'
+    mocks.state.params = new URLSearchParams('collection=c1')
+    mocks.state.app.videos = [v0, v1]
+    mocks.state.app.collections = [{ id: 'c1', name: 'Trip', items: [{ videoId: 'v0' }, { videoId: 'v1' }] }]
+    mocks.state.getVideosByIds.mockResolvedValue([v0, v1])
+    mocks.state.recommend.showRecommend = false
+    render(<VideoPlayerPage />)
+
+    await waitFor(() => expect(mocks.state.getVideosByIds).toHaveBeenCalled())
+    const el = media()
+    setMedia(el, { duration: 100, currentTime: 100 })
+    act(() => { el.dispatchEvent(new Event('ended')) })
+
+    await waitFor(() => expect(mocks.state.upnext.setUpNext).toHaveBeenCalledWith(v1))
+    expect(mocks.state.recommend.setShowRecommend).not.toHaveBeenCalledWith(true)
+  })
+
+  it('prewarms a live transcode for a container the browser cannot open', async () => {
+    player({ meta: { height: 720, width: 1280, rating: 4, cover: undefined, codec: 'wmv3' } } as Partial<VideoFile>)
+    render(<VideoPlayerPage />)
+    await waitFor(() => expect(mocks.state.prewarmHls).toHaveBeenCalledWith('v1', 'wmv3'))
+  })
+
+  it('does not prewarm a codec the browser already plays', async () => {
+    player({ meta: { height: 720, width: 1280, rating: 4, cover: undefined, codec: 'h264' } } as Partial<VideoFile>)
+    render(<VideoPlayerPage />)
+    await waitFor(() => expect(mocks.state.prewarmHls).not.toHaveBeenCalled())
+  })
+})
