@@ -7,8 +7,8 @@ import react from '@vitejs/plugin-react'
 //
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
-// catch a regression. The numbers below sit under the measured baseline (90.47% statements/lines,
-// 81.52% branches, 73.93% functions after the depth rounds added shots-modal,
+// catch a regression. The numbers below sit under the measured baseline (91.96% statements/lines,
+// 82.2% branches, 74.82% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
 // shortcuts, the household profile switcher, the people trio, the two page
@@ -17,15 +17,18 @@ import react from '@vitejs/plugin-react'
 // level and the page itself 42.69→98.85, the player page's own wiring (deep
 // links, progress, the decode ladder, context chains) went 50.1→91.86,
 // meta-suggest-dialog 7.31→100, main-tabs 66.1→100, sidebar 57.14→100,
-// App.tsx 60.29→75, and src/lib/store/index.tsx — paging, query mode, the
-// version poll, the delta merge and every mutation entry point — 53.78→99.46
-// statements / 85.03 branches; only its two "no browser window" guards stay
-// uncovered, since jsdom always has one) and are meant to ratchet upwards as
-// the component suite grows — they are deliberately not a target.
+// App.tsx 60.29→75, src/lib/store/index.tsx — paging, query mode, the version
+// poll, the delta merge and every mutation entry point — 53.78→99.46 / 85.03
+// branches, batch-bar 57.32→100 / 88.51 (tags, collections and move dialogs
+// driven end to end), and the settings panels access 68.67→98.89 / 94.73 and
+// faces 73.9→100 / 83.6) and are meant to ratchet upwards as the component
+// suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
 // mounted by at least one suite, and no file is left mounted-but-barely-driven.
-// What to watch next is depth, not breadth — batch-bar's branch arms and the
-// settings panels carry the lowest ratios left.
+// What to watch next is depth, not breadth — the remaining branch arms sit in
+// single-condition guards (a disabled button's handler, a null-status card) and
+// in the settings sections with the largest option matrices.
+
 
 
 export default defineConfig({
@@ -45,7 +48,7 @@ export default defineConfig({
       // A small margin below the measured baseline keeps the gate meaningful
       // without failing on OS-specific code paths (media queries, storage
       // shims) that only one CI platform exercises.
-      thresholds: { statements: 87, branches: 78, functions: 71, lines: 87 },
+      thresholds: { statements: 88, branches: 79, functions: 72, lines: 88 },
     },
   },
 })
