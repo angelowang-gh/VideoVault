@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
   excludeMergeSuggestion: vi.fn(),
   refreshFaces: vi.fn(),
   storeMerge: vi.fn(),
-  flags: { local: true },
+  flags: { local: true, mergeOk: true, clusters: [] as FaceClusterInfo[] },
 }))
 
 vi.mock('@/lib/api', () => ({
@@ -36,7 +36,7 @@ const other: FaceClusterInfo = { id: 'c2', name: 'Grace', faceCount: 1, videoIds
 
 vi.mock('@/lib/store', () => ({
   useApp: () => ({
-    faceClusters: [cluster, other],
+    faceClusters: mocks.flags.clusters,
     refreshFaces: (...args: unknown[]) => mocks.refreshFaces(...args),
     mergeFaceClusters: (...args: unknown[]) => mocks.storeMerge(...args),
   }),
@@ -44,7 +44,10 @@ vi.mock('@/lib/store', () => ({
 
 vi.mock('./face-merge-review', () => ({
   useReviewedFaceMerge: (commit: (source: string, target: string) => Promise<unknown>) => ({
-    mergeFaceClusters: async (source: string, target: string) => { await commit(source, target); return true },
+    mergeFaceClusters: async (source: string, target: string) => {
+      await commit(source, target)
+      return mocks.flags.mergeOk
+    },
     dialog: null,
   }),
 }))
@@ -63,6 +66,8 @@ const onClose = vi.fn()
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.flags.local = true
+  mocks.flags.mergeOk = true
+  mocks.flags.clusters = [cluster, other]
   mocks.getClusterFaces.mockResolvedValue({ faces: [face('f1', 'A.mp4'), face('f2', 'B.mp4')], engine: 'insightface' })
   mocks.getSimilarClusters.mockResolvedValue({ clusters: [similar] })
   mocks.moveFaces.mockResolvedValue({ moved: 2, name: 'Grace' })
@@ -171,5 +176,140 @@ describe('FaceClusterManager', () => {
     await screen.findByTitle('A.mp4')
 
     expect(screen.queryByRole('button', { name: /Mark false positive/ })).not.toBeInTheDocument()
+  })
+
+  it('absorbs a suggested group and reloads both lists', async () => {
+    await openManager()
+    await userEvent.click(await screen.findByRole('button', { name: 'Merge in' }))
+
+    await waitFor(() => expect(mocks.storeMerge).toHaveBeenCalledWith('s1', 'c1'))
+    expect(toast).toHaveBeenCalledWith('Merge completed — details saved in Merge history', 'success')
+    await waitFor(() => expect(mocks.getClusterFaces).toHaveBeenCalledTimes(2))
+    expect(mocks.getSimilarClusters).toHaveBeenCalledTimes(2)
+    // The dialog stays open: absorbing a suggestion is not a full merge-out.
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('reports a failed suggestion merge', async () => {
+    mocks.storeMerge.mockRejectedValueOnce(new Error('server busy'))
+    await openManager()
+    await userEvent.click(await screen.findByRole('button', { name: 'Merge in' }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Merge failed: server busy', 'error'))
+    expect(mocks.getClusterFaces).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports a failed exclusion', async () => {
+    mocks.excludeMergeSuggestion.mockRejectedValueOnce(new Error('403'))
+    await openManager()
+    await userEvent.click(await screen.findByRole('button', { name: /Not same/ }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Could not exclude the pair: 403', 'error'))
+    expect(screen.getByText('Grace-2')).toBeInTheDocument()
+  })
+
+  it('reports a failed merge into a chosen person', async () => {
+    mocks.storeMerge.mockRejectedValueOnce(new Error('locked'))
+    await openManager()
+    await screen.findByTitle('A.mp4')
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Merge this person into another person' }), 'c2')
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Merge failed: locked', 'error'))
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('keeps the dialog open when the reviewed merge was declined', async () => {
+    mocks.flags.mergeOk = false
+    await openManager()
+    await screen.findByTitle('A.mp4')
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Merge this person into another person' }), 'c2')
+
+    await waitFor(() => expect(mocks.storeMerge).toHaveBeenCalledWith('c1', 'c2'))
+    expect(onClose).not.toHaveBeenCalled()
+    expect(toast).not.toHaveBeenCalled()
+  })
+
+  it('does not reload when the reviewed suggestion merge was declined', async () => {
+    mocks.flags.mergeOk = false
+    await openManager()
+    await userEvent.click(await screen.findByRole('button', { name: /Merge in/ }))
+
+    await waitFor(() => expect(mocks.storeMerge).toHaveBeenCalledWith('s1', 'c1'))
+    expect(mocks.getClusterFaces).toHaveBeenCalledTimes(1)
+    expect(mocks.getSimilarClusters).toHaveBeenCalledTimes(1)
+    expect(toast).not.toHaveBeenCalled()
+  })
+
+  it('selects every face at once and clears the batch', async () => {
+    await openManager()
+    await screen.findByTitle('A.mp4')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Select all' }))
+    expect(screen.getByText(/2 face\(s\) · server engine · 2 selected/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Select all' })).toBeDisabled()
+
+    await userEvent.click(screen.getByRole('button', { name: /Clear \(2\)/ }))
+    expect(screen.getByText(/2 face\(s\) · server engine/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Clear \(/ })).not.toBeInTheDocument()
+  })
+
+  it('splits the selection into a brand-new person', async () => {
+    mocks.getClusterFaces.mockResolvedValue({
+      faces: [face('f1', 'A.mp4'), { ...face('f3', 'C.mp4'), videoName: undefined }],
+      engine: 'insightface',
+    })
+    await openManager()
+    await userEvent.click(await screen.findByTitle('A.mp4'))
+    // A face from a video the index no longer names falls back to its id.
+    await userEvent.click(screen.getByTitle('vid-f3'))
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Move selected faces to another person' }), '__new__')
+
+    await waitFor(() => expect(mocks.moveFaces).toHaveBeenCalledWith(['f1', 'f3'], {}))
+    expect(toast).toHaveBeenCalledWith('2 face(s) moved to "Grace"', 'success')
+  })
+
+  it('closes on cancel and on a backdrop click, but not on an inner click', async () => {
+    await openManager()
+    await screen.findByTitle('A.mp4')
+    const dialog = screen.getByRole('dialog', { name: 'Manage faces of Ada' })
+
+    dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+    expect(onClose).toHaveBeenCalledTimes(1)
+
+    await userEvent.click(dialog)
+    expect(onClose).toHaveBeenCalledTimes(2)
+
+    await userEvent.click(screen.getByTitle('A.mp4'))
+    expect(onClose).toHaveBeenCalledTimes(2)
+  })
+
+  it('refuses to close while a batch is in flight', async () => {
+    mocks.moveFaces.mockImplementation(() => new Promise(() => {}))
+    await openManager()
+    await userEvent.click(await screen.findByTitle('A.mp4'))
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Move selected faces to another person' }), 'c2')
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Close face manager' })).toBeDisabled())
+    const dialog = screen.getByRole('dialog', { name: 'Manage faces of Ada' })
+    dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+    await userEvent.click(dialog)
+
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('lists named people before unnamed groups in numeric order', async () => {
+    mocks.flags.clusters = [
+      cluster,
+      { id: 'c9', name: 'Person 2', faceCount: 1, videoIds: ['v9'], repFaceUrl: '/f/c9.jpg' },
+      { id: 'c4', name: 'Person 12', faceCount: 1, videoIds: ['v4'], repFaceUrl: '/f/c4.jpg' },
+      { id: 'c3', name: 'Zoe', faceCount: 1, videoIds: ['v3'], repFaceUrl: '/f/c3.jpg' },
+    ]
+    await openManager()
+    await screen.findByTitle('A.mp4')
+
+    const merge = screen.getByRole('combobox', { name: 'Merge this person into another person' })
+    const labels = Array.from(merge.querySelectorAll('option')).map(o => o.textContent)
+    expect(labels).toEqual(['Merge this person into…', 'Zoe', 'Person 2', 'Person 12'])
   })
 })

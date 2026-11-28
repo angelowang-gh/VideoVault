@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ShotsModal } from './shots-modal'
 import { ApiError } from '@/lib/api'
@@ -52,7 +52,9 @@ vi.mock('@/lib/store', () => ({
 
 // The name-suggestion dialog talks to the server; not part of this suite.
 vi.mock('./person-name-suggestions', () => ({
-  PersonNameSuggestionsDialog: () => <div data-testid="name-suggestions" />,
+  PersonNameSuggestionsDialog: ({ onClose }: { onClose: () => void }) => (
+    <div data-testid="name-suggestions"><button onClick={onClose}>dismiss-suggestions</button></div>
+  ),
 }))
 
 const toast = vi.fn()
@@ -266,5 +268,192 @@ describe('ShotsModal', () => {
   it('reports an empty face list without inventing faces', async () => {
     await open()
     expect(await screen.findByText('No faces detected in this video yet.')).toBeInTheDocument()
+  })
+
+  it('surfaces a failed regeneration instead of keeping the old shots', async () => {
+    mocks.regenerateVideoShots.mockRejectedValueOnce(new Error('ffmpeg crashed'))
+    await open()
+    await screen.findByText('Random Shots (3)')
+    await userEvent.click(screen.getByRole('button', { name: /Regenerate/ }))
+
+    expect(await screen.findByText('ffmpeg crashed')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
+  })
+
+  it('reports a failed face move', async () => {
+    mocks.flags.clusters = [{ id: 'c2', name: 'Grace', faceCount: 1, videoIds: ['v1'], repFaceUrl: '/faces/c2.jpg' }]
+    mocks.getVideoFaces.mockResolvedValue({ faces: [face('f1', 'c1')] })
+    mocks.moveFaces.mockRejectedValueOnce(new Error('locked'))
+    await open()
+
+    const select = await screen.findByRole('combobox', { name: /Move this face to another person/ })
+    await userEvent.selectOptions(select, 'c2')
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Could not move the face: locked', 'error'))
+    expect(mocks.refreshFaces).not.toHaveBeenCalled()
+  })
+
+  it('reports a failed new-person creation', async () => {
+    mocks.getVideoFaces.mockResolvedValue({ faces: [face('f1', 'c1')] })
+    mocks.moveFaces.mockRejectedValueOnce(new Error('no cluster slot'))
+    await open()
+
+    const select = await screen.findByRole('combobox', { name: /Move this face to another person/ })
+    await userEvent.selectOptions(select, '__new__')
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Could not create a person: no cluster slot', 'error'))
+  })
+
+  it('polls the engine until this video is finished and reloads the faces', async () => {
+    vi.useFakeTimers()
+    try {
+      mocks.getVideoFaces.mockResolvedValue({ faces: [face('f1', 'c1')] })
+      mocks.getFaceEngineStatus
+        .mockResolvedValueOnce({ running: true, currentVideoId: 'v1' })
+        .mockResolvedValueOnce({ running: true, currentVideoId: 'v2' })
+        .mockRejectedValueOnce(new Error('flaky'))
+        .mockResolvedValueOnce({ running: false, currentVideoId: null })
+
+      render(<ShotsModal video={video} onClose={onClose} />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(20) })
+
+      fireEvent.click(screen.getByRole('button', { name: /Re-analyze faces/ }))
+      for (let i = 0; i < 4; i++) await act(async () => { await vi.advanceTimersByTimeAsync(2600) })
+
+      // Two "still busy" answers, one flaky read, then the finished queue.
+      expect(mocks.getFaceEngineStatus).toHaveBeenCalledTimes(4)
+      expect(mocks.getVideoFaces).toHaveBeenCalledTimes(2)
+      expect(screen.getByRole('button', { name: /Re-analyze faces/ })).toBeEnabled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reports a thrown delete failure and stays open', async () => {
+    mocks.deleteVideos.mockRejectedValueOnce(new Error('EBUSY'))
+    await open()
+    await userEvent.click(await screen.findByRole('button', { name: 'Delete this video file' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Delete failed: EBUSY')
+    expect(onClose).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Delete this video file' })).toBeEnabled()
+  })
+
+  it('opens the name-suggestion dialog and lets it come back', async () => {
+    await open()
+    await userEvent.click(await screen.findByRole('button', { name: /Name suggestions/ }))
+    expect(screen.getByTestId('name-suggestions')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'dismiss-suggestions' }))
+    expect(screen.queryByTestId('name-suggestions')).not.toBeInTheDocument()
+  })
+
+  it('closes from the header and the backdrop but not on an inner click', async () => {
+    await open()
+    const shell = screen.getByRole('dialog', { name: 'Video shots' })
+
+    await userEvent.click(shell)
+    expect(onClose).not.toHaveBeenCalled()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Close shots' }))
+    expect(onClose).toHaveBeenCalledTimes(1)
+
+    await userEvent.click(shell.parentElement as Element)
+    expect(onClose).toHaveBeenCalledTimes(2)
+  })
+
+  it('marks the saved cover and refuses to save it twice', async () => {
+    const covered = { ...video, meta: { cover: { shotVersion: 1, shotIndex: 1 } } } as unknown as VideoFile
+    render(<ShotsModal video={covered} onClose={onClose} />)
+
+    const gridCover = await screen.findByRole('button', { name: 'Shot 2 is the current cover' })
+    expect(gridCover).toBeDisabled()
+    expect(within(gridCover.parentElement!).getByText('Current cover')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: /Zoom shot 2/ }))
+    const viewer = screen.getByRole('dialog', { name: 'Shot preview' })
+    expect(within(viewer).getByRole('button', { name: /Current cover/ })).toBeDisabled()
+    expect(mocks.setVideoCover).not.toHaveBeenCalled()
+  })
+
+  it('disables the viewer arrows for a single shot', async () => {
+    mocks.getVideoShots.mockResolvedValue({ shots: shots(1), version: 1, mode: 'scene' })
+    await open()
+    await userEvent.click(await screen.findByRole('button', { name: /Zoom shot 1/ }))
+
+    const viewer = screen.getByRole('dialog', { name: 'Shot preview' })
+    expect(within(viewer).getByRole('button', { name: 'Previous shot' })).toBeDisabled()
+    expect(within(viewer).getByRole('button', { name: 'Next shot' })).toBeDisabled()
+    expect(screen.getByText(/1 \/ 1/)).toBeInTheDocument()
+  })
+
+  it('marks the cover save and the delete as in flight', async () => {
+    let settleCover = () => {}
+    mocks.setVideoCover.mockImplementation(() => new Promise<void>(resolve => { settleCover = resolve }))
+    await open()
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Set shot 1 as cover' }))
+    const saving = await screen.findByRole('button', { name: 'Set shot 1 as cover' })
+    // Another save, a regenerate and a delete all wait for this one.
+    await waitFor(() => {
+      expect(saving).toHaveTextContent('Saving…')
+      expect(saving).toBeDisabled()
+      expect(screen.getByRole('button', { name: /Regenerate/ })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Delete this video file' })).toBeDisabled()
+    })
+
+    settleCover()
+    await waitFor(() => expect(saving).toHaveTextContent('Set as cover'))
+  })
+
+  it('says the delete is in flight until it settles', async () => {
+    let settleDelete = () => {}
+    mocks.deleteVideos.mockImplementation(() => new Promise(() => { settleDelete = () => {} }))
+    await open()
+    await userEvent.click(await screen.findByRole('button', { name: 'Delete this video file' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    const deleting = await screen.findByRole('button', { name: 'Delete this video file' })
+    await waitFor(() => {
+      expect(deleting).toHaveTextContent('Deleting…')
+      expect(deleting).toBeDisabled()
+      expect(screen.getByRole('button', { name: /Regenerate/ })).toBeDisabled()
+    })
+    expect(settleDelete).toBeTypeOf('function')
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('explains the queued re-analysis while there are still no faces', async () => {
+    await open()
+    await userEvent.click(await screen.findByRole('button', { name: /Re-analyze faces/ }))
+
+    expect(await screen.findByText('Re-analysis is queued — faces appear when it finishes.')).toBeInTheDocument()
+  })
+
+  it('steps inside the viewer, saves the cover there and closes it three ways', async () => {
+    await open()
+    await userEvent.click(await screen.findByRole('button', { name: /Zoom shot 1/ }))
+    const viewer = screen.getByRole('dialog', { name: 'Shot preview' })
+
+    await userEvent.click(within(viewer).getByRole('button', { name: 'Next shot' }))
+    expect(await screen.findByText(/2 \/ 3/)).toBeInTheDocument()
+    await userEvent.click(within(viewer).getByRole('button', { name: 'Previous shot' }))
+    expect(await screen.findByText(/1 \/ 3/)).toBeInTheDocument()
+
+    await userEvent.click(within(viewer).getByRole('button', { name: 'Set as cover' }))
+    await waitFor(() => expect(mocks.setVideoCover).toHaveBeenCalledWith('v1', 0, 1))
+
+    await userEvent.click(within(viewer).getByRole('button', { name: 'Close preview' }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Shot preview' })).not.toBeInTheDocument())
+
+    // A click on the viewer's own backdrop, then the native cancel event.
+    await userEvent.click(screen.getByRole('button', { name: /Zoom shot 1/ }))
+    fireEvent.click(screen.getByRole('dialog', { name: 'Shot preview' }))
+    await waitFor(() => expect(screen.queryByText(/1 \/ 3/)).not.toBeInTheDocument())
+
+    await userEvent.click(screen.getByRole('button', { name: /Zoom shot 1/ }))
+    fireEvent(screen.getByRole('dialog', { name: 'Shot preview' }), new Event('cancel', { cancelable: true }))
+    await waitFor(() => expect(screen.queryByText(/1 \/ 3/)).not.toBeInTheDocument())
   })
 })
