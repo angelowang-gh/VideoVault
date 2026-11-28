@@ -8,7 +8,7 @@ import react from '@vitejs/plugin-react'
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
 // catch a regression. The numbers below sit under the measured baseline (99.31% statements/lines,
-// 88.48% branches, 90.45% functions after the depth rounds added shots-modal,
+// 88.76% branches, 90.84% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
 // shortcuts, the household profile switcher, the people trio, the two page
@@ -83,7 +83,12 @@ import react from '@vitejs/plugin-react'
 // the history page 99.66→100 / 77.31→87.6 / 80→100 (a failed stats request,
 // the loaded-window fallback ordered newest first, non-error rejections from
 // both clear paths, a row with no known duration, an empty day series, the
-// cache progress label and every-seventh-bar labelling)
+// cache progress label and every-seventh-bar labelling), then the transcoding
+// section 100 / 74.07→100 / 62.5→100 (on-demand re-probing with both controls
+// locked, the libx264 save wording, every quality band, a server response with
+// no tier budget and the remote client's missing Re-probe button) and the toast
+// container 100 / 62.5→100 / 75→100 (a toast before mount, the three live-region
+// types, the 3.5s expiry, single-row dismissal and the detach on unmount)
 // and are meant to ratchet upwards as the component
 // suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
@@ -111,7 +116,8 @@ export default defineConfig({
       // A small margin below the measured baseline keeps the gate meaningful
       // without failing on OS-specific code paths (media queries, storage
       // shims) that only one CI platform exercises.
-      thresholds: { statements: 96, branches: 85, functions: 87, lines: 96 },
+      thresholds: { statements: 96, branches: 85, functions: 88, lines: 96 },
     },
   },
 })
+
