@@ -7,8 +7,8 @@ import react from '@vitejs/plugin-react'
 //
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
-// catch a regression. The numbers below sit under the measured baseline (98.95% statements/lines,
-// 87.12% branches, 85.29% functions after the depth rounds added shots-modal,
+// catch a regression. The numbers below sit under the measured baseline (98.96% statements/lines,
+// 87.49% branches, 88.31% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
 // shortcuts, the household profile switcher, the people trio, the two page
@@ -54,7 +54,13 @@ import react from '@vitejs/plugin-react'
 // 61.9→100 (night window, model download and re-analysis failures, the thread
 // cap, every clustering bar and the last-error cell) and the top bar
 // 95.61→100 / 76.92→95.12 / 83.33→100 (the ? shortcut, the drawer and reopen
-// controls, refresh spin, selection toggle, shuffle scope and view switch)
+// controls, refresh spin, selection toggle, shuffle scope and view switch),
+// the player toolbars 99.72→100 / 88.97→96.22 / 65.21→97.82 (every menu's
+// Escape and backdrop dismissal, source/auto picks, the online language
+// select, the downloading spinner, the subtitle offset/size/background and
+// upload corners) and the sidebar 100 / 83.74→87.66 / 60.86→95.65 (scene,
+// person, star and portrait filters, the tag match switch, a chip per filter
+// key with its own removal, the drawer close button and the breakpoint flip)
 // and are meant to ratchet upwards as the component
 // suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
@@ -82,7 +88,7 @@ export default defineConfig({
       // A small margin below the measured baseline keeps the gate meaningful
       // without failing on OS-specific code paths (media queries, storage
       // shims) that only one CI platform exercises.
-      thresholds: { statements: 96, branches: 84, functions: 82, lines: 96 },
+      thresholds: { statements: 96, branches: 84, functions: 85, lines: 96 },
     },
   },
 })
