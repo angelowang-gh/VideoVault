@@ -155,7 +155,9 @@ export function FaceEnginePanel({ className }: { className?: string }) {
   const model = status?.model
   const modelLabel = !model ? 'checking…'
     : model.state === 'ready' ? 'model ready'
-    : model.state === 'downloading' ? `downloading model (${model.totalBytes ? Math.round(model.receivedBytes / model.totalBytes * 100) : Math.round(model.receivedBytes / (1024 * 1024)) + ' MB'})`
+    // The known-total branch reports a percentage (with the sign — a bare "25"
+    // reads like megabytes next to the "MB" fallback below).
+    : model.state === 'downloading' ? `downloading model (${model.totalBytes ? Math.round(model.receivedBytes / model.totalBytes * 100) + '%' : Math.round(model.receivedBytes / (1024 * 1024)) + ' MB'})`
     : model.state === 'error' ? `model download failed${model.error ? `: ${model.error}` : ''}`
     : model.state === 'disabled' ? 'model disabled'
     : 'model not downloaded'
