@@ -7,8 +7,8 @@ import react from '@vitejs/plugin-react'
 //
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
-// catch a regression. The numbers below sit under the measured baseline (97.89% statements/lines,
-// 85.88% branches, 82.35% functions after the depth rounds added shots-modal,
+// catch a regression. The numbers below sit under the measured baseline (98.00% statements/lines,
+// 86.14% branches, 83.52% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
 // shortcuts, the household profile switcher, the people trio, the two page
@@ -39,7 +39,11 @@ import react from '@vitejs/plugin-react'
 // fill-to-edge paging and first-run scan card, the DLNA section 85.84→100 /
 // 87.5→97.29 branches (profile switching plus the LAN client's read-only
 // state) and the confirm dialog 92.59→100 / 60→80 functions (its Escape and
-// backdrop cancel paths)
+// backdrop cancel paths), the player's meta editor 95.36→100 / 78.84→88.4 /
+// 55.55→100 functions (the five classification popovers, cast add/remove,
+// synopsis save and the tag removal guards) and the share dialog 97.36→100 /
+// 77.35→90 / 75→93.75 functions (download switch, password, clipboard and
+// revoke failures)
 // and are meant to ratchet upwards as the component
 // suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
@@ -67,7 +71,7 @@ export default defineConfig({
       // A small margin below the measured baseline keeps the gate meaningful
       // without failing on OS-specific code paths (media queries, storage
       // shims) that only one CI platform exercises.
-      thresholds: { statements: 95, branches: 83, functions: 79, lines: 95 },
+      thresholds: { statements: 95, branches: 83, functions: 80, lines: 95 },
     },
   },
 })
