@@ -136,4 +136,70 @@ describe('BackupSection', () => {
     expect(screen.getByText('Export and import run on the host machine.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Export app-data.json/ })).not.toBeInTheDocument()
   })
+
+  it('opens the file picker from the import button', async () => {
+    render(<BackupSection />)
+    const input = document.querySelector('input[type=file]') as HTMLInputElement
+    const pick = vi.spyOn(input, 'click').mockImplementation(() => {})
+
+    await userEvent.click(screen.getByRole('button', { name: 'Import backup' }))
+    expect(pick).toHaveBeenCalled()
+    expect(mocks.importAppData).not.toHaveBeenCalled()
+  })
+
+  it('locks both buttons while the export runs', async () => {
+    let finish!: (value: { filename: string; size: number }) => void
+    mocks.exportAppData.mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    render(<BackupSection />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Export app-data.json/ }))
+    const exportButton = screen.getByRole('button', { name: /Export app-data.json/ })
+    expect(exportButton).toBeDisabled()
+    expect(exportButton.querySelector('.animate-spin')).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Import backup' })).toBeDisabled()
+
+    finish({ filename: 'app-data.json', size: 1024 })
+    await waitFor(() => expect(exportButton).toBeEnabled())
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining('(1 KB)'), 'success')
+  })
+
+  it('omits the backup note when the server wrote no copy', async () => {
+    mocks.importAppData.mockResolvedValueOnce(importResult({ backup: null }))
+    render(<BackupSection />)
+    const file = new File(['{}'], 'backup.json', { type: 'application/json' })
+    await userEvent.upload(document.querySelector('input[type=file]') as HTMLInputElement, file)
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(
+      'Imported 4 tags · 40 video metadata entries · 12 faces · 9 watch records', 'success'))
+  })
+
+  it('explains the worst sections and any warning of a partial import', async () => {
+    mocks.importAppData.mockResolvedValueOnce(importResult({
+      dropped: { total: 6, bySection: { faces: 1, tags: 5 }, details: [] },
+      warning: 'Two ratings were clamped to the 1-10 range',
+    }))
+    render(<BackupSection />)
+    const file = new File(['{}'], 'backup.json', { type: 'application/json' })
+    await userEvent.upload(document.querySelector('input[type=file]') as HTMLInputElement, file)
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(
+      'Imported with 6 row(s) dropped (5 tags, 1 faces). Check the backup file before relying on it.', 'error'))
+    expect(toast).toHaveBeenCalledWith('Two ratings were clamped to the 1-10 range', 'error')
+    expect(toast).not.toHaveBeenCalledWith(expect.stringContaining('Imported 4 tags'), 'success')
+  })
+
+  it('passes a warning through even when every row was accepted', async () => {
+    mocks.importAppData.mockResolvedValueOnce(importResult({
+      warning: 'Scan paths were rebased onto this machine',
+    }))
+    render(<BackupSection />)
+    const file = new File(['{}'], 'backup.json', { type: 'application/json' })
+    await userEvent.upload(document.querySelector('input[type=file]') as HTMLInputElement, file)
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Scan paths were rebased onto this machine', 'error'))
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining('Imported 4 tags'), 'success')
+  })
 })

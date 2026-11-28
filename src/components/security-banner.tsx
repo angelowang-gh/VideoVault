@@ -8,8 +8,9 @@ import { toast } from '@/components/ui/toast'
 // server deliberately listens on loopback only: other devices cannot reach it
 // until the host picks one of the two ways to open the LAN — set a password, or
 // explicitly trust this network. The banner disappears once either choice is
-// made; a loopback-pinned deployment (VIDEOVAULT_BIND) never offers the trust
-// action and is reduced to the password route.
+// made — except when the listener is pinned by VIDEOVAULT_BIND=loopback: the
+// trust is saved but the LAN still cannot be reached, so the banner stays up
+// (with the server's own explanation) instead of claiming the network is open.
 const DISMISSED_KEY = 'videovault-security-banner-dismissed'
 
 export function SecurityBanner() {
@@ -39,8 +40,11 @@ export function SecurityBanner() {
     setBusy(true)
     try {
       const result = await trustLan()
-      setTrusted(true)
-      toast(result.message, 'success')
+      // The endpoint reports whether the listener actually moved; a pinned
+      // server only stores the decision. Keep the warning and flag it as a
+      // failure, because nothing changed for the other devices on the LAN.
+      if (!result.bindLoopback) setTrusted(true)
+      toast(result.message, result.bindLoopback ? 'error' : 'success')
     } catch (err) {
       toast(`Could not enable LAN access: ${(err as Error).message}`, 'error')
     } finally {
