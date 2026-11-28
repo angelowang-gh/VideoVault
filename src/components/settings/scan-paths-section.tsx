@@ -561,8 +561,11 @@ export function ScanPathsSection({
                 </div>
                 {job?.state === 'scanning' && (
                   <div className="max-w-sm" role="status" aria-live="polite">
+                    {/* dirsTotal is 0 until the pre-count lands; `??` would
+                        print "12/0", contradicting the bar, which treats 0 as
+                        unknown (scanPercent). */}
                     <p className="text-[11px] text-muted-foreground">
-                      Scanning {job.dirsDone}/{job.dirsTotal ?? '?'} folders · {job.filesFound} video(s)
+                      Scanning {job.dirsDone}/{job.dirsTotal ? job.dirsTotal : '?'} folders · {job.filesFound} video(s)
                       {eta ? ` · about ${eta} left` : ''}
                     </p>
                     {percent !== null && (
