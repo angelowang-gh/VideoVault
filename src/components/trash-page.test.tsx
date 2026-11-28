@@ -40,10 +40,23 @@ vi.mock('@/lib/api', () => ({
 vi.mock('./ui/toast', () => ({ toast: mocks.toast }))
 vi.mock('./ui/confirm', () => ({ useConfirm: () => ({ confirm: mocks.confirm, dialog: null }) }))
 // jsdom has no layout: render every row, same convention as video-grid.test.tsx.
+// The option callbacks are actually invoked so their measured values are real.
 vi.mock('@tanstack/react-virtual', () => ({
-  useVirtualizer: ({ count }: { count: number }) => ({
-    getVirtualItems: () => Array.from({ length: count }, (_unused, index) => ({ index, start: index * 76, key: index })),
-    getTotalSize: () => count * 76,
+  useVirtualizer: ({ count, estimateSize, getItemKey, getScrollElement }: {
+    count: number
+    estimateSize: () => number
+    getItemKey: (index: number) => unknown
+    getScrollElement: () => HTMLElement | null
+  }) => ({
+    getVirtualItems: () => {
+      getScrollElement()
+      return Array.from({ length: count }, (_unused, index) => ({
+        index,
+        start: index * estimateSize(),
+        key: getItemKey(index),
+      }))
+    },
+    getTotalSize: () => count * estimateSize(),
     measureElement: () => {},
   }),
 }))
@@ -165,5 +178,58 @@ describe('TrashPage', () => {
     expect(screen.queryByRole('button', { name: /Restore all/ })).not.toBeInTheDocument()
     // The path is plain text: revealing an Explorer window is a host-only act.
     expect(screen.getByText('D:\\Videos\\Old concert.mp4').tagName).toBe('P')
+  })
+
+  it('opens the recycle-bin folder and reports a failure', async () => {
+    mocks.state.trashItems = [item('v1', 'Old concert.mp4')]
+    render(<TrashPage />)
+
+    await userEvent.click(screen.getByTitle('Open the folder in Explorer: D:\\Videos\\Old concert.mp4'))
+    await waitFor(() => expect(mocks.revealTrashFolder).toHaveBeenCalledWith('v1'))
+
+    mocks.revealTrashFolder.mockRejectedValueOnce(new Error('drive is offline'))
+    await userEvent.click(screen.getByTitle('Open the folder in Explorer: D:\\Videos\\Old concert.mp4'))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(
+      'Could not open the folder of "Old concert.mp4": drive is offline', 'error'))
+  })
+
+  it('reports a failed restore-record removal', async () => {
+    mocks.state.trashItems = [item('v1', 'Old concert.mp4')]
+    mocks.discardTrashRecord.mockRejectedValueOnce(new Error('ledger locked'))
+    render(<TrashPage />)
+
+    await userEvent.click(within(row('Old concert.mp4')).getByTitle('Remove the restore record only; the file stays in the recycle bin'))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Operation failed: ledger locked', 'error'))
+  })
+
+  it('reports a purge that never reached the server', async () => {
+    mocks.state.trashItems = [item('v1', 'Old concert.mp4')]
+    mocks.getTrashPurgeImpact.mockRejectedValueOnce(new Error('not in the recycle bin'))
+    render(<TrashPage />)
+
+    await userEvent.click(within(row('Old concert.mp4')).getByTitle('Permanently delete the file from disk (purges its recycle bin entry; cannot be undone)'))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Purge failed: not in the recycle bin', 'error'))
+    // No impact preview, no confirmation, no write.
+    expect(mocks.confirm).not.toHaveBeenCalled()
+    expect(mocks.purgeTrashItem).not.toHaveBeenCalled()
+  })
+
+  it('announces a clean bulk restore', async () => {
+    mocks.state.trashItems = [item('v1', 'One.mp4'), item('v2', 'Two.mp4')]
+    mocks.restoreAllFromTrash.mockResolvedValue({ restored: 2, failed: 0 })
+    render(<TrashPage />)
+
+    await userEvent.click(await screen.findByRole('button', { name: /Restore all/ }))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Restored all 2 video(s)', 'success'))
+  })
+
+  it('does nothing when the bulk restore is declined', async () => {
+    mocks.state.trashItems = [item('v1', 'One.mp4')]
+    mocks.confirm.mockResolvedValueOnce(false)
+    render(<TrashPage />)
+
+    await userEvent.click(await screen.findByRole('button', { name: /Restore all/ }))
+    await waitFor(() => expect(mocks.confirm).toHaveBeenCalled())
+    expect(mocks.restoreAllFromTrash).not.toHaveBeenCalled()
   })
 })
