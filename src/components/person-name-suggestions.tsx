@@ -178,7 +178,7 @@ export function PersonNameSuggestionsDialog({ video, onClose }: { video: VideoFi
                   </label>
                   {!targetValid && <p role="alert" className="text-xs text-destructive">The selected album changed — pick again.</p>}
                   <p className="break-words text-xs leading-relaxed text-muted-foreground">
-                    After confirming, this video\'s person label {expectedPerson.current ? `changes from "${expectedPerson.current}" to` : 'becomes'} "{name.trim() || '(none)'}".
+                    After confirming, this video&apos;s person label {expectedPerson.current ? `changes from "${expectedPerson.current}" to` : 'becomes'} "{name.trim() || '(none)'}".
                     {target ? `Album "${target.name}" is also renamed; all its history (including unloaded folders) shares the name. Albums are not merged and faces are not reassigned.` : 'No people album is modified.'}
                   </p>
                 </fieldset>
