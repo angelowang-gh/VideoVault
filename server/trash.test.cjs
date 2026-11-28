@@ -49,7 +49,23 @@ async function startServer(tempRoot) {
     capturedApp.listen = () => capturedApp
     return capturedApp
   }, express)
-  const isolatedProcess = makeIsolatedProcess( { cwd: { value: () => tempRoot } })
+  // This fixture drives the app-owned trash branch (`platform: 'linux'`) on
+  // purpose: the Windows branch deletes the fixture into the machine's REAL
+  // recycle bin and then finds it again by walking every `$I*` record on every
+  // volume. That makes the suite depend on how much history this PC happens to
+  // keep in C:\$Recycle.Bin — it went from "occasionally slow" to a hard
+  // 60s-timeout once that bin reached ~2000 entries, and it left every run with
+  // a dozen extra records. The app trash path is a genuine production path
+  // (macOS/Linux), is deterministic, and these assertions are about the routes
+  // (stash → restore → metadata comes back), not about the PowerShell script.
+  // The real recycle bin therefore has no automated coverage left: its input
+  // (the host's whole bin) cannot be made deterministic, so it stays a
+  // manual/smoke path — see crossplatform-trash.test.cjs for the app-trash
+  // helper coverage.
+  const isolatedProcess = makeIsolatedProcess({
+    cwd: { value: () => tempRoot },
+    platform: { value: 'linux' },
+  })
   const module = { exports: {} }
   vm.runInNewContext(compiledServer, {
     require: id => {
