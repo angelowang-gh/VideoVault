@@ -8,7 +8,7 @@ import type { FaceClusterInfo } from '@/lib/types'
 // the reviewed-merge wrapper are replaced so the suite stays on this list.
 const mocks = vi.hoisted(() => ({
   getFaceClusterDeleteImpact: vi.fn(),
-  flags: { local: true },
+  flags: { local: true, mergeOk: true },
 }))
 
 vi.mock('@/lib/api', () => ({
@@ -24,7 +24,11 @@ vi.mock('../face-engine-panel', () => ({
 
 vi.mock('../face-merge-review', () => ({
   useReviewedFaceMerge: (commit: (source: string, target: string, token: string) => Promise<void>) => ({
-    mergeFaceClusters: async (source: string, target: string) => { await commit(source, target, 'pt'); return true },
+    mergeFaceClusters: async (source: string, target: string) => {
+      if (!mocks.flags.mergeOk) return false
+      await commit(source, target, 'pt')
+      return true
+    },
     dialog: null,
   }),
 }))
@@ -48,6 +52,7 @@ function renderSection(list: FaceClusterInfo[] = clusters) {
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.flags.local = true
+  mocks.flags.mergeOk = true
   onRename.mockResolvedValue(undefined)
   onDelete.mockResolvedValue(undefined)
   onMerge.mockResolvedValue(undefined)
@@ -135,5 +140,123 @@ describe('FaceManagementSection', () => {
     mocks.flags.local = false
     renderSection()
     expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument()
+  })
+
+  it('ignores a blank rename instead of writing an empty name', async () => {
+    renderSection()
+    await userEvent.click(screen.getAllByRole('button', { name: 'Edit' })[0])
+    await userEvent.clear(screen.getByDisplayValue('Ada'))
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(onRename).not.toHaveBeenCalled()
+    expect(toast).not.toHaveBeenCalled()
+  })
+
+  it('saves the rename on Enter', async () => {
+    renderSection()
+    await userEvent.click(screen.getAllByRole('button', { name: 'Edit' })[0])
+    const input = screen.getByDisplayValue('Ada')
+    await userEvent.clear(input)
+    await userEvent.type(input, 'Ada L{Enter}')
+
+    await waitFor(() => expect(onRename).toHaveBeenCalledWith('c1', 'Ada L'))
+  })
+
+  it('closes the rename editor without writing on Cancel', async () => {
+    renderSection()
+    await userEvent.click(screen.getAllByRole('button', { name: 'Edit' })[0])
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    expect(onRename).not.toHaveBeenCalled()
+    expect(screen.queryByDisplayValue('Ada')).not.toBeInTheDocument()
+    expect(screen.getAllByText('Ada').length).toBeGreaterThan(0)
+  })
+
+  it('uses singular counts when the impact is one face in one video', async () => {
+    mocks.getFaceClusterDeleteImpact.mockResolvedValue({ name: 'Ada', faces: 1, videos: 1, previewToken: 'pt' })
+    renderSection()
+    await userEvent.click(screen.getAllByRole('button', { name: 'Delete' })[0])
+
+    expect(await screen.findByText(/1 face from 1 video will be removed permanently/)).toBeInTheDocument()
+  })
+
+  it('reports a failed impact lookup and re-enables the button', async () => {
+    mocks.getFaceClusterDeleteImpact.mockRejectedValueOnce(new Error('cluster gone'))
+    renderSection()
+    await userEvent.click(screen.getAllByRole('button', { name: 'Delete' })[0])
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('cluster gone', 'error'))
+    expect(screen.getAllByRole('button', { name: 'Delete' })[0]).toBeEnabled()
+  })
+
+  it('reports a failed deletion after the user confirmed', async () => {
+    onDelete.mockRejectedValueOnce(new Error('face store locked'))
+    renderSection()
+    await userEvent.click(screen.getAllByRole('button', { name: 'Delete' })[0])
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('face store locked', 'error'))
+  })
+
+  it('shows a checking label while the impact is being read', async () => {
+    let release: (value: unknown) => void = () => {}
+    mocks.getFaceClusterDeleteImpact.mockImplementation(() => new Promise(resolve => { release = resolve as (v: unknown) => void }))
+    renderSection()
+    await userEvent.click(screen.getAllByRole('button', { name: 'Delete' })[0])
+
+    expect(await screen.findByRole('button', { name: 'Checking…' })).toBeDisabled()
+    release({ name: 'Ada', faces: 2, videos: 1, previewToken: 'pt' })
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+    await waitFor(() => expect(onDelete).toHaveBeenCalledWith('c1', 'pt'))
+  })
+
+  it('leaves the merge untouched when the review declines', async () => {
+    mocks.flags.mergeOk = false
+    renderSection()
+    await userEvent.click(screen.getAllByRole('button', { name: 'Merge' })[0])
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Person to keep after merging' }), 'c2')
+    await userEvent.click(screen.getByRole('button', { name: /Review merge/ }))
+
+    await waitFor(() => expect(toast).not.toHaveBeenCalledWith('People merged', 'success'))
+    // The picker stays open so the user can retry.
+    expect(screen.getByRole('combobox', { name: 'Person to keep after merging' })).toBeInTheDocument()
+  })
+
+  it('reports a failed merge', async () => {
+    onMerge.mockRejectedValueOnce(new Error('merge refused'))
+    renderSection()
+    await userEvent.click(screen.getAllByRole('button', { name: 'Merge' })[0])
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Person to keep after merging' }), 'c2')
+    await userEvent.click(screen.getByRole('button', { name: /Review merge/ }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('merge refused', 'error'))
+  })
+
+  it('merges the duplicate instead of renaming when asked from the conflict dialog', async () => {
+    const sameNamed: FaceClusterInfo[] = [
+      { id: 'c1', name: 'Ada', faceCount: 2, videoIds: ['v1'], repFaceUrl: '/faces/c1.jpg' },
+      { id: 'c2', name: 'Ada', faceCount: 1, videoIds: ['v2'], repFaceUrl: '/faces/c2.jpg' },
+    ]
+    renderSection(sameNamed)
+    await userEvent.click(screen.getAllByRole('button', { name: 'Edit' })[0])
+    const input = screen.getByDisplayValue('Ada')
+    await userEvent.clear(input)
+    await userEvent.type(input, 'Ada')
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(await screen.findByText('Duplicate person name detected')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Review merge' }))
+
+    await waitFor(() => expect(onMerge).toHaveBeenCalledWith('c1', 'c2', 'pt'))
+    expect(toast).toHaveBeenCalledWith('People merged', 'success')
+  })
+
+  it('closes the merge picker when the rename editor opens', async () => {
+    renderSection()
+    await userEvent.click(screen.getAllByRole('button', { name: 'Merge' })[0])
+    expect(screen.getByRole('combobox', { name: 'Person to keep after merging' })).toBeInTheDocument()
+
+    await userEvent.click(screen.getAllByRole('button', { name: 'Edit' })[0])
+    expect(screen.queryByRole('combobox', { name: 'Person to keep after merging' })).not.toBeInTheDocument()
   })
 })

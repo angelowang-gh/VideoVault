@@ -332,4 +332,265 @@ describe('BatchActionBar dialogs', () => {
     await userEvent.click(screen.getByRole('button', { name: /Move/ }))
     expect(screen.getByText('No folders loaded.')).toBeInTheDocument()
   })
+
+  it('keeps Move disabled until a target folder is picked', async () => {
+    seed()
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Move/ }))
+    expect(screen.getByRole('button', { name: 'Move' })).toBeDisabled()
+    await userEvent.click(screen.getByRole('radio', { name: 'A' }))
+    expect(screen.getByRole('button', { name: 'Move' })).toBeEnabled()
+  })
+
+  it('mirrors the server-side move progress while the job runs', async () => {
+    seed({ moveProgress: { movedCount: 3, total: 10, current: 'clip.mp4' } })
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Move/ }))
+    expect(screen.getByRole('status')).toHaveTextContent('Moving 3/10 — clip.mp4…')
+  })
+
+  it('closes the move dialog once every file landed', async () => {
+    const state = seed()
+    state.moveVideos.mockResolvedValueOnce({ moved: ['a', 'b'], failed: [] })
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Move/ }))
+    await userEvent.click(screen.getByRole('radio', { name: 'B' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Move' }))
+
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Moved 2 video(s) to "B"', 'success'))
+    await waitFor(() => expect(screen.queryByText('Move to folder')).not.toBeInTheDocument())
+    expect(state.setSelectionMode).toHaveBeenCalledWith(false)
+  })
+
+  it('does not move anything when the folder confirmation is declined', async () => {
+    const state = seed()
+    mocks.confirm.mockResolvedValue(false)
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Move/ }))
+    await userEvent.click(screen.getByRole('radio', { name: 'B' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Move' }))
+
+    expect(state.moveVideos).not.toHaveBeenCalled()
+  })
+})
+
+describe('BatchActionBar tags dialog', () => {
+  async function openTags(state: State) {
+    render(<BatchActionBar />)
+    await userEvent.click(screen.getByRole('button', { name: /Tags/ }))
+    return state
+  }
+
+  it('adds the ticked tags in add mode', async () => {
+    const state = seed()
+    await openTags(state)
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Ski' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Apply to selected' }))
+
+    const message = mocks.confirm.mock.calls[0][0] as string
+    expect(message).toBe('Add tags to 2 video(s): Ski?')
+    await waitFor(() => expect(state.batchUpdateTags).toHaveBeenCalledWith(['a', 'b'], 'add', ['t1']))
+    await waitFor(() => expect(state.setSelectionMode).toHaveBeenCalledWith(false))
+  })
+
+  it('previews exactly which tags replace mode would drop', async () => {
+    const state = seed({
+      videos: [video('a', { tagIds: ['t1', 't2'] }), video('b')],
+    })
+    await openTags(state)
+    await userEvent.click(screen.getByRole('radio', { name: 'Replace all tags' }))
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Ski' }))
+
+    expect(screen.getByText(/Drops existing tags from/)).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Apply to selected' }))
+
+    const message = mocks.confirm.mock.calls[0][0] as string
+    expect(message).toContain('Replace tags of 2 video(s) with: Ski?')
+    expect(message).toContain('This drops existing tags from 1 of them: Beach (1).')
+    await waitFor(() => expect(state.batchUpdateTags).toHaveBeenCalledWith(['a', 'b'], 'replace', ['t1']))
+  })
+
+  it('says nothing is dropped when replace would remove no tags', async () => {
+    const state = seed({ videos: [video('a'), video('b')] })
+    await openTags(state)
+    await userEvent.click(screen.getByRole('radio', { name: 'Replace all tags' }))
+
+    expect(screen.getByText('None of the selected videos carry tags that this would drop.')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Apply to selected' }))
+    expect(mocks.confirm.mock.calls[0][0]).toContain('None of them carry other tags, so nothing is lost.')
+  })
+
+  it('warns that an empty replace clears every tag', async () => {
+    seed()
+    render(<BatchActionBar />)
+    await userEvent.click(screen.getByRole('button', { name: /Tags/ }))
+    await userEvent.click(screen.getByRole('radio', { name: 'Replace all tags' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Apply to selected' }))
+
+    const message = mocks.confirm.mock.calls[0][0] as string
+    expect(message).toContain('with: (none)')
+    expect(message).toContain('No tags selected = clear all tags on these videos.')
+  })
+
+  it('explains an empty tag library instead of showing a blank list', async () => {
+    seed({ tags: [] })
+    render(<BatchActionBar />)
+    await userEvent.click(screen.getByRole('button', { name: /Tags/ }))
+
+    expect(screen.getByText('No tags yet — create them in Settings first.')).toBeInTheDocument()
+  })
+
+  it('leaves the selection alone when the tag write is declined', async () => {
+    const state = seed()
+    mocks.confirm.mockResolvedValue(false)
+    await openTags(state)
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Ski' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Apply to selected' }))
+
+    expect(state.batchUpdateTags).not.toHaveBeenCalled()
+    expect(state.setSelectionMode).not.toHaveBeenCalled()
+  })
+})
+
+describe('BatchActionBar collections dialog', () => {
+  it('creates a collection from the typed name and adds the selection', async () => {
+    const state = seed({ collections: [] })
+    render(<BatchActionBar />)
+    await userEvent.click(screen.getByRole('button', { name: /Collections/ }))
+
+    expect(screen.getByText('No collections yet — type a name below to create one.')).toBeInTheDocument()
+    await userEvent.type(screen.getByPlaceholderText('Or create a new collection'), 'Fresh')
+    await userEvent.click(screen.getByRole('button', { name: 'Add' }))
+
+    await waitFor(() => expect(state.createCollection).toHaveBeenCalledWith('Fresh'))
+    await waitFor(() => expect(state.addToCollection).toHaveBeenCalledWith('new', ['a', 'b']))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Added 2 video(s) to collection "Fresh"', 'success'))
+    expect(state.setSelectionMode).toHaveBeenCalledWith(false)
+  })
+
+  it('refuses a new name that already exists instead of creating a duplicate', async () => {
+    const state = seed({ collections: [{ id: 'c1', name: 'Ski', items: [] }] })
+    render(<BatchActionBar />)
+    await userEvent.click(screen.getByRole('button', { name: /Collections/ }))
+    await userEvent.type(screen.getByPlaceholderText('Or create a new collection'), 'Ski')
+    await userEvent.click(screen.getByRole('button', { name: 'Add' }))
+
+    expect(mocks.toast).toHaveBeenCalledWith('A collection named "Ski" already exists — pick it from the list', 'error')
+    expect(state.createCollection).not.toHaveBeenCalled()
+  })
+
+  it('appends to an existing collection from the radio list', async () => {
+    const state = seed({ collections: [{ id: 'c1', name: 'Ski', items: [{ videoId: 'z' }] }] })
+    render(<BatchActionBar />)
+    await userEvent.click(screen.getByRole('button', { name: /Collections/ }))
+    await userEvent.click(screen.getByRole('radio', { name: /Ski/ }))
+    await userEvent.click(screen.getByRole('button', { name: 'Add' }))
+
+    expect(mocks.confirm.mock.calls[0][0]).toContain('Add 2 video(s) to collection "Ski"?')
+    await waitFor(() => expect(state.addToCollection).toHaveBeenCalledWith('c1', ['a', 'b']))
+  })
+
+  it('reports a failed create and keeps the dialog open', async () => {
+    const state = seed({ collections: [] })
+    state.createCollection.mockRejectedValueOnce(new Error('name taken'))
+    render(<BatchActionBar />)
+    await userEvent.click(screen.getByRole('button', { name: /Collections/ }))
+    await userEvent.type(screen.getByPlaceholderText('Or create a new collection'), 'Fresh')
+    await userEvent.click(screen.getByRole('button', { name: 'Add' }))
+
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Failed to create collection: name taken', 'error'))
+    expect(state.setSelectionMode).not.toHaveBeenCalled()
+    expect(screen.getByText('Add to collection')).toBeInTheDocument()
+  })
+
+  it('reports a failed append', async () => {
+    const state = seed({ collections: [{ id: 'c1', name: 'Ski', items: [] }] })
+    state.addToCollection.mockRejectedValueOnce(new Error('read-only'))
+    render(<BatchActionBar />)
+    await userEvent.click(screen.getByRole('button', { name: /Collections/ }))
+    await userEvent.click(screen.getByRole('radio', { name: /Ski/ }))
+    await userEvent.click(screen.getByRole('button', { name: 'Add' }))
+
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Failed to add to collection: read-only', 'error'))
+  })
+
+  it('creates nothing when the create confirmation is declined', async () => {
+    const state = seed({ collections: [] })
+    mocks.confirm.mockResolvedValue(false)
+    render(<BatchActionBar />)
+    await userEvent.click(screen.getByRole('button', { name: /Collections/ }))
+    await userEvent.type(screen.getByPlaceholderText('Or create a new collection'), 'Fresh')
+    await userEvent.click(screen.getByRole('button', { name: 'Add' }))
+
+    expect(state.createCollection).not.toHaveBeenCalled()
+  })
+})
+
+describe('BatchActionBar legacy conversion outcomes', () => {
+  it('reports a clean queue instead of the skipped-file form', async () => {
+    seed({ videos: [video('a', { codec: 'wmv3' }), video('b', { codec: 'h264' })] })
+    mocks.batchConvert.mockResolvedValueOnce({ queued: 1, skipped: [] })
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Convert to web copy/ }))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('1 video(s) queued for conversion', 'success'))
+  })
+
+  it('queues nothing when the conversion confirmation is declined', async () => {
+    seed({ videos: [video('a', { codec: 'wmv3' })] })
+    mocks.confirm.mockResolvedValue(false)
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Convert to web copy/ }))
+    expect(mocks.batchConvert).not.toHaveBeenCalled()
+  })
+
+  it('hides the local-only conversion from a remote client', () => {
+    mocks.local = false
+    seed({ videos: [video('a', { codec: 'wmv3' })] })
+    render(<BatchActionBar />)
+
+    expect(screen.queryByRole('button', { name: /Convert to web copy/ })).not.toBeInTheDocument()
+  })
+})
+
+describe('BatchActionBar message shaping', () => {
+  it('truncates long keep and permanent-delete lists with an ellipsis', async () => {
+    const state = seed()
+    state.deleteVideos.mockResolvedValueOnce({
+      deleted: [],
+      kept: [
+        { id: 'a', name: 'a.mp4', error: 'locked' },
+        { id: 'b', name: 'b.mp4', error: 'busy' },
+        { id: 'c', name: 'c.mp4', error: 'denied' },
+      ],
+      permanentDeleted: [
+        { id: 'd', name: 'd.mp4' }, { id: 'e', name: 'e.mp4' }, { id: 'f', name: 'f.mp4' },
+      ],
+    })
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Delete' }))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(
+      '3 video(s) were permanently deleted (recycle bin full or auto-evicted): d.mp4, e.mp4 …', 'error',
+    ))
+    expect(mocks.toast).toHaveBeenCalledWith('3 video(s) could not be deleted: locked; busy …', 'error')
+    expect(state.setSelectedVideoIds).toHaveBeenCalledWith(['a', 'b', 'c'])
+  })
+
+  it('clears a rating through the dedicated Clear control', async () => {
+    const state = seed()
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Clear' }))
+    const message = mocks.confirm.mock.calls[0][0] as string
+    expect(message).toContain('Set rating of 2 video(s) to "(clear)"')
+    // An existing rating is counted as lost, and the sample carries the star suffix.
+    expect(message).toContain('1 of them already carry a different rating that this replaces: 3★ (1)')
+    expect(state.batchUpdateMeta).toHaveBeenCalledWith({ a: { rating: 0 }, b: { rating: 0 } })
+  })
 })
