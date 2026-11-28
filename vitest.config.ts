@@ -7,8 +7,8 @@ import react from '@vitejs/plugin-react'
 //
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
-// catch a regression. The numbers below sit under the measured baseline (93.18% statements/lines,
-// 82.9% branches, 76.88% functions after the depth rounds added shots-modal,
+// catch a regression. The numbers below sit under the measured baseline (95.21% statements/lines,
+// 83.58% branches, 79.04% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
 // shortcuts, the household profile switcher, the people trio, the two page
@@ -25,7 +25,10 @@ import react from '@vitejs/plugin-react'
 // functions were the real gap), the collections page's rename / reorder /
 // remove / Play all actions 43.33→87.3 branches, and the player overlays —
 // the recommendation scoring arms plus the finished screen — 70.23→100 /
-// 89.58) and are meant to ratchet upwards as the component
+// 89.58, the scan-path section 68.67→99.4 / 47.22→85.7 functions (the remap
+// dialog's polling, rollback and unmatched list included), and the cache
+// section 73.9→99.8 / 72.97→91.9 functions across every backup, drill,
+// encryption and restore flow) and are meant to ratchet upwards as the component
 // suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
 // mounted by at least one suite, and no file is left mounted-but-barely-driven.
@@ -52,7 +55,7 @@ export default defineConfig({
       // A small margin below the measured baseline keeps the gate meaningful
       // without failing on OS-specific code paths (media queries, storage
       // shims) that only one CI platform exercises.
-      thresholds: { statements: 90, branches: 80, functions: 74, lines: 90 },
+      thresholds: { statements: 92, branches: 81, functions: 76, lines: 92 },
     },
   },
 })
