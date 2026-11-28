@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import type { VideoFile } from '@/lib/types'
 import { defaultFilters } from '@/lib/store/types'
 import { VideoGrid } from './video-grid'
+import { toast } from './ui/toast'
 
 // The library's virtualized windowing layer: sort controls, month grouping,
 // selection mode and the onboarding/empty states all live here. The store is
@@ -33,6 +34,10 @@ const state = vi.hoisted(() => ({
   setSelectedVideoIds: vi.fn(),
   addScanPath: vi.fn().mockResolvedValue(undefined),
   loadMoreVideos: vi.fn().mockResolvedValue(undefined),
+  // The virtualizer normally mounts every row (jsdom has no layout); a test
+  // that needs a scrolled window sets this to the first visible row index.
+  virtualFrom: null as number | null,
+  scrollToOffsetCalls: 0,
 }))
 
 vi.mock('@/lib/store', () => ({
@@ -55,7 +60,12 @@ vi.mock('./video-card', () => ({
   ),
 }))
 vi.mock('./batch-bar', () => ({ BatchActionBar: () => null }))
-vi.mock('./folder-picker', () => ({ FolderPicker: ({ open }: { open: boolean }) => (open ? <div role="dialog">folder picker</div> : null) }))
+vi.mock('./folder-picker', () => ({
+  FolderPicker: ({ open, onPick }: { open: boolean; onPick: (folder: string) => void }) => (
+    open ? <div role="dialog">folder picker<button onClick={() => onPick('C:\\New\\Library')}>pick folder</button></div> : null
+  ),
+}))
+vi.mock('./ui/toast', () => ({ toast: vi.fn() }))
 
 function video(id: string, name: string, lastModified: number | undefined, extra: Partial<VideoFile> = {}): VideoFile {
   return {
@@ -87,6 +97,11 @@ function reset() {
   state.selectedVideoIds = []
   state.videosFullyLoaded = true
   state.monthCounts = {}
+  state.virtualFrom = null
+  state.scrollToOffsetCalls = 0
+  state.loadMoreVideos.mockReset().mockResolvedValue(undefined)
+  state.addScanPath.mockReset().mockResolvedValue(undefined)
+  sessionStorage.clear()
 }
 
 // jsdom has no layout, and @tanstack/react-virtual mounts zero rows for a
@@ -96,10 +111,13 @@ function reset() {
 // honest stub here.
 vi.mock('@tanstack/react-virtual', () => ({
   useVirtualizer: ({ count }: { count: number }) => ({
-    getVirtualItems: () => Array.from({ length: count }, (_unused, index) => ({ index, start: index * 100, key: index })),
+    getVirtualItems: () => {
+      const all = Array.from({ length: count }, (_unused, index) => ({ index, start: index * 100, key: index }))
+      return state.virtualFrom === null ? all : all.slice(state.virtualFrom)
+    },
     getTotalSize: () => count * 100,
     measureElement: () => {},
-    scrollToOffset: () => {},
+    scrollToOffset: () => { state.scrollToOffsetCalls++ },
     scrollToIndex: () => {},
   }),
 }))
@@ -248,5 +266,202 @@ describe('VideoGrid selection', () => {
 
     await userEvent.click(screen.getByRole('button', { name: 'Clear' }))
     expect(state.setSelectedVideoIds).toHaveBeenCalledWith([])
+  })
+})
+
+describe('VideoGrid view modes and windowing', () => {
+  it('renders the list view with one row per video', () => {
+    state.viewMode = 'list'
+    state.filteredVideos = [
+      video('v1', 'a.mp4', Date.UTC(2024, 4, 1)),
+      video('v2', 'b.mp4', Date.UTC(2024, 4, 2)),
+    ]
+    renderGrid()
+
+    expect(screen.getAllByTestId('list-item')).toHaveLength(2)
+    expect(screen.queryAllByTestId('card')).toHaveLength(0)
+  })
+
+  it('floats the month of the first visible row once the header scrolls away', () => {
+    state.filteredVideos = [video('v1', 'a.mp4', Date.UTC(2024, 4, 1))]
+    // Rows are [sort bar, month header, cards]; row 2 is the card row.
+    state.virtualFrom = 2
+    renderGrid()
+
+    expect(screen.getByText('2024-05')).toBeInTheDocument()
+  })
+
+  it('prefetches the next page once the window reaches the loaded edge', async () => {
+    state.videosFullyLoaded = false
+    state.filteredVideos = [video('v1', 'a.mp4', Date.UTC(2024, 4, 1))]
+    renderGrid()
+
+    await waitFor(() => expect(state.loadMoreVideos).toHaveBeenCalled())
+  })
+
+  it('restores the saved scroll position and throttles the writes', () => {
+    sessionStorage.setItem('videovault-library-scroll', '200')
+    state.filteredVideos = [video('v1', 'a.mp4', Date.UTC(2024, 4, 1))]
+    renderGrid()
+
+    const region = screen.getByRole('region', { name: 'Video library' })
+    expect(region.scrollTop).toBe(200)
+
+    region.scrollTop = 400
+    fireEvent.scroll(region)
+    expect(sessionStorage.getItem('videovault-library-scroll')).toBe('400')
+
+    // A second scroll inside the 150ms window is dropped.
+    region.scrollTop = 500
+    fireEvent.scroll(region)
+    expect(sessionStorage.getItem('videovault-library-scroll')).toBe('400')
+  })
+
+  it('drops the saved scroll and jumps to the top when the filters change', async () => {
+    sessionStorage.setItem('videovault-library-scroll', '200')
+    state.filteredVideos = [video('v1', 'a.mp4', Date.UTC(2024, 4, 1))]
+    const { rerender } = renderGrid()
+    expect(state.scrollToOffsetCalls).toBe(0)
+
+    state.filters = { ...defaultFilters, searchQuery: 'sun' }
+    rerender(<MemoryRouter><VideoGrid /></MemoryRouter>)
+
+    await waitFor(() => expect(state.scrollToOffsetCalls).toBe(1))
+    expect(sessionStorage.getItem('videovault-library-scroll')).toBe('0')
+  })
+
+  it('moves focus card to card with the arrow keys and scrolls at the edge', () => {
+    const scrollIntoView = vi.fn()
+    const scrollBy = vi.fn()
+    Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, value: scrollIntoView })
+    Object.defineProperty(Element.prototype, 'scrollBy', { configurable: true, value: scrollBy })
+
+    state.filteredVideos = [
+      video('v1', 'a.mp4', Date.UTC(2024, 4, 1)),
+      video('v2', 'b.mp4', Date.UTC(2024, 4, 2)),
+      video('v3', 'c.mp4', Date.UTC(2024, 4, 3)),
+    ]
+    renderGrid()
+
+    const region = screen.getByRole('region', { name: 'Video library' })
+    const links = screen.getAllByTestId('card')
+    links[0].focus()
+
+    fireEvent.keyDown(region, { key: 'ArrowRight' })
+    expect(document.activeElement).toBe(links[1])
+    expect(scrollIntoView).toHaveBeenCalled()
+
+    fireEvent.keyDown(region, { key: 'ArrowRight' })
+    expect(document.activeElement).toBe(links[2])
+
+    // Past the last mounted card the container scrolls to mount more rows.
+    fireEvent.keyDown(region, { key: 'ArrowRight' })
+    expect(scrollBy).toHaveBeenCalled()
+  })
+
+  it('ignores unrelated keys and cards outside the region', () => {
+    state.filteredVideos = [video('v1', 'a.mp4', Date.UTC(2024, 4, 1))]
+    renderGrid()
+
+    const region = screen.getByRole('region', { name: 'Video library' })
+    fireEvent.keyDown(region, { key: 'Tab' })
+    // Nothing focused: the handler bails out without touching the DOM.
+    fireEvent.keyDown(region, { key: 'ArrowDown' })
+    expect(document.body).toHaveFocus()
+  })
+})
+
+describe('VideoGrid selection ranges', () => {
+  it('selects a range with shift-click', async () => {
+    state.selectionMode = true
+    state.filteredVideos = [
+      video('v1', 'a.mp4', Date.UTC(2024, 4, 1)),
+      video('v2', 'b.mp4', Date.UTC(2024, 4, 2)),
+      video('v3', 'c.mp4', Date.UTC(2024, 4, 3)),
+    ]
+    renderGrid()
+
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Select a.mp4' }))
+    expect(state.setSelectedVideoIds).toHaveBeenLastCalledWith(['v1'])
+
+    // Shift extends from the anchor, not from the last click.
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select c.mp4' }), { shiftKey: true })
+    expect(state.setSelectedVideoIds).toHaveBeenLastCalledWith(['v1', 'v2', 'v3'])
+  })
+
+  it('deselects a card that is already selected', async () => {
+    state.selectionMode = true
+    state.selectedVideoIds = ['v1']
+    state.filteredVideos = [video('v1', 'a.mp4', Date.UTC(2024, 4, 1))]
+    renderGrid()
+
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Select a.mp4' }))
+    expect(state.setSelectedVideoIds).toHaveBeenCalledWith([])
+  })
+
+  it('toggles a card with Enter on its checkbox', () => {
+    state.selectionMode = true
+    state.filteredVideos = [video('v1', 'a.mp4', Date.UTC(2024, 4, 1))]
+    renderGrid()
+
+    const box = screen.getByRole('checkbox', { name: 'Select a.mp4' })
+    box.focus()
+    fireEvent.keyDown(box, { key: 'Enter' })
+    expect(state.setSelectedVideoIds).toHaveBeenCalledWith(['v1'])
+  })
+
+  it('loads every remaining page before selecting the whole scope', async () => {
+    state.selectionMode = true
+    state.videosFullyLoaded = false
+    state.filteredVideos = [
+      video('v1', 'a.mp4', Date.UTC(2024, 4, 1)),
+      video('v2', 'b.mp4', Date.UTC(2024, 4, 2)),
+    ]
+    state.loadMoreVideos.mockImplementation(async () => { state.videosFullyLoaded = true })
+    renderGrid()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Select all 2' }))
+    await waitFor(() => expect(state.setSelectedVideoIds).toHaveBeenCalledWith(['v1', 'v2']))
+    expect(state.loadMoreVideos).toHaveBeenCalled()
+  })
+
+  it('selects what already arrived when the extra pages fail', async () => {
+    state.selectionMode = true
+    state.videosFullyLoaded = false
+    state.filteredVideos = [video('v1', 'a.mp4', Date.UTC(2024, 4, 1))]
+    state.loadMoreVideos.mockRejectedValue(new Error('offline'))
+    renderGrid()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Select all 1' }))
+    await waitFor(() => expect(state.setSelectedVideoIds).toHaveBeenCalledWith(['v1']))
+  })
+})
+
+describe('VideoGrid first-run scanning', () => {
+  it('shows the scan card while the chosen folder is indexed', async () => {
+    state.scanPaths = []
+    const release: { fn?: () => void } = {}
+    state.addScanPath.mockImplementation(() => new Promise<void>(resolve => { release.fn = resolve }))
+    renderGrid()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Choose folder…' }))
+    await userEvent.click(screen.getByRole('button', { name: 'pick folder' }))
+
+    expect(await screen.findByText(/the first scan indexes every file/)).toBeInTheDocument()
+    expect(state.addScanPath).toHaveBeenCalledWith('C:\\New\\Library')
+
+    release.fn?.()
+    await waitFor(() => expect(screen.queryByText(/the first scan indexes every file/)).not.toBeInTheDocument())
+  })
+
+  it('reports a folder the server refused to add', async () => {
+    state.scanPaths = []
+    state.addScanPath.mockRejectedValue(new Error('no permission'))
+    renderGrid()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Choose folder…' }))
+    await userEvent.click(screen.getByRole('button', { name: 'pick folder' }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Could not add folder: no permission', 'error'))
   })
 })

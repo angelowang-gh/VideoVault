@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import type { VideoFile } from '@/lib/types'
@@ -21,6 +21,12 @@ const mocks = vi.hoisted(() => ({
   deleteVideos: vi.fn(),
   revealVideoFile: vi.fn(),
   getVideos: vi.fn(),
+  getRemuxProgress: vi.fn(),
+  convertVideo: vi.fn(),
+  resetRemuxProgress: vi.fn(),
+  getVideoShots: vi.fn(),
+  generateThumbnail: vi.fn(),
+  remuxSubs: {} as Record<string, (progress: { percent: number; speed: number | null; running: boolean; error?: string | null }) => void>,
   local: true,
   device: null as string | null,
   state: {} as Record<string, unknown>,
@@ -32,7 +38,10 @@ vi.mock('@/lib/api', async importOriginal => {
     revealVideoFile: mocks.revealVideoFile,
     getVideos: mocks.getVideos,
     deleteVideos: mocks.deleteVideos,
-    getVideoShots: vi.fn().mockResolvedValue({ shots: [] }),
+    getRemuxProgress: mocks.getRemuxProgress,
+    convertVideo: mocks.convertVideo,
+    getVideoShots: mocks.getVideoShots,
+    generateThumbnail: mocks.generateThumbnail,
   }
   return {
     ...actual,
@@ -46,7 +55,13 @@ vi.mock('@/lib/api', async importOriginal => {
 
 vi.mock('@/lib/store', () => ({ useApp: () => mocks.state }))
 vi.mock('@/lib/device', () => ({ useVideoDevice: () => mocks.device }))
-vi.mock('@/lib/remux-progress', () => ({ subscribeRemuxProgress: () => () => {}, resetRemuxProgress: () => {} }))
+vi.mock('@/lib/remux-progress', () => ({
+  subscribeRemuxProgress: (id: string, cb: (progress: { percent: number; speed: number | null; running: boolean; error?: string | null }) => void) => {
+    mocks.remuxSubs[id] = cb
+    return () => { delete mocks.remuxSubs[id] }
+  },
+  resetRemuxProgress: (...args: unknown[]) => mocks.resetRemuxProgress(...args),
+}))
 vi.mock('./ui/confirm', () => ({ useConfirm: () => ({ confirm: mocks.confirm, dialog: null }) }))
 vi.mock('./ui/toast', () => ({ toast: mocks.toast }))
 vi.mock('./add-to-collection', () => ({ AddToCollectionButton: () => <button type="button">Add to collection</button> }))
@@ -118,6 +133,16 @@ beforeEach(() => {
   mocks.getVideos.mockResolvedValue({ videos: [], nextCursor: undefined })
   mocks.deleteVideos.mockResolvedValue({ deleted: [], kept: [] })
   mocks.revealVideoFile.mockResolvedValue(undefined)
+  mocks.getRemuxProgress.mockResolvedValue({ running: false })
+  mocks.convertVideo.mockResolvedValue(undefined)
+  mocks.getVideoShots.mockResolvedValue({ shots: [] })
+  mocks.generateThumbnail.mockResolvedValue(undefined)
+  for (const key of Object.keys(mocks.remuxSubs)) delete mocks.remuxSubs[key]
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
 })
 
 describe('VideoTagsDialog', () => {
@@ -513,5 +538,267 @@ describe('card shortcuts', () => {
     const row = screen.getByRole('link', { name: /Sunrise\.mp4/ }).closest('div') as HTMLElement
     expect(within(row.parentElement as HTMLElement).getByText('China')).toBeInTheDocument()
     expect(within(row.parentElement as HTMLElement).getByText('Beach')).toBeInTheDocument()
+  })
+
+  it('shows the rating, category chips and tag badges on the card', () => {
+    renderCard(<VideoCard video={video({
+      tagIds: ['t1'],
+      meta: { height: 720, width: 1280, rating: 3, ratingSource: 'user', country: 'China', scene: 'Coast', person: 'Alice', year: 0 },
+    })} />)
+
+    expect(screen.getByText('China')).toBeInTheDocument()
+    expect(screen.getByText('Coast')).toBeInTheDocument()
+    expect(screen.getByText('Alice')).toBeInTheDocument()
+    expect(screen.getByText('Ski')).toBeInTheDocument()
+  })
+
+  it('shows the device label when one is known', () => {
+    mocks.device = 'Pixel 8'
+    renderCard(<VideoCard video={video()} />)
+
+    expect(screen.getByTitle('Pixel 8')).toHaveTextContent('Pixel 8')
+  })
+
+  it('links series episodes to the player with their series key', () => {
+    seed({ seriesInfoByVideoId: new Map([['v1', { key: 'summer trek' }]]) })
+    renderCard(<VideoCard video={video()} />)
+
+    expect(screen.getAllByRole('link').some(link =>
+      link.getAttribute('href') === '/video/v1?series=summer%20trek')).toBe(true)
+  })
+})
+
+describe('legacy codec badge', () => {
+  const legacy = (over: Partial<VideoFile> = {}) => video({
+    name: 'Old.wmv',
+    path: 'C:\\Media\\Old.wmv',
+    extension: 'wmv',
+    meta: { height: 480, width: 640, rating: 0, country: '', scene: '', person: '', codec: 'wmv3' },
+    ...over,
+  })
+
+  it('converts after confirmation and tracks the progress to completion', async () => {
+    const state = seed()
+    renderCard(<VideoCard video={legacy()} />)
+    const badge = screen.getByTitle(/Legacy codec WMV3/)
+
+    await userEvent.click(badge)
+    expect(mocks.confirm.mock.calls[0][0]).toContain('Convert "Old.wmv" to a browser-playable H.264 copy?')
+    expect(mocks.confirm.mock.calls[0][0]).toContain('"Old (web).mp4"')
+
+    await waitFor(() => expect(mocks.convertVideo).toHaveBeenCalledWith('v1'))
+    expect(mocks.resetRemuxProgress).toHaveBeenCalledWith('v1')
+    await waitFor(() => expect(mocks.remuxSubs.v1).toBeDefined())
+
+    act(() => mocks.remuxSubs.v1({ percent: 45, speed: 2.5, running: true }))
+    expect(screen.getByTitle(/Converting to a browser-playable copy — 45% · 2.5x/)).toHaveTextContent('45%')
+
+    act(() => mocks.remuxSubs.v1({ percent: 100, speed: null, running: false }))
+    expect(mocks.toast).toHaveBeenCalledWith('Converted "Old.wmv" — the (web).mp4 copy is ready', 'success')
+    expect(state.refreshVideos).toHaveBeenCalled()
+  })
+
+  it('re-adopts a conversion that is already running server-side', async () => {
+    seed()
+    mocks.getRemuxProgress.mockResolvedValue({ running: true })
+    renderCard(<VideoListItem video={legacy()} />)
+
+    await waitFor(() => expect(screen.getByTitle(/Converting to a browser-playable copy — starting…/)).toBeDisabled())
+    expect(screen.getByTitle(/Converting to a browser-playable copy — starting…/)).toHaveTextContent('WMV3')
+
+    act(() => mocks.remuxSubs.v1({ percent: 20, speed: null, running: false, error: 'ffmpeg died' }))
+    expect(mocks.toast).toHaveBeenCalledWith('Conversion failed: ffmpeg died', 'error')
+  })
+
+  it('does not start a conversion when the confirmation is declined', async () => {
+    seed()
+    mocks.confirm.mockResolvedValue(false)
+    renderCard(<VideoCard video={legacy()} />)
+
+    await userEvent.click(screen.getByTitle(/Legacy codec WMV3/))
+    await waitFor(() => expect(mocks.confirm).toHaveBeenCalled())
+    expect(mocks.convertVideo).not.toHaveBeenCalled()
+    expect(mocks.remuxSubs.v1).toBeUndefined()
+  })
+
+  it('reports a rejected conversion request', async () => {
+    seed()
+    mocks.convertVideo.mockRejectedValue(new Error('ffmpeg is not installed'))
+    renderCard(<VideoCard video={legacy()} />)
+
+    await userEvent.click(screen.getByTitle(/Legacy codec WMV3/))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Conversion failed: ffmpeg is not installed', 'error'))
+  })
+})
+
+describe('list row badges', () => {
+  it('marks an undecodable source instead of offering a conversion', () => {
+    seed()
+    renderCard(<VideoListItem video={video({ meta: { height: 720, width: 1280, rating: 0, country: '', scene: '', person: '', codec: 'wmv3', undecodable: true } })} />)
+
+    expect(screen.getByText('mp4·CORRUPT')).toBeInTheDocument()
+    expect(screen.queryByTitle(/Legacy codec/)).not.toBeInTheDocument()
+  })
+
+  it('shows watched, orientation, duration and tag badges on the row', () => {
+    seed()
+    renderCard(<VideoListItem video={video({
+      tagIds: ['t1'],
+      watch: { position: 30, watched: true, duration: 0, lastPlayedAt: 0 },
+      meta: { height: 720, width: 1280, rating: 2, ratingSource: 'user', country: '', scene: '', person: '', orientation: 'landscape', durationCategory: '1-5min' },
+    })} />)
+
+    expect(screen.getByTitle('Watched')).toBeInTheDocument()
+    expect(screen.getByText('Landscape')).toBeInTheDocument()
+    expect(screen.getByText('1 - 5 min')).toBeInTheDocument()
+    expect(screen.getByText('Ski')).toBeInTheDocument()
+  })
+
+  it('opens the tag dialog from the row actions', async () => {
+    seed()
+    renderCard(<VideoListItem video={video()} />)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Edit tags for Sunrise.mp4' }))
+    expect(await screen.findByRole('heading', { name: /Assign tags & categories/ })).toBeInTheDocument()
+  })
+
+  it('ignores Close while a folder apply is still running', async () => {
+    seed()
+    mocks.confirm.mockReturnValue(new Promise(() => {}))
+    mocks.getVideos.mockResolvedValue({ videos: [video({ id: 'v2', path: 'C:\\Media\\v2.mp4' })], nextCursor: undefined })
+    renderCard(<VideoCard video={video()} />)
+    await openDialog()
+
+    await userEvent.selectOptions(screen.getByLabelText('Country'), 'China')
+    await userEvent.click(screen.getByRole('button', { name: /Apply to folder/ }))
+    await waitFor(() => expect(mocks.confirm).toHaveBeenCalled())
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled()
+
+    // close() bails out while folderBusy, so the dialog stays put.
+    await userEvent.click(screen.getByRole('button', { name: 'Close tag dialog' }))
+    expect(screen.getByRole('heading', { name: /Assign tags & categories/ })).toBeInTheDocument()
+  })
+})
+
+// Module-level thumbnail caches (failed/loaded URLs, the shots list) live for
+// the whole file, so each case below gets its own video id — otherwise one
+// case's failure would pre-seed the placeholder for the next one.
+let thumbSeq = 0
+function freshVideo(over: Partial<VideoFile> = {}) {
+  thumbSeq += 1
+  return video({ id: `t${thumbSeq}`, name: `Clip ${thumbSeq}.mp4`, path: `C:\\Media\\Clip ${thumbSeq}.mp4`, ...over })
+}
+
+describe('thumbnail pipeline', () => {
+  const firstImg = (container: HTMLElement) => container.querySelector('img') as HTMLImageElement
+
+  it('drops the spinner once the image decodes', () => {
+    const { container } = renderCard(<VideoCard video={freshVideo()} />)
+    const img = firstImg(container)
+    expect(container.querySelector('.animate-spin')).toBeInTheDocument()
+
+    fireEvent.load(img)
+    expect(container.querySelector('.animate-spin')).not.toBeInTheDocument()
+    expect(img.className).toContain('opacity-100')
+    // A second mount of the same card shows the decoded image without a spinner.
+  })
+
+  it('shows a placeholder on a LAN client without asking the host to generate', () => {
+    mocks.local = false
+    const { container } = renderCard(<VideoCard video={freshVideo()} />)
+
+    fireEvent.error(firstImg(container))
+    expect(container.querySelector('img')).toBeNull()
+    expect(mocks.generateThumbnail).not.toHaveBeenCalled()
+  })
+
+  it('asks the host to generate a missing thumbnail, retrying exactly once', async () => {
+    mocks.local = true
+    const { container } = renderCard(<VideoCard video={freshVideo()} />)
+
+    fireEvent.error(firstImg(container))
+    await waitFor(() => expect(mocks.generateThumbnail).toHaveBeenCalledTimes(1))
+
+    // The retry token bumps and a fresh request goes out; a second failure
+    // settles as failed instead of asking the server again.
+    fireEvent.error(firstImg(container))
+    expect(container.querySelector('img')).toBeNull()
+    expect(mocks.generateThumbnail).toHaveBeenCalledTimes(1)
+  })
+
+  it('queues thumbnails past the concurrency cap', () => {
+    const { container } = render(
+      <MemoryRouter>
+        {[0, 1, 2, 3, 4].map(index => <VideoCard key={index} video={freshVideo()} />)}
+      </MemoryRouter>,
+    )
+    expect(container.querySelectorAll('img')).toHaveLength(5)
+  })
+
+  it('previews shots on hover, advances them and clears on leave', async () => {
+    vi.useFakeTimers()
+    class InstantImage {
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      private _src = ''
+      set src(value: string) { this._src = value; void Promise.resolve().then(() => this.onload?.()) }
+      get src() { return this._src }
+    }
+    vi.stubGlobal('Image', InstantImage)
+    mocks.getVideoShots.mockResolvedValue({ shots: [{ url: '/api/shots/a.jpg' }, { url: '/api/shots/b.jpg' }] })
+
+    const { container } = renderCard(<VideoCard video={freshVideo()} />)
+    const img = firstImg(container)
+    fireEvent.mouseEnter(img.parentElement!)
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(600) })
+    const shots = Array.from(container.querySelectorAll('img'))
+    expect(shots).toHaveLength(2)
+    expect((shots[1] as HTMLImageElement).getAttribute('src')).toBe('/api/shots/a.jpg')
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect((Array.from(container.querySelectorAll('img'))[1] as HTMLImageElement).getAttribute('src')).toBe('/api/shots/b.jpg')
+
+    fireEvent.mouseLeave(img.parentElement!)
+    expect(container.querySelectorAll('img')).toHaveLength(1)
+  })
+
+  it('does not preview a video whose shots list is empty', async () => {
+    vi.useFakeTimers()
+    const { container } = renderCard(<VideoCard video={freshVideo()} />)
+    fireEvent.mouseEnter(firstImg(container).parentElement!)
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(600) })
+    expect(container.querySelectorAll('img')).toHaveLength(1)
+    expect(mocks.getVideoShots).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('card and row details', () => {
+  it('renders a landscape icon, an inherited rating and an unknown-length progress bar', () => {
+    const { container } = renderCard(<VideoCard video={video({
+      watch: { position: 30, watched: false, duration: 0, lastPlayedAt: 0 },
+      meta: { height: 720, width: 1280, rating: 4, ratingSource: 'folder', country: '', scene: '', person: '', orientation: 'landscape' },
+    })} />)
+
+    expect(screen.getByText('Landscape')).toBeInTheDocument()
+    expect(screen.getByRole('img', { name: /4 of 5 stars, inherited from the folder default/ }))
+      .toHaveAttribute('title', 'Rating inherited from the folder default')
+    const bar = screen.getByTitle(/Stopped at/) as HTMLElement
+    // No duration recorded: a flat 8% nub instead of a division by zero.
+    expect((bar.firstElementChild as HTMLElement).style.width).toBe('8%')
+    expect(container).toBeTruthy()
+  })
+
+  it('links a series episode row with its series key', () => {
+    seed({ seriesInfoByVideoId: new Map([['v1', { key: 'summer trek' }]]) })
+    renderCard(<VideoListItem video={video()} />)
+
+    expect(screen.getAllByRole('link').some(link => link.getAttribute('href') === '/video/v1?series=summer%20trek')).toBe(true)
+  })
+
+  it('shows the portrait icon on the list row', () => {
+    renderCard(<VideoListItem video={video({ meta: { height: 1280, width: 720, rating: 0, country: '', scene: '', person: '', orientation: 'portrait' } })} />)
+    expect(screen.getByText('Portrait')).toBeInTheDocument()
   })
 })
