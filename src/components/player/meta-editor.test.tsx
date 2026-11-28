@@ -15,6 +15,9 @@ const mocks = vi.hoisted(() => ({
   updateCountries: vi.fn(),
   updateScenes: vi.fn(),
   updatePersons: vi.fn(),
+  tags: [] as Array<{ id: string; name: string; color: string }>,
+  persons: [] as string[],
+  videos: [] as VideoFile[],
   flags: { manage: true },
 }))
 
@@ -24,20 +27,17 @@ vi.mock('@/lib/api', () => ({
 
 vi.mock('@/lib/store', () => ({
   useApp: () => ({
-    tags: [
-      { id: 't1', name: '4K', color: '#fff' },
-      { id: 't2', name: 'HD', color: '#000' },
-    ],
+    tags: mocks.tags,
     updateVideoTags: (...args: unknown[]) => mocks.updateVideoTags(...args),
     updateVideoMeta: (...args: unknown[]) => mocks.updateVideoMeta(...args),
     countries: ['CN'],
     scenes: [],
-    persons: [],
+    persons: mocks.persons,
     updateCountries: (...args: unknown[]) => mocks.updateCountries(...args),
     updateScenes: (...args: unknown[]) => mocks.updateScenes(...args),
     updatePersons: (...args: unknown[]) => mocks.updatePersons(...args),
     faceClusters: [],
-    videos: [video],
+    videos: mocks.videos,
     setVideoWatched: (...args: unknown[]) => mocks.setVideoWatched(...args),
   }),
 }))
@@ -63,6 +63,12 @@ const onUnwatch = vi.fn()
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.flags.manage = true
+  mocks.tags = [
+    { id: 't1', name: '4K', color: 'red' },
+    { id: 't2', name: 'HD', color: 'blue' },
+  ]
+  mocks.persons = []
+  mocks.videos = [video]
   mocks.updateVideoMeta.mockResolvedValue(undefined)
   mocks.updateVideoTags.mockResolvedValue(undefined)
   mocks.setVideoWatched.mockResolvedValue(undefined)
@@ -136,5 +142,103 @@ describe('MetaEditor', () => {
     expect(screen.queryByRole('button', { name: /Country/ })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '+ Add Tag' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '+ Add synopsis' })).not.toBeInTheDocument()
+  })
+
+  it('removes a tag only after confirmation', async () => {
+    render(<MetaEditor video={video} onUnwatch={onUnwatch} />)
+    const badge = screen.getByText('4K').closest('span') as HTMLElement
+    await userEvent.click(within(badge).getByRole('button'))
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    await waitFor(() => expect(mocks.updateVideoTags).toHaveBeenCalledWith('v1', []))
+  })
+
+  it('keeps the tag when the removal is declined', async () => {
+    render(<MetaEditor video={video} onUnwatch={onUnwatch} />)
+    const badge = screen.getByText('4K').closest('span') as HTMLElement
+    await userEvent.click(within(badge).getByRole('button'))
+    await userEvent.click(await screen.findByRole('button', { name: 'Cancel' }))
+
+    expect(mocks.updateVideoTags).not.toHaveBeenCalled()
+  })
+
+  it('surfaces a failed tag write', async () => {
+    mocks.updateVideoTags.mockRejectedValueOnce(new Error('library locked'))
+    render(<MetaEditor video={video} onUnwatch={onUnwatch} />)
+    const badge = screen.getByText('4K').closest('span') as HTMLElement
+    await userEvent.click(within(badge).getByRole('button'))
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Couldn't save tags: library locked", 'error'))
+  })
+
+  it('says there are no tags at all', () => {
+    mocks.tags = []
+    render(<MetaEditor video={{ ...video, tagIds: [] } as unknown as VideoFile} onUnwatch={onUnwatch} />)
+
+    expect(screen.getByText('No tags available')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '+ Add Tag' })).not.toBeInTheDocument()
+  })
+
+  it('writes every classification field from its popover', async () => {
+    mocks.persons = ['Alice']
+    mocks.videos = [{ ...video, meta: { ...video.meta, studio: 'Pixar' } } as unknown as VideoFile]
+    render(<MetaEditor video={video} onUnwatch={onUnwatch} />)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Country' }))
+    await userEvent.click(screen.getByRole('button', { name: 'CN' }))
+    await waitFor(() => expect(mocks.updateVideoMeta).toHaveBeenCalledWith('v1', { country: 'CN' }))
+
+    // A scene that is not in the library yet: adding the option writes it too.
+    await userEvent.click(screen.getByRole('button', { name: 'Scene' }))
+    await userEvent.type(screen.getByPlaceholderText('New scene'), 'Beach')
+    await userEvent.click(screen.getByRole('button', { name: 'Add' }))
+    await waitFor(() => expect(mocks.updateScenes).toHaveBeenCalledWith(['Beach']))
+    await waitFor(() => expect(mocks.updateVideoMeta).toHaveBeenCalledWith('v1', { scene: 'Beach' }))
+
+    await userEvent.click(screen.getByRole('button', { name: 'Person' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Alice' }))
+    await waitFor(() => expect(mocks.updateVideoMeta).toHaveBeenCalledWith('v1', { person: 'Alice' }))
+
+    await userEvent.click(screen.getByRole('button', { name: 'Studio' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Pixar' }))
+    await waitFor(() => expect(mocks.updateVideoMeta).toHaveBeenCalledWith('v1', { studio: 'Pixar' }))
+  })
+
+  it('adds a cast member', async () => {
+    render(<MetaEditor video={video} onUnwatch={onUnwatch} />)
+    expect(screen.getByText('No cast')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: '+ Add cast' }))
+    await userEvent.type(screen.getByPlaceholderText('Name'), 'Bob{Enter}')
+    await waitFor(() => expect(mocks.updateVideoMeta).toHaveBeenCalledWith('v1', { cast: ['Bob'] }))
+  })
+
+  it('removes a cast member', async () => {
+    const withCast = { ...video, meta: { ...video.meta, cast: ['Bob', 'Alice'] } } as unknown as VideoFile
+    render(<MetaEditor video={withCast} onUnwatch={onUnwatch} />)
+
+    await userEvent.click(screen.getByTitle('Remove Bob'))
+    await waitFor(() => expect(mocks.updateVideoMeta).toHaveBeenCalledWith('v1', { cast: ['Alice'] }))
+  })
+
+  it('saves the synopsis when the editor loses focus', async () => {
+    render(<MetaEditor video={video} onUnwatch={onUnwatch} />)
+
+    await userEvent.click(screen.getByRole('button', { name: '+ Add synopsis' }))
+    const area = screen.getByPlaceholderText('Synopsis')
+    await userEvent.type(area, 'A quiet film.')
+    await userEvent.tab()
+
+    await waitFor(() => expect(mocks.updateVideoMeta).toHaveBeenCalledWith('v1', { synopsis: 'A quiet film.' }))
+  })
+
+  it('draws hand-set stars solid instead of the folder default', () => {
+    const hand = { ...video, meta: { ...video.meta, rating: 4, ratingSource: 'user' } } as unknown as VideoFile
+    render(<MetaEditor video={hand} onUnwatch={onUnwatch} />)
+
+    // No "inherited" hint: the rating is the user's own.
+    expect(screen.queryByTitle(/Inherited from the folder default/)).not.toBeInTheDocument()
+    expect(screen.getByText('Unwatched')).toBeInTheDocument()
   })
 })

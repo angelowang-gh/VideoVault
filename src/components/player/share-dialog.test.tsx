@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ShareButton } from './share-dialog'
 import type { CreatedShareLink, ShareLink } from '@/lib/types'
@@ -127,5 +127,70 @@ describe('ShareButton / ShareDialog', () => {
     await openDialog()
 
     expect(await screen.findByText('No active share links.')).toBeInTheDocument()
+  })
+
+  it('passes the download switch and a typed password to the server', async () => {
+    await openDialog()
+
+    await userEvent.click(screen.getByLabelText('Allow downloading a copy'))
+    await userEvent.type(screen.getByPlaceholderText('4–64 characters'), 'secret1')
+    await userEvent.click(screen.getByRole('button', { name: /Create link/ }))
+
+    await waitFor(() => expect(createShareLink).toHaveBeenCalledWith('v1', 7, { allowDownload: false, password: 'secret1' }))
+    // The password box is cleared once the link is minted.
+    expect(screen.getByPlaceholderText('4–64 characters')).toHaveValue('')
+  })
+
+  it('reports a clipboard rejection instead of claiming a copy', async () => {
+    writeText.mockRejectedValueOnce(new Error('denied'))
+    await openDialog()
+
+    await userEvent.click(screen.getByRole('button', { name: /Create link/ }))
+    await userEvent.click(await screen.findByRole('button', { name: /Copy/ }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Copy failed — select the link and copy it manually', 'error'))
+    expect(toast).not.toHaveBeenCalledWith('Link copied', 'success')
+  })
+
+  it('reports a failed revoke and keeps the row', async () => {
+    listShareLinks.mockResolvedValue([link()])
+    revokeShareLink.mockRejectedValueOnce(new Error('already gone'))
+    await openDialog()
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Revoke this link' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('already gone', 'error'))
+    expect(screen.getAllByRole('button', { name: 'Revoke this link' })).toHaveLength(1)
+  })
+
+  it('marks links that cannot be downloaded or need a password', async () => {
+    listShareLinks.mockResolvedValue([link({ allowDownload: false }), link({ id: 's3', hasPassword: true })])
+    await openDialog()
+
+    expect(await screen.findByText('no download')).toBeInTheDocument()
+    expect(await screen.findByText('password')).toBeInTheDocument()
+  })
+
+  it('selects the whole link when the read-only box takes focus', async () => {
+    await openDialog()
+
+    await userEvent.click(screen.getByRole('button', { name: /Create link/ }))
+    const shown = await screen.findByLabelText('Share link') as HTMLInputElement
+    shown.setSelectionRange(1, 1)
+    fireEvent.focus(shown)
+
+    expect(shown.selectionStart).toBe(0)
+    expect(shown.selectionEnd).toBe(shown.value.length)
+  })
+
+  it('closes from the Close button and from the backdrop', async () => {
+    const dialog = await openDialog()
+
+    await userEvent.click(screen.getByText('Share this video'))
+    expect(screen.getByRole('dialog', { name: 'Share Clip.mp4' })).toBeInTheDocument()
+
+    await userEvent.click(dialog)
+    expect(screen.queryByRole('dialog', { name: 'Share Clip.mp4' })).not.toBeInTheDocument()
   })
 })
