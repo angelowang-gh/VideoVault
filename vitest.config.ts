@@ -7,17 +7,19 @@ import react from '@vitejs/plugin-react'
 //
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
-// catch a regression. The numbers below sit under the measured baseline (76.25% statements/lines,
-// 75.81% branches, 61.68% functions after the depth rounds added shots-modal,
+// catch a regression. The numbers below sit under the measured baseline (79.16% statements/lines,
+// 76.67% branches, 64.63% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
-// shortcuts, and the household profile switcher) and are meant to ratchet
-// upwards as the component suite grows — they are deliberately not a target.
+// shortcuts, the household profile switcher, and the people trio — name
+// suggestions, add-to-collection and the saved-filter panel, each of which went
+// from under 30% to 100% statements) and are meant to ratchet upwards as the
+// component suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
 // mounted by at least one suite. What to watch next is depth, not breadth — the
-// untested branches inside the heavy interactive surfaces (people-page,
-// person-collection, smart-filters, video-player and the app shell still sit
-// between 27% and 60%).
+// untested branches inside the heavy interactive surfaces (people-page and
+// video-player still sit near 42% and 50% statements, and the app shell plus
+// the layout tree carry the lowest branch ratios in the project).
 export default defineConfig({
   plugins: [react()],
   resolve: {
@@ -35,7 +37,7 @@ export default defineConfig({
       // A small margin below the measured baseline keeps the gate meaningful
       // without failing on OS-specific code paths (media queries, storage
       // shims) that only one CI platform exercises.
-      thresholds: { statements: 73, branches: 73, functions: 59, lines: 73 },
+      thresholds: { statements: 76, branches: 74, functions: 61, lines: 76 },
     },
   },
 })
