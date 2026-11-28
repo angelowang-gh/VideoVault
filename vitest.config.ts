@@ -7,8 +7,8 @@ import react from '@vitejs/plugin-react'
 //
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
-// catch a regression. The numbers below sit under the measured baseline (99.38% statements/lines,
-// 89.06% branches, 91.04% functions after the depth rounds added shots-modal,
+// catch a regression. The numbers below sit under the measured baseline (99.39% statements/lines,
+// 89.3% branches, 91.33% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
 // shortcuts, the household profile switcher, the people trio, the two page
@@ -96,7 +96,12 @@ import react from '@vitejs/plugin-react'
 // the cast field's cancel and empty-name paths) and the offline section
 // 97.92→100 / 80.77→100 / 100 (a list that cannot be read, a cancelled bulk
 // removal, both non-error rejections, the kilobyte/gigabyte formatting and a
-// missing storage estimate)
+// missing storage estimate), then the tag suggestions dialog 99.24→100 /
+// 79.59→96.49 / 87.5→100 (re-checking a row, Escape, the backdrop, Cancel, both
+// non-error rejections, the singular and plural copies and a preview that settles
+// after unmount) and the collection dropdown 100 / 80.65→88.23 / 87.5→100
+// (downward and flipped placement, a scroll inside the panel versus a resize,
+// a create with no videos picked, the in-flight row spinner and the footer close)
 // and are meant to ratchet upwards as the component
 // suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
