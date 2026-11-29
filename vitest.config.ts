@@ -7,8 +7,8 @@ import react from '@vitejs/plugin-react'
 //
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
-// catch a regression. The numbers below sit under the measured baseline (99.48% statements/lines,
-// 91.21% branches, 94.83% functions after the depth rounds added shots-modal,
+// catch a regression. The numbers below sit under the measured baseline (99.54% statements/lines,
+// 91.49% branches, 95.71% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
 // shortcuts, the household profile switcher, the people trio, the two page
@@ -167,7 +167,19 @@ import react from '@vitejs/plugin-react'
 // confirmations, a delta naming a row this window does not hold, the ring-reset
 // full refresh, the whole-library series census and the query total while
 // another page streams in, plus the convergence refetch that survives a
-// hiccup and stops once the loaded window is covered), all of which
+// hiccup and stops once the loaded window is covered), then the video card
+// 99.23→99.8 / 88.16→91.2 / 89.23→100 (Escape, the backdrop and a keystroke
+// swallowed by the tag dialog, a draft tag recoloured in place and dropped with
+// Cancel edit, the shots strip opened and closed from both the tile and the
+// row, a cached thumbnail that skips the load queue, the host-only generation
+// retry that appends its cache-buster to the existing query and gives up after
+// one try, a shots lookup that fails or comes back empty and is cached as such,
+// a hover loop that survives an image which only ever errors, and the
+// duplicate-visibility observer registering once while on screen and
+// unregistering on exit or unmount) and the grid 99.23→99.8 / 85.11→86.93 /
+// 93.33→100 (closing the folder picker without choosing, the ascending
+// direction mark, month grouping switched off from the bar, and the vertical
+// arrow keys that scroll the window when no mounted card is left), all of which
 // are meant to ratchet upwards as the component
 // suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
@@ -195,7 +207,7 @@ export default defineConfig({
       // A small margin below the measured baseline keeps the gate meaningful
       // without failing on OS-specific code paths (media queries, storage
       // shims) that only one CI platform exercises.
-      thresholds: { statements: 96, branches: 87, functions: 91, lines: 96 },
+      thresholds: { statements: 96, branches: 88, functions: 92, lines: 96 },
     },
   },
 })

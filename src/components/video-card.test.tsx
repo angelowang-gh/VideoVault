@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import type { VideoFile } from '@/lib/types'
@@ -21,6 +21,18 @@ const store = vi.hoisted(() => ({
   setVideoCover: vi.fn(),
   createCollection: vi.fn(),
   addToCollection: vi.fn(),
+  // A card registers itself with this once the observer reports it on screen;
+  // the returned function is the unregister handle.
+  registerVisibleDuplicateVideo: vi.fn((_id: string) => () => {}),
+}))
+
+// The API surface is a per-key generator: each property is a fresh resolved
+// stub, so a test only has to override the call it actually exercises.
+const apiStory = vi.hoisted(() => ({
+  getVideoShots: vi.fn().mockResolvedValue({ shots: [], version: 1, mode: 'random' }),
+  getVideoFaces: vi.fn().mockResolvedValue({ faces: [] }),
+  generateThumbnail: vi.fn().mockResolvedValue({ generated: true }),
+  localClient: false,
 }))
 
 vi.mock('@/lib/store', () => ({
@@ -44,7 +56,7 @@ vi.mock('@/lib/store', () => ({
     setVideoCover: store.setVideoCover,
     createCollection: store.createCollection,
     addToCollection: store.addToCollection,
-    registerVisibleDuplicateVideo: () => () => {},
+    registerVisibleDuplicateVideo: store.registerVisibleDuplicateVideo,
     collections: [],
     videos: [],
     filteredVideos: [],
@@ -52,11 +64,20 @@ vi.mock('@/lib/store', () => ({
 }))
 
 vi.mock('@/lib/api', () => ({
-  api: new Proxy({}, { get: () => vi.fn().mockResolvedValue({}) }),
+  api: new Proxy({}, {
+    get: (_target, key: string) => {
+      if (key === 'getVideoShots') return apiStory.getVideoShots
+      if (key === 'getVideoFaces') return apiStory.getVideoFaces
+      if (key === 'generateThumbnail') return apiStory.generateThumbnail
+      return vi.fn().mockResolvedValue({})
+    },
+  }),
   ApiError: class extends Error {},
-  isLocalClient: false,
+  // A getter, not a value: only the host machine may ask the server to build
+  // a missing thumbnail, and a test needs to switch that role on.
+  get isLocalClient() { return apiStory.localClient },
   canManage: () => true,
-  getThumbnailUrl: (videoId: string) => `/api/thumbnails/${videoId}`,
+  getThumbnailUrl: (videoId: string, coverVersion?: number) => `/api/thumbnails/${videoId}${coverVersion ? `?v=${coverVersion}` : ''}`,
   getCoverUrl: (videoId: string) => `/api/covers/${videoId}`,
 }))
 
@@ -87,6 +108,12 @@ beforeEach(() => {
   vi.clearAllMocks()
   store.tags = []
   store.seriesInfoByVideoId = new Map()
+  apiStory.localClient = false
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
 })
 
 describe('VideoCard', () => {
@@ -168,6 +195,195 @@ describe('VideoListItem', () => {
 
     expect(screen.getByRole('link', { name: /Sunrise\.mp4/ })).toHaveAttribute('href', '/video/v1')
     expect(screen.getByText('5 MB')).toBeInTheDocument()
+  })
+})
+
+describe('VideoCard dialog exits', () => {
+  const openTagDialog = async () => {
+    await userEvent.click(screen.getByRole('button', { name: 'Edit tags for Sunrise.mp4' }))
+    return screen.findByRole('dialog', { name: /Assign tags & categories/ })
+  }
+
+  it('closes the tag dialog on Escape, on the backdrop and without leaking its keys', async () => {
+    renderCard(<VideoCard video={video()} />)
+
+    const dialog = await openTagDialog()
+    // The page behind the dialog owns global shortcuts; the shell must swallow
+    // keydown so pressing a key while tagging does not also drive the library.
+    const behindTheDialog = vi.fn()
+    window.addEventListener('keydown', behindTheDialog)
+    fireEvent.keyDown(dialog, { key: 'a' })
+    window.removeEventListener('keydown', behindTheDialog)
+    expect(behindTheDialog).not.toHaveBeenCalled()
+
+    const cancel = new Event('cancel', { cancelable: true })
+    expect(dialog.dispatchEvent(cancel)).toBe(false)
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+
+    const again = await openTagDialog()
+    fireEvent.click(again)
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+  })
+
+  it('recolours a draft tag and abandons it with Cancel edit', async () => {
+    renderCard(<VideoCard video={video()} />)
+
+    await openTagDialog()
+    await userEvent.click(screen.getByRole('button', { name: 'New tag' }))
+    expect(screen.getByText('Create a custom tag')).toBeInTheDocument()
+
+    const colours = screen.getByRole('group', { name: 'Tag color' })
+    const green = within(colours).getByRole('button', { name: 'green' })
+    await userEvent.click(green)
+    expect(green).toHaveAttribute('aria-pressed', 'true')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel edit' }))
+    expect(screen.queryByText('Create a custom tag')).not.toBeInTheDocument()
+  })
+
+  it('opens and closes the shots strip from the card and from the row', async () => {
+    const card = renderCard(<VideoCard video={video()} />)
+    await userEvent.click(screen.getByRole('button', { name: 'Shots' }))
+    expect(await screen.findByRole('dialog', { name: 'Video shots' })).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Close shots' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    card.unmount()
+
+    renderCard(<VideoListItem video={video()} />)
+    await userEvent.click(screen.getByRole('button', { name: 'Shots' }))
+    expect(await screen.findByRole('dialog', { name: 'Video shots' })).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Close shots' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+
+    const tagDialog = await openTagDialog()
+    fireEvent.click(tagDialog)
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+  })
+})
+
+describe('VideoCard thumbnail pipeline', () => {
+  it('mounts an already-cached thumbnail without queueing it again', async () => {    const first = renderCard(<VideoCard video={video({ id: 'cache-1' })} />)
+    const img = first.container.querySelector('img')!
+    await waitFor(() => expect(img).toHaveAttribute('src', '/api/thumbnails/cache-1'))
+    fireEvent.load(img)
+    expect(img.className).toContain('opacity-100')
+    first.unmount()
+
+    const second = renderCard(<VideoCard video={video({ id: 'cache-1' })} />)
+    const cached = second.container.querySelector('img')!
+    expect(cached).toHaveAttribute('src', '/api/thumbnails/cache-1')
+    expect(cached.className).toContain('opacity-100')
+  })
+
+  it('asks the host to build a missing thumbnail, retries once, then gives up', async () => {
+    apiStory.localClient = true
+    const { container } = renderCard(
+      <VideoCard video={video({ id: 'heal-1', meta: { height: 720, width: 1280, cover: { version: 2, shotIndex: 0, shotVersion: 1 } } as VideoFile['meta'] })} />,
+    )
+    const img = container.querySelector('img')!
+    await waitFor(() => expect(img).toHaveAttribute('src', '/api/thumbnails/heal-1?v=2'))
+
+    fireEvent.error(img)
+    expect(apiStory.generateThumbnail).toHaveBeenCalledWith('heal-1')
+    // The retry reuses the URL with a cache-busting token appended to the
+    // existing query string rather than starting a second one.
+    await waitFor(() => expect(img).toHaveAttribute('src', '/api/thumbnails/heal-1?v=2&retry=1'))
+
+    // A second failure is terminal: the card only tries generation once per mount.
+    fireEvent.error(img)
+    await waitFor(() => expect(container.querySelector('img')).toBeNull())
+    expect(apiStory.generateThumbnail).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the placeholder when the shots lookup fails or comes back empty', async () => {
+    vi.useFakeTimers()
+    apiStory.getVideoShots.mockRejectedValueOnce(new Error('shots offline'))
+
+    const { container } = renderCard(<VideoCard video={video({ id: 'hover-1' })} />)
+    const thumb = container.querySelector('img')!
+    await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+    const surface = thumb.parentElement!
+
+    fireEvent.mouseEnter(surface)
+    await act(async () => { await vi.advanceTimersByTimeAsync(700) })
+
+    expect(apiStory.getVideoShots).toHaveBeenCalledWith('hover-1')
+    expect(container.querySelector('img[src^="/api/shots/"]')).toBeNull()
+
+    // A failed lookup is cached as "no shots", so a second hover asks again only
+    // after the cache entry is dropped — it must not re-request here.
+    fireEvent.mouseLeave(surface)
+    fireEvent.mouseEnter(surface)
+    await act(async () => { await vi.advanceTimersByTimeAsync(700) })
+    expect(apiStory.getVideoShots).toHaveBeenCalledTimes(1)
+    expect(container.querySelector('img[src^="/api/shots/"]')).toBeNull()
+  })
+
+  it('steps through shots on hover even when the image never fires onload', async () => {
+    vi.useFakeTimers()
+    // jsdom never loads images: resolve on the error path instead, which is the
+    // branch the preview loop has to tolerate.
+    vi.stubGlobal('Image', class {
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      set src(_value: string) { queueMicrotask(() => this.onerror?.()) }
+    })
+    apiStory.getVideoShots.mockResolvedValueOnce({
+      shots: [{ index: 0, url: '/api/shots/0.jpg' }, { index: 1, url: '/api/shots/1.jpg' }],
+      version: 1,
+      mode: 'random',
+    })
+
+    const { container } = renderCard(<VideoCard video={video({ id: 'hover-2' })} />)
+    const thumb = container.querySelector('img')!
+    await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+    const surface = thumb.parentElement!
+
+    fireEvent.mouseEnter(surface)
+    await act(async () => { await vi.advanceTimersByTimeAsync(700) })
+    expect(container.querySelector('img[src="/api/shots/0.jpg"]')).not.toBeNull()
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(600) })
+    expect(container.querySelector('img[src="/api/shots/1.jpg"]')).not.toBeNull()
+
+    fireEvent.mouseLeave(surface)
+    expect(surface.className).not.toContain('preview-active')
+    expect(container.querySelector('img[src="/api/shots/1.jpg"]')).toBeNull()
+  })
+})
+
+describe('VideoCard duplicate visibility', () => {
+  class FakeObserver {
+    static last: ((entries: Array<{ isIntersecting: boolean; intersectionRatio: number }>) => void) | null = null
+    constructor(callback: (entries: Array<{ isIntersecting: boolean; intersectionRatio: number }>) => void) {
+      FakeObserver.last = callback
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+
+  it('registers once while visible and unregisters when it scrolls away', async () => {
+    vi.stubGlobal('IntersectionObserver', FakeObserver)
+    const unregister = vi.fn()
+    store.registerVisibleDuplicateVideo.mockImplementation(() => unregister)
+
+    const { unmount } = renderCard(<VideoCard video={video({ id: 'dup-1' })} />)
+    await waitFor(() => expect(FakeObserver.last).not.toBeNull())
+
+    act(() => { FakeObserver.last!([{ isIntersecting: true, intersectionRatio: 0.4 }]) })
+    expect(store.registerVisibleDuplicateVideo).toHaveBeenCalledWith('dup-1')
+
+    // Still on screen: the observer fires again on scroll but the handle is
+    // already held, so it must not register a second copy.
+    act(() => { FakeObserver.last!([{ isIntersecting: true, intersectionRatio: 0.6 }]) })
+    expect(store.registerVisibleDuplicateVideo).toHaveBeenCalledTimes(1)
+
+    act(() => { FakeObserver.last!([{ isIntersecting: false, intersectionRatio: 0.6 }]) })
+    expect(unregister).toHaveBeenCalledTimes(1)
+
+    unmount()
+    expect(unregister).toHaveBeenCalledTimes(1)
   })
 })
 

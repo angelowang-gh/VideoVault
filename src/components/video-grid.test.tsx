@@ -61,8 +61,16 @@ vi.mock('./video-card', () => ({
 }))
 vi.mock('./batch-bar', () => ({ BatchActionBar: () => null }))
 vi.mock('./folder-picker', () => ({
-  FolderPicker: ({ open, onPick }: { open: boolean; onPick: (folder: string) => void }) => (
-    open ? <div role="dialog">folder picker<button onClick={() => onPick('C:\\New\\Library')}>pick folder</button></div> : null
+  FolderPicker: ({ open, onClose, onPick }: { open: boolean; onClose: () => void; onPick: (folder: string) => void }) => (
+    open
+      ? (
+        <div role="dialog">
+          folder picker
+          <button onClick={() => onPick('C:\\New\\Library')}>pick folder</button>
+          <button onClick={onClose}>close picker</button>
+        </div>
+      )
+      : null
   ),
 }))
 vi.mock('./ui/toast', () => ({ toast: vi.fn() }))
@@ -463,5 +471,67 @@ describe('VideoGrid first-run scanning', () => {
     await userEvent.click(screen.getByRole('button', { name: 'pick folder' }))
 
     await waitFor(() => expect(toast).toHaveBeenCalledWith('Could not add folder: no permission', 'error'))
+  })
+
+  it('closes the folder picker without choosing anything', async () => {
+    state.scanPaths = []
+    renderGrid()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Choose folder…' }))
+    expect(screen.getByRole('dialog')).toHaveTextContent('folder picker')
+    await userEvent.click(screen.getByRole('button', { name: 'close picker' }))
+
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(state.addScanPath).not.toHaveBeenCalled()
+  })
+})
+
+describe('VideoGrid sort bar and keyboard rails', () => {
+  it('shows the arrow that matches the active direction', () => {
+    state.filteredVideos = [video('v1', 'a.mp4', Date.UTC(2024, 4, 1))]
+    state.sortField = 'date'
+    state.sortDirection = 'asc'
+    renderGrid()
+
+    const dateSort = screen.getByRole('button', { name: 'Date' })
+    // The label is plain text; the only svg in the button is the direction mark.
+    expect(dateSort.querySelector('svg')?.getAttribute('class')).toContain('lucide-arrow-up')
+  })
+
+  it('turns month grouping off from the sort bar when the order allows it', async () => {
+    state.filteredVideos = [video('v1', 'a.mp4', Date.UTC(2024, 4, 1))]
+    state.sortField = 'date'
+    renderGrid()
+
+    const toggle = screen.getByRole('button', { name: 'Group by month' })
+    expect(toggle).toBeEnabled()
+    expect(toggle).toHaveAttribute('aria-pressed', 'true')
+
+    await userEvent.click(toggle)
+    expect(state.setGroupByMonth).toHaveBeenCalledWith(false)
+  })
+
+  it('scrolls the window when arrow up or down has no mounted card to move to', () => {
+    const scrollBy = vi.fn()
+    Object.defineProperty(Element.prototype, 'scrollBy', { configurable: true, value: scrollBy })
+
+    // All cards share one row in jsdom, so the vertical step always overshoots.
+    state.filteredVideos = [
+      video('v1', 'a.mp4', Date.UTC(2024, 4, 1)),
+      video('v2', 'b.mp4', Date.UTC(2024, 4, 2)),
+      video('v3', 'c.mp4', Date.UTC(2024, 4, 3)),
+    ]
+    renderGrid()
+
+    const region = screen.getByRole('region', { name: 'Video library' })
+    const cards = screen.getAllByTestId('card')
+    cards[2].focus()
+    fireEvent.keyDown(region, { key: 'ArrowDown' })
+    expect(scrollBy).toHaveBeenCalledWith({ top: 240 })
+
+    scrollBy.mockClear()
+    cards[0].focus()
+    fireEvent.keyDown(region, { key: 'ArrowUp' })
+    expect(scrollBy).toHaveBeenCalledWith({ top: -240 })
   })
 })
