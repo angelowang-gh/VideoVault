@@ -1,7 +1,7 @@
 {
   "name": "video-manager",
   "private": true,
-  "version": "0.3.1",
+  "version": "0.3.2",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -13,16 +13,17 @@
     "build": "tsc -b && vite build",
     "package:win": "node scripts/package-windows.mjs",
     "release:win": "node scripts/release-windows.mjs",
+    "release:check": "node scripts/check-release.mjs",
     "smoke": "node scripts/smoke-first-play.mjs",
     "backup:tool": "node --import tsx scripts/backup-tool.ts",
     "typecheck": "tsc -b --pretty false",
-    "lint": "eslint src server vite.config.ts",
+    "lint": "eslint src server scripts vite.config.ts",
     "serve": "npm run build && tsx server/index.ts",
     "start": "npm run serve",
     "preview": "vite preview",
     "test": "npm run test:unit && npm run test:components && npm run test:integration",
     "test:components": "vitest run --coverage",
-    "test:unit": "node --test --test-concurrency=4 --test-timeout=120000 \"src/**/*.test.mjs\" \"src/**/*.test.cjs\" \"server/*.test.cjs\" \"server/core/*.test.cjs\"",
+    "test:unit": "node --test --test-concurrency=4 --test-timeout=120000 \"src/**/*.test.mjs\" \"src/**/*.test.cjs\" \"server/*.test.cjs\" \"server/core/*.test.cjs\" \"scripts/*.test.cjs\"",
     "test:integration": "node --test --test-concurrency=1 --test-timeout=300000 \"server/integration/*.test.cjs\"",
     "test:e2e": "playwright test"
   },

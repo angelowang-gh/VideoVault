@@ -25,6 +25,13 @@ export default tseslint.config(
     languageOptions: { globals: globals.node },
   },
   {
+    // Build and release scripts under scripts/ are ESM run directly by Node.
+    // Without Node globals every `process`/`console` read as undefined, which
+    // kept this whole directory out of lint — including the release gates.
+    files: ['scripts/**/*.mjs'],
+    languageOptions: { globals: globals.node },
+  },
+  {
     rules: {
       // The codebase reads optional metadata with `any` in a handful of parser
       // boundaries; flagging those is noise, not a defect signal.

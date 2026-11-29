@@ -63,6 +63,20 @@ export function verifyBuildFingerprint(root: string = process.cwd()): BuildFinge
     return { ok: false, reason: `${manifestPath} does not list dist/index.html — rebuild the package` }
   }
 
+  // The About panel and the update check report package.json's version; the
+  // startup log and the diagnostics export report build-info.json's. If the
+  // two disagree the package would tell the user it is on one version while
+  // comparing another against the latest release, so a package whose
+  // manifest was not written from this very package.json is refused.
+  const manifestVersion = typeof manifest.version === 'string' ? manifest.version : ''
+  const packageVersion = readPackageVersion(root)
+  if (manifestVersion && packageVersion !== 'unknown' && manifestVersion !== packageVersion) {
+    return {
+      ok: false,
+      reason: `${BUILD_INFO_FILE} records version ${manifestVersion} but package.json says ${packageVersion} — rebuild the package so the two agree`,
+    }
+  }
+
   for (const [relative, expected] of Object.entries(entries)) {
     if (typeof expected !== 'string') {
       return { ok: false, reason: `${manifestPath} has a malformed hash for dist/${relative}` }

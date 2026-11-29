@@ -19,11 +19,18 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          # check-release proves the tag this run was triggered by points at
+          # the commit being built; that needs the tag object in the clone.
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
       - run: npm ci
+      # package.json = lockfile = CHANGELOG section = tag = remote. Run first
+      # so a mis-versioned tag fails in seconds, not after the whole suite.
+      - run: npm run release:check -- --skip-package
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test

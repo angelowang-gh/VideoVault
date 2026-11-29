@@ -29,6 +29,12 @@ if (process.platform !== 'win32') {
   process.exit(1)
 }
 
+// Version, CHANGELOG section, clean tree, tag and remote are proven before a
+// single byte is built, so a release cannot be assembled from a version that
+// is inconsistent anywhere it is written down. The packaged-build item is
+// skipped here because this script is what produces that build.
+run('node', ['scripts/check-release.mjs', '--skip-package'])
+
 function run(command, args) {
   const result = spawnSync(command, args, {
     cwd: root,
@@ -106,3 +112,9 @@ const sizeMb = (fs.statSync(zipPath).size / 1024 / 1024).toFixed(1)
 console.log(`[release] ${path.relative(root, zipPath)} (${sizeMb} MB)`)
 console.log(`[release] sha256 ${digest}`)
 console.log(`[release] notes ${path.relative(root, notesPath)}`)
+
+// Final proof against the finished artifact: build-info.json must carry this
+// version and this commit, so the About panel, the startup log and the
+// update check all compare the same number. The zip is already on disk, so
+// a failure here means "do not upload it", not "nothing was produced".
+run('node', ['scripts/check-release.mjs'])

@@ -1,0 +1,171 @@
+#!/usr/bin/env node
+// Release consistency check: the one place that proves the version a user
+// will see is the same everywhere it is written down. Every item below has
+// been wrong at least once in this repository's history, and each is cheap
+// to verify here and expensive to discover from a user's bug report.
+//
+//   1. package.json and package-lock.json carry the same version
+//   2. CHANGELOG.md has a "## [<version>]" section (so the release notes
+//      are not empty) and it is not the Unreleased section
+//   3. The working tree is clean: a package built from uncommitted changes
+//      would ship code no tag describes
+//   4. If tag v<version> already exists, it points at HEAD (a tag left on an
+//      older commit while the version moved on is how "v0.3.2" ships 0.3.1)
+//   5. The update check reads UPDATE_REPO, and the `origin` remote is that
+//      repository — otherwise the app polls a different project's releases
+//   6. When a packaged build is present, its build-info.json agrees with
+//      package.json (the server refuses to start otherwise; this catches it
+//      before the zip is handed to anyone)
+//
+// Usage: node scripts/check-release.mjs [--allow-dirty] [--skip-package]
+// Exit code 0 = consistent, 1 = a mismatch was found.
+
+import fs from 'node:fs'
+import path from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const allowDirty = process.argv.includes('--allow-dirty')
+const skipPackage = process.argv.includes('--skip-package')
+
+const failures = []
+const notes = []
+const fail = (message) => failures.push(message)
+
+function git(args) {
+  // Never through a shell: cmd.exe treats `^` as an escape, which turns the
+  // `v0.3.2^{commit}` revision below into `v0.3.2{commit}` and makes every
+  // tag lookup fail silently on the one platform this project releases on.
+  const result = spawnSync('git', args, { cwd: root, encoding: 'utf8', shell: false })
+  if (result.error) throw result.error
+  return { status: result.status, stdout: (result.stdout ?? '').trim() }
+}
+
+function readJson(file) {
+  return JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'))
+}
+
+// 1. package.json and the lockfile agree.
+const pkg = readJson('package.json')
+const version = pkg.version
+if (typeof version !== 'string' || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) {
+  fail(`package.json version "${version}" is not a semver string`)
+}
+let lock
+try {
+  lock = readJson('package-lock.json')
+} catch (err) {
+  fail(`package-lock.json could not be read (${err.message})`)
+}
+if (lock) {
+  const rootEntry = lock.packages?.['']
+  if (lock.version !== version) fail(`package-lock.json version is ${lock.version}, package.json is ${version}`)
+  if (rootEntry && rootEntry.version !== version) {
+    fail(`package-lock.json root package version is ${rootEntry.version}, package.json is ${version}`)
+  }
+}
+
+// 2. CHANGELOG has this version's section, and it has content.
+const changelogPath = path.join(root, 'CHANGELOG.md')
+let changelog = ''
+try {
+  changelog = fs.readFileSync(changelogPath, 'utf8')
+} catch (err) {
+  fail(`CHANGELOG.md could not be read (${err.message})`)
+}
+if (changelog) {
+  // Line-based on purpose (same as release-windows.mjs): headings may carry a
+  // date and bodies contain ### subsections.
+  const lines = changelog.split('\n')
+  const start = lines.findIndex(line => line.startsWith(`## [${version}]`))
+  if (start === -1) {
+    fail(`CHANGELOG.md has no "## [${version}]" section — retitle the Unreleased section first`)
+  } else {
+    const body = []
+    for (let i = start + 1; i < lines.length && !lines[i].startsWith('## ['); i += 1) body.push(lines[i])
+    if (!/^[-*] /m.test(body.join('\n'))) fail(`CHANGELOG.md section "## [${version}]" is empty`)
+  }
+  const unreleasedAt = lines.findIndex(line => line.startsWith('## [Unreleased]'))
+  const versionAt = lines.findIndex(line => line.startsWith(`## [${version}]`))
+  if (unreleasedAt !== -1 && versionAt !== -1 && unreleasedAt > versionAt) {
+    fail('CHANGELOG.md lists [Unreleased] below the released version — the newest section must come first')
+  }
+}
+
+// 3. A clean tree. The release notes and build-info record a commit; a dirty
+// tree means the zip contains code that commit does not describe.
+if (!allowDirty) {
+  const status = git(['status', '--porcelain', '--untracked-files=no'])
+  if (status.status !== 0) fail('git status failed — is this a git checkout?')
+  else if (status.stdout !== '') fail(`working tree has uncommitted changes:\n${status.stdout}`)
+}
+
+// 4. An existing tag for this version points at HEAD.
+const tag = `v${version}`
+const head = git(['rev-parse', 'HEAD'])
+const tagged = git(['rev-parse', '-q', '--verify', `${tag}^{commit}`])
+if (tagged.status === 0 && head.status === 0 && tagged.stdout !== head.stdout) {
+  fail(`tag ${tag} points at ${tagged.stdout.slice(0, 12)} but HEAD is ${head.stdout.slice(0, 12)} — move the tag or bump the version`)
+} else if (tagged.status === 0) {
+  notes.push(`tag ${tag} → ${tagged.stdout.slice(0, 12)}`)
+} else {
+  notes.push(`tag ${tag} does not exist yet (create it on the commit you push)`)
+}
+
+// 5. The update check polls the repository this checkout pushes to.
+const updateSource = fs.readFileSync(path.join(root, 'server', 'core', 'update-check.ts'), 'utf8')
+// `UPDATE_REPO = 'owner/repo'`
+const repoMatch = updateSource.match(/UPDATE_REPO\s*=\s*['"]([^'"/]+)\/([^'"/]+)['"]/)
+if (!repoMatch) {
+  fail('server/core/update-check.ts: could not find UPDATE_REPO — the update check would not know which releases to read')
+} else {
+  const expectedRemote = `${repoMatch[1]}/${repoMatch[2]}.git`
+  const remotes = git(['remote', 'get-url', 'origin'])
+  if (remotes.status !== 0) {
+    notes.push(`no origin remote; could not confirm it is ${expectedRemote}`)
+  } else {
+    const normalised = remotes.stdout.replace(/\s+/g, '').replace(/^(https?:\/\/|git@)([^:]+)[:/]/, '$1$2/')
+    if (!normalised.endsWith(expectedRemote)) {
+      fail(`origin is ${remotes.stdout} but the update check reads ${expectedRemote}`)
+    } else {
+      notes.push(`origin and the update check agree on ${expectedRemote}`)
+    }
+  }
+}
+
+// 6. A packaged build in release/ agrees with package.json on the version.
+// The packager names it release/VideoVault-<version>-win-x64.
+if (!skipPackage) {
+  const packageDir = path.join(root, 'release', `VideoVault-${version}-win-x64`)
+  const manifestPath = path.join(packageDir, 'build-info.json')
+  if (!fs.existsSync(manifestPath)) {
+    notes.push(`no packaged build at ${path.relative(root, packageDir)} yet`)
+  } else {
+    let manifest
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+    } catch (err) {
+      fail(`${path.relative(root, manifestPath)} is not valid JSON (${err.message})`)
+    }
+    if (manifest) {
+      if (manifest.version !== version) {
+        fail(`${path.relative(root, manifestPath)} records version ${manifest.version}, package.json is ${version}`)
+      }
+      if (typeof manifest.commit === 'string' && head.status === 0 && manifest.commit !== head.stdout) {
+        fail(`${path.relative(root, manifestPath)} was built from ${manifest.commit.slice(0, 12)} but HEAD is ${head.stdout.slice(0, 12)} — rebuild the package`)
+      }
+      if (!failures.some(message => message.includes('build-info.json'))) {
+        notes.push(`packaged build ${manifest.version} from ${String(manifest.commit).slice(0, 12)}`)
+      }
+    }
+  }
+}
+
+for (const note of notes) console.log(`[release-check] ${note}`)
+if (failures.length > 0) {
+  for (const message of failures) console.error(`[release-check] ${message}`)
+  console.error(`[release-check] ${failures.length} problem(s) for v${version}`)
+  process.exit(1)
+}
+console.log(`[release-check] v${version} is consistent`)

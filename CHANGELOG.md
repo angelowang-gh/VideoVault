@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-11-29
+
 ### Fixed
 
 - The shared-audio ladder was treated as stale on the first request after every
@@ -44,7 +46,52 @@
   decoded name `Contains('')`, which is always true, so its fallback arm was
   unreachable.
 
+- **Playback on a Chromecast never reached the library.** While a cast session
+  was live the local `<video>` stayed paused, so its progress saver never fired:
+  a film watched on the TV left no resume point, no history and no watched mark.
+  The sender now reads the receiver's media clock every 5 seconds and reports it
+  through the same `/progress` call the local player uses, with the same
+  session/seq pair so the server's late-report guard sees one clock. A remote
+  seek or pause is written at once (the receiver's `MEDIA_STATUS`), the end
+  position lands on `MEDIA_FINISHED` instead of one tick late, and a session
+  that ends — stop button, TV sleeping, Wi-Fi dropping — flushes the final
+  position. Positions within a second of the last report are the same frame and
+  are not resent. Starting a cast resolves a pending resume prompt, because the
+  receiver begins at 0 regardless and the prompt would otherwise block every
+  write. DLNA is unchanged: that protocol carries no playback feedback, and the
+  LAN Sharing settings row now says so next to the new switch.
+
+### Changed
+
+- Settings → LAN Sharing states the DLNA / Chromecast watch-state boundary in
+  both directions, where before only the DLNA caveat was written down.
+
 ### Added
+
+- Settings → LAN Sharing → "Count Chromecast playback in the library" (on by
+  default, host-only to change, persisted in the settings table). Turning it off
+  stops the sender from polling the receiver; DLNA playback is never recorded
+  either way.
+
+- `npm run release:check` (`scripts/check-release.mjs`) proves, before a
+  release is built and again against the finished package, that the version is
+  the same everywhere it is written down: `package.json` = the lockfile = the
+  `CHANGELOG.md` section (present and non-empty, above `[Unreleased]`) = the
+  `v<version>` tag (if it exists, it points at HEAD) = the `origin` remote the
+  update check polls = the packaged `build-info.json` (version and commit). The
+  working tree must be clean (`--allow-dirty` to override). `release:win` runs
+  it first and last; the release workflow runs it before the test suite. Its
+  own suite (`scripts/check-release.test.cjs`, 17 cases) builds a throwaway
+  repository per failure branch so each refusal is proven to fire.
+- A packaged install now refuses to start when `build-info.json` records a
+  different version than its own `package.json`. The About panel and the
+  update check report the latter while the startup log reports the former, so a
+  package built from a stale manifest would have compared one version against
+  the latest release while claiming another. The check is skipped when either
+  file is absent (a source checkout).
+- `scripts/*.mjs` are linted: the ESLint config had no Node globals for that
+  directory, so every `process`/`console` read as undefined and the whole
+  folder — including both release scripts — sat outside `npm run lint`.
 
 - Component coverage for nine previously untested surfaces: `people-page`,
   `collections-page`, `history-page`, `tags-page`, `trash-page`,

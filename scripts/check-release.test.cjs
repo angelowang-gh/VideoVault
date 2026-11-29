@@ -1,0 +1,198 @@
+'use strict'
+// Exercises scripts/check-release.mjs against a throwaway copy of the
+// repository shape, one failure per branch, so the gate is proven to fire
+// and not merely to print. Each case builds a temp dir with the few files the
+// script reads, plus a git repo where it needs one.
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+const { test } = require('node:test')
+
+const projectRoot = path.resolve(__dirname, '..')
+const script = path.join(projectRoot, 'scripts', 'check-release.mjs')
+
+function git(cwd, args) {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', shell: process.platform === 'win32' })
+  if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`)
+  return r.stdout.trim()
+}
+
+function scaffold(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-release-check-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
+  const write = (rel, text) => {
+    fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true })
+    fs.writeFileSync(path.join(root, rel), text)
+  }
+  const pkg = { name: 'video-manager', version: '0.3.2' }
+  write('package.json', JSON.stringify(pkg))
+  write('package-lock.json', JSON.stringify({ ...pkg, lockfileVersion: 3, packages: { '': pkg } }))
+  write('CHANGELOG.md', '# Changelog\n\n## [Unreleased]\n\n## [0.3.2] - 2026-11-29\n\n### Fixed\n\n- Something.\n\n## [0.3.1] - 2026-11-26\n\n### Fixed\n\n- Older.\n')
+  write('server/core/update-check.ts', "export const UPDATE_REPO = 'angelowang/VideoVault'\n")
+  git(root, ['init', '-q'])
+  git(root, ['config', 'user.email', 't@t'])
+  git(root, ['config', 'user.name', 't'])
+  git(root, ['remote', 'add', 'origin', 'https://gitee.com/angelowang/VideoVault.git'])
+  git(root, ['add', '-A'])
+  git(root, ['commit', '-q', '-m', 'init'])
+  return { root, write, pkg }
+}
+
+// The script resolves its root from its own location; a test needs it to
+// look at the temp dir instead. Rather than threading an env override into
+// the production script, run a copy of it placed inside the temp dir.
+function installScriptCopy(root) {
+  fs.mkdirSync(path.join(root, 'scripts'), { recursive: true })
+  fs.copyFileSync(script, path.join(root, 'scripts', 'check-release.mjs'))
+  return path.join(root, 'scripts', 'check-release.mjs')
+}
+
+function runIn(root, ...flags) {
+  const local = installScriptCopy(root)
+  const r = spawnSync(process.execPath, [local, ...flags], { cwd: root, encoding: 'utf8' })
+  return { status: r.status, out: r.stdout + r.stderr }
+}
+
+test('a consistent checkout passes', t => {
+  const { root } = scaffold(t)
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 0, r.out)
+  assert.match(r.out, /v0\.3\.2 is consistent/)
+})
+
+test('the lockfile version must match package.json', t => {
+  const { root, write } = scaffold(t)
+  write('package-lock.json', JSON.stringify({ version: '0.3.1', lockfileVersion: 3, packages: { '': { version: '0.3.2' } } }))
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /package-lock\.json version is 0\.3\.1/)
+})
+
+test('the lockfile root package version must match too', t => {
+  const { root, write } = scaffold(t)
+  write('package-lock.json', JSON.stringify({ version: '0.3.2', lockfileVersion: 3, packages: { '': { version: '0.3.0' } } }))
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /root package version is 0\.3\.0/)
+})
+
+test('a missing CHANGELOG section for the version fails', t => {
+  const { root, write } = scaffold(t)
+  write('CHANGELOG.md', '# Changelog\n\n## [Unreleased]\n\n- Not yet.\n')
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /has no "## \[0\.3\.2\]" section/)
+})
+
+test('an empty CHANGELOG section for the version fails', t => {
+  const { root, write } = scaffold(t)
+  write('CHANGELOG.md', '# Changelog\n\n## [0.3.2] - 2026-11-29\n\n## [0.3.1]\n\n- Older.\n')
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /section "## \[0\.3\.2\]" is empty/)
+})
+
+test('an Unreleased section placed below the release fails', t => {
+  const { root, write } = scaffold(t)
+  write('CHANGELOG.md', '# Changelog\n\n## [0.3.2] - 2026-11-29\n\n- Something.\n\n## [Unreleased]\n\n- Later.\n')
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /\[Unreleased\] below the released version/)
+})
+
+test('a dirty tree fails unless --allow-dirty is given', t => {
+  const { root, write } = scaffold(t)
+  // A change to a tracked file. (Untracked files are deliberately ignored by
+  // the check: a build directory or a scratch note must not block a release.)
+  write('package.json', JSON.stringify({ name: 'video-manager', version: '0.3.2', description: 'edited' }))
+  const strict = runIn(root, '--skip-package')
+  assert.equal(strict.status, 1, strict.out)
+  assert.match(strict.out, /uncommitted changes/)
+  const lenient = runIn(root, '--skip-package', '--allow-dirty')
+  assert.equal(lenient.status, 0, lenient.out)
+})
+
+test('an untracked file does not count as a dirty tree', t => {
+  const { root, write } = scaffold(t)
+  write('notes/scratch.txt', 'not part of the release\n')
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 0, r.out)
+})
+
+test('a tag for this version on an older commit fails', t => {
+  const { root, write } = scaffold(t)
+  write('extra.txt', '1\n')
+  git(root, ['add', '-A'])
+  git(root, ['commit', '-q', '-m', 'second'])
+  git(root, ['tag', 'v0.3.2', 'HEAD~1'])
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /tag v0\.3\.2 points at .* but HEAD is/)
+})
+
+test('a tag for this version on HEAD passes', t => {
+  const { root } = scaffold(t)
+  git(root, ['tag', 'v0.3.2'])
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 0, r.out)
+  assert.match(r.out, /tag v0\.3\.2 → /)
+})
+
+test('an origin that is not the repository the update check reads fails', t => {
+  const { root } = scaffold(t)
+  git(root, ['remote', 'set-url', 'origin', 'https://github.com/someone-else/VideoVault.git'])
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /origin is .* but the update check reads angelowang\/VideoVault\.git/)
+})
+
+test('an ssh origin for the right repository passes', t => {
+  const { root } = scaffold(t)
+  git(root, ['remote', 'set-url', 'origin', 'git@gitee.com:angelowang/VideoVault.git'])
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 0, r.out)
+})
+
+test('an unparseable UPDATE_REPO fails', t => {
+  const { root, write } = scaffold(t)
+  write('server/core/update-check.ts', "export const UPDATE_REPO = 'angelowang' + '/VideoVault'\n")
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /could not find UPDATE_REPO/)
+})
+
+test('a packaged build whose manifest version disagrees fails', t => {
+  const { root, write } = scaffold(t)
+  const dir = 'release/VideoVault-0.3.2-win-x64'
+  write(`${dir}/build-info.json`, JSON.stringify({ version: '0.3.1', commit: git(root, ['rev-parse', 'HEAD']), builtAt: 'x' }))
+  const r = runIn(root)
+  assert.equal(r.status, 1)
+  assert.match(r.out, /records version 0\.3\.1, package\.json is 0\.3\.2/)
+})
+
+test('a packaged build from another commit fails', t => {
+  const { root, write } = scaffold(t)
+  write(`${'release/VideoVault-0.3.2-win-x64'}/build-info.json`, JSON.stringify({ version: '0.3.2', commit: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef', builtAt: 'x' }))
+  const r = runIn(root)
+  assert.equal(r.status, 1)
+  assert.match(r.out, /was built from deadbeefdead/)
+})
+
+test('a packaged build that matches is reported and passes', t => {
+  const { root, write } = scaffold(t)
+  write('release/VideoVault-0.3.2-win-x64/build-info.json', JSON.stringify({ version: '0.3.2', commit: git(root, ['rev-parse', 'HEAD']), builtAt: 'x' }))
+  const r = runIn(root)
+  assert.equal(r.status, 0, r.out)
+  assert.match(r.out, /packaged build 0\.3\.2 from /)
+})
+
+test('a non-semver version fails', t => {
+  const { root, write, pkg } = scaffold(t)
+  pkg.version = 'next'
+  write('package.json', JSON.stringify(pkg))
+  const r = runIn(root, '--skip-package', '--allow-dirty')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /is not a semver string/)
+})

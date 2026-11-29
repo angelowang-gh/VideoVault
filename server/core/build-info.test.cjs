@@ -130,3 +130,61 @@ test('a corrupted manifest is refused', () => {
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+// The About panel and the update check report package.json's version while the
+// startup log reports build-info.json's, so a package whose manifest was not
+// written from its own package.json would compare one version against the
+// latest release while claiming another.
+function withPackage(root, version) {
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'video-manager', version }))
+  return root
+}
+
+test('a manifest whose version matches package.json is accepted', () => {
+  const root = withPackage(fixture(), '0.1.0')
+  try {
+    const result = verifyBuildFingerprint(root)
+    assert.equal(result.ok, true)
+    assert.equal(result.reason, undefined)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a manifest whose version disagrees with package.json is refused', () => {
+  const root = withPackage(fixture(), '0.2.0')
+  try {
+    const result = verifyBuildFingerprint(root)
+    assert.equal(result.ok, false)
+    assert.match(result.reason, /records version 0\.1\.0 but package\.json says 0\.2\.0/)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a package.json that is missing or unreadable does not block the version check', () => {
+  const root = withPackage(fixture(), '0.2.0')
+  try {
+    // No package.json at all (the pre-existing fixture shape): only the dist
+    // hashes are checked.
+    fs.rmSync(path.join(root, 'package.json'))
+    assert.equal(verifyBuildFingerprint(root).ok, true)
+    // A package.json without a usable version is treated the same way.
+    fs.writeFileSync(path.join(root, 'package.json'), '{not json')
+    assert.equal(verifyBuildFingerprint(root).ok, true)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a manifest without a version string skips the version check', () => {
+  const root = withPackage(fixture(), '0.2.0')
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, 'build-info.json'), 'utf8'))
+    delete manifest.version
+    fs.writeFileSync(path.join(root, 'build-info.json'), JSON.stringify(manifest))
+    assert.equal(verifyBuildFingerprint(root).ok, true)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
