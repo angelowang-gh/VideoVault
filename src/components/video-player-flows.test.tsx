@@ -215,6 +215,7 @@ vi.mock('./player/controls', () => ({
       <button onClick={() => props.online?.onDownload(props.online?.results?.[0])}>sub-download</button>
       <button onClick={() => props.onNudgeOffset(0.1)}>sub-nudge</button>
       <button onClick={() => props.onResetOffset()}>sub-reset</button>
+      <button onClick={() => props.onToggleBackground()}>sub-background</button>
       <button onClick={() => props.onRememberLanguage('en')}>sub-language</button>
     </div>
   ),
@@ -1306,3 +1307,125 @@ describe('page internals', () => {
     }
   })
 })
+
+describe('page internals: remaining controls', () => {
+  it('walks back to the library from the fetch-failure page', async () => {
+    mocks.state.getVideo.mockRejectedValueOnce(new Error('server unreachable'))
+    render(<VideoPlayerPage />)
+
+    await screen.findByText('Could not load this video')
+    await userEvent.click(screen.getByRole('button', { name: 'Back' }))
+    expect(mocks.state.nav).toHaveBeenCalledWith('/')
+  })
+
+  it('reports a position when the tab goes hidden', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    const el = media()
+    setMedia(el, { duration: 100, currentTime: 30 })
+
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    try {
+      act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+      await waitFor(() => expect(mocks.state.app.saveProgress).toHaveBeenCalledWith(
+        'v1', 30, 100, expect.objectContaining({ session: expect.any(String) })))
+    } finally {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false })
+    }
+  })
+
+  it('drops the pending auto-advance when playback resumes or the viewer scrubs', () => {
+    player()
+    mocks.state.upnext.upNext = { id: 'v2' }
+    render(<VideoPlayerPage />)
+    const el = media()
+
+    act(() => { el.dispatchEvent(new Event('play')) })
+    act(() => { el.dispatchEvent(new Event('seeking')) })
+
+    // The page hands the queue its own updates on mount, so count the calls each
+    // event adds instead of the total.
+    const calls = () => mocks.state.upnext.setUpNext.mock.calls as unknown[][]
+    const before = calls().length
+
+    act(() => { el.dispatchEvent(new Event('play')) })
+    expect(calls()).toHaveLength(before + 1)
+    expect(calls()[calls().length - 1][0]).toBeNull()
+
+    act(() => { el.dispatchEvent(new Event('seeking')) })
+    expect(calls()).toHaveLength(before + 2)
+    expect(calls()[calls().length - 1][0]).toBeNull()
+  })
+
+  it('resets the subtitle offset and flips the background through the menu', async () => {
+    player()
+    render(<VideoPlayerPage />)
+
+    await userEvent.click(screen.getByRole('button', { name: 'sub-reset' }))
+    expect(mocks.state.prefs.setOffset).toHaveBeenCalledWith(0)
+
+    await userEvent.click(screen.getByRole('button', { name: 'sub-background' }))
+    expect(mocks.state.prefs.setBackgroundOn).toHaveBeenCalledWith(true)
+  })
+
+  it('starts a cast session from the chrome button', async () => {
+    player()
+    mocks.state.cast = { available: true, connected: false, deviceName: null, requestConnect: vi.fn(), stop: vi.fn() }
+    render(<VideoPlayerPage />)
+
+    await userEvent.click(await screen.findByTitle('Cast to a Chromecast device'))
+    expect(mocks.state.cast.requestConnect).toHaveBeenCalled()
+  })
+
+  it('stops the receiver from the same button while casting', async () => {
+    player()
+    mocks.state.cast = { available: true, connected: true, deviceName: 'Living Room', requestConnect: vi.fn(), stop: vi.fn() }
+    render(<VideoPlayerPage />)
+
+    await userEvent.click(await screen.findByTitle('Casting to Living Room — click to stop'))
+    expect(mocks.state.cast.stop).toHaveBeenCalled()
+  })
+
+  it('reveals the folder from the failure panel', async () => {
+    player({ meta: { height: 720, width: 1280, rating: 4, cover: undefined, codec: 'wmv3', undecodable: true } } as Partial<VideoFile>)
+    render(<VideoPlayerPage />)
+
+    act(() => { media().dispatchEvent(new Event('error')) })
+    act(() => { media().dispatchEvent(new Event('error')) })
+    await screen.findByTestId('decode-failed')
+
+    await userEvent.click(screen.getByRole('button', { name: 'decode-reveal' }))
+    expect(mocks.state.revealVideoFile).toHaveBeenCalledWith('v1')
+  })
+
+  it('opens a video from the narrow-screen strip', async () => {
+    const v0 = video({ id: 'v0', name: 'A.mp4' })
+    const v1 = video({ id: 'v1', name: 'B.mp4' })
+    mocks.state.id = 'v0'
+    mocks.state.app.videos = [v0, v1]
+    mocks.state.getVideosByIds.mockResolvedValue([v0, v1])
+    render(<VideoPlayerPage />)
+
+    await userEvent.click(await screen.findByRole('button', { name: 'strip-select' }))
+    expect(mocks.state.nav).toHaveBeenCalledWith(expect.stringContaining('/video/'))
+  })
+
+  it('rejects a subtitle file the browser cannot read', async () => {
+    player()
+    class FailingReader {
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      result: string | null = null
+      readAsDataURL() { queueMicrotask(() => this.onerror?.()) }
+    }
+    vi.stubGlobal('FileReader', FailingReader)
+    const { container } = render(<VideoPlayerPage />)
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement
+
+    await act(async () => {
+      fireEvent.change(input, { target: { files: [new File(['x'], 'x.srt')] } })
+    })
+    await waitFor(() => expect(mocks.state.toast).toHaveBeenCalledWith('Could not read the file', 'error'))
+  })
+})
+
