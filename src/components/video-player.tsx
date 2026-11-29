@@ -251,6 +251,11 @@ export function VideoPlayerPage() {
   // failed request only means no subtitle UI, never a blocked player.
   const [playbackTracks, setPlaybackTracks] = useState<PlaybackTracks | null>(null)
   const [subtitleId, setSubtitleId] = useState<string | null>(null)
+  // A manual pick — including turning subtitles off — must outlive the auto-pick
+  // effect below. localStorage records it, but private mode can refuse that write,
+  // and then the effect would silently reset the viewer's choice on the next
+  // render. null means "nobody picked yet", false means "manually switched off".
+  const manualSubtitleRef = useRef<string | false | null>(null)
   useEffect(() => {
     setPlaybackTracks(null)
     if (!videoId) return
@@ -265,10 +270,12 @@ export function VideoPlayerPage() {
   // The chosen subtitle is remembered per video, so reopening an episode keeps
   // the language the viewer picked last time.
   useEffect(() => {
+    manualSubtitleRef.current = null
     if (!videoId) { setSubtitleId(null); return }
     try { setSubtitleId(localStorage.getItem(SUBTITLE_STORAGE_PREFIX + videoId)) } catch { setSubtitleId(null) }
   }, [videoId])
   const selectSubtitle = (trackId: string | null) => {
+    manualSubtitleRef.current = trackId ?? false
     setSubtitleId(trackId)
     if (!videoId) return
     try {
@@ -302,6 +309,9 @@ export function VideoPlayerPage() {
   // always wins over this chain.
   useEffect(() => {
     if (!playbackTracks) return
+    // A viewer's own pick wins for the session, whether or not it could be
+    // persisted; only a fresh page (or a new video) falls through to the chain.
+    if (manualSubtitleRef.current !== null) return
     try { if (localStorage.getItem(SUBTITLE_STORAGE_PREFIX + videoId)) return } catch { return }
     const autoId = pickDefaultTrack(playbackTracks.subtitles, subtitlePrefs.defaultLanguage)
     if (autoId && autoId !== subtitleId) setSubtitleId(autoId)

@@ -1612,3 +1612,143 @@ describe('page internals: fetch and gesture guards', () => {
   })
 })
 
+
+describe('page internals: subtitle storage and fallbacks', () => {
+  function subtitleStorageThrow() {
+    const getItem = window.localStorage.getItem.bind(window.localStorage)
+    return vi.spyOn(window.localStorage, 'getItem').mockImplementation((key: string) => {
+      if (key.startsWith('videovault-subtitle:')) throw new Error('blocked')
+      return getItem(key)
+    })
+  }
+
+  it('keeps subtitles off when storage refuses to be read', async () => {
+    player()
+    mocks.state.getPlaybackTracks.mockResolvedValue(tracks())
+    const spy = subtitleStorageThrow()
+    render(<VideoPlayerPage />)
+
+    expect(await screen.findByTestId('subtitles')).toHaveAttribute('data-value', 'none')
+    spy.mockRestore()
+  })
+
+  it('still switches subtitles and speed in a browser that refuses writes', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    const setItem = vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => { throw new Error('read only') })
+    await waitFor(() => expect(screen.getByTestId('subtitles')).toBeInTheDocument())
+
+    await userEvent.click(screen.getByRole('button', { name: 'pick-t1' }))
+    expect(screen.getByTestId('subtitles')).toHaveAttribute('data-value', 't1')
+
+    await userEvent.click(screen.getByRole('button', { name: 'speed-15' }))
+    expect(screen.getByTestId('speed')).toHaveTextContent('1.5')
+    setItem.mockRestore()
+  })
+
+  it('names a subtitle upload failure that is not an error', async () => {
+    player()
+    mocks.state.uploadSubtitle.mockRejectedValueOnce('nope')
+    const { container } = render(<VideoPlayerPage />)
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement
+
+    await act(async () => {
+      fireEvent.change(input, { target: { files: [new File(['WEBVTT\n'], 'sub.srt', { type: 'application/x-subrip' })] } })
+    })
+    await waitFor(() => expect(mocks.state.toast).toHaveBeenCalledWith('Subtitle upload failed', 'error'))
+  })
+
+  it('names an online search failure that is not an error', async () => {
+    player()
+    mocks.state.searchOnlineSubtitles.mockRejectedValueOnce('nope')
+    render(<VideoPlayerPage />)
+
+    await userEvent.click(screen.getByRole('button', { name: 'sub-search' }))
+    await waitFor(() => expect(screen.getByTestId('subtitles')).toHaveAttribute('data-error', 'Online subtitle search failed'))
+  })
+
+  it('names a download failure that is not an error', async () => {
+    player()
+    mocks.state.searchOnlineSubtitles.mockResolvedValue({
+      configured: true,
+      results: [{ fileId: 7, language: 'en', filename: 'from-open.subs.srt', downloads: 3 }],
+    })
+    mocks.state.getPlaybackTracks.mockResolvedValue(tracks())
+    mocks.state.downloadOnlineSubtitle.mockRejectedValueOnce('nope')
+    render(<VideoPlayerPage />)
+
+    await userEvent.click(screen.getByRole('button', { name: 'sub-search' }))
+    await waitFor(() => expect(screen.getByTestId('subtitles')).toHaveAttribute('data-results', '1'))
+    await userEvent.click(screen.getByRole('button', { name: 'sub-download' }))
+
+    await waitFor(() => expect(mocks.state.toast).toHaveBeenCalledWith('Subtitle download failed', 'error'))
+  })
+
+  it('stays online when no saved copy can be resolved up front', async () => {
+    player()
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: false })
+    mocks.state.loadOfflinePlaybackUrl.mockResolvedValue(null)
+    render(<VideoPlayerPage />)
+
+    await waitFor(() => expect(media().getAttribute('src')).toContain('/video-stream/v1'))
+    expect(screen.getByTestId('quality')).toBeInTheDocument()
+  })
+
+  it('reads the real frame size once metadata arrives', async () => {
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => 640 })
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 480 })
+    player()
+    render(<VideoPlayerPage />)
+    const el = media()
+    Object.defineProperty(el, 'videoWidth', { configurable: true, value: 2400 })
+    Object.defineProperty(el, 'videoHeight', { configurable: true, value: 1000 })
+
+    await act(async () => { fireEvent.loadedMetadata(el) })
+
+    await waitFor(() => expect(parseFloat(media().style.height)).toBeCloseTo(266.7, 0))
+  })
+})
+
+describe('page internals: subtitle memory and seek guards', () => {
+  it('survives a stale subtitle key that cannot be removed', async () => {
+    player()
+    localStorage.setItem('videovault-subtitle:v1', 't-gone')
+    const remove = vi.spyOn(window.localStorage, 'removeItem').mockImplementation(() => { throw new Error('blocked') })
+    render(<VideoPlayerPage />)
+
+    // The key stays behind, so the chain treats it as a live memory and leaves
+    // subtitles off instead of guessing a track.
+    await waitFor(() => expect(screen.getByTestId('subtitles')).toHaveAttribute('data-value', 'none'))
+    expect(remove).toHaveBeenCalled()
+    remove.mockRestore()
+  })
+
+  it('keeps a near-zero position when the source is swapped', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    const el = media()
+    setMedia(el, { duration: 100, currentTime: 2 })
+
+    await userEvent.click(screen.getByRole('button', { name: 'q-source' }))
+    expect(mocks.state.hls.stop).toHaveBeenCalled()
+    // Two seconds in is not worth resuming, so nothing is sought back.
+    act(() => { fireEvent.loadedMetadata(el) })
+    expect(el.currentTime).toBe(2)
+  })
+
+  it('copes with an element that refuses the resume seek', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    const el = media()
+    setMedia(el, { duration: 100, currentTime: 5 })
+    Object.defineProperty(el, 'currentTime', {
+      configurable: true,
+      get: () => 5,
+      set: () => { throw new Error('not seekable yet') },
+    })
+
+    await userEvent.click(screen.getByRole('button', { name: 'q-source' }))
+    act(() => { fireEvent.loadedMetadata(el) })
+    expect(mocks.state.hls.stop).toHaveBeenCalled()
+  })
+})
