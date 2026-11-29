@@ -24,8 +24,29 @@ export interface ViewStateParams {
   shuffleSeed?: number | null
 }
 
-export function filtersToSearchParams(filters: Filters, view?: ViewStateParams): URLSearchParams {
-  const params = new URLSearchParams()
+// Every query key this module writes. Used to clear the slate before a
+// rebuild so a carried copy of one of them cannot survive (see
+// filtersToSearchParams).
+const OWNED_QUERY_KEYS = [
+  'searchQuery', 'selectedTagIds', 'tagMatch',
+  'selectedPath', 'year', 'duplicateYear', 'country', 'scene', 'person', 'seriesKey', 'codec', 'faceClusterId', 'collectionId',
+  'watchFilter', 'resolution', 'orientation', 'duration', 'rating', 'favorite',
+  'shuffle', 'sort', 'dir', 'view', 'group',
+] as const
+
+export function filtersToSearchParams(
+  filters: Filters,
+  view?: ViewStateParams,
+  // Parameters owned by other features on this route (the settings panel's
+  // `settings` deep link). Rebuilding the query from the filters would drop
+  // them; carrying them keeps one source of truth per key.
+  carry?: URLSearchParams,
+): URLSearchParams {
+  const params = new URLSearchParams(carry)
+  // Every key this function owns is cleared first, so a stale copy arriving
+  // in `carry` can never survive a rebuild and re-parse as filter state. The
+  // carry is for keys owned by other features only.
+  for (const key of OWNED_QUERY_KEYS) params.delete(key)
   if (filters.searchQuery) params.set('searchQuery', filters.searchQuery)
   if (filters.selectedTagIds.length > 0) params.set('selectedTagIds', filters.selectedTagIds.join(','))
   if (filters.tagMatch !== 'any') params.set('tagMatch', filters.tagMatch)

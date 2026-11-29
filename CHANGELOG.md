@@ -2,6 +2,48 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Settings is split into Common and Advanced.** The panel used to stack all
+  sixteen sections on one long page, which buried the four things a new user
+  actually needs. It now opens on Common — Video Folders, Appearance &
+  Language, Access Password, About — and an "Advanced" disclosure in the rail
+  expands the rest in place (the choice is remembered). A search box at the top
+  of the rail finds a section by label or by keyword in either language
+  ("password" → Access Password, "缓存" → Derived Caches, "chromecast" → LAN
+  Sharing) and reaches across both tiers.
+
+- **Settings sections are deep-linkable.** `?settings=<id>` on the library route
+  opens the panel on that section and reveals its tier if needed (so a link to
+  `?settings=transcoding` works even when the user last left the panel on
+  Common). The active section is written back to the same parameter as you
+  scroll or click (replace, no history entries), and closing the panel removes
+  it — a bookmark or a shared link lands exactly where the sender was.
+
+- **Low-risk actions no longer ask for confirmation.** Risk is now graded:
+  - **L0 — reversible, takes effect at once with an Undo toast** (7s window):
+    adding or removing a tag on one video in the player (this was the worst
+    offender — every single tag click raised an identical dialog), and deleting
+    a smart collection (only the saved search goes; Undo recreates it from its
+    name and criteria).
+  - **L1 — batch operations keep one confirmation** for the whole batch, with
+    the impact spelled out (how many, what gets overwritten). Unchanged.
+  - **L2 — irreversible operations keep the strong confirmation** and the
+    explicit consequence text: recycle bin / permanent delete / discarding a
+    restore record, clearing history or statistics, importing a backup over the
+    library, deleting face clusters or classification tags. Unchanged.
+  An Undo is offered only when the action really can be taken back; the
+  single-item deletes that cannot (an offline copy has to be re-downloaded, a
+  revoked share link cannot be un-revoked, a cleared watch state is gone) keep
+  their confirmation.
+
+### Fixed
+
+- A filter edit no longer drops the `?settings=` deep link from the address
+  bar: the query is rebuilt from the filter state, which did not know that key.
+  The carried value is now passed through, and every filter-owned key is
+  cleared before a rebuild so a stale copy can never re-parse as filter state.
+
 ## [0.3.2] - 2026-11-29
 
 ### Fixed

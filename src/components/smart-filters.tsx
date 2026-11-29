@@ -5,8 +5,7 @@ import { searchParamsToFilters, hasQueryCriteria, queryCriteriaToParams } from '
 import type { Filters } from '@/lib/store/types'
 import type { SortField, SortDirection } from '@/lib/types'
 import { useApp } from '@/lib/store'
-import { toast } from './ui/toast'
-import { useConfirm } from './ui/confirm'
+import { toast, toastUndo } from './ui/toast'
 import { Bookmark, Plus, Trash2, Pencil } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
@@ -28,7 +27,6 @@ export function SmartFiltersSection({ onApply }: { onApply?: () => void }) {
   const [counts, setCounts] = useState<Record<string, number | '…'>>({})
   const [renaming, setRenaming] = useState<SavedFilterInfo | null>(null)
   const [renameInput, setRenameInput] = useState('')
-  const { confirm, dialog } = useConfirm()
 
   const load = useCallback((signal?: AbortSignal) => {
     api.getSavedFilters(signal)
@@ -67,15 +65,22 @@ export function SmartFiltersSection({ onApply }: { onApply?: () => void }) {
     onApply?.()
   }
 
+  // L0 (risk-tier review): deleting a smart collection destroys nothing but
+  // the saved search — no videos are touched — and the name plus criteria are
+  // enough to bring it back. So it goes at once with an Undo that recreates
+  // it, instead of a dialog for every tidy-up click.
   const remove = async (item: SavedFilterInfo) => {
-    const ok = await confirm(`Delete the smart collection "${item.name}"?\nNo videos are deleted — only the saved search.`)
-    if (!ok) return
     try {
       await api.deleteSavedFilter(item.id)
       notifySavedFiltersChanged()
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Delete failed', 'error')
+      return
     }
+    toastUndo(`Deleted smart collection "${item.name}"`, async () => {
+      await api.createSavedFilter(item.name, item.criteria)
+      notifySavedFiltersChanged()
+    })
   }
 
   const commitRename = async () => {
@@ -160,7 +165,6 @@ export function SmartFiltersSection({ onApply }: { onApply?: () => void }) {
           </div>
         </div>
       )}
-      {dialog}
     </div>
   )
 }

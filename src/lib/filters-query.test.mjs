@@ -56,6 +56,43 @@ test('default filters serialize to an empty query string', () => {
   assert.equal(filtersToSearchParams(emptyFilters()).toString(), '')
 })
 
+// The settings deep link (`?settings=<id>`) is written by the settings panel,
+// not by the filter state. Rebuilding the query from the filters would drop
+// it on the first filter edit, so the current value is passed through.
+test('a carried parameter survives the rebuild and is not parsed as a filter', () => {
+  const carry = new URLSearchParams([['settings', 'transcoding']])
+  const params = filtersToSearchParams(fullFilters(), undefined, carry)
+  assert.equal(params.get('settings'), 'transcoding')
+  // Still a complete filter query.
+  assert.equal(params.get('searchQuery'), 'gopro 2024')
+  // And the parser does not mistake it for filter state.
+  assert.deepEqual(searchParamsToFilters(params), fullFilters())
+})
+
+test('a filter edit keeps the carried parameter and overwrites its own keys', () => {
+  const carry = new URLSearchParams([['settings', 'access'], ['searchQuery', 'stale']])
+  const params = filtersToSearchParams(emptyFilters(), undefined, carry)
+  assert.equal(params.get('settings'), 'access')
+  assert.equal(params.has('searchQuery'), false)
+})
+
+test('no filter-owned key survives a rebuild from the carry, empty or not', () => {
+  // A stale copy of every owned key in the carry: an empty filter state must
+  // leave none of them behind, or they would re-parse as filters on refresh.
+  const carry = new URLSearchParams([
+    ['searchQuery', 'stale'], ['selectedTagIds', 't_x'], ['tagMatch', 'all'], ['year', '1999'],
+    ['watchFilter', 'watched'], ['rating', '5'], ['favorite', '1'], ['sort', 'date'], ['dir', 'asc'],
+    ['view', 'list'], ['group', 'off'], ['shuffle', '7'], ['settings', 'about'],
+  ])
+  const params = filtersToSearchParams(emptyFilters(), undefined, carry)
+  assert.deepEqual([...params.keys()], ['settings'])
+})
+
+test('no carry leaves the query unchanged', () => {
+  assert.equal(filtersToSearchParams(emptyFilters(), undefined, new URLSearchParams()).toString(), '')
+  assert.equal(filtersToSearchParams(fullFilters()).toString(), filtersToSearchParams(fullFilters(), undefined, undefined).toString())
+})
+
 test('every field survives a serialize → parse round trip', () => {
   const params = filtersToSearchParams(fullFilters())
   const parsed = searchParamsToFilters(params)

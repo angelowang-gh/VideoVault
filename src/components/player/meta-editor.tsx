@@ -5,8 +5,7 @@ import { useApp } from '@/lib/store'
 import type { Rating, VideoFile, VideoMeta } from '@/lib/types'
 import { TagBadge } from '../tag-badge'
 import { MetaSelect, PersonSelect, AddTagDropdown, CastField, SynopsisField } from './metadata-fields'
-import { useConfirm } from '../ui/confirm'
-import { toast } from '../ui/toast'
+import { toast, toastUndo } from '../ui/toast'
 import { cn } from '@/lib/utils'
 
 // Bottom panel of the player: watch/favorite toggles, rating, classification
@@ -20,7 +19,6 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
     updateCountries, updateScenes, updatePersons,
     faceClusters, videos, setVideoWatched,
   } = useApp()
-  const { confirm, dialog } = useConfirm()
 
   // Studio options come from the library itself; no global registry needed.
   const studioOptions = useMemo(() =>
@@ -32,6 +30,8 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
 
   // Every control here saves in the background. A failed write has to be
   // visible — otherwise the panel keeps showing the edit as if it were stored.
+  // saveTags reports whether the write landed, so an Undo is offered only for
+  // a change that actually happened.
   const saveMeta = async (patch: Partial<VideoMeta>) => {
     try {
       await updateVideoMeta(video.id, patch)
@@ -40,26 +40,32 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
     }
   }
 
-  const saveTags = async (tagIds: string[]) => {
+  const saveTags = async (tagIds: string[]): Promise<boolean> => {
     try {
       await updateVideoTags(video.id, tagIds)
+      return true
     } catch (err) {
       toast(err instanceof Error ? `Couldn't save tags: ${err.message}` : "Couldn't save tags", 'error')
+      return false
     }
   }
 
+  // Tags are L0 (risk-tier review): adding or removing one tag on one video
+  // is reversible and trivially re-done, so it takes effect at once and
+  // offers Undo — no dialog per click. Confirming each one made tagging a
+  // video a gauntlet of identical prompts.
   const handleAddTag = async (tagId: string) => {
     const tag = tags.find(t => t.id === tagId)
-    const ok = await confirm(`Add tag "${tag?.name}" to this video?`)
-    if (!ok) return
-    await saveTags([...video.tagIds, tagId])
+    const previous = video.tagIds
+    if (!(await saveTags([...previous, tagId]))) return
+    toastUndo(`Added tag "${tag?.name}"`, async () => { await saveTags(previous) })
   }
 
   const handleRemoveTag = async (tagId: string) => {
     const tag = tags.find(t => t.id === tagId)
-    const ok = await confirm(`Remove tag "${tag?.name}" from this video?`)
-    if (!ok) return
-    await saveTags(video.tagIds.filter(id => id !== tagId))
+    const previous = video.tagIds
+    if (!(await saveTags(previous.filter(id => id !== tagId)))) return
+    toastUndo(`Removed tag "${tag?.name}"`, async () => { await saveTags(previous) })
   }
 
   const handleSetRating = async (rating: Rating) => {
@@ -238,7 +244,6 @@ export function MetaEditor({ video, onUnwatch }: { video: VideoFile; onUnwatch: 
         <SynopsisField synopsis={video.meta.synopsis} onSave={synopsis => void saveMeta({ synopsis })} />
       </div>
       ) : null}
-      {dialog}
     </div>
   )
 }

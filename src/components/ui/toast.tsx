@@ -1,32 +1,73 @@
 import { useEffect, useState } from 'react'
 import { cn } from '@/lib/utils'
-import { X, CheckCircle, AlertCircle, Info } from 'lucide-react'
+import { X, CheckCircle, AlertCircle, Info, Undo2 } from 'lucide-react'
+import { t } from '@/lib/i18n'
 
-type ToastType = 'success' | 'error' | 'info'
+export type ToastType = 'success' | 'error' | 'info'
+
+export interface ToastAction {
+  // Button text shown in the toast.
+  label: string
+  // What the button does. A rejected promise is reported as an error toast;
+  // it never leaves the user believing the undo worked.
+  run: () => void | Promise<void>
+}
+
+export interface ToastOptions {
+  action?: ToastAction
+  // How long the toast stays. Defaults to 3.5s, or 7s when there is an action
+  // (the user needs time to read and decide).
+  durationMs?: number
+}
 
 interface Toast {
   id: number
   message: string
   type: ToastType
+  action?: ToastAction
 }
 
-let toastId = 0
-let addToastFn: ((message: string, type: ToastType) => void) | null = null
+const DEFAULT_DURATION = 3500
+const ACTION_DURATION = 7000
 
-export function toast(message: string, type: ToastType = 'info') {
-  addToastFn?.(message, type)
+let toastId = 0
+let addToastFn: ((message: string, type: ToastType, options?: ToastOptions) => void) | null = null
+
+export function toast(message: string, type: ToastType = 'info', options?: ToastOptions) {
+  addToastFn?.(message, type, options)
+}
+
+// The L0 pattern from the risk-tier review: a reversible action takes effect
+// at once and reports itself with an Undo button. `undo` restores the previous
+// state; `message` says what was done ("Removed tag “Drama”"). The undo is
+// offered for the action duration only — after that the state stands.
+export function toastUndo(message: string, undo: () => void | Promise<void>) {
+  toast(message, 'info', {
+    action: {
+      label: t('toast.undo'),
+      run: async () => {
+        try {
+          await undo()
+          toast(t('toast.undoDone'), 'success')
+        } catch (err) {
+          toast(err instanceof Error ? `Couldn't undo: ${err.message}` : "Couldn't undo this", 'error')
+        }
+      },
+    },
+  })
 }
 
 export function ToastContainer() {
   const [toasts, setToasts] = useState<Toast[]>([])
 
   useEffect(() => {
-    addToastFn = (message: string, type: ToastType) => {
+    addToastFn = (message: string, type: ToastType, options?: ToastOptions) => {
       const id = ++toastId
-      setToasts(prev => [...prev, { id, message, type }])
+      const duration = options?.durationMs ?? (options?.action ? ACTION_DURATION : DEFAULT_DURATION)
+      setToasts(prev => [...prev, { id, message, type, action: options?.action }])
       setTimeout(() => {
         setToasts(prev => prev.filter(t => t.id !== id))
-      }, 3500)
+      }, duration)
     }
     return () => { addToastFn = null }
   }, [])
@@ -39,32 +80,44 @@ export function ToastContainer() {
 
   return (
     <div className="fixed bottom-6 right-6 z-50 flex flex-col gap-3">
-      {toasts.map(t => {
-        const Icon = icons[t.type]
+      {toasts.map(toastItem => {
+        const Icon = icons[toastItem.type]
         return (
           <div
-            key={t.id}
+            key={toastItem.id}
             // Errors interrupt (role=alert); everything else is announced when
             // the screen reader is free. Without this a failed save was
             // completely silent for assistive-tech users.
-            role={t.type === 'error' ? 'alert' : 'status'}
-            aria-live={t.type === 'error' ? 'assertive' : 'polite'}
+            role={toastItem.type === 'error' ? 'alert' : 'status'}
+            aria-live={toastItem.type === 'error' ? 'assertive' : 'polite'}
             className={cn(
               "flex items-center gap-3 rounded-lg border border-border bg-card px-4 py-3 shadow-card-hover animate-slide-in-right",
-              t.type === 'success' && "border-l-4 border-l-[hsl(var(--tag-green))]",
-              t.type === 'error' && "border-l-4 border-l-destructive",
-              t.type === 'info' && "border-l-4 border-l-primary",
+              toastItem.type === 'success' && "border-l-4 border-l-[hsl(var(--tag-green))]",
+              toastItem.type === 'error' && "border-l-4 border-l-destructive",
+              toastItem.type === 'info' && "border-l-4 border-l-primary",
             )}
           >
             <Icon className={cn(
               "h-4 w-4 shrink-0",
-              t.type === 'success' && "text-[hsl(var(--tag-green))]",
-              t.type === 'error' && "text-destructive",
-              t.type === 'info' && "text-primary",
+              toastItem.type === 'success' && "text-[hsl(var(--tag-green))]",
+              toastItem.type === 'error' && "text-destructive",
+              toastItem.type === 'info' && "text-primary",
             )} />
-            <span className="text-sm text-foreground">{t.message}</span>
+            <span className="text-sm text-foreground">{toastItem.message}</span>
+            {toastItem.action && (
+              <button
+                onClick={() => {
+                  void toastItem.action!.run()
+                  setToasts(prev => prev.filter(x => x.id !== toastItem.id))
+                }}
+                className="ml-2 flex shrink-0 items-center gap-1 rounded-md border border-border px-2 py-0.5 text-xs font-medium text-primary transition-smooth hover:bg-primary/10"
+              >
+                <Undo2 className="h-3 w-3" />
+                {toastItem.action.label}
+              </button>
+            )}
             <button
-              onClick={() => setToasts(prev => prev.filter(x => x.id !== t.id))}
+              onClick={() => setToasts(prev => prev.filter(x => x.id !== toastItem.id))}
               aria-label="Dismiss notification"
               className="ml-2 text-muted-foreground hover:text-foreground transition-smooth"
             >

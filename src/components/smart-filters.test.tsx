@@ -15,8 +15,8 @@ const mocks = vi.hoisted(() => ({
   updateSavedFilter: vi.fn(),
   createSavedFilter: vi.fn(),
   applyFilters: vi.fn(),
-  confirm: vi.fn(),
   toast: vi.fn(),
+  toastUndo: vi.fn(),
   manager: true,
   state: {} as Record<string, unknown>,
 }))
@@ -37,8 +37,7 @@ vi.mock('@/lib/api', async importOriginal => {
   }
 })
 vi.mock('@/lib/store', () => ({ useApp: () => mocks.state }))
-vi.mock('./ui/toast', () => ({ toast: mocks.toast }))
-vi.mock('./ui/confirm', () => ({ useConfirm: () => ({ confirm: mocks.confirm, dialog: null }) }))
+vi.mock('./ui/toast', () => ({ toast: mocks.toast, toastUndo: mocks.toastUndo }))
 
 function saved(over: Partial<SavedFilterInfo> = {}): SavedFilterInfo {
   return { id: 's1', name: 'Japan 2020', criteria: { country: 'Japan', year: '2020' }, createdAt: 0, position: 0, ...over }
@@ -69,7 +68,6 @@ beforeEach(() => {
   vi.clearAllMocks()
   for (const key of Object.keys(mocks.state)) delete mocks.state[key]
   mocks.manager = true
-  mocks.confirm.mockResolvedValue(true)
   mocks.getSavedFilters.mockResolvedValue([saved()])
   mocks.getVideos.mockResolvedValue({ videos: [], total: 12 })
   mocks.deleteSavedFilter.mockResolvedValue(undefined)
@@ -114,15 +112,29 @@ describe('SmartFiltersSection', () => {
     expect(onApply).toHaveBeenCalled()
   })
 
-  it('confirms before deleting, and a decline writes nothing', async () => {
-    mocks.confirm.mockResolvedValue(false)
+  // L0 (risk-tier review): a smart collection is only a saved search, and
+  // the name plus criteria recreate it exactly, so deletion is immediate with
+  // an Undo — no dialog per click.
+  it('deletes at once with an Undo offer, with no confirmation', async () => {
     render(<SmartFiltersSection />)
     await screen.findByText('Japan 2020')
 
     await userEvent.click(screen.getByRole('button', { name: 'Delete smart collection' }))
-    expect(mocks.confirm.mock.calls[0][0]).toContain('Delete the smart collection "Japan 2020"?')
-    expect(mocks.confirm.mock.calls[0][0]).toContain('No videos are deleted')
-    expect(mocks.deleteSavedFilter).not.toHaveBeenCalled()
+    await waitFor(() => expect(mocks.deleteSavedFilter).toHaveBeenCalledWith('s1'))
+    expect(mocks.toastUndo).toHaveBeenCalledTimes(1)
+    expect(mocks.toastUndo.mock.calls[0][0]).toBe('Deleted smart collection "Japan 2020"')
+  })
+
+  it('Undo recreates the collection with its name and criteria', async () => {
+    render(<SmartFiltersSection />)
+    await screen.findByText('Japan 2020')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Delete smart collection' }))
+    await waitFor(() => expect(mocks.toastUndo).toHaveBeenCalledTimes(1))
+
+    const undo = mocks.toastUndo.mock.calls[0][1] as () => Promise<void>
+    await undo()
+    expect(mocks.createSavedFilter).toHaveBeenCalledWith('Japan 2020', { country: 'Japan', year: '2020' })
   })
 
   it('deletes and re-reads the list through the change event', async () => {
@@ -134,13 +146,14 @@ describe('SmartFiltersSection', () => {
     await waitFor(() => expect(mocks.getSavedFilters).toHaveBeenCalledTimes(2))
   })
 
-  it('reports a rejected delete', async () => {
+  it('reports a rejected delete and offers no Undo for it', async () => {
     mocks.deleteSavedFilter.mockRejectedValue(new Error('filter is in use'))
     render(<SmartFiltersSection />)
     await screen.findByText('Japan 2020')
 
     await userEvent.click(screen.getByRole('button', { name: 'Delete smart collection' }))
     await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('filter is in use', 'error'))
+    expect(mocks.toastUndo).not.toHaveBeenCalled()
   })
 
   it('renames through Enter and refuses an empty name', async () => {

@@ -1,5 +1,5 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
-import { BrowserRouter, Routes, Route } from 'react-router-dom'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { BrowserRouter, Routes, Route, useSearchParams } from 'react-router-dom'
 import { AppProvider, useApp } from '@/lib/store'
 import { Sidebar, TopBar, MainTabs, useSidebarNav, type MainTab } from '@/components/layout'
 import { VideoGrid } from '@/components/video-grid'
@@ -66,10 +66,25 @@ function MainPage() {
     }
   }, [showSettings])
 
-  const closeSettings = () => {
+  // The panel writes `?settings=<section>` while it is open; whichever way it
+  // closes (X, tab switch, Esc), the deep link goes with it so a refresh does
+  // not reopen it. The panel itself is unmounted by then.
+  const [searchParams, setSearchParams] = useSearchParams()
+  const closeSettings = useCallback(() => {
     setShowSettings(false)
     setTab(t => (t === 'settings' ? prevTab.current : t))
-  }
+    if (searchParams.has('settings')) {
+      const next = new URLSearchParams(searchParams)
+      next.delete('settings')
+      setSearchParams(next, { replace: true })
+    }
+  }, [setShowSettings, searchParams, setSearchParams])
+  useEffect(() => {
+    if (showSettings || !searchParams.has('settings')) return
+    const next = new URLSearchParams(searchParams)
+    next.delete('settings')
+    setSearchParams(next, { replace: true })
+  }, [showSettings, searchParams, setSearchParams])
 
   const nav = useSidebarNav()
 

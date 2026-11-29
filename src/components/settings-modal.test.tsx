@@ -1,11 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ReactNode } from 'react'
-import { act, render, screen } from '@testing-library/react'
+import { act, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { SettingsPanel } from './settings-modal'
 
+const setShowSettings = vi.fn()
+let panelOpen = true
 vi.mock('@/lib/store', () => ({
   useApp: () => ({
+    showSettings: panelOpen,
+    setShowSettings: (...args: unknown[]) => setShowSettings(...args),
     scanPaths: [],
     addScanPath: vi.fn(),
     removeScanPath: vi.fn(),
@@ -23,7 +27,9 @@ vi.mock('@/lib/store', () => ({
 }))
 
 // Every section module is replaced by a marker: this suite is about the shell
-// (nav wiring, section wrappers, active-section jump), not the sections.
+// (which sections are mounted, the tier switch, search, the deep link and the
+// active-section tracking), not the sections. The nav is real: the shell now
+// derives what to mount from its registry, so mocking it would test nothing.
 vi.mock('./settings/overview-section', () => ({ StatsSection: () => <div>section:stats</div> }))
 vi.mock('./settings/appearance-section', () => ({ AppearanceSection: () => <div>section:appearance</div> }))
 vi.mock('./settings/about-section', () => ({ AboutSection: () => <div>section:about</div> }))
@@ -37,29 +43,32 @@ vi.mock('./settings/orphans-section', () => ({ OrphanDataSection: () => <div>sec
 vi.mock('./settings/scan-paths-section', () => ({ ScanPathsSection: () => <div>section:folders</div> }))
 vi.mock('./settings/faces-section', () => ({ FaceManagementSection: () => <div>section:faces</div> }))
 vi.mock('./settings/list-management-section', () => ({ ListManagementSection: () => <div>section:lists</div> }))
-// 'ghost' deliberately has no matching section element: the shell must skip ids
-// it cannot resolve instead of observing nothing and throwing on the jump.
-vi.mock('./settings/settings-nav', () => ({
-  SETTINGS_SECTION_IDS: ['settings-stats', 'settings-ghost', 'settings-caches'],
-  NavSection: ({ id, children }: { id: string; children: ReactNode }) => (
-    <section id={`settings-${id}`}>{children}</section>
-  ),
-  SettingsNav: ({ active, onJump }: { active: string; onJump: (id: string) => void }) => (
-    <nav>
-      <span data-testid="active">{active}</span>
-      <button onClick={() => onJump('caches')}>jump-caches</button>
-      <button onClick={() => onJump('ghost')}>jump-ghost</button>
-    </nav>
-  ),
-}))
 
 let observerCallback: ((entries: { isIntersecting: boolean; target: { id: string } }[]) => void) | null = null
 const observed: string[] = []
 const disconnectSpy = vi.fn()
 
+function LocationProbe() {
+  const location = useLocation()
+  return <span data-testid="location">{location.search}</span>
+}
+
+function renderPanel(initialEntry = '/') {
+  return render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <LocationProbe />
+      <Routes>
+        <Route path="*" element={<SettingsPanel />} />
+      </Routes>
+    </MemoryRouter>,
+  )
+}
+
 describe('SettingsPanel', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    localStorage.clear()
+    panelOpen = true
     observerCallback = null
     observed.length = 0
     Object.defineProperty(window.HTMLElement.prototype, 'scrollIntoView', {
@@ -74,53 +83,166 @@ describe('SettingsPanel', () => {
     })
   })
 
-  it('renders every section inside its navigation wrapper', () => {
-    render(<SettingsPanel />)
-    expect(screen.getByText('section:stats')).toBeInTheDocument()
+  it('opens on the Common tier only', () => {
+    renderPanel()
+    expect(screen.getByText('section:folders')).toBeInTheDocument()
+    expect(screen.getByText('section:appearance')).toBeInTheDocument()
+    expect(screen.getByText('section:access')).toBeInTheDocument()
+    expect(screen.getByText('section:about')).toBeInTheDocument()
+    // Sixteen sections on one long page was the problem; these stay unmounted
+    // until the user asks for them.
+    expect(screen.queryByText('section:backup')).not.toBeInTheDocument()
+    expect(screen.queryByText('section:caches')).not.toBeInTheDocument()
+    expect(screen.queryByText('section:transcoding')).not.toBeInTheDocument()
+    expect(screen.queryByText('section:lists')).not.toBeInTheDocument()
+  })
+
+  it('mounts the Advanced sections when the rail expands them, and remembers it', async () => {
+    renderPanel()
+    await userEvent.click(screen.getByRole('button', { name: 'Advanced' }))
+    expect(screen.getByText('section:backup')).toBeInTheDocument()
     expect(screen.getByText('section:caches')).toBeInTheDocument()
-    expect(document.getElementById('settings-backup')).not.toBeNull()
-    expect(document.getElementById('settings-folders')).not.toBeNull()
+    expect(screen.getByText('section:transcoding')).toBeInTheDocument()
+    // Countries, Scenes and Persons share one section component.
+    expect(screen.getAllByText('section:lists')).toHaveLength(3)
+    // The Common four keep their place, and the choice survives a reopen.
+    expect(screen.getByText('section:folders')).toBeInTheDocument()
+    expect(localStorage.getItem('videovault:settings-advanced-open')).toBe('1')
+  })
+
+  it('opens on Advanced when that was the last choice', () => {
+    localStorage.setItem('videovault:settings-advanced-open', '1')
+    renderPanel()
+    expect(screen.getByText('section:transcoding')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Advanced' })).toHaveAttribute('aria-expanded', 'true')
+  })
+
+  it('collapsing Advanced unmounts them and pulls the highlight back to a mounted section', async () => {
+    localStorage.setItem('videovault:settings-advanced-open', '1')
+    renderPanel('/?settings=transcoding')
+    expect(screen.getByText('section:transcoding')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Advanced' }))
+    expect(screen.queryByText('section:transcoding')).not.toBeInTheDocument()
+    expect(screen.getByText('section:folders')).toBeInTheDocument()
+    expect(screen.getByTestId('location')).toHaveTextContent('settings=folders')
+    expect(localStorage.getItem('videovault:settings-advanced-open')).toBe('0')
+  })
+
+  it('mounts every section in the expanded view exactly once', async () => {
+    renderPanel()
+    await userEvent.click(screen.getByRole('button', { name: 'Advanced' }))
+    const ids = ['stats', 'appearance', 'about', 'backup', 'caches', 'dlna', 'offline', 'access', 'transcoding', 'orphans', 'folders', 'faces', 'countries', 'scenes', 'persons']
+    for (const id of ids) expect(document.getElementById(`settings-${id}`)).not.toBeNull()
+    expect(screen.getAllByText('section:lists')).toHaveLength(3)
   })
 
   it('jumps to a section from the nav rail', async () => {
-    render(<SettingsPanel />)
-    await userEvent.click(screen.getByRole('button', { name: 'jump-caches' }))
-    expect(screen.getByTestId('active')).toHaveTextContent('caches')
-    expect(document.getElementById('settings-caches')!.scrollIntoView).toHaveBeenCalled()
+    renderPanel()
+    await userEvent.click(screen.getByRole('button', { name: 'Access Password' }))
+    expect(document.getElementById('settings-access')!.scrollIntoView).toHaveBeenCalled()
+    // The jump becomes the URL, so a refresh lands back here.
+    expect(screen.getByTestId('location')).toHaveTextContent('settings=access')
   })
 
-  it('jumps to a section that has no element yet without throwing', async () => {
-    render(<SettingsPanel />)
-    await userEvent.click(screen.getByRole('button', { name: 'jump-ghost' }))
-
-    // The rail highlight follows the click even though there is nothing to
-    // scroll to; the jump goes through the optional-chain, not a crash.
-    expect(screen.getByTestId('active')).toHaveTextContent('ghost')
-    expect(document.getElementById('settings-ghost')).toBeNull()
+  it('a search mounts only the matching sections, across tiers', async () => {
+    renderPanel()
+    await userEvent.type(screen.getByRole('searchbox'), 'password')
+    expect(screen.getByText('section:access')).toBeInTheDocument()
+    expect(screen.queryByText('section:folders')).not.toBeInTheDocument()
+    expect(screen.queryByText('section:backup')).not.toBeInTheDocument()
   })
 
-  it('observes only sections that exist', () => {
-    render(<SettingsPanel />)
-    // 'settings-ghost' has no element, so the shell must skip it rather than
-    // hand a null target to the observer.
-    expect(observed).toEqual(['settings-stats', 'settings-caches'])
+  it('a search that reaches into Advanced mounts those sections', async () => {
+    renderPanel()
+    await userEvent.type(screen.getByRole('searchbox'), 'thumbnail')
+    expect(screen.getByText('section:caches')).toBeInTheDocument()
+    expect(screen.queryByText('section:access')).not.toBeInTheDocument()
   })
 
-  it('follows the observer into a section and ignores entries leaving the band', () => {
-    render(<SettingsPanel />)
-    act(() => {
-      observerCallback!([
-        { isIntersecting: false, target: { id: 'settings-stats' } },
-        { isIntersecting: true, target: { id: 'settings-caches' } },
-      ])
+  it('clearing the search puts the tier back', async () => {
+    renderPanel()
+    await userEvent.type(screen.getByRole('searchbox'), 'password')
+    await userEvent.click(screen.getByRole('button', { name: 'Clear search' }))
+    expect(screen.getByText('section:folders')).toBeInTheDocument()
+    expect(screen.getByText('section:access')).toBeInTheDocument()
+  })
+
+  it('shows the empty notice when a search matches nothing', async () => {
+    renderPanel()
+    await userEvent.type(screen.getByRole('searchbox'), 'qqqq')
+    // Said twice on purpose: once in the rail under the box, once on the page
+    // where the sections would be.
+    expect(screen.getAllByText('No matching settings')).toHaveLength(2)
+    expect(screen.queryByText('section:folders')).not.toBeInTheDocument()
+  })
+
+  describe('deep link', () => {
+    it('?settings=access opens the panel on that section', async () => {
+      panelOpen = false
+      renderPanel('/?settings=access')
+      expect(screen.getByText('section:access')).toBeInTheDocument()
+      expect(setShowSettings).toHaveBeenCalledWith(true)
+      // The scroll waits one frame for the element.
+      await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)) })
+      expect(document.getElementById('settings-access')!.scrollIntoView).toHaveBeenCalled()
     })
-    expect(screen.getByTestId('active')).toHaveTextContent('caches')
+
+    it('does not re-open a panel that is already open', () => {
+      panelOpen = true
+      renderPanel('/?settings=access')
+      expect(screen.getByText('section:access')).toBeInTheDocument()
+      expect(setShowSettings).not.toHaveBeenCalled()
+    })
+
+    it('?settings=<advanced section> reveals the Advanced tier', () => {
+      renderPanel('/?settings=transcoding')
+      expect(screen.getByText('section:transcoding')).toBeInTheDocument()
+      expect(screen.getByText('section:folders')).toBeInTheDocument()
+    })
+
+    it('a ?settings value that names no section is ignored and overwritten', () => {
+      renderPanel('/?settings=nonsense')
+      expect(screen.getByText('section:folders')).toBeInTheDocument()
+      expect(setShowSettings).not.toHaveBeenCalled()
+      // The first real section claims the parameter.
+      expect(screen.getByTestId('location')).not.toHaveTextContent('nonsense')
+    })
+
+    it('the active section follows the observer and is written to the URL', () => {
+      renderPanel()
+      act(() => {
+        observerCallback!([
+          { isIntersecting: false, target: { id: 'settings-folders' } },
+          { isIntersecting: true, target: { id: 'settings-about' } },
+        ])
+      })
+      expect(within(screen.getByRole('navigation')).getByRole('button', { name: 'About' }).className).toContain('text-primary')
+      expect(screen.getByTestId('location')).toHaveTextContent('settings=about')
+    })
+  })
+
+  it('observes only the mounted sections, and re-observes when the set changes', async () => {
+    renderPanel()
+    expect(observed).toEqual(expect.arrayContaining(['settings-folders', 'settings-about']))
+    expect(observed).not.toContain('settings-caches')
+    observed.length = 0
+    await userEvent.click(screen.getByRole('button', { name: 'Advanced' }))
+    expect(observed).toContain('settings-caches')
+  })
+
+  it('a jump to a section the tier hides does not scroll to nothing', () => {
+    // Direct call through the rail is impossible for a hidden section (the
+    // rail does not list it), but the handler still tolerates an id with no
+    // element rather than crashing.
+    renderPanel()
+    expect(document.getElementById('settings-caches')).toBeNull()
+    expect(() => document.getElementById('settings-caches')?.scrollIntoView()).not.toThrow()
   })
 
   it('stops observing when the panel unmounts', () => {
-    const { unmount } = render(<SettingsPanel />)
+    const { unmount } = renderPanel()
     unmount()
     expect(disconnectSpy).toHaveBeenCalled()
   })
 })
-

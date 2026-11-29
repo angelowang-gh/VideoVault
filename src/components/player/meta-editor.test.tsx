@@ -48,7 +48,11 @@ vi.mock('../person-name-suggestions', () => ({
 }))
 
 const toast = vi.fn()
-vi.mock('../ui/toast', () => ({ toast: (...args: unknown[]) => toast(...args) }))
+const toastUndo = vi.fn()
+vi.mock('../ui/toast', () => ({
+  toast: (...args: unknown[]) => toast(...args),
+  toastUndo: (...args: unknown[]) => toastUndo(...args),
+}))
 
 const video = {
   id: 'v1',
@@ -108,22 +112,58 @@ describe('MetaEditor', () => {
     await waitFor(() => expect(mocks.updateVideoMeta).toHaveBeenCalledWith('v1', { rating: 3 }))
   })
 
-  it('adds a tag only after confirmation', async () => {
+  // Tags are L0 (risk-tier review): one tag on one video takes effect at
+  // once with an Undo offer. The acceptance test is the second one — adding
+  // several in a row must not raise a prompt per click.
+  it('adds a tag at once and offers Undo, with no confirmation', async () => {
     render(<MetaEditor video={video} onUnwatch={onUnwatch} />)
     await userEvent.click(screen.getByRole('button', { name: '+ Add Tag' }))
     await userEvent.click(screen.getByRole('button', { name: /HD/ }))
-    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
 
     await waitFor(() => expect(mocks.updateVideoTags).toHaveBeenCalledWith('v1', ['t1', 't2']))
+    expect(screen.queryByRole('button', { name: 'Confirm' })).not.toBeInTheDocument()
+    expect(toastUndo).toHaveBeenCalledTimes(1)
+    expect(toastUndo.mock.calls[0][0]).toBe('Added tag "HD"')
   })
 
-  it('keeps the tags unchanged when the confirmation is declined', async () => {
+  it('adds several tags in a row without any prompt', async () => {
+    mocks.tags = [
+      { id: 't1', name: '4K', color: 'red' },
+      { id: 't2', name: 'HD', color: 'blue' },
+      { id: 't3', name: 'Drama', color: 'green' },
+      { id: 't4', name: 'Night', color: 'gray' },
+    ]
+    const { rerender } = render(<MetaEditor video={video} onUnwatch={onUnwatch} />)
+
+    await userEvent.click(screen.getByRole('button', { name: '+ Add Tag' }))
+    await userEvent.click(screen.getByRole('button', { name: /HD/ }))
+    await waitFor(() => expect(mocks.updateVideoTags).toHaveBeenLastCalledWith('v1', ['t1', 't2']))
+
+    // The store reflects the write; the panel re-renders with the new tag set.
+    rerender(<MetaEditor video={{ ...video, tagIds: ['t1', 't2'] } as unknown as VideoFile} onUnwatch={onUnwatch} />)
+    await userEvent.click(screen.getByRole('button', { name: '+ Add Tag' }))
+    await userEvent.click(screen.getByRole('button', { name: /Drama/ }))
+    await waitFor(() => expect(mocks.updateVideoTags).toHaveBeenLastCalledWith('v1', ['t1', 't2', 't3']))
+
+    rerender(<MetaEditor video={{ ...video, tagIds: ['t1', 't2', 't3'] } as unknown as VideoFile} onUnwatch={onUnwatch} />)
+    await userEvent.click(screen.getByRole('button', { name: '+ Add Tag' }))
+    await userEvent.click(screen.getByRole('button', { name: /Night/ }))
+    await waitFor(() => expect(mocks.updateVideoTags).toHaveBeenLastCalledWith('v1', ['t1', 't2', 't3', 't4']))
+
+    expect(mocks.updateVideoTags).toHaveBeenCalledTimes(3)
+    expect(toastUndo).toHaveBeenCalledTimes(3)
+    expect(screen.queryByRole('button', { name: 'Confirm' })).not.toBeInTheDocument()
+  })
+
+  it('Undo on an added tag restores the previous tag set', async () => {
     render(<MetaEditor video={video} onUnwatch={onUnwatch} />)
     await userEvent.click(screen.getByRole('button', { name: '+ Add Tag' }))
     await userEvent.click(screen.getByRole('button', { name: /HD/ }))
-    await userEvent.click(await screen.findByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(toastUndo).toHaveBeenCalledTimes(1))
 
-    expect(mocks.updateVideoTags).not.toHaveBeenCalled()
+    const undo = toastUndo.mock.calls[0][1] as () => Promise<void>
+    await undo()
+    expect(mocks.updateVideoTags).toHaveBeenLastCalledWith('v1', ['t1'])
   })
 
   it('surfaces a failed meta write', async () => {
@@ -144,32 +184,35 @@ describe('MetaEditor', () => {
     expect(screen.queryByRole('button', { name: '+ Add synopsis' })).not.toBeInTheDocument()
   })
 
-  it('removes a tag only after confirmation', async () => {
+  it('removes a tag at once and offers Undo, with no confirmation', async () => {
     render(<MetaEditor video={video} onUnwatch={onUnwatch} />)
     const badge = screen.getByText('4K').closest('span') as HTMLElement
     await userEvent.click(within(badge).getByRole('button'))
-    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
 
     await waitFor(() => expect(mocks.updateVideoTags).toHaveBeenCalledWith('v1', []))
+    expect(screen.queryByRole('button', { name: 'Confirm' })).not.toBeInTheDocument()
+    expect(toastUndo.mock.calls[0][0]).toBe('Removed tag "4K"')
   })
 
-  it('keeps the tag when the removal is declined', async () => {
+  it('Undo on a removed tag puts it back', async () => {
     render(<MetaEditor video={video} onUnwatch={onUnwatch} />)
     const badge = screen.getByText('4K').closest('span') as HTMLElement
     await userEvent.click(within(badge).getByRole('button'))
-    await userEvent.click(await screen.findByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(toastUndo).toHaveBeenCalledTimes(1))
 
-    expect(mocks.updateVideoTags).not.toHaveBeenCalled()
+    const undo = toastUndo.mock.calls[0][1] as () => Promise<void>
+    await undo()
+    expect(mocks.updateVideoTags).toHaveBeenLastCalledWith('v1', ['t1'])
   })
 
-  it('surfaces a failed tag write', async () => {
+  it('surfaces a failed tag write and does not offer Undo for it', async () => {
     mocks.updateVideoTags.mockRejectedValueOnce(new Error('library locked'))
     render(<MetaEditor video={video} onUnwatch={onUnwatch} />)
     const badge = screen.getByText('4K').closest('span') as HTMLElement
     await userEvent.click(within(badge).getByRole('button'))
-    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }))
 
     await waitFor(() => expect(toast).toHaveBeenCalledWith("Couldn't save tags: library locked", 'error'))
+    expect(toastUndo).not.toHaveBeenCalled()
   })
 
   it('says there are no tags at all', () => {

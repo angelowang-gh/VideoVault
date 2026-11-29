@@ -80,6 +80,14 @@ const STRINGS: Record<string, Entry> = {
     en: 'Could not reach the release server. Try again later.',
     zh: '无法连接发布服务器，请稍后再试。',
   },
+  'settings.group.common': { en: 'Common', zh: '常用' },
+  'settings.group.advanced': { en: 'Advanced', zh: '高级' },
+  'settings.search.placeholder': { en: 'Search settings', zh: '搜索设置' },
+  'settings.search.clear': { en: 'Clear search', zh: '清除搜索' },
+  'settings.search.noResults': { en: 'No matching settings', zh: '没有匹配的设置项' },
+  'settings.search.results': { en: '{count} match(es)', zh: '{count} 个匹配' },
+  'toast.undo': { en: 'Undo', zh: '撤销' },
+  'toast.undoDone': { en: 'Undone.', zh: '已撤销。' },
 }
 
 const listeners = new Set<() => void>()

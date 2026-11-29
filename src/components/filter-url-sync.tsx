@@ -20,10 +20,22 @@ export function FilterUrlSync() {
   const [searchParams, setSearchParams] = useSearchParams()
   const lastWritten = useRef<string | null>(null)
 
+  // The settings panel owns `?settings=`. Strip it before comparing, so the
+  // panel moving between sections (a URL change with no filter meaning) does
+  // not re-apply the filters, and carry it on write so a filter edit does not
+  // drop the deep link.
+  const withoutSettings = (serialized: string) => serialized.replace(/(^|&)settings=[^&]*/, '$1').replace(/&$/, '')
+  // The deep link's value is the only thing that decides what gets carried,
+  // so it is the dependency; the params object is rebuilt inside the effect.
+  const settingsParam = searchParams.get('settings')
+
   // URL → store: initial share link, refresh, back/forward navigation.
   useEffect(() => {
     const incoming = searchParams.toString()
-    if (incoming === lastWritten.current) return
+    if (withoutSettings(incoming) === withoutSettings(lastWritten.current ?? '')) {
+      lastWritten.current = incoming
+      return
+    }
     applyFilters(searchParamsToFilters(searchParams))
     const view = searchParamsToViewState(searchParams)
     setSortField(view.sortField ?? 'default')
@@ -37,12 +49,14 @@ export function FilterUrlSync() {
   // Store → URL: canonicalizes a shared link's param order once, then follows
   // every filter or view edit.
   useEffect(() => {
-    const params = filtersToSearchParams(filters, { sortField, sortDirection, viewMode, groupByMonth, shuffleSeed })
+    const carried = new URLSearchParams()
+    if (settingsParam) carried.set('settings', settingsParam)
+    const params = filtersToSearchParams(filters, { sortField, sortDirection, viewMode, groupByMonth, shuffleSeed }, carried)
     const serialized = params.toString()
     if (serialized === lastWritten.current) return
     lastWritten.current = serialized
     setSearchParams(params, { replace: true })
-  }, [filters, sortField, sortDirection, viewMode, groupByMonth, shuffleSeed, setSearchParams])
+  }, [filters, sortField, sortDirection, viewMode, groupByMonth, shuffleSeed, settingsParam, setSearchParams])
 
   return null
 }
