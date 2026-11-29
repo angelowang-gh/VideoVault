@@ -41,6 +41,21 @@ interface CastSession {
   getCastDevice: () => { friendlyName?: string } | null
   loadMedia: (request: Record<string, unknown>) => Promise<unknown>
   endSession: (reloadPage: boolean) => void
+  // Null until loadMedia resolves; the receiver's own clock for the media.
+  getMediaSession?: () => CastMediaSession | null
+  addMediaListener?: (type: string, handler: () => void) => void
+  removeMediaListener?: (type: string, handler: () => void) => void
+}
+
+// The receiver's view of the stream: what the Default Media Receiver reports
+// for the loaded media. Only the fields the progress reporter reads are typed.
+interface CastMediaSession {
+  currentTime?: number
+  duration?: number
+  // 'IDLE' after the media ends or is stopped; anything else is live media.
+  playerState?: string
+  addListener?: (type: string, handler: () => void) => void
+  removeListener?: (type: string, handler: () => void) => void
 }
 
 function framework(): CastFramework | null {
@@ -56,7 +71,37 @@ export interface CastMediaInput {
   duration?: number
 }
 
-export function useChromecast(video: { id: string; name: string } | null, mediaUrl: (lanOrigin: string) => CastMediaInput | null) {
+// What the hook reports about the receiver's playback. `session` and `seq`
+// come from the player's own progress session, so the server's late-report
+// guard treats the cast clock and the local clock as one session instead of
+// two that could drag each other backwards.
+export interface CastProgressReport {
+  videoId: string
+  position: number
+  duration: number
+  session: string
+  seq: number
+}
+
+export interface CastProgressOptions {
+  enabled: boolean
+  // Called with a fresh seq on every report; the reporter owns the clock
+  // and the dedupe, the player owns persistence and the session identity.
+  report: (report: CastProgressReport) => void
+  session: string
+  nextSeq: () => number
+}
+
+export const CAST_PROGRESS_INTERVAL_MS = 5000
+// Positions closer than this are the same frame as far as the library cares;
+// reporting them would only be churn. Seeking past it is a real change.
+const CAST_PROGRESS_MIN_DELTA = 1
+
+export function useChromecast(
+  video: { id: string; name: string } | null,
+  mediaUrl: (lanOrigin: string) => CastMediaInput | null,
+  progress?: CastProgressOptions,
+) {
   const [available, setAvailable] = useState(false)
   const [connected, setConnected] = useState(false)
   const [deviceName, setDeviceName] = useState<string | null>(null)
@@ -153,6 +198,79 @@ export function useChromecast(video: { id: string; name: string } | null, mediaU
       await session.loadMedia(new f.messages.LoadRequest(info))
     })().catch(err => console.error('[cast] load failed:', err))
   }, [connected, video])
+
+  // Write the receiver's playback position back to the library. The local
+  // element is paused for the whole session, so its progress saver never
+  // fires — without this loop a film watched on the TV left no resume point,
+  // no history and no watched flag. The receiver is the only clock that
+  // matters while casting, so it is read rather than inferred.
+  const progressRef = useRef(progress)
+  progressRef.current = progress
+  useEffect(() => {
+    const videoId = video?.id
+    if (!connected || !videoId) return
+    const options = progressRef.current
+    if (!options?.enabled) return
+    let lastPosition = -Infinity
+    let timer: ReturnType<typeof setInterval> | null = null
+    const read = (): CastMediaSession | null => {
+      try {
+        const session = framework()?.CastContext.getInstance().getCurrentSession()
+        return session?.getMediaSession?.() ?? null
+      } catch { return null }
+    }
+    const submit = (media: CastMediaSession) => {
+      const position = media.currentTime
+      if (typeof position !== 'number' || !Number.isFinite(position) || position <= 0) return
+      const duration = typeof media.duration === 'number' && media.duration > 0 ? media.duration : 0
+      // Same frame as the last report: nothing new for the library to store.
+      if (Math.abs(position - lastPosition) < CAST_PROGRESS_MIN_DELTA) return
+      lastPosition = position
+      options.report({ videoId, position, duration, session: options.session, seq: options.nextSeq() })
+    }
+    const tick = () => {
+      const media = read()
+      if (!media) return
+      // A paused receiver is still a position worth keeping — the viewer may
+      // stop the TV and come back on a phone. An idle one means the media
+      // ended or was replaced, and its currentTime is no longer meaningful.
+      if (media.playerState === 'IDLE') return
+      submit(media)
+    }
+    const flush = () => {
+      const media = read()
+      if (media && media.playerState !== 'IDLE') submit(media)
+    }
+    timer = setInterval(tick, CAST_PROGRESS_INTERVAL_MS)
+    // The receiver signals the end of media itself; the poll may be up to one
+    // interval late, which is the difference between "watched" and "99%".
+    // MEDIA_STATUS fires on seek/pause/stop too, so a remote-side pause is
+    // written immediately rather than at the next tick.
+    const mediaListeners: Array<() => void> = []
+    const media = read()
+    if (media?.addListener) {
+      const bindings: Array<[string, () => void]> = [['MEDIA_FINISHED', flush], ['MEDIA_STATUS', tick]]
+      for (const [type, handler] of bindings) {
+        try {
+          media.addListener(type, handler)
+          mediaListeners.push(() => media.removeListener?.(type, handler))
+        } catch { /* an older receiver without that event — the poll covers it */ }
+      }
+    }
+    // The session ending (user pressed stop, TV slept, Wi-Fi dropped) is the
+    // last chance to record where the viewer got to.
+    const onHide = () => flush()
+    const onVisibility = () => { if (document.hidden) flush() }
+    window.addEventListener('pagehide', onHide)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      if (timer) clearInterval(timer)
+      for (const detach of mediaListeners) detach()
+      window.removeEventListener('pagehide', onHide)
+      document.removeEventListener('visibilitychange', onVisibility)
+      flush()
+    }
+  }, [connected, video?.id])
 
   const requestConnect = useCallback(() => {
     try {

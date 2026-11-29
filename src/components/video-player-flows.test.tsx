@@ -95,6 +95,7 @@ const mocks = vi.hoisted(() => {
     searchOnlineSubtitles: vi.fn(),
     downloadOnlineSubtitle: vi.fn(),
     saveProgressKeepalive: vi.fn(),
+  getCastProgress: vi.fn(),
     toast: vi.fn(),
     registryHas: vi.fn(),
     loadOfflinePlaybackUrl: vi.fn(),
@@ -130,6 +131,7 @@ vi.mock('@/lib/api', () => ({
     searchOnlineSubtitles: (...args: unknown[]) => mocks.state.searchOnlineSubtitles(...args),
     downloadOnlineSubtitle: (...args: unknown[]) => mocks.state.downloadOnlineSubtitle(...args),
     saveProgressKeepalive: (...args: unknown[]) => mocks.state.saveProgressKeepalive(...args),
+    getCastProgress: (...args: unknown[]) => mocks.state.getCastProgress(...args),
   },
   ApiError: mocks.FakeApiError,
   getSubtitleUrl: (videoId: string, trackId: string) => `/subtitle/${videoId}/${trackId}.vtt`,
@@ -383,6 +385,7 @@ beforeEach(() => {
   mocks.state.timeline = { chapterTimes: [], hoverPreview: null, hoverShot: null, handleTimelineHover: vi.fn(), clearHoverPreview: vi.fn() }
   mocks.state.app.saveProgress.mockResolvedValue(undefined)
   mocks.state.getVideo.mockResolvedValue(null)
+mocks.state.getCastProgress.mockResolvedValue({ enabled: true })
   mocks.state.registryHas.mockReturnValue(false)
   mocks.state.loadOfflinePlaybackUrl.mockResolvedValue(null)
   mocks.state.loadOfflineMeta.mockResolvedValue(null)
@@ -490,6 +493,59 @@ describe('progress reporting', () => {
     act(() => { el.dispatchEvent(new Event('pause')) })
     expect(mocks.state.app.saveProgress).not.toHaveBeenCalled()
     expect(screen.getByTestId('resume')).toHaveTextContent('resume:30')
+  })
+
+  it('hands the receiver position to the same progress API with the player session', () => {
+    player()
+    render(<VideoPlayerPage />)
+    const progress = (mocks.state.castArgs as unknown as [unknown, unknown, { enabled: boolean; session: string; nextSeq: () => number; report: (r: { videoId: string; position: number; duration: number; seq: number }) => void }])[2]
+    expect(progress.enabled).toBe(true)
+    expect(progress.session).toBeTruthy()
+
+    progress.report({ videoId: 'v1', position: 42, duration: 100, seq: progress.nextSeq() })
+    expect(mocks.state.app.saveProgress).toHaveBeenCalledTimes(1)
+    const [id, position, duration, meta] = mocks.state.app.saveProgress.mock.calls[0]
+    expect(id).toBe('v1')
+    expect(position).toBe(42)
+    expect(duration).toBe(100)
+    // One session and one sequence for the local saver and the cast reporter
+    // alike: the server's late-report guard then sees a single clock.
+    expect(meta.session).toBe(progress.session)
+    expect(meta.seq).toBe(1)
+  })
+
+  it('drops a cast report while the resume prompt is pending', () => {
+    player()
+    mocks.state.resume.resumePendingRef = { current: true }
+    render(<VideoPlayerPage />)
+    const progress = (mocks.state.castArgs as unknown as [unknown, unknown, { report: (r: { videoId: string; position: number; duration: number; seq: number }) => void; nextSeq: () => number }])[2]
+
+    progress.report({ videoId: 'v1', position: 5, duration: 100, seq: progress.nextSeq() })
+    expect(mocks.state.app.saveProgress).not.toHaveBeenCalled()
+  })
+
+  it('resolves a pending resume prompt when a cast session starts', () => {
+    player()
+    mocks.state.resume.resumePendingRef = { current: true }
+    mocks.state.cast.connected = false
+    const view = render(<VideoPlayerPage />)
+    expect(mocks.state.resume.startFromBeginning).not.toHaveBeenCalled()
+
+    // The receiver always begins at 0; the prompt describes a choice the
+    // viewer no longer has once the TV is playing.
+    mocks.state.cast.connected = true
+    view.rerender(<VideoPlayerPage />)
+    expect(mocks.state.resume.startFromBeginning).toHaveBeenCalledTimes(1)
+  })
+
+  it('reads the cast progress switch before reporting', async () => {
+    player()
+    mocks.state.getCastProgress.mockResolvedValue({ enabled: false })
+    render(<VideoPlayerPage />)
+    await waitFor(() => {
+      const progress = (mocks.state.castArgs as unknown as [unknown, unknown, { enabled: boolean }])[2]
+      expect(progress.enabled).toBe(false)
+    })
   })
 
   it('ignores a position at zero', async () => {

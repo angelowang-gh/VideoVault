@@ -636,6 +636,15 @@ export const api = {
   getCastToken: (videoId: string) =>
     request<{ token: string; expiresAt: number }>(`/videos/${encodeURIComponent(videoId)}/cast-token`, { method: 'POST' }),
   getDlnaSettings: () => request<{ enabled: boolean; profileId: string }>('/library/dlna'),
+  // Whether the Cast sender writes the receiver's position back to the
+  // library. Read by the player (it decides whether to poll), written from
+  // Settings → LAN Sharing next to the DLNA caveat.
+  getCastProgress: () => request<{ enabled: boolean }>('/library/cast-progress'),
+  setCastProgress: (enabled: boolean) =>
+    request<{ enabled: boolean }>('/library/cast-progress', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    }),
   // DLNA has no way to pick a household member, so the host fixes which
   // profile's watch state and favorites the TV sees.
   setDlnaEnabled: (enabled: boolean, profileId?: string) =>

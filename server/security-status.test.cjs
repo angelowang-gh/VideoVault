@@ -196,3 +196,23 @@ test('an instance that explicitly enabled DLNA keeps its choice across restarts'
   const settings = await f.api('GET', '/api/library/dlna')
   assert.equal(settings.enabled, true, 'the explicit opt-in survives the default change')
 })
+
+test('cast progress is on by default, host-only to change, and survives a restart', async t => {
+  const f = await fixture(t)
+  const initial = await f.api('GET', '/api/library/cast-progress')
+  assert.equal(initial.enabled, true, 'a film watched on the TV counts unless the household opts out')
+
+  await f.api('PUT', '/api/library/cast-progress', { enabled: false })
+  const off = await f.api('GET', '/api/library/cast-progress')
+  assert.equal(off.enabled, false)
+
+  // The choice lives in the settings table, not in a running process.
+  await f.restart()
+  const after = await f.api('GET', '/api/library/cast-progress')
+  assert.equal(after.enabled, false, 'the opt-out survives a restart')
+
+  // A non-boolean is refused outright rather than coerced to a setting.
+  await f.api('PUT', '/api/library/cast-progress', { enabled: 'yes' }, 400)
+  const unchanged = await f.api('GET', '/api/library/cast-progress')
+  assert.equal(unchanged.enabled, false)
+})

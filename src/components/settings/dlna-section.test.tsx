@@ -8,6 +8,8 @@ import { DlnaSection } from './dlna-section'
 const getDlnaSettings = vi.fn()
 const setDlnaEnabled = vi.fn()
 const getProfiles = vi.fn()
+const getCastProgress = vi.fn()
+const setCastProgress = vi.fn()
 
 const { clientSecurity, state } = vi.hoisted(() => ({
   clientSecurity: { hasPassword: true },
@@ -19,6 +21,8 @@ vi.mock('@/lib/api', () => ({
     getDlnaSettings: (...args: unknown[]) => getDlnaSettings(...args),
     setDlnaEnabled: (...args: unknown[]) => setDlnaEnabled(...args),
     getProfiles: (...args: unknown[]) => getProfiles(...args),
+    getCastProgress: (...args: unknown[]) => getCastProgress(...args),
+    setCastProgress: (...args: unknown[]) => setCastProgress(...args),
   },
   clientSecurity,
   get isLocalClient() { return state.local },
@@ -27,6 +31,12 @@ vi.mock('@/lib/api', () => ({
 const toast = vi.fn()
 vi.mock('../ui/toast', () => ({ toast: (...args: unknown[]) => toast(...args) }))
 
+// Two switches live in this section; each is addressed by its accessible name.
+const DLNA_NAME = 'Announce the library on the local network'
+const CAST_NAME = 'Count Chromecast playback in the library'
+const dlnaSwitch = () => screen.getByRole('switch', { name: DLNA_NAME })
+const castSwitch = () => screen.getByRole('switch', { name: CAST_NAME })
+
 beforeEach(() => {
   vi.clearAllMocks()
   clientSecurity.hasPassword = true
@@ -34,17 +44,19 @@ beforeEach(() => {
   getDlnaSettings.mockResolvedValue({ enabled: false, profileId: 'p1' })
   getProfiles.mockResolvedValue({ profiles: [{ id: 'p1', name: 'House' }] })
   setDlnaEnabled.mockResolvedValue({ enabled: true, profileId: 'p1' })
+  getCastProgress.mockResolvedValue({ enabled: true })
+  setCastProgress.mockResolvedValue({ enabled: false })
 })
 
 describe('DlnaSection', () => {
   it('shows the switch in the state the server reported', async () => {
     render(<DlnaSection />)
-    await waitFor(() => expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false'))
+    await waitFor(() => expect(dlnaSwitch()).toHaveAttribute('aria-checked', 'false'))
   })
 
   it('turns sharing on', async () => {
     render(<DlnaSection />)
-    await userEvent.click(await screen.findByRole('switch'))
+    await userEvent.click(await screen.findByRole('switch', { name: DLNA_NAME }))
 
     await waitFor(() => expect(setDlnaEnabled).toHaveBeenCalledWith(true))
     expect(toast).toHaveBeenCalledWith(expect.stringContaining('DLNA sharing on'), 'success')
@@ -54,7 +66,7 @@ describe('DlnaSection', () => {
     clientSecurity.hasPassword = false
     render(<DlnaSection />)
 
-    await userEvent.click(await screen.findByRole('switch'))
+    await userEvent.click(await screen.findByRole('switch', { name: DLNA_NAME }))
     expect(await screen.findByText(/Enable sharing anyway\?/)).toBeInTheDocument()
 
     await userEvent.click(screen.getByRole('button', { name: 'Confirm' }))
@@ -65,7 +77,7 @@ describe('DlnaSection', () => {
     clientSecurity.hasPassword = false
     render(<DlnaSection />)
 
-    await userEvent.click(await screen.findByRole('switch'))
+    await userEvent.click(await screen.findByRole('switch', { name: DLNA_NAME }))
     await userEvent.click(await screen.findByRole('button', { name: 'Cancel' }))
     expect(setDlnaEnabled).not.toHaveBeenCalled()
   })
@@ -73,7 +85,7 @@ describe('DlnaSection', () => {
   it('reports a failed switch', async () => {
     setDlnaEnabled.mockRejectedValueOnce(new Error('server said no'))
     render(<DlnaSection />)
-    await userEvent.click(await screen.findByRole('switch'))
+    await userEvent.click(await screen.findByRole('switch', { name: DLNA_NAME }))
 
     await waitFor(() => expect(toast).toHaveBeenCalledWith('Failed to update DLNA sharing: server said no', 'error'))
   })
@@ -123,8 +135,10 @@ describe('DlnaSection', () => {
     getDlnaSettings.mockResolvedValue({ enabled: true, profileId: 'p1' })
     render(<DlnaSection />)
 
-    expect(await screen.findByText('On · change on the host')).toBeInTheDocument()
+    // Two read-only rows share that text; address the DLNA one by its marker.
+    expect(await screen.findByText('On · change on the host', { selector: '[data-setting=dlna]' })).toBeInTheDocument()
     expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+    expect(screen.getByText('On · change on the host', { selector: '[data-setting=castProgress]' })).toBeInTheDocument()
     expect(screen.getByRole('combobox')).toBeDisabled()
   })
 
@@ -133,13 +147,14 @@ describe('DlnaSection', () => {
     getDlnaSettings.mockReturnValue(new Promise(() => {}))
     render(<DlnaSection />)
 
-    expect(screen.getByText('… · change on the host')).toBeInTheDocument()
+    expect(screen.getByText('… · change on the host', { selector: '[data-setting=dlna]' })).toBeInTheDocument()
+    expect(screen.getByText('… · change on the host', { selector: '[data-setting=castProgress]' })).toBeInTheDocument()
   })
 
   it('hides the profile picker when the server has none', async () => {
     getProfiles.mockResolvedValue({ profiles: [] })
     render(<DlnaSection />)
-    await waitFor(() => expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false'))
+    await waitFor(() => expect(dlnaSwitch()).toHaveAttribute('aria-checked', 'false'))
 
     expect(screen.queryByRole('combobox')).not.toBeInTheDocument()
     expect(screen.queryByText('TV browses as')).not.toBeInTheDocument()
@@ -149,7 +164,7 @@ describe('DlnaSection', () => {
     getDlnaSettings.mockResolvedValue({ enabled: true, profileId: 'p1' })
     setDlnaEnabled.mockResolvedValue({ enabled: false, profileId: 'p1' })
     render(<DlnaSection />)
-    const sw = await screen.findByRole('switch')
+    const sw = await screen.findByRole('switch', { name: DLNA_NAME })
     await waitFor(() => expect(sw).toHaveAttribute('aria-checked', 'true'))
 
     await userEvent.click(sw)
@@ -164,6 +179,61 @@ describe('DlnaSection', () => {
     getDlnaSettings.mockResolvedValue({ enabled: false, profileId: 'p1' })
     render(<DlnaSection />)
 
-    expect(await screen.findByText('Off · change on the host')).toBeInTheDocument()
+    expect(await screen.findByText('Off · change on the host', { selector: '[data-setting=dlna]' })).toBeInTheDocument()
+  })
+  it('shows the cast progress switch on by default', async () => {
+    render(<DlnaSection />)
+    await waitFor(() => expect(castSwitch()).toHaveAttribute('aria-checked', 'true'))
+  })
+
+  it('shows the cast progress switch in the state the server reported', async () => {
+    getCastProgress.mockResolvedValue({ enabled: false })
+    render(<DlnaSection />)
+    await waitFor(() => expect(castSwitch()).toHaveAttribute('aria-checked', 'false'))
+  })
+
+  it('turns cast progress off without touching DLNA', async () => {
+    render(<DlnaSection />)
+    await waitFor(() => expect(castSwitch()).toHaveAttribute('aria-checked', 'true'))
+
+    await userEvent.click(castSwitch())
+    expect(setCastProgress).toHaveBeenCalledWith(false)
+    expect(setDlnaEnabled).not.toHaveBeenCalled()
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Cast progress off — Chromecast playback is no longer recorded', 'success'))
+    expect(castSwitch()).toHaveAttribute('aria-checked', 'false')
+  })
+
+  it('turns cast progress back on', async () => {
+    getCastProgress.mockResolvedValue({ enabled: false })
+    setCastProgress.mockResolvedValue({ enabled: true })
+    render(<DlnaSection />)
+    await waitFor(() => expect(castSwitch()).toHaveAttribute('aria-checked', 'false'))
+
+    await userEvent.click(castSwitch())
+    expect(setCastProgress).toHaveBeenCalledWith(true)
+    await waitFor(() => expect(castSwitch()).toHaveAttribute('aria-checked', 'true'))
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining('Cast progress on'), 'success')
+  })
+
+  it('keeps the cast switch as it was when the write is rejected', async () => {
+    setCastProgress.mockRejectedValueOnce(new Error('read-only database'))
+    render(<DlnaSection />)
+    await waitFor(() => expect(castSwitch()).toHaveAttribute('aria-checked', 'true'))
+
+    await userEvent.click(castSwitch())
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Failed to update cast progress: read-only database', 'error'))
+    expect(castSwitch()).toHaveAttribute('aria-checked', 'true')
+  })
+
+  it('leaves the cast switch disabled until the server answers', async () => {
+    getCastProgress.mockReturnValue(new Promise(() => {}))
+    render(<DlnaSection />)
+    expect(castSwitch()).toBeDisabled()
+  })
+
+  it('states the DLNA / Chromecast watch-state boundary', async () => {
+    render(<DlnaSection />)
+    expect(await screen.findByText(/DLNA playback from a TV is never recorded/)).toBeInTheDocument()
+    expect(screen.getByText(/Chromecast does; see the switch below/)).toBeInTheDocument()
   })
 })

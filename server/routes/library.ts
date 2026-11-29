@@ -527,6 +527,38 @@ app.put('/api/library/dlna', (req, res) => {
   })
 })
 
+// Chromecast progress write-back switch. The Cast sender polls the receiver
+// and reports through the same /progress PUT as local playback, so this is
+// purely a client-side gate; the server only remembers the choice. Default
+// on: a film watched on the TV should count exactly like one watched in the
+// browser. Reads are open (a LAN browser needs the state to decide whether
+// to report), writes are host-only like every other setting.
+const CAST_PROGRESS_SETTING = 'castProgressEnabled'
+app.get('/api/library/cast-progress', (_req, res) => {
+  res.json({
+    success: true,
+    data: { enabled: getSettingValue<boolean>(CAST_PROGRESS_SETTING, true) },
+  })
+})
+
+app.put('/api/library/cast-progress', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'Cast settings are only available to local clients' })
+    return
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const { enabled } = req.body ?? {}
+  if (typeof enabled !== 'boolean') {
+    res.status(400).json({ success: false, error: 'enabled boolean is required' })
+    return
+  }
+  persistSettingScalar(CAST_PROGRESS_SETTING, enabled)
+  res.json({ success: true, data: { enabled } })
+})
+
 
 // Public surface unchanged: existing importers keep resolving these from the entry.
 export { restoreInterruptedCacheRebuild } from './library/library-cache-admin'

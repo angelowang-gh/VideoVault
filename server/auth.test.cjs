@@ -430,3 +430,20 @@ test('an unauthenticated LAN caller gets liveness only from /api/health', async 
   const host = await f.server.request('GET', '/api/health')
   assert.notEqual(host.body.data.database, undefined, 'the host always gets the real report')
 })
+
+test('cast progress is readable from the LAN but only the host may change it', async t => {
+  const f = await fixture(t)
+
+  // The player on a LAN browser needs the state to decide whether to poll
+  // the receiver, so the read stays open in trusted-LAN mode.
+  const read = await f.server.request('GET', '/api/library/cast-progress', { remoteAddress: LAN_CLIENT })
+  assert.equal(read.status, 200)
+  assert.equal(read.body.data.enabled, true)
+
+  const write = await f.server.request('PUT', '/api/library/cast-progress', { body: { enabled: false }, remoteAddress: LAN_CLIENT })
+  assert.equal(write.status, 403)
+  assert.match(write.body.error, /only available to local clients/)
+
+  const still = await f.server.request('GET', '/api/library/cast-progress', { remoteAddress: LAN_CLIENT })
+  assert.equal(still.body.data.enabled, true, 'a refused write must not change the setting')
+})

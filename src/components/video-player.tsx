@@ -22,6 +22,7 @@ import { ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, Recommen
 import { useHlsPlayback } from './player/use-hls'
 import { subscribeRemuxProgress } from '@/lib/remux-progress'
 import { useChromecast } from './player/use-chromecast'
+import { useCastProgressEnabled } from './player/use-cast-progress-enabled'
 import { useTimelinePreview } from './player/use-timeline-preview'
 import { usePlaybackShortcuts } from './player/use-playback-shortcuts'
 import { usePip } from './player/use-pip'
@@ -438,11 +439,6 @@ export function VideoPlayerPage() {
       duration: video.meta.duration,
     }
   }, [video])
-  const { available: castAvailable, connected: casting, deviceName: castDevice, requestConnect: castRequestConnect, stop: castStop } = useChromecast(video ?? null, castMediaInput)
-  useEffect(() => {
-    // The receiver owns playback while a cast session is live.
-    if (casting) videoRef.current?.pause()
-  }, [casting])
   // Position at the moment of a source switch; restored once the native
   // element is ready so leaving HLS resumes instead of restarting.
   const switchSeekRef = useRef<number | null>(null)
@@ -647,6 +643,32 @@ export function VideoPlayerPage() {
   // Resume prompt: pause on load when the video was previously left mid-way.
   // The pending ref is shared with the progress saver below and the shortcuts.
   const { resumeInfo, resumePendingRef, resumePlayback, startFromBeginning } = useResume(videoRef, videoId, video?.watch)
+
+  // Chromecast sender (moved below useResume because its progress reporter
+  // shares the resume guard and the progress session with the local saver).
+  const castProgressEnabled = useCastProgressEnabled()
+  const { available: castAvailable, connected: casting, deviceName: castDevice, requestConnect: castRequestConnect, stop: castStop } = useChromecast(video ?? null, castMediaInput, {
+    enabled: castProgressEnabled,
+    session: progressSessionRef.current,
+    nextSeq: () => ++progressSeqRef.current,
+    report: ({ videoId, position, duration, seq }) => {
+      // A resume prompt that is still up means the viewer has not chosen
+      // where to start; the receiver began at 0 regardless, so recording it
+      // would overwrite the saved position. The prompt is resolved instead
+      // by the effect below when a session starts.
+      if (resumePendingRef.current) return
+      saveProgress(videoId, position, duration, { session: progressSessionRef.current, seq }).catch(() => {})
+    },
+  })
+  useEffect(() => {
+    // The receiver owns playback while a cast session is live.
+    if (casting) videoRef.current?.pause()
+    // Casting starts the receiver from 0. Leaving the resume prompt up would
+    // both block every progress write (the guard above) and describe a choice
+    // the viewer no longer has; starting the cast is the choice.
+    if (casting && resumePendingRef.current) startFromBeginning()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [casting])
 
   // Periodically persist playback progress; keepalive covers tab close and route changes.
   // The <video> element is remounted whenever its key changes — decode retry or
