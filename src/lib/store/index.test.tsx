@@ -106,8 +106,13 @@ async function mountOnFakeTimers() {
   for (let i = 0; i < 3; i++) await act(async () => { await vi.advanceTimersByTimeAsync(0) })
 }
 
+// Restore the address the file started with: the store seeds its first frame
+// from the URL, so a seeded test must not hand its query to whatever runs next.
+let initialUrl = '/'
+
 beforeEach(() => {
   vi.clearAllMocks()
+  initialUrl = window.location.pathname + window.location.search
   probe.current = null
   api.getVideos.mockResolvedValue({ videos: [], nextCursor: null })
   api.getScanPaths.mockResolvedValue([])
@@ -132,6 +137,8 @@ afterEach(() => {
   vi.useRealTimers()
   // Drop the visibility override so the next test sees a visible tab again.
   delete (document as unknown as Record<string, unknown>).hidden
+  // A URL-seeded view state must not leak into the next instance.
+  window.history.replaceState({}, '', initialUrl)
 })
 
 describe('AppProvider bootstrap', () => {
@@ -828,3 +835,314 @@ describe('people and tag batches', () => {
   })
 })
 
+
+describe('store internals: concurrency, fallbacks and first frame', () => {
+  it('refuses to be read outside the provider', () => {
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {})
+    function Bare() { useApp(); return null }
+    expect(() => render(<Bare />)).toThrow('useApp must be used within AppProvider')
+    quiet.mockRestore()
+  })
+
+  it('honours the shared view mode before the first paint', async () => {
+    window.history.replaceState({}, '', '/?view=list')
+    await mount()
+    expect(app().viewMode).toBe('list')
+  })
+
+  it('shares one in-flight page instead of starting a second', async () => {
+    let release: ((value: unknown) => void) | undefined
+    api.getVideos
+      .mockResolvedValueOnce({ videos: [video('v1')], nextCursor: 'c1' })
+      .mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+    await mount()
+
+    const first = app().loadMoreVideos()
+    const second = app().loadMoreVideos()
+
+    await act(async () => { release?.({ videos: [video('v2')], nextCursor: null }) })
+    await act(async () => { await Promise.all([first, second]) })
+
+    // Scroll prefetch effects call this on every frame: a second request would
+    // block the microtask queue and starve rendering.
+    expect(api.getVideos).toHaveBeenCalledTimes(2)
+    expect(app().videos.map(v => v.id)).toEqual(['v1', 'v2'])
+  })
+
+  it('keeps a selected path the reload still knows', async () => {
+    api.getVideos.mockResolvedValue({ videos: [video('v1')], nextCursor: null })
+    api.getScanPaths.mockResolvedValue(['C:\\Media'])
+    await mount()
+    await act(async () => { app().setFilter('selectedPath', 'C:\\Media') })
+
+    await act(async () => { await app().refreshVideos() })
+
+    expect(app().filters.selectedPath).toBe('C:\\Media')
+  })
+
+  it('skips the face reload while the library itself is still loading', async () => {
+    let release: ((value: unknown) => void) | undefined
+    api.getVideos.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+    render(<AppProvider><Harness /></AppProvider>)
+    await act(async () => { await Promise.resolve() })
+
+    const faces = api.getFaces
+    faces.mockClear()
+    await act(async () => { await app().refreshFaces() })
+
+    // The library revision is already moving; refreshing faces now would race it.
+    expect(faces).not.toHaveBeenCalled()
+
+    await act(async () => {
+      release?.({ videos: [], nextCursor: null })
+      await Promise.resolve()
+    })
+  })
+
+  it('answers empty list fallbacks when the server omits them', async () => {
+    await mount()
+    api.deleteVideos.mockResolvedValue({ deleted: ['v1'] })
+
+    const result = await app().deleteVideos(['v1'])
+
+    expect(result).toEqual({ deleted: ['v1'], kept: [], permanentDeleted: [] })
+  })
+
+  it('names a failed batch move that never said why', async () => {
+    await mountOnFakeTimers()
+    api.startBatchMove.mockResolvedValue({ batchId: 'b1' })
+    api.pollBatchMoveProgress.mockResolvedValue({ state: 'failed', movedCount: 0, total: 1, current: null, moved: [] })
+
+    let caught: unknown
+    const task = app().moveVideos(['v1'], 'D:\\Target').catch(err => { caught = err })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1100) })
+    await task
+
+    expect((caught as Error).message).toBe('Batch move failed')
+    expect(app().moveProgress).toBeNull()
+  })
+
+  it('answers a clean batch move without a failure list', async () => {
+    api.getVideos.mockResolvedValue({ videos: [video('v1'), video('v2')], nextCursor: null })
+    await mountOnFakeTimers()
+    api.startBatchMove.mockResolvedValue({ batchId: 'b1' })
+    api.pollBatchMoveProgress.mockResolvedValue({
+      state: 'done', movedCount: 1, total: 1, current: null,
+      moved: [{ oldId: 'v1', newId: 'v9', path: 'D:\\Media\\v9.mp4' }],
+    })
+
+    const task = app().moveVideos(['v1'], 'D:\\Target')
+    await act(async () => { await vi.advanceTimersByTimeAsync(1100) })
+    const result = await task
+
+    expect(result.failed).toEqual([])
+    expect(app().videos[0].id).toBe('v9')
+    expect(app().videos[1].id).toBe('v2')
+  })
+
+  it('accepts a metadata patch with no watched field', async () => {
+    api.getVideos.mockResolvedValue({ videos: [video('v1'), video('v2')], nextCursor: null })
+    await mount()
+    api.updateVideoMeta.mockResolvedValue(meta({ title: 'Intro' }))
+
+    await act(async () => { await app().updateVideoMeta('v1', {}) })
+
+    expect(app().videos[0].meta.title).toBe('Intro')
+    expect(app().videos[1].meta.title).toBeUndefined()
+  })
+
+  it('rewrites only the record each update was for', async () => {
+    api.getVideos.mockResolvedValue({ videos: [video('v1'), video('v2')], nextCursor: null })
+    api.getTags.mockResolvedValue([
+      { id: 't1', name: 'Alpha', color: '#f00' },
+      { id: 't2', name: 'Beta', color: '#0f0' },
+    ])
+    api.getCollections.mockResolvedValue([
+      { id: 'c1', name: 'Trip', items: [] },
+      { id: 'c2', name: 'Work', items: [] },
+    ])
+    await mount()
+
+    api.updateTag.mockResolvedValue({ id: 't1', name: 'Alpha 2', color: '#00f' })
+    await act(async () => { await app().updateTag('t1', 'Alpha 2', '#00f') })
+    expect(app().tags.find(t => t.id === 't1')?.name).toBe('Alpha 2')
+    expect(app().tags.find(t => t.id === 't2')?.name).toBe('Beta')
+
+    api.renameCollection.mockResolvedValue({ id: 'c1', name: 'Journey', items: [] })
+    await act(async () => { await app().renameCollection('c1', 'Journey') })
+    expect(app().collections.find(c => c.id === 'c1')?.name).toBe('Journey')
+    expect(app().collections.find(c => c.id === 'c2')?.name).toBe('Work')
+
+    api.updateVideoTags.mockResolvedValue(undefined)
+    await act(async () => { await app().updateVideoTags('v1', ['t1']) })
+    expect(app().videos.find(v => v.id === 'v1')?.tagIds).toEqual(['t1'])
+    expect(app().videos.find(v => v.id === 'v2')?.tagIds).toEqual([])
+  })
+
+  it('leaves the active collection filter alone when another one is deleted', async () => {
+    api.getCollections.mockResolvedValue([
+      { id: 'c1', name: 'Trip', items: [] },
+      { id: 'c2', name: 'Work', items: [] },
+    ])
+    await mount()
+    await act(async () => { app().setFilter('collectionId', 'c1') })
+    api.deleteCollection.mockResolvedValue(undefined)
+
+    await act(async () => { await app().deleteCollection('c2', 'p1') })
+
+    expect(app().collections.map(c => c.id)).toEqual(['c1'])
+    expect(app().filters.collectionId).toBe('c1')
+  })
+})
+
+describe('store internals: census, delta edges and collection membership', () => {
+  it('reads the whole-library series census for the query sidebar', async () => {
+    const counts = { recentCount: 0, total: 0, seriesCounts: [{ key: 's1', name: 'Saga', count: 3 }] }
+    api.getVideos.mockResolvedValue({ videos: [], nextCursor: null, counts })
+    await mount()
+    api.getVideos.mockResolvedValue({ videos: [], nextCursor: null, total: 0, counts })
+
+    await act(async () => { app().setFilter('searchQuery', 'sun') })
+
+    await waitFor(() => expect(app().seriesNavGroups).toEqual([{ key: 's1', name: 'Saga', count: 3 }]), { timeout: 1500 })
+  })
+
+  it('clears the shuffle seed without touching the chosen sort', async () => {
+    await mount()
+    await act(async () => { app().setShuffleSeed(7) })
+    expect(app().shuffleSeed).toBe(7)
+    await act(async () => { app().setSortField('duration') })
+
+    await act(async () => { app().setShuffleSeed(null) })
+
+    expect(app().shuffleSeed).toBeNull()
+    expect(app().sortField).toBe('duration')
+  })
+
+  it('leaves the grid alone when a delta names a row this window does not hold', async () => {
+    api.getVideos.mockResolvedValue({ videos: [video('v1')], nextCursor: null })
+    await mountOnFakeTimers()
+
+    api.getLibraryVersion.mockResolvedValue({ structureVersion: 1, metaVersion: 2, collectionsVersion: 1 })
+    api.getVideoMetaDelta.mockResolvedValue({
+      videos: [{ id: 'ghost', meta: meta({ title: 'Elsewhere' }), tagIds: ['t1'] }],
+      metaVersion: 2, reset: false,
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    for (let i = 0; i < 3; i++) await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+
+    expect(app().videos.map(v => v.id)).toEqual(['v1'])
+    expect(app().videos[0].meta.title).not.toBe('Elsewhere')
+  })
+
+  it('refetches the whole library when the delta ring no longer reaches back', async () => {
+    api.getVideos.mockResolvedValue({ videos: [video('v1')], nextCursor: null })
+    await mountOnFakeTimers()
+    const before = api.getVideos.mock.calls.length
+
+    api.getLibraryVersion.mockResolvedValue({ structureVersion: 1, metaVersion: 3, collectionsVersion: 1 })
+    api.getVideoMetaDelta.mockResolvedValue({ videos: [], metaVersion: 3, reset: true })
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    for (let i = 0; i < 3; i++) await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+
+    expect(api.getVideos.mock.calls.length).toBeGreaterThan(before)
+  })
+
+  it('adds members while the other collection keeps its own', async () => {
+    api.getCollections.mockResolvedValue([
+      { id: 'c1', name: 'Trip', items: [] },
+      { id: 'c2', name: 'Work', items: [{ videoId: 'v9' }] },
+    ])
+    await mount()
+    api.addToCollection.mockResolvedValue({ id: 'c1', name: 'Trip', items: [{ videoId: 'v1' }] })
+
+    await act(async () => { await app().addToCollection('c1', ['v1']) })
+
+    expect(app().collections.find(c => c.id === 'c1')?.items).toEqual([{ videoId: 'v1' }])
+    expect(app().collections.find(c => c.id === 'c2')?.items).toEqual([{ videoId: 'v9' }])
+  })
+})
+
+describe('store internals: single-row writes and query paging', () => {
+  it('rewrites one row for a class change, a new cover and a name confirmation', async () => {
+    api.getVideos.mockResolvedValue({ videos: [video('v1'), video('v2')], nextCursor: null })
+    api.getFaces.mockResolvedValue({
+      clusters: [
+        { id: 'f1', name: 'Alice', repFaceUrl: '/a.jpg', videoIds: [] },
+        { id: 'f2', name: 'Bob', repFaceUrl: '/b.jpg', videoIds: [] },
+      ],
+      processedVideoIds: [],
+    })
+    await mount()
+
+    api.updateVideoClassification.mockResolvedValue({ id: 'v1', tagIds: ['t1'], meta: meta({ scene: 'Beach' }) })
+    await act(async () => {
+      await app().updateVideoClassification('v1', { addedTagIds: ['t1'], removedTagIds: [] }, { scene: 'Beach' })
+    })
+    expect(app().videos.find(v => v.id === 'v1')?.meta.scene).toBe('Beach')
+    expect(app().videos.find(v => v.id === 'v2')?.meta.scene).toBe('')
+
+    api.setVideoCover.mockResolvedValue({ version: 1, shotIndex: 2, shotVersion: 3 })
+    await act(async () => { await app().setVideoCover('v2', 2, 3) })
+    expect(app().videos.find(v => v.id === 'v2')?.meta.cover).toMatchObject({ shotIndex: 2 })
+    expect(app().videos.find(v => v.id === 'v1')?.meta.cover).toBeUndefined()
+
+    api.confirmPersonName.mockResolvedValue({ person: 'Ada', persons: ['Ada'], cluster: { id: 'f1', name: 'Ada' } })
+    await act(async () => { await app().confirmPersonName('v1', { name: 'Ada', expectedPerson: '' }) })
+    expect(app().videos.find(v => v.id === 'v1')?.meta.person).toBe('Ada')
+    expect(app().faceClusters.find(c => c.id === 'f1')?.name).toBe('Ada')
+    expect(app().faceClusters.find(c => c.id === 'f2')?.name).toBe('Bob')
+  })
+
+  it('keeps the query total while another page streams in', async () => {
+    api.getVideos.mockResolvedValue({ videos: [video('q1')], nextCursor: 'c1', total: 7 })
+    await mount()
+    await act(async () => { app().setFilter('searchQuery', 'sun') })
+    await waitFor(() => expect(app().queryTotal).toBe(7), { timeout: 1500 })
+    api.getVideos.mockResolvedValue({ videos: [video('q2')], nextCursor: null })
+
+    await act(async () => { await app().loadMoreVideos() })
+
+    expect(app().queryTotal).toBe(7)
+    expect(app().videos.map(v => v.id)).toEqual(['q1', 'q2'])
+  })
+})
+
+describe('store internals: query window convergence', () => {
+  it('keeps the loaded window when the convergence refetch hiccups', async () => {
+    api.getVideos.mockResolvedValue({ videos: [video('q1')], nextCursor: null, total: 1 })
+    await mountOnFakeTimers()
+    await act(async () => { app().setFilter('searchQuery', 'sun') })
+    await act(async () => { await vi.advanceTimersByTimeAsync(200) })
+    for (let i = 0; i < 3; i++) await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+
+    api.getLibraryVersion.mockResolvedValue({ structureVersion: 1, metaVersion: 2, collectionsVersion: 1 })
+    api.getVideoMetaDelta.mockResolvedValue({ videos: [], metaVersion: 2, reset: false })
+    api.getVideos.mockRejectedValue(new Error('offline'))
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    for (let i = 0; i < 3; i++) await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+
+    // A transient failure must not blank the grid: the next delta re-runs it.
+    expect(app().videos.map(v => v.id)).toEqual(['q1'])
+  })
+
+  it('stops re-reading once the loaded window is covered', async () => {
+    api.getVideos.mockResolvedValue({ videos: [video('q1')], nextCursor: 'c1', total: 12 })
+    await mountOnFakeTimers()
+    await act(async () => { app().setFilter('searchQuery', 'sun') })
+    await act(async () => { await vi.advanceTimersByTimeAsync(200) })
+    for (let i = 0; i < 3; i++) await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    const before = api.getVideos.mock.calls.length
+
+    api.getLibraryVersion.mockResolvedValue({ structureVersion: 1, metaVersion: 2, collectionsVersion: 1 })
+    api.getVideoMetaDelta.mockResolvedValue({ videos: [], metaVersion: 2, reset: false })
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    for (let i = 0; i < 3; i++) await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+
+    // One row was loaded, so one page is enough — the cursor must not be chased.
+    expect(api.getVideos.mock.calls.length).toBe(before + 1)
+    expect(app().videos.map(v => v.id)).toEqual(['q1'])
+  })
+})

@@ -1,9 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { configure, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { VideoFile } from '@/lib/types'
 import { applyClientContext } from '@/lib/api'
 import App from './App'
+
+// This file renders the whole shell and clicks through it several times per
+// case, so the default 1s async budget is too tight when the suite runs in
+// parallel with coverage collection: the assertions below fail with
+// "Unable to find…" while the page is still painting, not because the UI is
+// wrong (a serial run passes). Give the async utils room and keep the
+// assertions themselves untouched.
+configure({ asyncUtilTimeout: 3000 })
 
 // The shell test drives the real store and layout against a fetch stub, so a
 // rendering regression in App/Sidebar/TopBar/VideoGrid fails here without
