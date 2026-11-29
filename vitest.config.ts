@@ -8,7 +8,7 @@ import react from '@vitejs/plugin-react'
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
 // catch a regression. The numbers below sit under the measured baseline (99.39% statements/lines,
-// 89.43% branches, 91.52% functions after the depth rounds added shots-modal,
+// 89.5% branches, 91.91% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
 // shortcuts, the household profile switcher, the people trio, the two page
@@ -111,7 +111,15 @@ import react from '@vitejs/plugin-react'
 // security-changed announcement, the locked trust button — the double-click
 // guard behind a disabled button is unreachable and stays uncovered — and the
 // loopback-pinned trust that saves the decision but keeps the banner up with an
-// error toast instead of claiming a LAN it never opened)
+// error toast instead of claiming a LAN it never opened), then the offline save
+// button 100 / 90.62→97.29 / 57.14→100 (the progress strip and its bar width, the
+// transcode fallback notice before the success line, its own wording for a
+// non-error rejection, the caveat carried into the saved tooltip, the registry
+// poll that picks up a save made in another view, and the bulk helper's
+// non-error and empty arms — the guard behind a hidden button stays unreachable)
+// and the shortcuts dialog 100 / 86.67→93.75 / 75→100 (Escape cancelling the
+// native dialog in favour of the prop, the backdrop versus a click inside the
+// panel, focus handed back to the opener and an opener that already left)
 // and are meant to ratchet upwards as the component
 // suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
@@ -139,7 +147,7 @@ export default defineConfig({
       // A small margin below the measured baseline keeps the gate meaningful
       // without failing on OS-specific code paths (media queries, storage
       // shims) that only one CI platform exercises.
-      thresholds: { statements: 96, branches: 86, functions: 88, lines: 96 },
+      thresholds: { statements: 96, branches: 86, functions: 89, lines: 96 },
     },
   },
 })

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { OfflineSaveButton, saveManyOffline } from './offline-button'
 
@@ -89,6 +89,78 @@ describe('OfflineSaveButton', () => {
       'success',
     ))
   })
+
+  it('carries the caveat into the saved state too', () => {
+    registryHas.mockReturnValue(true)
+    detectOfflinePlaybackSupport.mockReturnValue({ supported: false, reason: 'webkit-media' })
+    render(<OfflineSaveButton video={video} />)
+
+    expect(screen.getByRole('button', { name: 'Offline copy saved' })).toHaveAttribute(
+      'title',
+      'Offline copies are only verified to play in Chromium browsers. (manage it in Settings)',
+    )
+  })
+
+  it('fills the progress strip while the download runs', async () => {
+    let finish!: () => void
+    downloadVideoOffline.mockImplementation((_video: unknown, options: { onProgress: (bytes: number) => void }) =>
+      new Promise<void>(resolve => {
+        finish = resolve
+        options.onProgress(512)
+      }))
+    render(<OfflineSaveButton video={video} />)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Save an offline copy' }))
+
+    const strip = await screen.findByLabelText('Downloading the offline copy')
+    expect(strip).toHaveAttribute('title', 'Downloading the offline copy 50%')
+    expect(strip.querySelector('span[style]')).toHaveStyle({ width: '50%' })
+
+    finish()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Offline copy saved' })).toBeInTheDocument())
+  })
+
+  it('says when the transcode fell back to the original file', async () => {
+    downloadVideoOffline.mockImplementation((_video: unknown, options: { onTranscodeFallback: (reason: string) => void }) => {
+      options.onTranscodeFallback('no decoder for this container')
+      return Promise.resolve()
+    })
+    render(<OfflineSaveButton video={video} />)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Save an offline copy' }))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(
+      'Transcode failed — the original file was saved instead (no decoder for this container). This device may not play it directly.',
+      'error',
+    ))
+    // The copy is still there, so the success line follows the caveat.
+    expect(toast).toHaveBeenCalledWith('Offline copy saved', 'success')
+    expect(screen.getByRole('button', { name: 'Offline copy saved' })).toBeInTheDocument()
+  })
+
+  it('falls back to its own wording when the failure is not an error', async () => {
+    downloadVideoOffline.mockRejectedValueOnce('the cache vanished')
+    render(<OfflineSaveButton video={video} />)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Save an offline copy' }))
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Saving the offline copy failed', 'error'))
+  })
+
+  it('picks up a save made elsewhere through the registry poll', async () => {
+    vi.useFakeTimers()
+    try {
+      render(<OfflineSaveButton video={video} />)
+      expect(screen.getByRole('button', { name: 'Save an offline copy' })).toBeInTheDocument()
+
+      // The history page or the settings panel can save the same file.
+      registryHas.mockReturnValue(true)
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+
+      expect(screen.getByRole('button', { name: 'Offline copy saved' })).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('saveManyOffline', () => {
@@ -107,4 +179,14 @@ describe('saveManyOffline', () => {
     expect(result.failed).toEqual([{ name: 'b.mp4', error: 'too big' }])
     expect(onItemDone).toHaveBeenCalledWith(1, 2, 'a.mp4')
   })
+
+  it('names a non-error failure and handles an empty batch', async () => {
+    downloadVideoOffline.mockRejectedValueOnce('quota')
+    const result = await saveManyOffline([{ id: 'a', name: 'a.mp4', size: 1 }], vi.fn())
+    expect(result).toEqual({ saved: 0, failed: [{ name: 'a.mp4', error: 'failed' }] })
+
+    const empty = await saveManyOffline([], vi.fn())
+    expect(empty).toEqual({ saved: 0, failed: [] })
+  })
 })
+
