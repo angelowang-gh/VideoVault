@@ -8,7 +8,7 @@ import react from '@vitejs/plugin-react'
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
 // catch a regression. The numbers below sit under the measured baseline (99.4% statements/lines,
-// 90.03% branches, 94.25% functions after the depth rounds added shots-modal,
+// 90.32% branches, 94.25% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
 // shortcuts, the household profile switcher, the people trio, the two page
@@ -136,7 +136,15 @@ import react from '@vitejs/plugin-react'
 // the play and seeking events that clear a pending auto-advance, the subtitle
 // offset reset and background flip, both cast-button arms, revealing the folder
 // from the failure panel, opening a video from the narrow strip and a subtitle
-// file the browser cannot read), all of which are meant to ratchet upwards as the component
+// file the browser cannot read), then its overlay and guard branches
+// 100 / 85.36→89.13 / 100 (the tier-and-speed forms of the live-transcode line,
+// the pinned tier in the quality menu against auto and against the source, the
+// cast badge stacked under a running transcode and back at the top once it
+// finishes, the landscape lock granted, refused and throwing, a fetch with no
+// route id, one fetch per record across store refreshes, the non-error fetch
+// copy, a remote client that cannot reveal a folder, and the two-finger,
+// never-started and unknown-duration swipes that must not seek), all of which
+// are meant to ratchet upwards as the component
 // suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
 // mounted by at least one suite, and no file is left mounted-but-barely-driven.

@@ -1429,3 +1429,186 @@ describe('page internals: remaining controls', () => {
   })
 })
 
+
+describe('page internals: overlay branches', () => {
+  function armFullscreen() {
+    const el = media()
+    setMedia(el, { duration: 100, currentTime: 40 })
+    Object.defineProperty(el, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ width: 300, left: 0, top: 0, right: 300, bottom: 200, height: 200, x: 0, y: 0, toJSON: () => {} }),
+    })
+    const requestFullscreen = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(document.querySelector('div.relative.flex-1')!, 'requestFullscreen', {
+      configurable: true,
+      value: requestFullscreen,
+    })
+    return { el, requestFullscreen }
+  }
+
+  async function doubleTapMiddle(el: HTMLElement) {
+    await act(async () => {
+      fireEvent.click(el, { clientX: 150, clientY: 100 })
+      fireEvent.click(el, { clientX: 150, clientY: 100 })
+    })
+  }
+
+  it('asks for landscape once fullscreen is granted', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    const { el, requestFullscreen } = armFullscreen()
+    const lock = vi.fn().mockRejectedValue(new Error('denied'))
+    Object.defineProperty(window.screen, 'orientation', { configurable: true, value: { lock } })
+
+    await doubleTapMiddle(el)
+    expect(requestFullscreen).toHaveBeenCalled()
+    expect(lock).toHaveBeenCalledWith('landscape')
+
+    Object.defineProperty(window.screen, 'orientation', { configurable: true, value: undefined })
+  })
+
+  it('survives a browser whose orientation lock throws', async () => {
+    player()
+    render(<VideoPlayerPage />)
+    const { el, requestFullscreen } = armFullscreen()
+    const lock = vi.fn(() => { throw new Error('unsupported') })
+    Object.defineProperty(window.screen, 'orientation', { configurable: true, value: { lock } })
+
+    await doubleTapMiddle(el)
+    expect(requestFullscreen).toHaveBeenCalled()
+
+    Object.defineProperty(window.screen, 'orientation', { configurable: true, value: undefined })
+  })
+
+  it('shows the tier it is actually at and drops the speed when unknown', async () => {
+    player()
+    mocks.state.hls.hlsMode = true
+    mocks.state.hls.quality = 720
+    mocks.state.hls.activeTier = null
+    mocks.state.hls.status = undefined
+    mocks.state.hls.hlsStatus = { running: true, percent: 12, speed: null }
+    render(<VideoPlayerPage />)
+
+    expect(await screen.findByText('Live transcode 720p 12%')).toBeInTheDocument()
+    expect(screen.getByTestId('quality')).toHaveTextContent('auto/')
+  })
+
+  it('reports the source whenever the transcode is off', async () => {
+    player()
+    mocks.state.hls.hlsMode = false
+    mocks.state.hls.auto = false
+    render(<VideoPlayerPage />)
+
+    expect(await screen.findByTestId('quality')).toHaveTextContent('source/')
+  })
+
+  it('stacks the cast badge under a running transcode', async () => {
+    player()
+    mocks.state.cast = { available: true, connected: true, deviceName: 'Living Room', requestConnect: vi.fn(), stop: vi.fn() }
+    mocks.state.hls.hlsMode = true
+    mocks.state.hls.hlsStatus = null
+    render(<VideoPlayerPage />)
+
+    const badge = await screen.findByText('Casting to Living Room')
+    expect(badge.closest('div')).toHaveClass('top-12')
+  })
+
+  it('keeps the cast badge at the top once the transcode finishes', async () => {
+    player()
+    mocks.state.cast = { available: true, connected: true, deviceName: 'Living Room', requestConnect: vi.fn(), stop: vi.fn() }
+    mocks.state.hls.hlsMode = true
+    mocks.state.hls.hlsStatus = { running: false, percent: 100, speed: null, done: true }
+    render(<VideoPlayerPage />)
+
+    const badge = await screen.findByText('Casting to Living Room')
+    expect(badge.closest('div')).toHaveClass('top-3')
+  })
+})
+
+
+describe('page internals: fetch and gesture guards', () => {
+  it('names the tier the viewer pinned instead of auto', async () => {
+    player()
+    mocks.state.hls.hlsMode = true
+    mocks.state.hls.auto = false
+    mocks.state.hls.quality = 480
+    render(<VideoPlayerPage />)
+
+    expect(await screen.findByTestId('quality')).toHaveTextContent('480/')
+  })
+
+  it('fetches nothing when the route carries no id', async () => {
+    mocks.state.id = ''
+    render(<VideoPlayerPage />)
+
+    expect(mocks.state.getVideo).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('header')).not.toBeInTheDocument()
+  })
+
+  it('fetches a missing record only once across store refreshes', async () => {
+    mocks.state.getVideo.mockResolvedValue(video({ id: 'v9', name: 'Remote.mp4' }))
+    mocks.state.id = 'v9'
+    const { rerender } = render(<VideoPlayerPage />)
+    await waitFor(() => expect(mocks.state.getVideo).toHaveBeenCalledTimes(1))
+
+    // A refresh hands the page a new array that still lacks the record.
+    mocks.state.app.videos = [video({ id: 'other' })]
+    rerender(<VideoPlayerPage />)
+    await waitFor(() => expect(screen.getByTestId('header')).toHaveTextContent('Remote.mp4'))
+    expect(mocks.state.getVideo).toHaveBeenCalledTimes(1)
+  })
+
+  it('falls back to its own wording for a non-error fetch failure', async () => {
+    mocks.state.getVideo.mockRejectedValueOnce('offline')
+    render(<VideoPlayerPage />)
+
+    // Heading and body both fall back to the same sentence.
+    expect(await screen.findAllByText('Could not load this video')).toHaveLength(2)
+  })
+
+  it('refuses to reveal a folder for a remote client', async () => {
+    player({ meta: { height: 720, width: 1280, rating: 4, cover: undefined, codec: 'wmv3', undecodable: true } } as Partial<VideoFile>)
+    mocks.state.local.value = false
+    render(<VideoPlayerPage />)
+
+    act(() => { media().dispatchEvent(new Event('error')) })
+    act(() => { media().dispatchEvent(new Event('error')) })
+    await screen.findByTestId('decode-failed')
+
+    await userEvent.click(screen.getByRole('button', { name: 'decode-reveal' }))
+    expect(mocks.state.revealVideoFile).not.toHaveBeenCalled()
+  })
+
+  it('ignores a two-finger touch and a swipe that never started', () => {
+    player()
+    render(<VideoPlayerPage />)
+    const el = media()
+    setMedia(el, { duration: 300, currentTime: 40 })
+    const surface = el.parentElement!
+
+    act(() => {
+      fireEvent.touchStart(surface, { touches: [{ clientX: 200, clientY: 100 }, { clientX: 180, clientY: 100 }] })
+      fireEvent.touchEnd(surface, { changedTouches: [{ clientX: 100, clientY: 100 }] })
+    })
+    expect(el.currentTime).toBe(40)
+
+    act(() => { fireEvent.touchEnd(surface, { changedTouches: [{ clientX: 100, clientY: 100 }] }) })
+    expect(el.currentTime).toBe(40)
+  })
+
+  it('stops a swipe short when the duration is unknown', () => {
+    player()
+    render(<VideoPlayerPage />)
+    const el = media()
+    setMedia(el, { duration: 300, currentTime: 40 })
+    Object.defineProperty(el, 'duration', { configurable: true, value: NaN })
+    const surface = el.parentElement!
+
+    act(() => {
+      fireEvent.touchStart(surface, { touches: [{ clientX: 200, clientY: 100 }] })
+      fireEvent.touchEnd(surface, { changedTouches: [{ clientX: 100, clientY: 100 }] })
+    })
+    expect(el.currentTime).toBe(40)
+  })
+})
+
