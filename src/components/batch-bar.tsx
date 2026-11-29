@@ -71,7 +71,10 @@ export function BatchActionBar() {
       .map(([entry, n]) => `${entry}${field === 'rating' ? '★' : ''} (${n})`)
       .join(', ')
     const impact = overwritten === 0
-      ? `None of the selected videos currently carry a ${label}, so nothing is lost.`
+      // "Carry a different" covers both an empty field and a matching value:
+      // telling the user nobody has a country when every video already says
+      // China is simply wrong.
+      ? `None of the selected videos carry a different ${label}, so nothing is lost.`
       : `${overwritten} of them already carry a different ${label} that this replaces${samples ? `: ${samples}` : ''}.`
     const ok = await confirm(`Set ${label} of ${count} video(s) to "${value || '(clear)'}"?\nThis overwrites each video's existing value.\n${impact}`)
     if (!ok) return

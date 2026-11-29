@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { BatchActionBar } from './batch-bar'
 import { ApiError } from '@/lib/api'
@@ -26,7 +26,11 @@ vi.mock('@/lib/api', async importOriginal => {
 vi.mock('@/lib/store', () => ({ useApp: () => mocks.state }))
 vi.mock('./ui/confirm', () => ({ useConfirm: () => ({ confirm: mocks.confirm, dialog: null }) }))
 vi.mock('./ui/toast', () => ({ toast: mocks.toast }))
-vi.mock('./meta-suggest-dialog', () => ({ MetaSuggestDialog: () => <div data-testid="meta-suggest" /> }))
+vi.mock('./meta-suggest-dialog', () => ({
+  MetaSuggestDialog: ({ onClose }: { onClose: () => void }) => (
+    <button data-testid="meta-suggest" onClick={onClose}>dismiss suggest</button>
+  ),
+}))
 
 function video(id: string, over: { codec?: string; rating?: number; tagIds?: string[]; country?: string } = {}): VideoFile {
   return {
@@ -161,7 +165,7 @@ describe('BatchActionBar metadata', () => {
     await userEvent.selectOptions(selects[0], 'China')
     const message = mocks.confirm.mock.calls[0][0] as string
     expect(message).toContain('Set country of 2 video(s) to "China"')
-    expect(message).toContain('None of the selected videos currently carry a country, so nothing is lost.')
+    expect(message).toContain('None of the selected videos carry a different country, so nothing is lost.')
   })
 
   it('reports the overwritten values it will destroy', async () => {
@@ -592,5 +596,262 @@ describe('BatchActionBar message shaping', () => {
     // An existing rating is counted as lost, and the sample carries the star suffix.
     expect(message).toContain('1 of them already carry a different rating that this replaces: 3★ (1)')
     expect(state.batchUpdateMeta).toHaveBeenCalledWith({ a: { rating: 0 }, b: { rating: 0 } })
+  })
+})
+
+describe('BatchActionBar edges', () => {
+  it('does not claim the field is empty when every value already matches', async () => {
+    seed({ videos: [video('a', { country: 'China' }), video('b', { country: 'China' })] })
+    render(<BatchActionBar />)
+
+    await userEvent.selectOptions(screen.getAllByRole('combobox')[0], 'China')
+
+    const message = mocks.confirm.mock.calls[0][0] as string
+    expect(message).toContain('Set country of 2 video(s) to "China"')
+    // Both videos already say China: nothing is lost, but the field is not empty.
+    expect(message).toContain('None of the selected videos carry a different country, so nothing is lost.')
+  })
+
+  it('drives the scene and person picks through the same impact preview', async () => {
+    const state = seed()
+    render(<BatchActionBar />)
+
+    await userEvent.selectOptions(screen.getAllByRole('combobox')[1], 'Beach')
+    await userEvent.selectOptions(screen.getAllByRole('combobox')[2], 'Alice')
+
+    expect(mocks.confirm.mock.calls[0][0]).toContain('Set scene of 2 video(s) to "Beach"')
+    expect(mocks.confirm.mock.calls[1][0]).toContain('Set person of 2 video(s) to "Alice"')
+    expect(state.batchUpdateMeta).toHaveBeenCalledTimes(2)
+  })
+
+  it('falls back to its own wording when a batch write rejects with something else', async () => {
+    const state = seed()
+    state.batchUpdateMeta.mockRejectedValueOnce('offline')
+    render(<BatchActionBar />)
+
+    await userEvent.selectOptions(screen.getAllByRole('combobox')[0], 'Japan')
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Batch action failed', 'error'))
+    expect(state.setSelectionMode).not.toHaveBeenCalled()
+  })
+
+  it('does nothing when the delete confirmation is declined', async () => {
+    const state = seed()
+    mocks.confirm.mockResolvedValue(false)
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Delete' }))
+    expect(state.deleteVideos).not.toHaveBeenCalled()
+  })
+
+  it('reports two skipped conversions with an ellipsis', async () => {
+    seed({ videos: [video('a', { codec: 'wmv3' }), video('b'), video('c')] })
+    mocks.batchConvert.mockResolvedValueOnce({
+      queued: 0,
+      skipped: [{ id: 'b', reason: 'already (web)' }, { id: 'c', reason: 'queue full' }],
+    })
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Convert to web copy/ }))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(
+      '0 queued, 2 skipped (already (web) …)', 'info'))
+  })
+
+  it('keeps the move dialog open when nothing landed and lists the first two failures', async () => {
+    const state = seed({
+      selectedVideoIds: ['a', 'b', 'c'],
+      videos: [video('a'), video('b'), video('c')],
+    })
+    state.moveVideos.mockResolvedValueOnce({
+      moved: [],
+      failed: [
+        { id: 'a', error: 'locked' },
+        { id: 'b', error: 'busy' },
+        { id: 'c', error: 'denied' },
+      ],
+    })
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Move/ }))
+    await userEvent.click(screen.getByRole('radio', { name: 'B' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Move' }))
+
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(
+      '3 video(s) could not be moved: locked; busy …', 'error'))
+    expect(mocks.toast).not.toHaveBeenCalledWith(expect.stringContaining('Moved '), 'success')
+    expect(screen.getByText('Move to folder')).toBeInTheDocument()
+    expect(state.setSelectedVideoIds).toHaveBeenCalledWith(['a', 'b', 'c'])
+    expect(state.setSelectionMode).not.toHaveBeenCalled()
+  })
+
+  it('falls back to the raw path when no folder name can be derived', async () => {
+    seed({ scanPaths: ['/'] })
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Move/ }))
+    await userEvent.click(screen.getByRole('radio', { name: '/' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Move' }))
+
+    expect(mocks.confirm.mock.calls[0][0]).toContain('Move 2 video(s) to "/"')
+  })
+
+  it('shows move progress without a current file', async () => {
+    seed({ moveProgress: { movedCount: 2, total: 5 } })
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Move/ }))
+    expect(screen.getByRole('status')).toHaveTextContent('Moving 2/5…')
+  })
+
+  it('names a dropped tag that no longer exists by its id', async () => {
+    seed({ videos: [video('a', { tagIds: ['t9'] }), video('b')] })
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Tags/ }))
+    await userEvent.click(screen.getByRole('radio', { name: 'Replace all tags' }))
+
+    expect(screen.getByText(/most affected: t9 \(1\)/)).toBeInTheDocument()
+  })
+
+  it('drops a tag again when it is unticked', async () => {
+    const state = seed()
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Tags/ }))
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Ski' }))
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Ski' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Apply to selected' }))
+
+    expect(mocks.confirm.mock.calls[0][0]).toBe('Add tags to 2 video(s): (none)?')
+    await waitFor(() => expect(state.batchUpdateTags).toHaveBeenCalledWith(['a', 'b'], 'add', []))
+  })
+
+  it('closes each dialog from its Cancel, Escape and backdrop', async () => {
+    seed()
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Tags/ }))
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByText('Batch-set tags')).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: /Move/ }))
+    const moveDialog = screen.getByRole('dialog')
+    fireEvent(moveDialog, new Event('cancel', { cancelable: true }))
+    expect(screen.queryByText('Move to folder')).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: /Collections/ }))
+    await userEvent.click(screen.getByRole('dialog'))
+    expect(screen.queryByText('Add to collection')).not.toBeInTheDocument()
+  })
+
+  it('keeps a dialog open when the click lands inside it', async () => {
+    seed()
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: /Tags/ }))
+    await userEvent.click(screen.getByText('Batch-set tags'))
+    expect(screen.getByText('Batch-set tags')).toBeInTheDocument()
+  })
+
+  it('ignores Enter in an empty collection name and a create that returns nothing', async () => {
+    const state = seed({ collections: [] })
+    state.createCollection.mockResolvedValueOnce(null)
+    render(<BatchActionBar />)
+    await userEvent.click(screen.getByRole('button', { name: /Collections/ }))
+    const input = screen.getByPlaceholderText('Or create a new collection')
+
+    await userEvent.type(input, '{Enter}')
+    expect(mocks.confirm).not.toHaveBeenCalled()
+
+    await userEvent.type(input, 'Fresh')
+    await userEvent.click(screen.getByRole('button', { name: 'Add' }))
+
+    await waitFor(() => expect(state.addToCollection).not.toHaveBeenCalled())
+    expect(screen.getByText('Add to collection')).toBeInTheDocument()
+  })
+
+  it('leaves the selection alone when the append confirmation is declined', async () => {
+    const state = seed({ collections: [{ id: 'c1', name: 'Ski', items: [] }] })
+    mocks.confirm.mockResolvedValue(false)
+    render(<BatchActionBar />)
+    await userEvent.click(screen.getByRole('button', { name: /Collections/ }))
+    await userEvent.click(screen.getByRole('radio', { name: /Ski/ }))
+    await userEvent.click(screen.getByRole('button', { name: 'Add' }))
+
+    expect(state.addToCollection).not.toHaveBeenCalled()
+    expect(state.setSelectionMode).not.toHaveBeenCalled()
+  })
+})
+
+
+describe('BatchActionBar close paths', () => {
+  it('honours Cancel, Escape and the backdrop on every dialog', async () => {
+    seed()
+    render(<BatchActionBar />)
+    const openers = [/^Tags/, /^Move/, /^Collections/]
+    const headings = ['Batch-set tags', 'Move to folder', 'Add to collection']
+
+    for (let row = 0; row < openers.length; row++) {
+      for (const how of ['cancel', 'escape', 'backdrop'] as const) {
+        await userEvent.click(screen.getByRole('button', { name: openers[row] }))
+        const dialog = screen.getByRole('dialog')
+        if (how === 'cancel') await userEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+        else if (how === 'escape') fireEvent(dialog, new Event('cancel', { cancelable: true }))
+        else await userEvent.click(dialog)
+        expect(screen.queryByText(headings[row])).not.toBeInTheDocument()
+      }
+    }
+  })
+
+  it('switches from a picked collection to a typed name and back', async () => {
+    const state = seed({ collections: [{ id: 'c1', name: 'Ski', items: [] }] })
+    render(<BatchActionBar />)
+    await userEvent.click(screen.getByRole('button', { name: /^Collections/ }))
+    await userEvent.click(screen.getByRole('radio', { name: /Ski/ }))
+    const input = screen.getByPlaceholderText('Or create a new collection')
+
+    await userEvent.type(input, 'Fr')
+    expect(screen.getByRole('radio', { name: /Ski/ })).not.toBeChecked()
+
+    await userEvent.clear(input)
+    expect(screen.getByRole('radio', { name: /Ski/ })).not.toBeChecked()
+    expect(screen.getByRole('button', { name: 'Add' })).toBeDisabled()
+    expect(state.addToCollection).not.toHaveBeenCalled()
+  })
+
+  it('names the destination the same way in the success toast', async () => {
+    const state = seed({ scanPaths: ['/'] })
+    state.moveVideos.mockResolvedValueOnce({ moved: ['a', 'b'], failed: [] })
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: /^Move/ }))
+    await userEvent.click(screen.getByRole('radio', { name: '/' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Move' }))
+
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Moved 2 video(s) to "/"', 'success'))
+  })
+})
+
+
+describe('BatchActionBar remaining arms', () => {
+  it('closes the auto-detect dialog through its own close callback', async () => {
+    seed()
+    render(<BatchActionBar />)
+
+    await userEvent.click(screen.getByRole('button', { name: /^Auto-detect/ }))
+    await userEvent.click(screen.getByTestId('meta-suggest'))
+
+    expect(screen.queryByTestId('meta-suggest')).not.toBeInTheDocument()
+  })
+
+  it('switches the tag mode back to add and drops the impact panel', async () => {
+    seed({ videos: [video('a', { tagIds: ['t1', 't2'] }), video('b')] })
+    render(<BatchActionBar />)
+    await userEvent.click(screen.getByRole('button', { name: /^Tags/ }))
+
+    await userEvent.click(screen.getByRole('radio', { name: 'Replace all tags' }))
+    expect(screen.getByText(/Drops existing tags from/)).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('radio', { name: 'Add selected tags' }))
+    expect(screen.queryByText(/Drops existing tags from/)).not.toBeInTheDocument()
   })
 })

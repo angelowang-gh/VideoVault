@@ -8,7 +8,7 @@ import react from '@vitejs/plugin-react'
 // Coverage measures every component, not just the tested ones: an honest floor
 // over the whole src/**/*.tsx tree is the only version of this gate that can
 // catch a regression. The numbers below sit under the measured baseline (99.39% statements/lines,
-// 89.5% branches, 91.91% functions after the depth rounds added shots-modal,
+// 89.96% branches, 93.28% functions after the depth rounds added shots-modal,
 // face-merge-review, the player's ratio/speed/quality/chapter/subtitle/audio
 // menus, the batch action bar, the card's tag dialog + duplicate and folder
 // shortcuts, the household profile switcher, the people trio, the two page
@@ -119,7 +119,18 @@ import react from '@vitejs/plugin-react'
 // non-error and empty arms — the guard behind a hidden button stays unreachable)
 // and the shortcuts dialog 100 / 86.67→93.75 / 75→100 (Escape cancelling the
 // native dialog in favour of the prop, the backdrop versus a click inside the
-// panel, focus handed back to the opener and an opener that already left)
+// panel, focus handed back to the opener and an opener that already left),
+// then the batch bar 100 / 88.57→96.22 / 72.92→100 (all three dialogs closed
+// through Cancel, Escape and the backdrop, the target-name fallback in both the
+// confirm and the success toast, a move that fails as a whole with the first
+// two reasons, progress without a current file, scene and person picks, the
+// auto-detect callback, a typed collection name replacing a picked one, the tag
+// mode flip back to add, a dropped tag named by its id, an untick that removes
+// a tag again, and the 0 queued form) and the orphan section 98.39→100 /
+// 85.19→98.48 / 83.33→100 (clean-all over the whole list, a declined impact
+// confirmation, every unreachable folder with singular and plural subfolder
+// wording, and a record with no size) — the guards behind hidden buttons,
+// matching values and a select whose placeholder cannot fire remain uncovered
 // and are meant to ratchet upwards as the component
 // suite grows — they are deliberately not a target.
 // The zero-coverage file count is now 0 (25 → 14 → 7 → 0): every component is
@@ -147,7 +158,7 @@ export default defineConfig({
       // A small margin below the measured baseline keeps the gate meaningful
       // without failing on OS-specific code paths (media queries, storage
       // shims) that only one CI platform exercises.
-      thresholds: { statements: 96, branches: 86, functions: 89, lines: 96 },
+      thresholds: { statements: 96, branches: 87, functions: 90, lines: 96 },
     },
   },
 })
