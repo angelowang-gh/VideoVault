@@ -480,6 +480,40 @@ describe('subtitle menu corners', () => {
     expect(onUpload).not.toHaveBeenCalled()
   })
 
+  // jsdom hands a click straight to its target, so it cannot show the bug this
+  // guards against: the preferences rendering after the popover, in normal
+  // flow, under the menu's full-screen click catcher — where a real click on
+  // "+0.5s" only closed the menu (e2e/subtitles.spec.ts drives that part).
+  // The structure can be checked: nothing sits next to the popover.
+  it('keeps every control inside the popover, above the click catcher', async () => {
+    const onNudgeOffset = vi.fn()
+    const { container } = render(subtitle({ canUpload: true, onUpload: () => {}, backgroundOn: false, onNudgeOffset }))
+    await userEvent.click(screen.getByTitle('Subtitles'))
+
+    const popover = screen.getByText('Subtitles').parentElement as HTMLElement
+    // The track list has an "Off" of its own; the background toggle is the last.
+    const offs = screen.getAllByRole('button', { name: 'Off' })
+    const background = offs[offs.length - 1]
+    for (const control of [
+      screen.getByRole('button', { name: '−0.5s' }),
+      screen.getByRole('button', { name: '+0.5s' }),
+      screen.getByRole('button', { name: 'Reset' }),
+      screen.getByRole('button', { name: 'L' }),
+      background,
+      screen.getByRole('button', { name: /Upload subtitle file/ }),
+    ]) {
+      expect(popover).toContainElement(control)
+    }
+    const catcher = container.querySelector('[aria-hidden="true"]') as HTMLElement
+    expect(catcher.nextElementSibling).toBe(popover)
+    expect(catcher.parentElement?.lastElementChild).toBe(popover)
+
+    // A nudge is a preference change, not a pick: the menu stays open for the next one.
+    await userEvent.click(screen.getByRole('button', { name: '+0.5s' }))
+    expect(onNudgeOffset).toHaveBeenCalledWith(0.5)
+    expect(screen.getByText('Offset')).toBeInTheDocument()
+  })
+
   it('marks the candidate that is already downloading', async () => {    const candidate = { fileId: 7, language: 'en', release: 'Sunrise', downloads: 12, hearingImpaired: true }
     render(subtitle({
       tracks: [],

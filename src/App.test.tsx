@@ -24,6 +24,9 @@ const stub = {
   faces: [] as unknown[],
   tags: [] as unknown[],
   collections: [] as unknown[],
+  // A server that neither has a password nor trusts its network shows the
+  // first-run security banner on the landing tab.
+  lanTrusted: true,
 }
 
 function video(id: string, name: string): VideoFile {
@@ -58,6 +61,10 @@ function route(url: string) {
     }
     case '/api/videos/v1': return stub.videos[0] ?? null
     case '/api/scan-paths': return stub.scanPaths
+    // Always an object on the server; the folders section indexes it by path,
+    // and the `null` fallback below would crash it the moment the panel stays
+    // mounted long enough to receive the answer.
+    case '/api/scan-paths/defaults': return {}
     case '/api/faces': return { clusters: stub.faces, processedVideoIds: [] }
     case '/api/tags': return stub.tags
     case '/api/collections': return stub.collections
@@ -69,7 +76,7 @@ function route(url: string) {
       return {
         structureVersion: 1, metaVersion: 1, collectionsVersion: 1,
         local: true, capability: 'manager', managerPasswordEnabled: false,
-        hasPassword: false, dlnaEnabled: false, bindLoopback: false, lanTrusted: true,
+        hasPassword: false, dlnaEnabled: false, bindLoopback: false, lanTrusted: stub.lanTrusted,
       }
     case '/api/videos/convert-queue':
       return { running: false, pending: [], current: null, failed: [] }
@@ -83,10 +90,15 @@ beforeEach(() => {
   stub.scanPaths = []
   stub.failVideos = false
   stub.trash = []
+  stub.lanTrusted = true
   // main.tsx normally applies the client context before App mounts; the shell
   // test renders App directly, so the tabs that need manager rights are
   // unlocked explicitly where a case asks for them.
   applyClientContext(false, 'viewer')
+  // A case that follows the security banner dismisses it; the flag outlives the case.
+  localStorage.removeItem('videovault-security-banner-dismissed')
+  // jsdom has no layout, and the settings panel scrolls a deep-linked section into view.
+  Object.defineProperty(window.HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => ok(route(String(input)))))
 })
 
@@ -183,6 +195,56 @@ describe('App shell', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Close settings' }))
     expect(await screen.findByText('No videos found in the scanned folders')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Close settings' })).not.toBeInTheDocument()
+  })
+
+  // The panel only reads `?settings=` once it is mounted, so the page is what
+  // has to open it for a link. It used to strip the link instead whenever the
+  // panel was closed — including the moment a deep link loaded — which is why
+  // the link never worked outside the panel's own test.
+  it('opens a deep-linked settings section on a cold start, and drops the link once the panel closes', async () => {
+    window.history.replaceState({}, '', '/?settings=access')
+    stub.scanPaths = ['C:\\Media']
+    render(<App />)
+
+    expect(await screen.findByRole('heading', { name: 'Access Password' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Close settings' })).toBeInTheDocument()
+    expect(new URLSearchParams(window.location.search).get('settings')).toBe('access')
+
+    // Leaving through the tab strip is a close too: a refresh must not reopen it.
+    await userEvent.click(screen.getByRole('button', { name: 'Videos' }))
+    expect(await screen.findByText('No videos found in the scanned folders')).toBeInTheDocument()
+    expect(new URLSearchParams(window.location.search).has('settings')).toBe(false)
+  })
+
+  it('links the first-run security banner to the Access Password section', async () => {
+    stub.lanTrusted = false
+    stub.scanPaths = ['C:\\Media']
+    render(<App />)
+    await screen.findByText('No videos found in the scanned folders')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Set a password' }))
+    expect(await screen.findByRole('heading', { name: 'Access Password' })).toBeInTheDocument()
+    expect(new URLSearchParams(window.location.search).get('settings')).toBe('access')
+  })
+
+  // After a visit to settings that ended through the tab strip, the panel is
+  // still flagged open — only hidden — so `showSettings` does not change when
+  // an entry point asks for it again. The link is what brings it back.
+  it('brings the panel back for the security banner after the user left settings through the tab strip', async () => {
+    stub.lanTrusted = false
+    stub.scanPaths = ['C:\\Media']
+    render(<App />)
+    await screen.findByText('No videos found in the scanned folders')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Add Folder' }))
+    await screen.findByRole('button', { name: 'Close settings' })
+    await userEvent.click(screen.getByRole('button', { name: 'Videos' }))
+    await screen.findByText('No videos found in the scanned folders')
+    expect(screen.getByRole('button', { name: 'Close settings' })).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Set a password' }))
+    expect(await screen.findByRole('heading', { name: 'Access Password' })).toBeInTheDocument()
+    expect(new URLSearchParams(window.location.search).get('settings')).toBe('access')
   })
 
   it('jumps from a person, a tag and a collection back to the filtered grid', async () => {

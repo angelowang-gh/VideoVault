@@ -39,6 +39,29 @@
 
 ### Fixed
 
+- **A settings deep link only worked inside the panel's own unit test.** The
+  page deleted `?settings=` whenever the panel was closed — including at the
+  moment a link loaded, before the panel had mounted to read it. The page now
+  starts on the panel when a link is present, treats a link that arrives later
+  as a request to open it, and strips the link only once a panel that was on
+  the page has closed. Landing also holds: on the short Common page the linked
+  section cannot reach the top strip, and the scroll observer used to move the
+  highlight (and the address bar) to the section above it at once.
+
+- **The first-run banner's "Set a password" opened Video Folders.** It asked
+  for the panel without naming a section. Entry points now write the link
+  (`?settings=access` for the banner, `?settings=folders` for "Advanced: add
+  by path") and the page opens the panel on it — also after the user left the
+  panel through the tab strip, when the panel was still flagged open and a
+  plain "open settings" changed nothing.
+
+- **The subtitle menu's offset, size, background and upload controls could not
+  be clicked.** They rendered below the popover in normal flow, under the
+  menu's own full-screen click catcher, so any click on them only closed the
+  menu. They now live inside the popover, which grew to fit them and scrolls
+  on a short screen. The regression test drives a real browser, because a
+  DOM-level click never showed the problem.
+
 - A filter edit no longer drops the `?settings=` deep link from the address
   bar: the query is rebuilt from the filter state, which did not know that key.
   The carried value is now passed through, and every filter-owned key is

@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router-dom'
 import { Globe, Clapperboard, Users } from 'lucide-react'
 import { useApp } from '@/lib/store'
 import { useI18n } from '@/lib/i18n'
+import { SETTINGS_QUERY_KEY } from '@/lib/use-open-settings'
 import { COMMON_SECTION_IDS, NavSection, SETTINGS_SECTION_IDS, SettingsNav, readAdvancedOpen, sectionById, writeAdvancedOpen } from './settings/settings-nav'
 import { StatsSection } from './settings/overview-section'
 import { BackupSection } from './settings/backup-section'
@@ -29,11 +30,12 @@ import { AboutSection } from './settings/about-section'
 // only the matching sections are mounted while it has text.
 //
 // Deep link: `?settings=<id>` on the library route opens the panel on that
-// section (and reveals its tier). The active section is written back to the
-// same parameter (replace, no history entries), so a bookmark or a shared link
-// lands exactly where the sender was. Closing the panel removes the parameter.
-export const SETTINGS_QUERY_KEY = 'settings'
-
+// section (and reveals its tier). MainPage is what mounts the panel for a
+// link — at a cold start, or when one is written while the panel is closed
+// (useOpenSettings) — so by the time this component reads the URL the link is
+// already in place. The active section is written back to the same parameter
+// (replace, no history entries), so a bookmark or a shared link lands exactly
+// where the sender was. Closing the panel removes the parameter.
 const SECTION_ORDER = SETTINGS_SECTION_IDS.map(id => id.replace('settings-', ''))
 
 export function SettingsPanel() {
@@ -73,15 +75,30 @@ export function SettingsPanel() {
   // parameter from MainPage, since this component is unmounted by then.
   const linked = searchParams.get(SETTINGS_QUERY_KEY)
   const consumedLink = useRef(linked)
+  // The highlight follows scrolling, not layout. An observation that finds
+  // the container where it was last settled describes the same view as the
+  // one before — the first after observing, or one caused by a section
+  // loading above the viewport — and must not move the highlight (and with
+  // it the link in the address bar) off the section that was asked for.
+  const settledScrollTop = useRef(0)
+  // Lands the view on a section once it is in the DOM. The landing is the
+  // page's own doing, so the observation it raises must find the position
+  // already recorded. On a short page (the Common four) the container cannot
+  // scroll the section to its top; it is on screen all the same, and that is
+  // what the highlight should say.
+  const landOn = (id: string) => {
+    requestAnimationFrame(() => {
+      document.getElementById(`settings-${id}`)?.scrollIntoView({ block: 'start' })
+      settledScrollTop.current = contentRef.current?.scrollTop ?? 0
+    })
+  }
   // A deep link that was present at mount still has to open the panel and
   // scroll to the section (the state above put it on the page; the scroll
   // needs the element, so it waits a frame).
   useEffect(() => {
     if (!initialLinked) return
     if (!showSettings) setShowSettings(true)
-    requestAnimationFrame(() => {
-      document.getElementById(`settings-${initialLinked}`)?.scrollIntoView({ block: 'start' })
-    })
+    landOn(initialLinked)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   useEffect(() => {
@@ -95,9 +112,7 @@ export function SettingsPanel() {
     writeAdvancedOpen(advanced)
     setActiveSection(linked)
     // The section mounts in the same commit; the scroll needs the next frame.
-    requestAnimationFrame(() => {
-      document.getElementById(`settings-${linked}`)?.scrollIntoView({ block: 'start' })
-    })
+    landOn(linked)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [linked, showSettings])
 
@@ -108,7 +123,10 @@ export function SettingsPanel() {
   useEffect(() => {
     const rootEl = contentRef.current
     if (!rootEl) return
+    settledScrollTop.current = rootEl.scrollTop
     const observer = new IntersectionObserver(entries => {
+      if (rootEl.scrollTop === settledScrollTop.current) return
+      settledScrollTop.current = rootEl.scrollTop
       for (const entry of entries) {
         if (entry.isIntersecting) setActiveSection(entry.target.id.replace('settings-', ''))
       }

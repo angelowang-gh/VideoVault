@@ -5,6 +5,7 @@ import { useApp } from '@/lib/store'
 import { defaultFilters } from '@/lib/store/types'
 import type { Filters } from '@/lib/store/types'
 import { hasQueryCriteria } from '@/lib/filters-query'
+import { useOpenSettings } from '@/lib/use-open-settings'
 import { SORT_OPTIONS } from '@/lib/types'
 import type { SortField, VideoFile } from '@/lib/types'
 import { VideoCard, VideoListItem } from './video-card'
@@ -114,7 +115,7 @@ function estimateRowSize(row: GridRow, cols: number, listWidth: number): number 
 
 export function VideoGrid() {
   const {
-    filteredVideos, viewMode, loading, filters, tags, setShowSettings, scanPaths,
+    filteredVideos, viewMode, loading, filters, tags, scanPaths,
     sortField, sortDirection, setSortField, setSortDirection,
     groupByMonth, setGroupByMonth, shuffleSeed,
     selectionMode, selectedVideoIds, setSelectedVideoIds,
@@ -122,6 +123,7 @@ export function VideoGrid() {
   } = useApp()
   const [collapsedMonths, setCollapsedMonths] = useState<Set<string>>(new Set())
   const [listWidth, setListWidth] = useState(0)
+  const openSettings = useOpenSettings()
   // First-run onboarding: folder picker + visible scan feedback, so an empty
   // library never dead-ends in the settings page.
   const [pickingFolder, setPickingFolder] = useState(false)
@@ -430,7 +432,7 @@ export function VideoGrid() {
                 <FolderPlus className="h-4 w-4 mr-2" />
                 Choose folder…
               </Button>
-              <Button variant="ghost" className="h-11" onClick={() => setShowSettings(true)}>
+              <Button variant="ghost" className="h-11" onClick={() => openSettings('folders')}>
                 Advanced: add by path
               </Button>
             </div>

@@ -209,8 +209,13 @@ describe('SettingsPanel', () => {
       expect(screen.getByTestId('location')).not.toHaveTextContent('nonsense')
     })
 
-    it('the active section follows the observer and is written to the URL', () => {
+    // jsdom never scrolls. The container's position is what tells an
+    // observation that the reader moved, so a case moves it by hand.
+    const scroller = () => document.getElementById('settings-folders')!.parentElement as HTMLElement
+
+    it('the active section follows the observer once the reader scrolls, and is written to the URL', () => {
       renderPanel()
+      scroller().scrollTop = 240
       act(() => {
         observerCallback!([
           { isIntersecting: false, target: { id: 'settings-folders' } },
@@ -219,6 +224,31 @@ describe('SettingsPanel', () => {
       })
       expect(within(screen.getByRole('navigation')).getByRole('button', { name: 'About' }).className).toContain('text-primary')
       expect(screen.getByTestId('location')).toHaveTextContent('settings=about')
+    })
+
+    // Landing on a link is the page's own scroll, and the sections are still
+    // loading around it. Neither may move the highlight — nor the link in the
+    // address bar — off the section that was asked for. On the short Common
+    // page the browser really does report the section above the linked one
+    // as the one in the top strip, which used to rewrite the link at once.
+    it('an observation that finds the container where it was left keeps the linked section', async () => {
+      renderPanel('/?settings=access')
+      await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)) })
+
+      act(() => {
+        observerCallback!([{ isIntersecting: true, target: { id: 'settings-appearance' } }])
+      })
+      const rail = within(screen.getByRole('navigation'))
+      expect(rail.getByRole('button', { name: 'Access Password' }).className).toContain('text-primary')
+      expect(screen.getByTestId('location')).toHaveTextContent('settings=access')
+
+      // The reader scrolling is what the highlight follows.
+      scroller().scrollTop = 180
+      act(() => {
+        observerCallback!([{ isIntersecting: true, target: { id: 'settings-appearance' } }])
+      })
+      expect(rail.getByRole('button', { name: 'Appearance & Language' }).className).toContain('text-primary')
+      expect(screen.getByTestId('location')).toHaveTextContent('settings=appearance')
     })
   })
 

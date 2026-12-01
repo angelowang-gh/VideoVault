@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 import type { VideoFile } from '@/lib/types'
 import { defaultFilters } from '@/lib/store/types'
 import { VideoGrid } from './video-grid'
@@ -27,7 +27,6 @@ const state = vi.hoisted(() => ({
   selectedVideoIds: [] as string[],
   videosFullyLoaded: true,
   monthCounts: {} as Record<string, number>,
-  setShowSettings: vi.fn(),
   setSortField: vi.fn(),
   setSortDirection: vi.fn(),
   setGroupByMonth: vi.fn(),
@@ -130,8 +129,13 @@ vi.mock('@tanstack/react-virtual', () => ({
   }),
 }))
 
+function LocationProbe() {
+  const location = useLocation()
+  return <span data-testid="location">{location.search}</span>
+}
+
 function renderGrid() {
-  return render(<MemoryRouter><VideoGrid /></MemoryRouter>)
+  return render(<MemoryRouter><VideoGrid /><LocationProbe /></MemoryRouter>)
 }
 
 beforeEach(() => {
@@ -158,9 +162,10 @@ describe('VideoGrid states', () => {
     expect(screen.getByRole('heading', { name: 'Welcome to VideoVault' })).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Choose folder…' }))
     expect(screen.getByRole('dialog')).toHaveTextContent('folder picker')
-    // The advanced path opens Settings instead of guessing a filesystem path.
+    // The advanced path opens Settings instead of guessing a filesystem path,
+    // and names the section the path input lives in.
     await userEvent.click(screen.getByRole('button', { name: 'Advanced: add by path' }))
-    expect(state.setShowSettings).toHaveBeenCalledWith(true)
+    expect(screen.getByTestId('location')).toHaveTextContent('settings=folders')
   })
 
   it('explains every way the empty grid can be empty', () => {

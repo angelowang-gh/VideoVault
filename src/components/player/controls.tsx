@@ -309,7 +309,14 @@ export function SubtitleMenu({ tracks, value, onPick, offset, onNudgeOffset, onR
       {open && (
         <>
           <div className="fixed inset-0 z-40" aria-hidden="true" onClick={() => setOpen(false)} />
-          <div className="absolute right-0 top-full z-50 mt-1 max-h-72 w-52 overflow-y-auto scrollbar-thin rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
+          {/* Everything the menu offers lives inside this popover. A sibling
+              rendered after it sits in normal flow, below the click catcher
+              above, so a click on it only reaches the catcher and closes the
+              menu — which is what happened to the offset, size and background
+              controls when they were first added. The height cap leaves room
+              for the player header the menu hangs from, so it never runs off
+              the bottom of a landscape phone; past that it scrolls inside. */}
+          <div className="absolute right-0 top-full z-50 mt-1 max-h-[calc(100vh-8rem)] w-64 overflow-y-auto scrollbar-thin rounded-lg border border-border bg-popover p-1.5 shadow-card-hover animate-scale-in">
             <p className="px-2 pb-1 pt-0.5 text-[10px] text-muted-foreground">Subtitles</p>
             {tracks.length > 0 ? (
               <>
@@ -401,42 +408,42 @@ export function SubtitleMenu({ tracks, value, onPick, offset, onNudgeOffset, onR
                 )}
               </div>
             )}
-          </div>
-          <div className="mt-1 border-t border-border/60 p-1.5 text-xs">
-            <div className="flex items-center justify-between px-2 py-1">
-              <span className="text-[10px] text-muted-foreground">Offset</span>
-              <div className="flex items-center gap-1">
-                <button onClick={() => onNudgeOffset(-0.5)} title="Subtitles 0.5s earlier" className="rounded bg-surface-hover px-1.5 py-0.5 hover:text-foreground">−0.5s</button>
-                <span className={cn("w-12 text-center tabular-nums", offset !== 0 && "text-primary")}>{offset > 0 ? `+${offset.toFixed(1)}` : offset.toFixed(1)}s</span>
-                <button onClick={() => onNudgeOffset(0.5)} title="Subtitles 0.5s later" className="rounded bg-surface-hover px-1.5 py-0.5 hover:text-foreground">+0.5s</button>
-                <button onClick={onResetOffset} disabled={offset === 0} title="Reset offset" className="rounded px-1 text-muted-foreground hover:text-foreground disabled:opacity-40">Reset</button>
+            <div className="mt-1 border-t border-border/60 pt-1 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2 py-1">
+                <span className="text-[10px] text-muted-foreground">Offset</span>
+                <div className="flex items-center gap-1">
+                  <button onClick={() => onNudgeOffset(-0.5)} title="Subtitles 0.5s earlier" className="rounded bg-surface-hover px-1.5 py-0.5 hover:text-foreground">−0.5s</button>
+                  <span className={cn("w-12 text-center tabular-nums", offset !== 0 && "text-primary")}>{offset > 0 ? `+${offset.toFixed(1)}` : offset.toFixed(1)}s</span>
+                  <button onClick={() => onNudgeOffset(0.5)} title="Subtitles 0.5s later" className="rounded bg-surface-hover px-1.5 py-0.5 hover:text-foreground">+0.5s</button>
+                  <button onClick={onResetOffset} disabled={offset === 0} title="Reset offset" className="rounded px-1 text-muted-foreground hover:text-foreground disabled:opacity-40">Reset</button>
+                </div>
               </div>
-            </div>
-            <div className="flex items-center justify-between px-2 py-1">
-              <span className="text-[10px] text-muted-foreground">Size</span>
-              <div className="flex items-center gap-1">
-                {(['sm', 'md', 'lg'] as const).map(size => (
-                  <button key={size} onClick={() => onSetSize(size)}
-                    className={cn("rounded px-1.5 py-0.5", setSize === size ? "bg-primary text-primary-foreground" : "bg-surface-hover hover:text-foreground")}
-                    title={size === 'sm' ? 'Small' : size === 'md' ? 'Medium' : 'Large'}>
-                    {size === 'sm' ? 'S' : size === 'md' ? 'M' : 'L'}
-                  </button>
-                ))}
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2 py-1">
+                <span className="text-[10px] text-muted-foreground">Size</span>
+                <div className="flex items-center gap-1">
+                  {(['sm', 'md', 'lg'] as const).map(size => (
+                    <button key={size} onClick={() => onSetSize(size)}
+                      className={cn("rounded px-1.5 py-0.5", setSize === size ? "bg-primary text-primary-foreground" : "bg-surface-hover hover:text-foreground")}
+                      title={size === 'sm' ? 'Small' : size === 'md' ? 'Medium' : 'Large'}>
+                      {size === 'sm' ? 'S' : size === 'md' ? 'M' : 'L'}
+                    </button>
+                  ))}
+                </div>
               </div>
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2 py-1">
+                <span className="text-[10px] text-muted-foreground">Background</span>
+                <button onClick={onToggleBackground} className={cn("rounded px-2 py-0.5", backgroundOn ? "bg-primary text-primary-foreground" : "bg-surface-hover hover:text-foreground")}>
+                  {backgroundOn ? 'On' : 'Off'}
+                </button>
+              </div>
+              {canUpload && onUpload && (
+                <button onClick={() => { onUpload(); setOpen(false) }} disabled={uploading}
+                  className={cn(MENU_ITEM_CLS(false), "mt-1 w-full justify-center border-t border-border/60 pt-2")}>
+                  {uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+                  <span className="truncate">{uploading ? "Uploading…" : "Upload subtitle file"}</span>
+                </button>
+              )}
             </div>
-            <div className="flex items-center justify-between px-2 py-1">
-              <span className="text-[10px] text-muted-foreground">Background</span>
-              <button onClick={onToggleBackground} className={cn("rounded px-2 py-0.5", backgroundOn ? "bg-primary text-primary-foreground" : "bg-surface-hover hover:text-foreground")}>
-                {backgroundOn ? 'On' : 'Off'}
-              </button>
-            </div>
-            {canUpload && onUpload && (
-              <button onClick={() => { onUpload(); setOpen(false) }} disabled={uploading}
-                className={cn(MENU_ITEM_CLS(false), "mt-1 w-full justify-center border-t border-border/60 pt-2")}>
-                {uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
-                <span className="truncate">{uploading ? "Uploading…" : "Upload subtitle file"}</span>
-              </button>
-            )}
           </div>
         </>
       )}

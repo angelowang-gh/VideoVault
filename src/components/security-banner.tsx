@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ShieldAlert, Loader2, X } from 'lucide-react'
 import { clientSecurity, trustLan } from '@/lib/api'
-import { useApp } from '@/lib/store'
+import { useOpenSettings } from '@/lib/use-open-settings'
 import { toast } from '@/components/ui/toast'
 
 // First-run exposure decision. A fresh install has no access password, so the
@@ -14,7 +14,10 @@ import { toast } from '@/components/ui/toast'
 const DISMISSED_KEY = 'videovault-security-banner-dismissed'
 
 export function SecurityBanner() {
-  const { setShowSettings } = useApp()
+  // "Set a password" has to land on Access Password. Opening the panel alone
+  // would drop the reader on its default section (Video Folders), so the entry
+  // point names the section through its deep link.
+  const openSettings = useOpenSettings()
   const [dismissed, setDismissed] = useState(() => {
     try { return localStorage.getItem(DISMISSED_KEY) === '1' } catch { return true }
   })
@@ -62,7 +65,7 @@ export function SecurityBanner() {
       </p>
       <div className="flex shrink-0 items-center gap-2">
         <button
-          onClick={() => { dismiss(); setShowSettings(true) }}
+          onClick={() => { dismiss(); openSettings('access') }}
           className="font-medium text-amber-400 underline underline-offset-2 hover:text-amber-300"
         >
           Set a password

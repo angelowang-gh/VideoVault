@@ -6,8 +6,10 @@ import { waitForLibrary } from './helpers'
 test('the newest database backup is listed and passes the drill', async ({ page, request }) => {
   await waitForLibrary(request)
 
-  await page.goto('/')
-  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  // Database backups sit in Derived Caches, an Advanced section that the panel
+  // does not mount on its Common page. The deep link reveals the tier and
+  // lands on the section, whatever the panel last opened on.
+  await page.goto('/?settings=caches')
   const panel = page.getByRole('heading', { name: 'Database backups' })
   await panel.scrollIntoViewIfNeeded()
 

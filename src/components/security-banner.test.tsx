@@ -1,22 +1,39 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 import { SecurityBanner } from './security-banner'
 
-// The banner reads the client's security posture from the api module and
-// opens the settings through the store; both are replaced here. The mocks are
-// hoisted, so the shared objects live in a hoisted block.
-const { clientSecurity, trustLan, setShowSettings } = vi.hoisted(() => ({
+// The banner reads the client's security posture from the api module, which is
+// replaced here. "Set a password" leads somewhere through the `?settings=`
+// link it writes, so the banner is rendered under a real memory router and
+// the assertion reads the location.
+const { clientSecurity, trustLan } = vi.hoisted(() => ({
   clientSecurity: { hasPassword: false, dlnaEnabled: false, bindLoopback: true, lanTrusted: false },
   trustLan: vi.fn(),
-  setShowSettings: vi.fn(),
 }))
 
 vi.mock('@/lib/api', () => ({ clientSecurity, trustLan }))
-vi.mock('@/lib/store', () => ({ useApp: () => ({ setShowSettings }) }))
 
 const toast = vi.fn()
 vi.mock('./ui/toast', () => ({ toast: (...args: unknown[]) => toast(...args) }))
+
+function LocationProbe() {
+  const location = useLocation()
+  return <span data-testid="location">{location.search}</span>
+}
+
+// `probe` adds a location readout for the cases that assert on the link; the
+// "renders nothing at all" cases leave it out so the container is only the
+// banner's.
+function renderBanner({ initialEntry = '/', probe = true } = {}) {
+  return render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <SecurityBanner />
+      {probe && <LocationProbe />}
+    </MemoryRouter>,
+  )
+}
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -28,19 +45,22 @@ beforeEach(() => {
 
 describe('SecurityBanner', () => {
   it('warns that the server listens on loopback only', async () => {
-    render(<SecurityBanner />)
+    renderBanner()
     expect(await screen.findByText(/listening on/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Trust this network' })).toBeInTheDocument()
   })
 
-  it('opens the settings when the reader picks the password route', async () => {
-    render(<SecurityBanner />)
+  it('links the password route to the Access Password section', async () => {
+    renderBanner({ initialEntry: '/?sortField=name' })
     await userEvent.click(await screen.findByRole('button', { name: 'Set a password' }))
-    expect(setShowSettings).toHaveBeenCalledWith(true)
+
+    // The panel opens on its default section unless the entry point names one;
+    // the rest of the query string stays as it was.
+    expect(screen.getByTestId('location')).toHaveTextContent('?sortField=name&settings=access')
   })
 
   it('trusts the network on request and says so', async () => {
-    render(<SecurityBanner />)
+    renderBanner()
     await userEvent.click(await screen.findByRole('button', { name: 'Trust this network' }))
 
     await waitFor(() => expect(trustLan).toHaveBeenCalled())
@@ -51,7 +71,7 @@ describe('SecurityBanner', () => {
 
   it('reports a failed trust request', async () => {
     trustLan.mockRejectedValueOnce(new Error('server refused'))
-    render(<SecurityBanner />)
+    renderBanner()
     await userEvent.click(await screen.findByRole('button', { name: 'Trust this network' }))
 
     await waitFor(() => expect(toast).toHaveBeenCalledWith('Could not enable LAN access: server refused', 'error'))
@@ -59,18 +79,18 @@ describe('SecurityBanner', () => {
 
   it('stays away when a password is already set', () => {
     clientSecurity.hasPassword = true
-    const { container } = render(<SecurityBanner />)
+    const { container } = renderBanner({ probe: false })
     expect(container).toBeEmptyDOMElement()
   })
 
   it('stays away when the LAN was already trusted', () => {
     clientSecurity.lanTrusted = true
-    const { container } = render(<SecurityBanner />)
+    const { container } = renderBanner({ probe: false })
     expect(container).toBeEmptyDOMElement()
   })
 
   it('can be dismissed for good', async () => {
-    render(<SecurityBanner />)
+    renderBanner()
     await userEvent.click(await screen.findByRole('button', { name: 'Dismiss' }))
     expect(screen.queryByRole('button', { name: 'Dismiss' })).not.toBeInTheDocument()
   })
@@ -81,7 +101,7 @@ describe('SecurityBanner', () => {
       bindLoopback: true,
       message: 'LAN trust saved, but VIDEOVAULT_BIND=loopback keeps this server on the host machine',
     })
-    render(<SecurityBanner />)
+    renderBanner()
     await userEvent.click(await screen.findByRole('button', { name: 'Trust this network' }))
 
     await waitFor(() => expect(toast).toHaveBeenCalledWith(
@@ -92,7 +112,7 @@ describe('SecurityBanner', () => {
 
   it('stays hidden when the stored preference cannot be read', () => {
     const spy = vi.spyOn(window.localStorage, 'getItem').mockImplementation(() => { throw new Error('blocked') })
-    const { container } = render(<SecurityBanner />)
+    const { container } = renderBanner({ probe: false })
 
     expect(container).toBeEmptyDOMElement()
     spy.mockRestore()
@@ -100,14 +120,14 @@ describe('SecurityBanner', () => {
 
   it('still dismisses in a browser that refuses to store the flag', async () => {
     vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => { throw new Error('read only') })
-    render(<SecurityBanner />)
+    renderBanner()
 
     await userEvent.click(await screen.findByRole('button', { name: 'Dismiss' }))
     expect(screen.queryByRole('button', { name: 'Dismiss' })).not.toBeInTheDocument()
   })
 
   it('steps aside when the settings panel reports a security change', async () => {
-    render(<SecurityBanner />)
+    renderBanner()
     await screen.findByRole('button', { name: 'Trust this network' })
 
     act(() => { window.dispatchEvent(new Event('vv:security-changed')) })
@@ -118,7 +138,7 @@ describe('SecurityBanner', () => {
   it('locks the trust button while the request runs', async () => {
     let finish!: (value: { lanTrusted: boolean; bindLoopback: boolean; message: string }) => void
     trustLan.mockImplementation(() => new Promise(resolve => { finish = resolve }))
-    render(<SecurityBanner />)
+    renderBanner()
 
     const button = await screen.findByRole('button', { name: 'Trust this network' })
     await userEvent.click(button)

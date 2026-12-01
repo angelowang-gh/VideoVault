@@ -7,6 +7,7 @@ import { ConvertQueueIndicator } from '@/components/convert-queue-indicator'
 import { SecurityBanner } from '@/components/security-banner'
 import { ToastContainer, toast } from '@/components/ui/toast'
 import { FilterUrlSync } from '@/components/filter-url-sync'
+import { SETTINGS_QUERY_KEY } from '@/lib/use-open-settings'
 
 // Route/tab-level code splitting: the landing grid stays eager, everything
 // else loads on demand so a single bad page can't block the whole bundle.
@@ -30,7 +31,11 @@ function PageLoading() {
 
 function MainPage() {
   const { showSettings, setShowSettings, setFilter, lastScanMigrations, lastScanMigrationRejections, trashItems, loadError, refreshVideos } = useApp()
-  const [tab, setTab] = useState<MainTab>('videos')
+  const [searchParams, setSearchParams] = useSearchParams()
+  // A deep link present at load (`/?settings=<section>`) starts the page on
+  // the panel, so the first commit is already the right tab. Deciding this in
+  // an effect instead would paint the grid first and switch a frame later.
+  const [tab, setTab] = useState<MainTab>(() => (searchParams.has(SETTINGS_QUERY_KEY) ? 'settings' : 'videos'))
   const prevTab = useRef<MainTab>('videos')
 
   // Files that were moved or renamed kept their metadata; tell the user once per scan.
@@ -66,25 +71,54 @@ function MainPage() {
     }
   }, [showSettings])
 
+  // URL → panel. A `?settings=<section>` link is a request to open the panel
+  // on that section: a bookmark or a shared link at a cold start (the tab
+  // state above starts on it; this flags the panel open), a refresh, or a link
+  // an entry point writes while the panel is closed (see useOpenSettings). The
+  // panel must be mounted to read the link itself, so nothing else has to
+  // happen first.
+  //
+  // Keyed on the link alone. When the panel closes, the effect below removes
+  // the link; re-running this one on that change must not read as "settings
+  // is on, switch back to it".
+  const linkedSection = searchParams.get(SETTINGS_QUERY_KEY)
+  useEffect(() => {
+    if (!linkedSection) return
+    if (!showSettings) setShowSettings(true)
+    setTab(t => { if (t !== 'settings') prevTab.current = t; return 'settings' })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [linkedSection])
+
   // The panel writes `?settings=<section>` while it is open; whichever way it
-  // closes (X, tab switch, Esc), the deep link goes with it so a refresh does
-  // not reopen it. The panel itself is unmounted by then.
-  const [searchParams, setSearchParams] = useSearchParams()
+  // closes (X, tab switch), the link goes with it so a refresh does not
+  // reopen it. The panel itself is unmounted by then.
+  //
+  // Only a link left behind by a panel that was on the page is removed. A link
+  // that arrives while the panel is closed belongs to the next open, and
+  // stripping it here is what used to delete a deep link at a cold start
+  // before the panel ever mounted.
   const closeSettings = useCallback(() => {
     setShowSettings(false)
     setTab(t => (t === 'settings' ? prevTab.current : t))
-    if (searchParams.has('settings')) {
+    if (searchParams.has(SETTINGS_QUERY_KEY)) {
       const next = new URLSearchParams(searchParams)
-      next.delete('settings')
+      next.delete(SETTINGS_QUERY_KEY)
       setSearchParams(next, { replace: true })
     }
   }, [setShowSettings, searchParams, setSearchParams])
+  const panelOnPage = useRef(false)
   useEffect(() => {
-    if (showSettings || !searchParams.has('settings')) return
+    if (tab === 'settings') {
+      panelOnPage.current = true
+      return
+    }
+    const justClosed = panelOnPage.current
+    panelOnPage.current = false
+    if (!justClosed || !searchParams.has(SETTINGS_QUERY_KEY)) return
     const next = new URLSearchParams(searchParams)
-    next.delete('settings')
+    next.delete(SETTINGS_QUERY_KEY)
     setSearchParams(next, { replace: true })
-  }, [showSettings, searchParams, setSearchParams])
+  }, [tab, searchParams, setSearchParams])
 
   const nav = useSidebarNav()
 
