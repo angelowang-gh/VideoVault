@@ -30,7 +30,12 @@ jobs:
       - run: npm ci
       # package.json = lockfile = CHANGELOG section = tag = remote. Run first
       # so a mis-versioned tag fails in seconds, not after the whole suite.
-      - run: npm run release:check -- --skip-package
+      # Invoked directly rather than as `npm run release:check -- ...`: npm
+      # only forwards what follows `--`, and PowerShell 5.1 removes that `--`
+      # before npm sees it, so the flags silently never reach the script.
+      # --require-tag is what makes "the tag this run was triggered by" a
+      # fact the gate checks instead of an assumption.
+      - run: node scripts/check-release.mjs --skip-package --require-tag
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
@@ -52,12 +57,19 @@ jobs:
       # against partial copies); releases want a single downloadable file.
       - name: Zip the portable package
         run: Compress-Archive -Path "release\VideoVault-*-win-x64" -DestinationPath "VideoVault-${{ github.ref_name }}-win-x64.zip"
+      # Only the pushed tag's own CHANGELOG section. `body_path: CHANGELOG.md`
+      # used to publish the whole history — [Unreleased] first, every older
+      # version after it — as this release's "what's new". The same module
+      # writes release/RELEASE-NOTES-<version>.md for a Gitee release, and it
+      # exits non-zero when the section is missing or empty.
+      - name: Release notes for this version
+        run: node scripts/release-notes.mjs "${{ github.ref_name }}" --out release-notes.md
       - uses: softprops/action-gh-release@v2
         with:
           files: VideoVault-${{ github.ref_name }}-win-x64.zip
           generate_release_notes: true
           # CHANGELOG.md is the curated list; generated notes only supplement it.
-          body_path: CHANGELOG.md
+          body_path: release-notes.md
           draft: false
 
   docker:

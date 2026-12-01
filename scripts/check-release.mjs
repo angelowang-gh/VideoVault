@@ -10,14 +10,18 @@
 //   3. The working tree is clean: a package built from uncommitted changes
 //      would ship code no tag describes
 //   4. If tag v<version> already exists, it points at HEAD (a tag left on an
-//      older commit while the version moved on is how "v0.3.2" ships 0.3.1)
+//      older commit while the version moved on is how "v0.3.2" ships 0.3.1).
+//      With --require-tag a missing tag is a failure: release:win and the
+//      release workflow always pass it, because the 0.3.2 package was built
+//      exactly that way — package.json, CHANGELOG and build-info all said
+//      0.3.2, no tag existed, and the check still printed "consistent"
 //   5. The update check reads UPDATE_REPO, and the `origin` remote is that
 //      repository — otherwise the app polls a different project's releases
 //   6. When a packaged build is present, its build-info.json agrees with
 //      package.json (the server refuses to start otherwise; this catches it
 //      before the zip is handed to anyone)
 //
-// Usage: node scripts/check-release.mjs [--allow-dirty] [--skip-package]
+// Usage: node scripts/check-release.mjs [--allow-dirty] [--skip-package] [--require-tag]
 // Exit code 0 = consistent, 1 = a mismatch was found.
 
 import fs from 'node:fs'
@@ -28,6 +32,7 @@ import { fileURLToPath } from 'node:url'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const allowDirty = process.argv.includes('--allow-dirty')
 const skipPackage = process.argv.includes('--skip-package')
+const requireTag = process.argv.includes('--require-tag')
 
 const failures = []
 const notes = []
@@ -101,7 +106,8 @@ if (!allowDirty) {
   else if (status.stdout !== '') fail(`working tree has uncommitted changes:\n${status.stdout}`)
 }
 
-// 4. An existing tag for this version points at HEAD.
+// 4. An existing tag for this version points at HEAD — and under
+// --require-tag it has to exist at all.
 const tag = `v${version}`
 const head = git(['rev-parse', 'HEAD'])
 const tagged = git(['rev-parse', '-q', '--verify', `${tag}^{commit}`])
@@ -109,6 +115,8 @@ if (tagged.status === 0 && head.status === 0 && tagged.stdout !== head.stdout) {
   fail(`tag ${tag} points at ${tagged.stdout.slice(0, 12)} but HEAD is ${head.stdout.slice(0, 12)} — move the tag or bump the version`)
 } else if (tagged.status === 0) {
   notes.push(`tag ${tag} → ${tagged.stdout.slice(0, 12)}`)
+} else if (requireTag) {
+  fail(`tag ${tag} does not exist — create it on ${head.status === 0 ? `HEAD (${head.stdout.slice(0, 12)})` : 'HEAD'} before building or publishing v${version}`)
 } else {
   notes.push(`tag ${tag} does not exist yet (create it on the commit you push)`)
 }

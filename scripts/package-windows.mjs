@@ -109,7 +109,15 @@ console.log('[package] installing production dependencies…')
 if (!fs.existsSync(path.join(root, 'node_modules'))) {
   throw new Error('node_modules is missing — run npm ci before packaging')
 }
-fs.cpSync(path.join(root, 'node_modules'), path.join(outDir, 'node_modules'), { recursive: true })
+// dereference: a node_modules that is itself a junction or symlink (a release
+// worktree reusing the main checkout's install) must be copied as the tree it
+// points to. Without it cpSync recreates the link inside the package — EPERM
+// on a machine without the symlink privilege, and on one that has it the
+// `npm prune` below runs through the link and strips the dev checkout's
+// devDependencies. Links inside node_modules are dereferenced for the same
+// reason: a portable package cannot carry a target that exists only on the
+// build machine.
+fs.cpSync(path.join(root, 'node_modules'), path.join(outDir, 'node_modules'), { recursive: true, dereference: true })
 run(npm, ['prune', '--omit=dev', '--no-audit', '--no-fund', '--prefer-offline'], outDir)
 
 // Fail here, not on the user's machine, if the copied addons do not match the

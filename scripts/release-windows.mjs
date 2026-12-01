@@ -8,13 +8,18 @@
 //   release/VideoVault-v<version>-win-x64.zip.sha256
 //   release/RELEASE-NOTES-<version>.md
 //
-// Usage: npm run release:win
+// Usage: npm run release:win   (run from a checkout of tag v<version>)
+//
+// The tag must already exist on HEAD: build-info.json records the commit the
+// zip was built from, and a tag created afterwards — or never pushed — is how
+// a finished package ends up describing a release that does not exist.
 
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { hasEntries, releaseNotes, sectionBody } from './release-notes.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
@@ -32,8 +37,12 @@ if (process.platform !== 'win32') {
 // Version, CHANGELOG section, clean tree, tag and remote are proven before a
 // single byte is built, so a release cannot be assembled from a version that
 // is inconsistent anywhere it is written down. The packaged-build item is
-// skipped here because this script is what produces that build.
-run('node', ['scripts/check-release.mjs', '--skip-package'])
+// skipped here because this script is what produces that build. --require-tag
+// is always on for a release: a build with no tag has nothing to be uploaded
+// to. (node is invoked directly rather than via `npm run release:check --`:
+// PowerShell 5.1 removes the `--`, npm then keeps the flags for itself and the
+// script runs without them.)
+run('node', ['scripts/check-release.mjs', '--skip-package', '--require-tag'])
 
 function run(command, args) {
   const result = spawnSync(command, args, {
@@ -76,35 +85,19 @@ async function sha256(file) {
 const digest = await sha256(zipPath)
 fs.writeFileSync(`${zipPath}.sha256`, `${digest}  ${path.basename(zipPath)}\r\n`)
 
-// Release notes are the version's CHANGELOG section, the same text the GitHub
-// workflow passes as body_path. A missing section is a release mistake worth
-// stopping for, not something to paper over with an empty file.
+// Release notes are the version's CHANGELOG section, read through the same
+// module the GitHub workflow publishes from. A missing section is a release
+// mistake worth stopping for, not something to paper over with an empty file.
 const changelog = fs.readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8')
-
-// Line-based on purpose: `## [x]` may be followed by a date and the body can
-// contain `###` subsections, which a single regex with `$` anchors kept
-// truncating to nothing.
-function sectionBody(markdown, heading) {
-  const lines = markdown.split('\n')
-  const start = lines.findIndex((line) => line.startsWith(`## [${heading}]`))
-  if (start === -1) return null
-  const body = []
-  for (let i = start + 1; i < lines.length && !lines[i].startsWith('## ['); i += 1) {
-    body.push(lines[i])
-  }
-  return body.join('\n').trim()
-}
-
-const notes = sectionBody(changelog, version)
+const notes = releaseNotes(changelog, version)
 if (!notes) {
-  throw new Error(`CHANGELOG.md has no "## [${version}]" section — retitle the Unreleased section first`)
+  throw new Error(`CHANGELOG.md has no "## [${version}]" section with entries — retitle the Unreleased section first`)
 }
 fs.writeFileSync(notesPath, `# VideoVault ${version}\n\n${notes}\n`)
 
 // Unreleased work is not in this build, so shipping it silently is how a
 // release ends up missing what users were promised.
-const unreleased = sectionBody(changelog, 'Unreleased')
-if (unreleased && /^[-*] /m.test(unreleased)) {
+if (hasEntries(sectionBody(changelog, 'Unreleased'))) {
   console.warn('[release] warning: CHANGELOG.md still has Unreleased entries that are not in this build')
 }
 
@@ -117,4 +110,4 @@ console.log(`[release] notes ${path.relative(root, notesPath)}`)
 // version and this commit, so the About panel, the startup log and the
 // update check all compare the same number. The zip is already on disk, so
 // a failure here means "do not upload it", not "nothing was produced".
-run('node', ['scripts/check-release.mjs'])
+run('node', ['scripts/check-release.mjs', '--require-tag'])

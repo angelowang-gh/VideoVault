@@ -44,6 +44,47 @@
   The carried value is now passed through, and every filter-owned key is
   cleared before a rebuild so a stale copy can never re-parse as filter state.
 
+- **The GitHub release body was the whole CHANGELOG.** `release.yml` passed
+  `body_path: CHANGELOG.md`, so a release page presented `[Unreleased]` and
+  every earlier version after it as that release's "what's new". The workflow
+  now writes only the pushed tag's own section
+  (`node scripts/release-notes.mjs <tag> --out release-notes.md`) and publishes
+  that. The same module produces `release/RELEASE-NOTES-<version>.md` locally,
+  so both release paths read one definition of "this version's notes" instead
+  of two copies of the same parser.
+
+### Added
+
+- **`check-release --require-tag`: a missing `v<version>` tag is a failure.**
+  The gate treated it as a note, and the 0.3.2 package was built exactly that
+  way — `package.json`, the lockfile, the CHANGELOG section and
+  `build-info.json` all said 0.3.2, no tag existed, and the script printed
+  "consistent". The flag is always on in `release:win` (before the build and
+  against the finished package) and in the release workflow, where it also
+  catches a pushed tag that is not this version's. `check-release.test.cjs`
+  grows from 17 to 22 cases; `scripts/release-notes.mjs` has its own suite of
+  ten.
+- The release workflow and `release:win` call `node scripts/check-release.mjs`
+  directly instead of `npm run release:check -- <flags>`. npm only forwards
+  what follows `--`, and PowerShell 5.1 removes that `--` before npm sees it,
+  so `--skip-package` never reached the script and the quick check silently ran
+  as the strict one (measured on Windows PowerShell 5.1).
+- `docs/release-checklist.md`: the five-step manual release for Gitee, the
+  only remote. It records what the code cannot show. The update check reads
+  Gitee's *releases* (`/releases/latest`), and as of 2026-12-01 the repository
+  has tags v0.2.0–v0.3.1 but no Release at all — the API answers 404, so
+  "Check for updates" has never worked for any version. The community-plan
+  attachment limit is 100MB per file against a 208.6 MiB zip, with a
+  split-and-rejoin procedure that was round-trip tested. And a release must be
+  built from the tag's own checkout, because `build-info.json` records the
+  commit.
+- `package-windows.mjs` copies `node_modules` with `dereference: true`. A
+  `node_modules` that is a junction (a release worktree reusing the main
+  checkout's install) used to be recreated as a link inside the package: `EPERM`
+  where the symlink privilege is missing and, where it is not, the packager's
+  own `npm prune --omit=dev` ran through the link and removed the dev
+  checkout's devDependencies. Verified on a scratch directory before and after.
+
 ## [0.3.2] - 2026-11-29
 
 ### Fixed

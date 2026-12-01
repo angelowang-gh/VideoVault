@@ -140,6 +140,52 @@ test('a tag for this version on HEAD passes', t => {
   assert.match(r.out, /tag v0\.3\.2 → /)
 })
 
+test('a missing tag is only a note without --require-tag', t => {
+  const { root } = scaffold(t)
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 0, r.out)
+  assert.match(r.out, /tag v0\.3\.2 does not exist yet/)
+})
+
+test('a missing tag fails with --require-tag', t => {
+  // 0.3.2 was packaged and its zip written with no v0.3.2 anywhere; with the
+  // flag the gate must refuse instead of printing "consistent".
+  const { root } = scaffold(t)
+  const r = runIn(root, '--skip-package', '--require-tag')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /tag v0\.3\.2 does not exist — create it on HEAD \(/)
+  assert.doesNotMatch(r.out, /is consistent/)
+})
+
+test('a tag for another version does not satisfy --require-tag', t => {
+  // The workflow case: a tag was pushed, but not this version's — v0.3.1
+  // pushed again, or a mistyped name, while package.json says 0.3.2.
+  const { root } = scaffold(t)
+  git(root, ['tag', 'v0.3.1'])
+  const r = runIn(root, '--skip-package', '--require-tag')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /tag v0\.3\.2 does not exist/)
+})
+
+test('a tag for this version on HEAD passes with --require-tag', t => {
+  const { root } = scaffold(t)
+  git(root, ['tag', 'v0.3.2'])
+  const r = runIn(root, '--skip-package', '--require-tag')
+  assert.equal(r.status, 0, r.out)
+  assert.match(r.out, /tag v0\.3\.2 → /)
+})
+
+test('--require-tag alone does not skip the packaged-build item', t => {
+  // The flags are independent: requiring the tag must not quietly drop the
+  // build-info comparison, which is the only check against the finished zip.
+  const { root, write } = scaffold(t)
+  git(root, ['tag', 'v0.3.2'])
+  write('release/VideoVault-0.3.2-win-x64/build-info.json', JSON.stringify({ version: '0.3.1', commit: git(root, ['rev-parse', 'HEAD']), builtAt: 'x' }))
+  const r = runIn(root, '--require-tag')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /records version 0\.3\.1, package\.json is 0\.3\.2/)
+})
+
 test('an origin that is not the repository the update check reads fails', t => {
   const { root } = scaffold(t)
   git(root, ['remote', 'set-url', 'origin', 'https://github.com/someone-else/VideoVault.git'])
