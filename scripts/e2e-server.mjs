@@ -47,6 +47,13 @@ const SAMPLES = [
   // no other spec asserts on: a recycle-bin round trip should not make the
   // library/player specs race a missing file when it fails.
   { file: 'e2e-trash.mp4', source: 'testsrc=size=320x240:rate=25', tone: 880, seconds: 20 },
+  // Byte-identical twins for the duplicates spec: a confirmed group needs two
+  // files of one size with one full hash, and two separately encoded clips
+  // cannot be relied on to match. The copy is written after encoding below.
+  { file: 'e2e-twin-a.mp4', source: 'testsrc=size=320x240:rate=25', tone: 330, seconds: 20, twin: 'e2e-twin-b.mp4' },
+  // Reserved for the cleanup spec's Recycle round trip, on the same terms as
+  // e2e-trash.mp4 above.
+  { file: 'e2e-cleanup.mp4', source: 'testsrc2=size=320x240:rate=25', tone: 660, seconds: 20 },
 ]
 
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-e2e-'))
@@ -122,12 +129,19 @@ function startServer() {
   delete env.VIDEOVAULT_PASSWORD
   delete env.VIDEOVAULT_TRUST_LAN
   delete env.VIDEOVAULT_TRUST_PROXY
-  // The background pipelines would download models and compete with thumbnails;
-  // none of them is part of what these tests assert.
-  env.VIDEOVAULT_FACE_PIPELINE = '0'
+  // The metadata and scene-upgrade pipelines spawn ffmpeg for every clip at
+  // startup and compete with the specs' own transcodes; neither is part of what
+  // these tests assert.
   env.VIDEOVAULT_META_BACKFILL = '0'
   env.VIDEOVAULT_SCENE_UPGRADE = '0'
-  env.VIDEOVAULT_DUPLICATES_PAUSED = '1'
+  // The face pipeline and duplicate checks stay on, as they are on a real
+  // install. The face pipeline downloads nothing on its own: with no models in
+  // the throwaway data directory it holds its queue until the settings panel's
+  // Download button asks for them (server/core/face-pipeline.ts), so the People
+  // page shows its real state instead of a switched-off feature. Point
+  // E2E_FACE_MODELS at a data/models directory to seed them and let it run.
+  delete env.VIDEOVAULT_FACE_PIPELINE
+  delete env.VIDEOVAULT_DUPLICATES_PAUSED
   const proc = spawn(process.execPath, ['--import', 'tsx', 'server/index.ts'], {
     cwd: root,
     env,
@@ -187,6 +201,7 @@ async function main() {
       }
       args.push('-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', path.join(mediaDir, sample.file))
       runFfmpeg(args)
+      if (sample.twin) fs.copyFileSync(path.join(mediaDir, sample.file), path.join(mediaDir, sample.twin))
     }
     // A language-tagged sidecar: the player discovers it next to the video and
     // labels it "English", which is what the subtitle menu spec asserts.
@@ -194,6 +209,11 @@ async function main() {
       path.join(mediaDir, 'e2e-sunrise.en.srt'),
       '1\n00:00:01,000 --> 00:00:05,000\nE2E subtitle line\n',
     )
+  }
+
+  if (process.env.E2E_FACE_MODELS) {
+    fs.cpSync(path.resolve(process.env.E2E_FACE_MODELS), path.join(dataDir, 'models'), { recursive: true })
+    console.log(`[e2e] face models seeded from ${process.env.E2E_FACE_MODELS}`)
   }
 
   console.log(`[e2e] starting the server on ${base}${empty ? ' (empty library)' : ''}…`)

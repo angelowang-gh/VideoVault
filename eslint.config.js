@@ -32,6 +32,13 @@ export default tseslint.config(
     languageOptions: { globals: globals.node },
   },
   {
+    // Browser specs and the configs that run them are Node-side files whose
+    // page.evaluate callbacks are typed against the DOM, so both vocabularies
+    // apply. They were in neither lint nor typecheck until 2026-12.
+    files: ['e2e/**/*.ts', 'vitest.config.ts', 'playwright.config.ts'],
+    languageOptions: { globals: { ...globals.node, ...globals.browser } },
+  },
+  {
     rules: {
       // The codebase reads optional metadata with `any` in a handful of parser
       // boundaries; flagging those is noise, not a defect signal.

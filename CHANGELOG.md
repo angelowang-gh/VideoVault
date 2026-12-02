@@ -76,6 +76,10 @@
   so both release paths read one definition of "this version's notes" instead
   of two copies of the same parser.
 
+- The remove button on a classification-list entry (Countries, Scenes,
+  Persons) was an icon with no accessible name. It is announced as
+  "Remove <entry>" now.
+
 ### Added
 
 - **`check-release --require-tag`: a missing `v<version>` tag is a failure.**
@@ -107,6 +111,62 @@
   where the symlink privilege is missing and, where it is not, the packager's
   own `npm prune --omit=dev` ran through the link and removed the dev
   checkout's devDependencies. Verified on a scratch directory before and after.
+
+### Tests
+
+- **Coverage counts every client module now, not only the components.** The
+  Vitest gate measured `src/**/*.tsx` alone, which kept 37 client `.ts`
+  modules — `api.ts`, `offline.ts`, the player hooks, the store's selectors —
+  outside the floor. Over `src/**/*.{ts,tsx}` (type-only modules and test
+  scaffolding excluded) the suite measures 89.39% statements/lines, 88.77%
+  branches and 79.73% functions, against 99.48 / 91.38 / 95.78 over `*.tsx`
+  alone, and no file is at zero. The ratchet is reset to **88 / 87 / 78 / 88**,
+  just under that baseline. The 180-line narrative that used to sit in
+  `vitest.config.ts` quoted numbers no measurement had produced; it is gone —
+  the table prints the baseline, and this entry is where ratchets are recorded
+  from now on. The node:test suites in `src/lib` exercise several of the newly
+  counted files but run outside Vitest, so those files show less than they
+  have; porting them is the next ratchet. Still missing: a per-file floor, so
+  emptying one mid-sized module does not pass on the strength of the rest.
+- **`e2e/`, `vitest.config.ts` and `playwright.config.ts` are linted and
+  type-checked.** A new `tsconfig.e2e.json` joins `tsc -b`, `npm run
+  typecheck:e2e` runs it alone, and `npm run lint` covers the specs. The first
+  pass found three real type errors in `hls-playback.spec.ts` (a locator's
+  `evaluate` element is typed `SVGElement | HTMLElement`, so `muted`, `play()`
+  and `currentTime` were not on it).
+- **The release gate includes the browser suite and the first-play smoke.**
+  `release.yml`'s verify job now runs the Playwright suite, and both it and
+  `ci.yml`'s e2e job run `npm run smoke`, which had never been in any
+  workflow. Both workflows only run on GitHub and the repository's sole remote
+  is Gitee, so the gate that actually runs is the developer's: `npm run
+  test:all` chains typecheck, lint, the three test suites, the build, E2E and
+  smoke, and the release checklist names it as a precondition for tagging —
+  `release:win` itself runs no tests.
+- **The E2E fixture keeps the face pipeline and duplicate checks on.** With no
+  models in its throwaway directory the face pipeline downloads nothing — it
+  holds its queue until the settings panel asks — so the People page shows its
+  real state instead of a switched-off feature; `E2E_FACE_MODELS=<dir>` seeds
+  the models for a run that detects. Duplicate checks run as on a real
+  install. Metadata backfill and scene upgrade stay off: they spawn ffmpeg
+  for every clip at startup and compete with the specs' own transcodes.
+- **New browser specs for paths that had none.** A member created, protected
+  with a PIN, refused on a wrong PIN and switched into through the prompt
+  (`members.spec.ts`); the DLNA "TV browses as" member changed and found again
+  after a reload, sharing still off (`dlna-profile.spec.ts`); a classification
+  list edited in Settings and read back after a reload
+  (`settings-persistence.spec.ts`); a tag created, renamed and deleted on the
+  Tags page (`tags.spec.ts`); a confirmed duplicate group resolved from the
+  page, the copy left as a restorable record (`duplicates.spec.ts`, on two
+  byte-identical clips the fixture now seeds); and the cleanup page's Recycle
+  and Review-in-Duplicates actions actually clicked, on a clip reserved for
+  the round trip (`cleanup.spec.ts`). Each spec restores what it changed, so
+  the shared fixture starts the same way for the next project.
+- **One HLS failure path runs on WebKit.** "A failing HLS manifest falls back
+  to native playback" needs no ladder and passed there on its first run, so
+  it left the Chromium-only group. "An unreachable stream" stays on Chromium
+  by measurement rather than habit: with every stream route blocked, the
+  Playwright WebKit build issues no media request at all, so that failure
+  cannot be staged there — and its recovery is an HLS ladder.
 
 ## [0.3.2] - 2026-11-29
 

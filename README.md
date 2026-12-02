@@ -321,11 +321,16 @@ npm run test:components
 # 只跑真 FFmpeg 集成测试（server/integration/，串行执行，单用例 5 分钟显式超时）
 npm run test:integration
 
+# 发版前的完整门禁 = typecheck + lint + npm test + 构建 + 浏览器 E2E + 首播冒烟
+npm run test:all
+
 # 浏览器端到端测试（Playwright，Chromium）：先构建，再驱动真实服务端
 npm run build
 npx playwright install chromium webkit
 npm run test:e2e
 ```
+
+`test:components` 的覆盖率统计 `src/**/*.{ts,tsx}` 下的每一个客户端模块（类型声明与测试脚手架除外），而不只是被测到的那部分；门槛是棘轮，基线数字由每次运行打印，抬升记录在 `CHANGELOG.md`。`src/lib` 下由 node:test 驱动的套件（`*.test.mjs` / `*.test.cjs`）在 Vitest 之外运行、不计入这张表，所以这些文件显示的数字低于它们的实际覆盖。`e2e/`、`vitest.config.ts` 与 `playwright.config.ts` 同时纳入 `npm run lint` 与 `npm run typecheck`。
 
 `test:e2e` 会由 `scripts/e2e-server.mjs` 在临时目录里生成样片、启动真实服务端并完成首次扫描，用例覆盖库页→播放器、设置页派生缓存概览、标签建议的应用、侧挂字幕的选择、播放器的分享链接与离线保存、离线状态下的分片回放、数据库备份列表与 quick_check 演练，以及分享页（含失效 token）；同一套用例在 Chromium 与 WebKit 各跑一遍，并额外用 Pixel 7 视口跑一遍移动端库页→播放器。空库欢迎引导由第二个从未扫描的空实例覆盖。首次运行需要下载两个浏览器；离线机器可改用系统已安装的 Chrome/Edge（在 `playwright.config.ts` 中设置 `channel`）。
 

@@ -12,11 +12,13 @@ permissions:
 
 jobs:
   # A tag must never ship an untested tree: the full suite (typecheck, lint,
-  # unit + component + integration tests, including the coverage floor) is a
-  # hard prerequisite for both artifacts below.
+  # unit + component + integration tests including the coverage floor, the
+  # browser suite and the first-play smoke) is a hard prerequisite for both
+  # artifacts below. ci.yml runs the same things on master; a tag can still be
+  # pushed onto a commit that never went green, so the gate stands here too.
   verify:
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,6 +41,21 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
+      # The browser suite and the first-play smoke, the same two gates ci.yml
+      # runs: neither was ever part of a tag's verification before, so a
+      # release could ship a tree whose player had not been opened once.
+      - run: npx playwright install chromium webkit
+      - run: npm run build
+      - run: npm run test:e2e
+      - run: npm run smoke
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
 
   windows-package:
     needs: verify

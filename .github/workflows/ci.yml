@@ -57,6 +57,10 @@ jobs:
       # The specs drive the production build (dist/), not the Vite dev server.
       - run: npm run build
       - run: npm run test:e2e
+      # The "download -> first play" smoke used to be a developer-only script:
+      # it times each phase of a fresh install's first playback, which the
+      # specs assert functionally but never as a budget.
+      - run: npm run smoke
       - if: failure()
         uses: actions/upload-artifact@v4
         with:

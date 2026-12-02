@@ -9,6 +9,7 @@
 
 - 版本准备提交已经完成：`package.json` 与 `package-lock.json` 的 `version` 一致，`CHANGELOG.md` 顶部有 `## [<版本>] - <日期>` 小节且条目齐全，`[Unreleased]` 里没有本次要发的内容。
 - 工作树干净（`git status` 无已跟踪文件的改动）。
+- 在版本准备提交上跑完完整门禁 `npm run test:all`（typecheck、lint、三组测试含覆盖率门槛、构建、浏览器 E2E、首播冒烟）。仓库当前没有在跑的 CI，`release:win` 本身也不跑任何测试，这一步是「标签指向的提交被验证过」的唯一依据。
 - 在 master 上快速自检（不要求标签，也不检查包）：`node scripts/check-release.mjs --skip-package`。
 
 ## 第 1 步：打标签并推送

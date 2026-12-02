@@ -1,43 +1,44 @@
 import { test, expect, type Page } from '@playwright/test'
 import { waitForLibrary } from './helpers'
 
+const qualityButton = (page: Page) =>
+  page.locator('button[title="Playback quality: original file or live-transcode tier"]')
+
+async function openPlayer(page: Page, name: string) {
+  await page.goto('/')
+  await page.getByRole('link', { name }).click()
+  await expect(page).toHaveURL(/\/video\/[^/]+$/)
+  await expect(page.locator('video')).toBeVisible()
+}
+
+// A headless browser may refuse the player's own autoplay, which would make
+// "it switched / it recovered" meaningless. Muting is always allowed, so play
+// explicitly and then prove the stream really advances. (The callbacks name
+// the element type: a locator's evaluate hands over SVGElement | HTMLElement.)
+async function expectPlaybackToAdvance(page: Page) {
+  await page.locator('video').evaluate(async (element: HTMLVideoElement) => {
+    element.muted = true
+    try { await element.play() } catch { /* reported by the poll below */ }
+  })
+  await expect
+    .poll(() => page.locator('video').evaluate((element: HTMLVideoElement) => element.currentTime), {
+      timeout: 60_000,
+      message: 'the HLS stream never advanced',
+    })
+    .toBeGreaterThan(1)
+}
+
 // The HLS/ABR surface the library spec never reaches: the quality menu must
-// drive a real hls.js ladder (Auto adaptation plus a pinned tier), the audio
-// menu must restart the ladder on the chosen stream, and a failure must degrade
-// to native playback or the decode-failure panel instead of a black player.
+// drive a real hls.js ladder (Auto adaptation plus a pinned tier) and the audio
+// menu must restart the ladder on the chosen stream.
 //
 // hls.js needs Media Source Extensions with H.264/AAC support, which the
-// Playwright WebKit build does not combine with these fixtures; the same flows
-// are asserted on Chromium and skipped elsewhere instead of turning into a
-// WebKit-only red.
+// Playwright WebKit build does not combine with these fixtures, so the tests
+// that drive the ladder are asserted on Chromium and skipped elsewhere instead
+// of turning into a WebKit-only red. The one failure path that needs no ladder
+// is in its own group below, on both engines.
 test.describe('HLS playback', () => {
   test.skip(({ browserName }) => browserName !== 'chromium', 'hls.js + MSE is exercised on Chromium')
-
-  const qualityButton = (page: Page) =>
-    page.locator('button[title="Playback quality: original file or live-transcode tier"]')
-
-  async function openPlayer(page: Page, name: string) {
-    await page.goto('/')
-    await page.getByRole('link', { name }).click()
-    await expect(page).toHaveURL(/\/video\/[^/]+$/)
-    await expect(page.locator('video')).toBeVisible()
-  }
-
-  // A headless browser may refuse the player's own autoplay, which would make
-  // "it switched / it recovered" meaningless. Muting is always allowed, so play
-  // explicitly and then prove the stream really advances.
-  async function expectPlaybackToAdvance(page: Page) {
-    await page.locator('video').evaluate(async element => {
-      element.muted = true
-      try { await element.play() } catch { /* reported by the poll below */ }
-    })
-    await expect
-      .poll(() => page.locator('video').evaluate(element => element.currentTime), {
-        timeout: 60_000,
-        message: 'the HLS stream never advanced',
-      })
-      .toBeGreaterThan(1)
-  }
 
   test('Auto follows the ABR ladder and names the tier it is playing', async ({ page, request }) => {
     await waitForLibrary(request)
@@ -130,21 +131,12 @@ test.describe('HLS playback', () => {
     expect(runTokens.size, `all segments must come from one transcode run (got ${JSON.stringify([...runTokens])})`).toBe(1)
   })
 
-  test('a failing HLS manifest falls back to native playback', async ({ page, request }) => {
-    await waitForLibrary(request)
-    await page.route('**/hls/**', route => route.abort())
-    await openPlayer(page, 'e2e-sunrise.mp4')
-    await expectPlaybackToAdvance(page)
-
-    await qualityButton(page).click()
-    await page.getByRole('button', { name: /^Auto/ }).click()
-
-    // The failed ladder must not leave a black player: the quality control
-    // returns to "Source" and the original file keeps playing.
-    await expect(qualityButton(page)).toHaveText('', { timeout: 30_000 })
-    await expectPlaybackToAdvance(page)
-  })
-
+  // Unlike the manifest failure below, this one needs the media stack itself:
+  // the decode-failure panel only appears once a stream was actually requested
+  // and failed, and its "Transcode & play" recovery is an HLS ladder. The
+  // Playwright WebKit build requests neither route with these fixtures, so the
+  // failure cannot even be staged there (measured: no media request in 8s with
+  // every route blocked).
   test('an unreachable stream shows the fallback panel and recovers through a transcode', async ({ page, request }) => {
     await waitForLibrary(request)
     await page.route('**/video-stream/**', route => route.abort())
@@ -158,6 +150,28 @@ test.describe('HLS playback', () => {
     // network is back.
     await page.unroute('**/video-stream/**')
     await page.getByRole('button', { name: 'Transcode & play' }).click()
+    await expectPlaybackToAdvance(page)
+  })
+})
+
+// A failure path that starts before any ladder is playing: the manifest never
+// arrives, and what is asserted is the player's own recovery — never a black
+// player. Nothing in it needs hls.js, so both engines run it; until 2026-12
+// it sat in the Chromium-only group above and WebKit, the engine kept for
+// media-stack regressions, never saw a single failure path.
+test.describe('stream failures', () => {
+  test('a failing HLS manifest falls back to native playback', async ({ page, request }) => {
+    await waitForLibrary(request)
+    await page.route('**/hls/**', route => route.abort())
+    await openPlayer(page, 'e2e-sunrise.mp4')
+    await expectPlaybackToAdvance(page)
+
+    await qualityButton(page).click()
+    await page.getByRole('button', { name: /^Auto/ }).click()
+
+    // The failed ladder must not leave a black player: the quality control
+    // returns to "Source" and the original file keeps playing.
+    await expect(qualityButton(page)).toHaveText('', { timeout: 30_000 })
     await expectPlaybackToAdvance(page)
   })
 })

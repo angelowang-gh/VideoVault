@@ -65,6 +65,8 @@ export function ListManagementSection({
             <span>{item}</span>
             <button
               onClick={() => handleRemove(item)}
+              aria-label={`Remove ${item}`}
+              title={`Remove ${item}`}
               className="rounded p-0.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-smooth"
             >
               <X className="h-3 w-3" />

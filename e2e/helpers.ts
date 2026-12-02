@@ -84,3 +84,39 @@ export async function deleteTagIfPresent(request: APIRequestContext, name: strin
   })
   expect(removed.ok(), `deleting the tag failed: ${removed.status()} ${await removed.text()}`).toBe(true)
 }
+
+// Every write the specs make goes to the loopback host; this header is what
+// makes the server treat it as a same-origin write rather than a LAN visitor's.
+export const HOST_HEADERS = { 'X-VideoVault-Client': '1' }
+
+// Members and classification entries outlive a failed run on the shared
+// server, so each spec removes what it created, or would have created.
+export async function deleteMemberIfPresent(request: APIRequestContext, name: string): Promise<void> {
+  const listed = await request.get('/api/profiles')
+  expect(listed.ok(), `listing members failed: ${listed.status()}`).toBe(true)
+  const profiles = (await listed.json())?.data?.profiles as Array<{ id: string; name: string }> | undefined
+  const member = profiles?.find(profile => profile.name === name)
+  if (!member) return
+  const removed = await request.delete(`/api/profiles/${member.id}`, { data: {}, headers: HOST_HEADERS })
+  expect(removed.ok(), `deleting the member failed: ${removed.status()} ${await removed.text()}`).toBe(true)
+}
+
+export async function removeCountryIfPresent(request: APIRequestContext, name: string): Promise<void> {
+  const listed = await request.get('/api/countries')
+  expect(listed.ok(), `listing countries failed: ${listed.status()}`).toBe(true)
+  const countries = (await listed.json())?.data as string[] | undefined
+  if (!countries?.includes(name)) return
+  const saved = await request.put('/api/countries', {
+    data: { countries: countries.filter(country => country !== name) },
+    headers: HOST_HEADERS,
+  })
+  expect(saved.ok(), `removing the country failed: ${saved.status()} ${await saved.text()}`).toBe(true)
+}
+
+// The recycle bin's records, by video id.
+export async function trashedVideoIds(request: APIRequestContext): Promise<string[]> {
+  const listed = await request.get('/api/trash')
+  expect(listed.ok(), `listing the recycle bin failed: ${listed.status()}`).toBe(true)
+  const items = ((await listed.json())?.data?.items ?? []) as Array<{ videoId: string }>
+  return items.map(item => item.videoId)
+}
