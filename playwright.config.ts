@@ -16,7 +16,9 @@ const emptyURL = `http://127.0.0.1:${emptyPort}`
 export default defineConfig({
   testDir: './e2e',
   // One worker keeps the shared library state predictable: a spec may create a
-  // tag or share link that another spec would otherwise see mid-flight.
+  // tag or share link that another spec would otherwise see mid-flight. The
+  // recycle-bin specs depend on it too — they move real files through the
+  // machine's own bin, and two of them racing it is what made them flaky.
   fullyParallel: false,
   workers: 1,
   retries: process.env.CI ? 1 : 0,

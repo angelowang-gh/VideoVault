@@ -8,6 +8,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
 const { makeIsolatedProcess } = require('./test-process.cjs')
+const { createFakeRecycleBin } = require('./test-recycle-bin.cjs')
 const vm = require('node:vm')
 
 const projectRoot = path.resolve(__dirname, '..')
@@ -28,42 +29,12 @@ function generateVideoId(filePath) {
   return 'v_' + Math.abs(hash).toString(36)
 }
 
-// The recycle-bin step shells out to PowerShell. Tests inject a fake spawn so
-// nothing ever touches the real recycle bin: when behavior.deleteFiles is set,
-// the fake unlinks the single-quoted paths embedded in the command script,
-// which also proves those paths reached the command.
-function makeFakeSpawn(behavior) {
-  return (cmd, args) => {
-    assert.equal(cmd, 'powershell.exe', 'deletion must go through PowerShell')
-    const script = String(args[3])
-    if (behavior.scripts) behavior.scripts.push(script)
-    const child = new (projectRequire('events').EventEmitter)()
-    child.stderr = { on: () => {} }
-    // The presence-proof pass ($items) and the quota probe (BitBucket) are
-    // emulated: every listed file is "in the bin", no volume caps a quota.
-    // The stdout data callbacks must fire synchronously — the fixture's own
-    // nextTick(close) is queued first, and a real process streams its output
-    // before exit.
-    if (script.includes('$items = @(')) {
-      const count = (script.match(/n='/g) || []).length
-      child.stdout = { on: (_evt, cb) => cb(Buffer.from('1'.repeat(count))) }
-    } else if (script.includes('BitBucket')) {
-      child.stdout = { on: (_evt, cb) => cb(Buffer.from('[]')) }
-    }
-    process.nextTick(() => {
-      if (behavior.deleteFiles) {
-        for (const match of script.matchAll(/'((?:[^']|'')+)'/g)) {
-          const p = match[1].replace(/''/g, "'")
-          if (fs.existsSync(p)) fs.unlinkSync(p)
-        }
-      }
-      child.emit('close', 0)
-    })
-    return child
-  }
-}
+// The recycle-bin step shells out to PowerShell. Tests answer it with a fake
+// bin (test-recycle-bin.cjs) that nothing real can reach: VIDEOVAULT_RECYCLE_BIN_ROOT
+// points the server at a directory of the fixture, and the fake spawn moves
+// each deleted file into it as a $I/$R pair, the way the shell would.
 
-async function startServer(tempRoot, behavior) {
+async function startServer(tempRoot, behavior, binRoot) {
   let capturedApp
   const remotes = new Map()
   let requestNumber = 0
@@ -73,13 +44,17 @@ async function startServer(tempRoot, behavior) {
     capturedApp.listen = () => capturedApp
     return capturedApp
   }, express)
-  const isolatedProcess = makeIsolatedProcess( { cwd: { value: () => tempRoot } })
+  const isolatedProcess = makeIsolatedProcess({
+    cwd: { value: () => tempRoot },
+    env: { value: { ...process.env, VIDEOVAULT_RECYCLE_BIN_ROOT: binRoot } },
+  })
+  const spawn = createFakeRecycleBin({ binRoot, behavior })
   const module = { exports: {} }
   vm.runInNewContext(compiledServer, {
     require: id => {
       if (id === 'express') return wrappedExpress
       if (id === 'child_process' || id === 'node:child_process') {
-        return { ...projectRequire('child_process'), spawn: makeFakeSpawn(behavior) }
+        return { ...projectRequire('child_process'), spawn }
       }
       return projectRequire(id)
     },
@@ -162,7 +137,8 @@ async function startServer(tempRoot, behavior) {
 
 async function fixture(t, { videoName = 'clip.mp4' } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-video-files-'))
-  const behavior = { deleteFiles: false }
+  const behavior = { deleteFiles: false, scripts: [] }
+  const binRoot = path.join(root, 'fake-recycle-bin')
   let server
   t.after(async () => {
     try { await server?.stop() } finally {
@@ -182,9 +158,9 @@ async function fixture(t, { videoName = 'clip.mp4' } = {}) {
     assert.equal(response.body.success, status < 400)
     return response.body.data
   }
-  server = await startServer(root, behavior)
+  server = await startServer(root, behavior, binRoot)
   const f = {
-    root, id, api, videoPath, dirA, dirB, behavior, server,
+    root, id, api, videoPath, dirA, dirB, behavior, server, binRoot,
     // Batch move is 202 + progress poll now; this collapses the job contract
     // back into the single `{ moved, failed }` shape the assertions use.
     async moveBatch(body) {
@@ -199,9 +175,10 @@ async function fixture(t, { videoName = 'clip.mp4' } = {}) {
     dataDir: path.join(root, 'data'),
     readState: () => JSON.parse(JSON.stringify(server.state.getState())),
     snapshot: () => server.state.getSnapshot(),
+    trashRows: () => server.state.select('SELECT video_id, recycle_record FROM recently_deleted'),
     async restart() {
       await server.stop()
-      server = await startServer(root, behavior)
+      server = await startServer(root, behavior, binRoot)
       f.server = server
     },
     async seed(update) {
@@ -269,6 +246,12 @@ test('deleting a video recycles the file and purges every trace of it', async t 
   assert.deepEqual(result, { deleted: [f.id], kept: [], permanentDeleted: [] })
 
   assert.equal(fs.existsSync(f.videoPath), false, 'the file must leave the disk')
+  // The trash row keeps the bin's own record for the file, so a restore or a
+  // purge goes straight to it instead of searching the bin.
+  const [row] = f.trashRows()
+  assert.equal(row.video_id, f.id)
+  assert.ok(row.recycle_record && fs.existsSync(row.recycle_record), 'the bin record is stored with the trash row')
+  assert.equal(path.basename(row.recycle_record).slice(0, 2), '$I')
   const data = f.readState()
   assert.equal(data.videoMeta[f.id], undefined)
   assert.equal(data.videoTags[f.id], undefined)
@@ -309,6 +292,52 @@ test('a recycle-bin miss keeps the video and its metadata untouched', async t =>
   assert.ok(fs.existsSync(f.videoPath))
   const data = f.readState()
   assert.equal(data.videoMeta[f.id].rating, 2, 'metadata of a kept video must survive')
+})
+
+test('a file the bin did not take is reported as permanently deleted and gets no trash record', async t => {
+  const f = await fixture(t)
+  await f.seed(data => { data.videoMeta[f.id] = { rating: 3, country: '', scene: '', person: '' } })
+  // The shell deleted the file for good — a full bin answered with "permanently
+  // delete" — so no $I record exists for it.
+  f.behavior.deleteFiles = true
+  f.behavior.permanent = true
+
+  const result = await f.api('POST', '/api/videos/batch-delete', { videoIds: [f.id] })
+  assert.deepEqual(result, { deleted: [f.id], kept: [], permanentDeleted: [{ id: f.id, name: 'clip.mp4' }] })
+  assert.equal(fs.existsSync(f.videoPath), false)
+  assert.equal(f.trashRows().length, 0, 'nothing may claim the file is restorable')
+  assert.equal(f.readState().videoMeta[f.id], undefined)
+})
+
+test('restore and purge act on the bin record the trash row stored', async t => {
+  const f = await fixture(t)
+  await f.seed(data => { data.videoMeta[f.id] = { rating: 5, country: '', scene: '', person: '' } })
+  f.behavior.deleteFiles = true
+  const contentOf = record => path.join(path.dirname(record), `$R${path.basename(record).slice(2)}`)
+
+  await f.api('POST', '/api/videos/batch-delete', { videoIds: [f.id] })
+  const first = f.trashRows()[0].recycle_record
+  assert.ok(first && fs.existsSync(contentOf(first)), 'the bin holds the file as a $I/$R pair')
+
+  const restored = await f.api('POST', `/api/trash/${f.id}/restore`, {})
+  assert.equal(restored.videoId, f.id)
+  assert.ok(fs.existsSync(f.videoPath), 'the file is back at its original path')
+  assert.equal(fs.existsSync(first), false, 'the restore consumed the bin record')
+  assert.equal(f.readState().videoMeta[f.id].rating, 5, 'the stashed metadata came back with it')
+  assert.equal(f.trashRows().length, 0)
+
+  // Deleted a second time, the row names the new record, and the purge
+  // destroys exactly that pair.
+  await f.api('GET', '/api/videos')
+  await f.api('POST', '/api/videos/batch-delete', { videoIds: [f.id] })
+  const second = f.trashRows()[0].recycle_record
+  assert.ok(second && second !== first && fs.existsSync(contentOf(second)))
+  const impact = await f.api('GET', `/api/trash/${f.id}/purge-impact`)
+  const purged = await f.api('POST', `/api/trash/${f.id}/purge`, { previewToken: impact.previewToken })
+  assert.equal(purged.purged, 1)
+  assert.equal(fs.existsSync(contentOf(second)), false, 'the recycled file is destroyed')
+  assert.equal(fs.existsSync(second), false)
+  assert.equal(f.trashRows().length, 0)
 })
 
 test('batch move relocates the file and migrates its identity, metadata and caches', async t => {

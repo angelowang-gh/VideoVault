@@ -5,7 +5,7 @@ import { loadData, reloadData, withDbTransaction, persistVideoTags, persistProfi
   stashDeletedVideo, saveLibrarySnapshot, readLibrarySnapshotRows, watchKey, parseWatchKey } from '../../core/data'
 import { purgeVideoData, invalidateScanCache } from '../../core/scan'
 import { isLocalControlRequest } from '../../core/access'
-import { deleteToRecycleBin, verifyInRecycleBinBatch } from '../../core/recycle'
+import { deleteToRecycleBin, logRecycleTiming, snapshotRecycleBin, verifyRecycleBinRecords, type RecycleBinProof } from '../../core/recycle'
 import { resolveVideosForFileOps } from '../library'
 import { restoreFromRecycleBin } from '../trash'
 import type { VideoInfo } from '../../core/types'
@@ -130,13 +130,28 @@ export function registerDuplicateResolveRoute(getCurrentRun: () => DuplicateRun 
     const data = loadData()
     for (const donor of donors) mergeDuplicateData(data, keeper.id, donor.id, migrate)
 
+    const recycleItems = donors.map(donor => ({ name: donor.name, size: donor.size, path: path.resolve(donor.path) }))
+    const startedAt = Date.now()
+    let stageStartedAt = startedAt
+    const stages: Array<[string, number]> = []
+    const lap = (stage: string): void => {
+      const now = Date.now()
+      stages.push([stage, now - stageStartedAt])
+      stageStartedAt = now
+    }
+    // The bin's record names before the delete, so the verification reads
+    // only what this batch added.
+    const binSnapshot = snapshotRecycleBin(recycleItems.map(item => item.path))
     try {
-      await deleteToRecycleBin(donors.map(video => path.resolve(video.path)))
+      await deleteToRecycleBin(recycleItems.map(item => item.path))
     } catch (err) {
+      lap('delete')
+      logRecycleTiming(`duplicate resolve failed (${donors.length} file(s))`, startedAt, stages)
       reloadData()
       res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Recycle bin deletion failed' })
       return
     }
+    lap('delete')
 
     const deleted: string[] = []
     const kept: Array<{ id: string; error: string }> = []
@@ -146,12 +161,13 @@ export function registerDuplicateResolveRoute(getCurrentRun: () => DuplicateRun 
     // deleted (full-bin dialog answered with Yes) must not get a restorable
     // record. A donor is redundant by definition, so an unverified one is simply
     // purged without a trash entry.
-    let verified: boolean[]
+    let proofs: Array<RecycleBinProof | null>
     try {
-      verified = await verifyInRecycleBinBatch(donors.map(donor => ({ name: donor.name, size: donor.size, path: donor.path })))
+      proofs = await verifyRecycleBinRecords(recycleItems, { snapshot: binSnapshot })
     } catch {
-      verified = donors.map(() => false)
+      proofs = donors.map(() => null)
     }
+    lap('verify')
     try {
       withDbTransaction(() => {
         for (const [index, donor] of donors.entries()) {
@@ -160,7 +176,8 @@ export function registerDuplicateResolveRoute(getCurrentRun: () => DuplicateRun 
             continue
           }
           deleted.push(donor.id)
-          if (verified[index]) stashDeletedVideo(data, donor)
+          const proof = proofs[index]
+          if (proof) stashDeletedVideo(data, donor, proof.recycleRecord)
           purgeVideoData(data, donor.id)
           if (snapshot[donor.id]) { delete snapshot[donor.id]; snapshotChanged = true }
         }
@@ -168,8 +185,10 @@ export function registerDuplicateResolveRoute(getCurrentRun: () => DuplicateRun 
       })
     } catch (err) {
       reloadData()
-      const restored = await Promise.all(donors.map(donor =>
-        restoreFromRecycleBin(donor.name, donor.size, path.resolve(donor.path)).catch(() => false)))
+      const restored = await Promise.all(donors.map((donor, index) =>
+        restoreFromRecycleBin(donor.name, donor.size, path.resolve(donor.path), { recycleRecord: proofs[index]?.recycleRecord })
+          .catch(() => false)))
+      logRecycleTiming(`duplicate resolve rolled back (${donors.length} file(s))`, startedAt, stages)
       res.status(500).json({
         success: false,
         error: err instanceof Error ? err.message : 'Resolving duplicates failed',
@@ -178,6 +197,7 @@ export function registerDuplicateResolveRoute(getCurrentRun: () => DuplicateRun 
       return
     }
     invalidateScanCache()
+    logRecycleTiming(`duplicate resolve of ${donors.length} file(s)`, startedAt, stages)
     res.json({ success: true, data: { kept: keeper.id, deleted, keptFiles: kept } })
   })
 }

@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useApp } from '@/lib/store'
 import { api, getThumbnailUrl, canManage } from '@/lib/api'
-import { toast } from './ui/toast'
+import { toast, withSlowHint } from './ui/toast'
+import { t } from '@/lib/i18n'
 import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { Loader2, ScanSearch, Trash2, Equal } from 'lucide-react'
@@ -77,7 +78,8 @@ export function DuplicatesPage() {
     if (!ok) return
     setBusy(true)
     try {
-      const result = await api.resolveDuplicates({ keepVideoId: keep, deleteVideoIds: rest, migrate })
+      const result = await withSlowHint(
+        () => api.resolveDuplicates({ keepVideoId: keep, deleteVideoIds: rest, migrate }), t('toast.slowRecycle'))
       toast(`Kept 1, recycled ${result.deleted.length} copy(ies) — restorable from the recycle bin`, 'success')
       await checkAllDuplicates()
     } catch (err) {

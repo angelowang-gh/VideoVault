@@ -3,8 +3,8 @@
 // Cross-platform trash: Windows uses the real per-volume recycle bin, while
 // macOS/Linux fall back to an app-owned trash directory with an index. The
 // helpers take an injectable platform + trashRoot so the non-Windows branch is
-// covered on every host (the Windows branch already rides along in
-// trash.test.cjs, which needs a real recycle bin).
+// covered on every host (the Windows branch has its own fake-bin suite in
+// windows-recycle.test.cjs).
 
 const assert = require('node:assert/strict')
 const fs = require('node:fs')

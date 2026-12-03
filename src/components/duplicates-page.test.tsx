@@ -29,7 +29,10 @@ vi.mock('@/lib/api', () => ({
   canManage: mocks.canManage,
   getThumbnailUrl: (id: string, version?: number) => `/api/thumbnails/${id}${version ? `?v=${version}` : ''}`,
 }))
-vi.mock('./ui/toast', () => ({ toast: mocks.toast }))
+vi.mock('./ui/toast', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./ui/toast')>()),
+  toast: mocks.toast,
+}))
 vi.mock('./ui/confirm', () => ({ useConfirm: () => ({ confirm: mocks.confirm, dialog: null }) }))
 
 const GB = 1024 ** 3

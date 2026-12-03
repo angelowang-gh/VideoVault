@@ -8,7 +8,7 @@ import { loadData, getRecentlyDeleted, setRecentlyDeleted, deleteDeletedRow, que
 import { purgeVideoData, invalidateScanCache } from '../core/scan'
 import { previewToken, verifyPreviewToken } from '../core/preview-token'
 import { isLocalControlRequest } from '../core/access'
-import { purgeFromRecycleBin, restoreFromRecycleBin } from '../core/recycle'
+import { logRecycleTiming, purgeFromRecycleBin, restoreFromRecycleBin } from '../core/recycle'
 
 // Routes and the batch-delete compensation keep importing the restore helper
 // from this module; the platform dispatch lives in core/recycle.
@@ -89,19 +89,23 @@ app.post('/api/trash/:videoId/restore', async (req, res) => {
   const { videoId } = req.params
   const record = getRecentlyDeleted().find(entry => entry.videoId === videoId)
   if (!record) { res.status(404).json({ success: false, error: 'Trash record not found' }); return }
+  const startedAt = Date.now()
   try {
     if (!fs.existsSync(record.path)) {
-      await restoreFromRecycleBin(record.name, record.size, record.path)
+      await restoreFromRecycleBin(record.name, record.size, record.path, { recycleRecord: record.recycleRecord })
       const back = await waitForFile(record.path)
       if (!back) {
+        logRecycleTiming(`restore left ${record.name} missing`, startedAt, [])
         res.status(409).json({ success: false, error: 'Restore did not finish: the file never reappeared at its original location (the folder may be gone, or there is a name conflict). Restore it manually from the recycle bin.' })
         return
       }
     }
   } catch (err) {
+    logRecycleTiming(`restore failed (${record.name})`, startedAt, [])
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Recycle-bin restore failed' })
     return
   }
+  logRecycleTiming(`restore of ${record.name}`, startedAt, [])
   const data = loadData()
   // The metadata restore and the trash-record removal must land together: the
   // file is already back at its original path, so a half-applied write would
@@ -242,8 +246,10 @@ app.post('/api/trash/:videoId/purge', async (req, res) => {  if (!isLocalControl
     })
     return
   }
+  const startedAt = Date.now()
   try {
-    const purged = await purgeFromRecycleBin(record.path)
+    const purged = await purgeFromRecycleBin(record.path, { recycleRecord: record.recycleRecord })
+    logRecycleTiming(`purge of ${record.name}`, startedAt, [])
     // The metadata and caches must not survive either — this is the point of
     // the purge. The daily backups get scrubbed as well, so "archaeology" in
     // videovault.db.bak-* finds nothing.
@@ -255,6 +261,7 @@ app.post('/api/trash/:videoId/purge', async (req, res) => {  if (!isLocalControl
     deleteDeletedRow(videoId)
     res.json({ success: true, data: { purged, backupsScrubbed, scrubQueued: true } })
   } catch (err) {
+    logRecycleTiming(`purge failed (${record.name})`, startedAt, [])
     res.status(500).json({ success: false, error: `Purge failed: ${(err as Error).message}` })
   }
 })

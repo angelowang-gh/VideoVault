@@ -88,6 +88,10 @@ const STRINGS: Record<string, Entry> = {
   'settings.search.results': { en: '{count} match(es)', zh: '{count} 个匹配' },
   'toast.undo': { en: 'Undo', zh: '撤销' },
   'toast.undoDone': { en: 'Undone.', zh: '已撤销。' },
+  'toast.slowRecycle': {
+    en: 'Still working — a large recycle bin can take a while to answer',
+    zh: '仍在处理：回收站条目很多时，响应会比较慢',
+  },
 }
 
 const listeners = new Set<() => void>()

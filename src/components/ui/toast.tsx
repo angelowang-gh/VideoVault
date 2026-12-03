@@ -31,10 +31,33 @@ const DEFAULT_DURATION = 3500
 const ACTION_DURATION = 7000
 
 let toastId = 0
-let addToastFn: ((message: string, type: ToastType, options?: ToastOptions) => void) | null = null
+let addToastFn: ((message: string, type: ToastType, options?: ToastOptions) => number) | null = null
+let removeToastFn: ((id: number) => void) | null = null
 
-export function toast(message: string, type: ToastType = 'info', options?: ToastOptions) {
-  addToastFn?.(message, type, options)
+// Returns the toast's id for a caller that may have to take it back; 0 when
+// no container is mounted.
+export function toast(message: string, type: ToastType = 'info', options?: ToastOptions): number {
+  return addToastFn?.(message, type, options) ?? 0
+}
+
+export function dismissToast(id: number): void {
+  if (id !== 0) removeToastFn?.(id)
+}
+
+// Runs `work` and, only if it is still running after `delayMs`, says so —
+// then takes the notice back the moment the work settles. A recycle-bin
+// operation normally answers within a couple of seconds; on a machine whose
+// bin holds tens of thousands of entries it can take far longer, and a
+// silent wait reads as a hang. Fast calls never show anything.
+export async function withSlowHint<T>(work: () => Promise<T>, message: string, delayMs = 3000): Promise<T> {
+  let hintId = 0
+  const timer = setTimeout(() => { hintId = toast(message, 'info', { durationMs: 120_000 }) }, delayMs)
+  try {
+    return await work()
+  } finally {
+    clearTimeout(timer)
+    dismissToast(hintId)
+  }
 }
 
 // The L0 pattern from the risk-tier review: a reversible action takes effect
@@ -68,8 +91,13 @@ export function ToastContainer() {
       setTimeout(() => {
         setToasts(prev => prev.filter(t => t.id !== id))
       }, duration)
+      return id
     }
-    return () => { addToastFn = null }
+    removeToastFn = id => { setToasts(prev => prev.filter(t => t.id !== id)) }
+    return () => {
+      addToastFn = null
+      removeToastFn = null
+    }
   }, [])
 
   const icons = {

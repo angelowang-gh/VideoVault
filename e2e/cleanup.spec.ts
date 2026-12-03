@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { waitForLibrary, setWatched, restoreVideoIfStillTrashed, trashedVideoIds } from './helpers'
+import { waitForLibrary, setWatched, restoreVideoIfStillTrashed, trashedVideoIds, withCleanup } from './helpers'
 
 // The watched cleanup view: a finished clip must show up under Cleanup with its
 // size and a Recycle action, and the low-rated duplicate section must explain
@@ -10,7 +10,7 @@ test('cleanup lists watched videos and offers the duplicate review', async ({ pa
   expect(sunrise, 'the seeded clip is missing').toBeTruthy()
   await setWatched(request, sunrise!.id, true)
 
-  try {
+  await withCleanup(async () => {
     await page.goto('/')
     await page.getByRole('button', { name: 'Cleanup', exact: true }).click()
 
@@ -21,9 +21,7 @@ test('cleanup lists watched videos and offers the duplicate review', async ({ pa
 
     await expect(page.getByRole('heading', { name: 'Low-rated duplicates' })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Review in Duplicates' })).toBeVisible()
-  } finally {
-    await setWatched(request, sunrise!.id, false)
-  }
+  }, () => setWatched(request, sunrise!.id, false))
 })
 
 // The actions themselves. "Review in Duplicates" hands over to that page, and
@@ -38,7 +36,7 @@ test('cleanup hands over to Duplicates and recycles a watched clip to the bin', 
   await restoreVideoIfStillTrashed(request, clip!.id)
   await setWatched(request, clip!.id, true)
 
-  try {
+  await withCleanup(async () => {
     await page.goto('/')
     await page.locator('main').getByRole('button', { name: 'Cleanup', exact: true }).click()
 
@@ -56,8 +54,13 @@ test('cleanup hands over to Duplicates and recycles a watched clip to the bin', 
     await expect(page.getByText('Recycled "e2e-cleanup.mp4" — restorable from the recycle bin')).toBeVisible({ timeout: 60_000 })
     await expect(page.getByRole('link', { name: 'e2e-cleanup.mp4' })).toHaveCount(0)
     expect(await trashedVideoIds(request)).toContain(clip!.id)
-  } finally {
-    await restoreVideoIfStillTrashed(request, clip!.id)
-    await setWatched(request, clip!.id, false)
-  }
+  }, async () => {
+    // Both halves must run whatever the other one did: a clip left watched
+    // would change what the listing test counts on the next run.
+    try {
+      await restoreVideoIfStillTrashed(request, clip!.id)
+    } finally {
+      await setWatched(request, clip!.id, false)
+    }
+  })
 })

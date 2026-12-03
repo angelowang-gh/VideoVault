@@ -37,6 +37,7 @@ import {
 import { facePoseMetrics, alignedSharpness } from './core/face-engine'
 import { isUserNamedCluster, planClusterMerges, nextPersonName } from './core/face-recluster'
 import { logError, logInfo, installLogFile } from './core/logger'
+import { warmRecycleBinUsage } from './core/recycle'
 
 // Route modules register their handlers on import; the order mirrors the
 // original single-file registration order.
@@ -545,6 +546,9 @@ const onListening = () => {
   // database commit is finished here, before anything watches the folders.
   completeInterruptedBatchOps()
   sweepOrphanFfmpeg(staleHlsDirs)
+  // Count what the recycle bins hold while nobody is waiting on it: the
+  // quota precheck of the session's first delete would otherwise pay for it.
+  warmRecycleBinUsage()
   // Restarts must resume watching the configured folders without waiting for
   // a first client request; resyncs afterwards are no-op key comparisons.
   syncLibraryWatchers(loadData(true).scanPaths)

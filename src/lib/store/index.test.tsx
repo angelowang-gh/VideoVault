@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, render, waitFor } from '@testing-library/react'
-import { toast } from '../../components/ui/toast'
+import { toast, withSlowHint } from '../../components/ui/toast'
 import { enqueueOfflineProgress, flushOfflineProgress } from '../offline-progress'
+import { t } from '../i18n'
 import type { VideoFile, VideoMeta } from '../types'
 import { AppProvider, useApp } from './index'
 import type { AppContextType } from './types'
@@ -32,7 +33,18 @@ vi.mock('@/lib/api', async importOriginal => ({
   ...(await importOriginal<typeof import('@/lib/api')>()),
   api,
 }))
-vi.mock('../../components/ui/toast', () => ({ toast: vi.fn() }))
+// The toast sink is replaced and withSlowHint wrapped. Whether a slow call is
+// announced is decided inside it and tested in toast.test.tsx; what the store
+// is answerable for is that every recycle-bin call goes through it, with the
+// recycle-bin notice, and that a failure still comes out as itself.
+vi.mock('../../components/ui/toast', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../components/ui/toast')>()
+  return {
+    ...actual,
+    toast: vi.fn(),
+    withSlowHint: vi.fn((work: () => Promise<unknown>, message: string) => actual.withSlowHint(work, message)),
+  }
+})
 vi.mock('../offline-progress', () => ({
   enqueueOfflineProgress: vi.fn(),
   flushOfflineProgress: vi.fn(async () => {}),
@@ -380,6 +392,30 @@ describe('video mutations', () => {
     // Faces die with the file; the recycle bin gained the row.
     expect(api.getFaces).toHaveBeenCalled()
     expect(api.getTrash).toHaveBeenCalled()
+  })
+
+  it('routes every recycle-bin call through the slow-call notice and lets a failure out as itself', async () => {
+    api.getVideos.mockResolvedValue({ videos: [video('v1'), video('v2')], nextCursor: null })
+    api.getTrash.mockResolvedValue({ items: [
+      { videoId: 'v2', path: 'C:\\Media\\v2.mp4', name: 'v2.mp4', size: 1000, deletedAt: 1 },
+    ] })
+    await mount()
+    const hint = vi.mocked(withSlowHint)
+    hint.mockClear()
+
+    api.deleteVideos.mockResolvedValue({ deleted: ['v1'], kept: [], permanentDeleted: [] })
+    await act(async () => { await app().deleteVideos(['v1'], {}) })
+    expect(hint).toHaveBeenCalledTimes(1)
+    expect(hint.mock.calls[0][1]).toBe(t('toast.slowRecycle'))
+
+    // A restore that fails must surface the server's reason and leave the
+    // record where it was: the notice changes neither.
+    api.restoreFromTrash.mockRejectedValueOnce(new Error('the bin was emptied'))
+    await act(async () => {
+      await expect(app().restoreFromTrash('v2')).rejects.toThrow('the bin was emptied')
+    })
+    expect(hint).toHaveBeenCalledTimes(2)
+    expect(app().trashItems.map(item => item.videoId)).toEqual(['v2'])
   })
 
   it('rewrites ids and paths after a successful batch move', async () => {

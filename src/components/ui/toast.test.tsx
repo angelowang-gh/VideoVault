@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen } from '@testing-library/react'
-import { toast, toastUndo, ToastContainer } from './toast'
+import { toast, toastUndo, ToastContainer, withSlowHint } from './toast'
 
 // The container is the only writer of the module-level addToastFn, so each
 // case mounts it fresh; RTL's cleanup detaches the previous one.
@@ -152,5 +152,85 @@ describe('toast with an action (Undo)', () => {
     act(() => { toast('classic', 'success') })
     expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Dismiss notification' })).toBeInTheDocument()
+  })
+})
+
+// A recycle-bin operation is normally done in a second or two; on a machine
+// whose bin holds tens of thousands of entries it can run far longer. The hint
+// exists only for that case: nothing shows for a fast call, and it goes away
+// the moment the work settles.
+describe('withSlowHint', () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void
+    let reject!: (reason: unknown) => void
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+    return { promise, resolve, reject }
+  }
+
+  it('shows nothing when the work answers before the delay', async () => {
+    vi.useFakeTimers()
+    try {
+      render(<ToastContainer />)
+      const done = vi.fn()
+
+      const running = withSlowHint(async () => 'ok', 'Still working', 3000).then(done)
+      await act(async () => { vi.advanceTimersByTime(2000) })
+      await act(async () => { await Promise.resolve() })
+      expect(done).toHaveBeenCalledWith('ok')
+      expect(screen.queryByText('Still working')).not.toBeInTheDocument()
+      await running
+
+      // The delay has now passed: the hint must not surface after the fact.
+      act(() => { vi.advanceTimersByTime(5000) })
+      expect(screen.queryByText('Still working')).not.toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('announces work that outlasts the delay and takes it back when the work ends', async () => {
+    vi.useFakeTimers()
+    try {
+      render(<ToastContainer />)
+      const work = deferred<string>()
+      const running = withSlowHint(() => work.promise, 'Still working', 3000)
+
+      await act(async () => { vi.advanceTimersByTime(2999) })
+      expect(screen.queryByText('Still working')).not.toBeInTheDocument()
+      await act(async () => { vi.advanceTimersByTime(1) })
+      expect(screen.getByRole('status')).toHaveTextContent('Still working')
+      // It is not a toast that quietly expires under a long operation.
+      await act(async () => { vi.advanceTimersByTime(60_000) })
+      expect(screen.getByText('Still working')).toBeInTheDocument()
+
+      await act(async () => { work.resolve('done'); await running })
+      expect(screen.queryByText('Still working')).not.toBeInTheDocument()
+      expect(await running).toBe('done')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('takes the hint back when the work fails, and hands the failure on', async () => {
+    vi.useFakeTimers()
+    try {
+      render(<ToastContainer />)
+      const work = deferred<string>()
+      const running = withSlowHint(() => work.promise, 'Still working', 3000)
+      running.catch(() => {})
+
+      await act(async () => { vi.advanceTimersByTime(3000) })
+      expect(screen.getByText('Still working')).toBeInTheDocument()
+
+      let failure: unknown
+      await act(async () => {
+        work.reject(new Error('bin full'))
+        failure = await running.catch(err => err)
+      })
+      expect((failure as Error).message).toBe('bin full')
+      expect(screen.queryByText('Still working')).not.toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

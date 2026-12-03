@@ -8,7 +8,7 @@ import { invalidateScanCache, purgeVideoData, moveVideoFile, findVideo, generate
 import { isLocalControlRequest } from '../../core/access'
 import { journalBatchDelete, clearBatchDelete, journalBatchMove, clearBatchMove } from '../batch-ops'
 import { restoreFromRecycleBin } from '../trash'
-import { deleteToRecycleBin, getRecycleBinQuotas, verifyInRecycleBinBatch, type RecycleBinQuota } from '../../core/recycle'
+import { deleteToRecycleBin, getRecycleBinQuotas, logRecycleTiming, snapshotRecycleBin, verifyRecycleBinRecords, type RecycleBinProof, type RecycleBinQuota } from '../../core/recycle'
 import { isInsideVideoRoot } from '../duplicates'
 // Cross-module wiring (symbols moved with their owning state).
 import { loadLibrarySnapshot, migrateVideoData } from './library-reconcile'
@@ -93,6 +93,18 @@ app.post('/api/videos/batch-delete', async (req, res) => {
   const videos = resolveVideosForFileOps(res, body.videoIds)
   if (!videos) return
   const permanent = body.permanent === true
+  const recycleItems = videos.map(video => ({ name: video.name, size: video.size, path: path.resolve(video.path) }))
+  // Every stage of a recycle is timed; a delete that takes 20 seconds must be
+  // attributable to the quota check, the shell call or the verification from
+  // the server log alone.
+  const startedAt = Date.now()
+  let stageStartedAt = startedAt
+  const stages: Array<[string, number]> = []
+  const lap = (stage: string): void => {
+    const now = Date.now()
+    stages.push([stage, now - stageStartedAt])
+    stageStartedAt = now
+  }
   // Recycle-bin quota precheck: a bin over its capacity makes Windows pop its
   // own "permanently delete?" dialog — up to two minutes of nothing on the
   // server, and a Yes answer really deletes the file while the caller would
@@ -102,7 +114,9 @@ app.post('/api/videos/batch-delete', async (req, res) => {
   // still catches the outcome).
   if (!permanent) {
     const overflows = await findRecycleBinQuotaOverflows(videos)
+    lap('quota')
     if (overflows.length > 0) {
+      logRecycleTiming(`batch delete refused, bin full (${videos.length} file(s))`, startedAt, stages)
       res.status(409).json({
         success: false,
         error: `The recycle bin on ${overflows[0].drive} cannot hold this deletion (${overflows.length} file(s) exceed the remaining capacity). Confirm a permanent delete instead.`,
@@ -154,26 +168,33 @@ app.post('/api/videos/batch-delete', async (req, res) => {
   const batchId = journalBatchDelete(videos.map(video => ({
     videoId: video.id, path: path.resolve(video.path), name: video.name, size: video.size,
   })))
+  // The bin's record names as they are before the delete: the verification
+  // afterwards then reads only the records this batch added, not all of them.
+  const binSnapshot = snapshotRecycleBin(recycleItems.map(item => item.path))
   try {
-    await deleteToRecycleBin(videos.map(video => path.resolve(video.path)))
+    await deleteToRecycleBin(recycleItems.map(item => item.path))
   } catch (err) {
+    lap('delete')
+    logRecycleTiming(`batch delete failed (${videos.length} file(s))`, startedAt, stages)
     clearBatchDelete(batchId) // nothing was recycled
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Recycle bin deletion failed' })
     return
   }
+  lap('delete')
   // Presence proof: only files a $I/$R pair puts IN the bin get a restorable
   // record. A Windows "permanently delete?" Yes answer (bin full) or a bin
   // auto-eviction really deletes the file — the old code still claimed those
   // were recoverable, and every later restore attempt failed for good.
-  let verified: boolean[]
+  let proofs: Array<RecycleBinProof | null>
   try {
-    verified = await verifyInRecycleBinBatch(videos.map(video => ({ name: video.name, size: video.size, path: video.path })))
+    proofs = await verifyRecycleBinRecords(recycleItems, { snapshot: binSnapshot })
   } catch {
     // Verification unavailable: fail closed. The file is gone either way; the
     // difference is only whether a record claims recoverability it cannot
     // prove, so nothing is stashed and nothing pretends.
-    verified = videos.map(() => false)
+    proofs = videos.map(() => null)
   }
+  lap('verify')
   const data = loadData()
   const deleted: string[] = []
   const permanentDeleted: Array<{ id: string; name: string }> = []
@@ -190,7 +211,8 @@ app.post('/api/videos/batch-delete', async (req, res) => {
           kept.push({ id: video.id, error: 'file still exists (locked or cancelled)' })
           continue
         }
-        if (!verified[index]) {
+        const proof = proofs[index]
+        if (!proof) {
           // Genuinely gone, provably not in the bin: purge the records with it
           // and report it as permanent so the client can say so.
           deleted.push(video.id)
@@ -200,7 +222,7 @@ app.post('/api/videos/batch-delete', async (req, res) => {
           continue
         }
         deleted.push(video.id)
-        stashDeletedVideo(data, video)
+        stashDeletedVideo(data, video, proof.recycleRecord)
         purgeVideoData(data, video.id)
         if (snapshot[video.id]) { delete snapshot[video.id]; snapshotChanged = true }
       }
@@ -219,14 +241,17 @@ app.post('/api/videos/batch-delete', async (req, res) => {
     // agree the deletion did not happen; whatever cannot be restored stays
     // journaled for the startup recovery, which finishes the database side for
     // exactly those files.
-    const restored = await Promise.all(videos.map(video =>
-      restoreFromRecycleBin(video.name, video.size, path.resolve(video.path)).catch(() => false)))
+    const restored = await Promise.all(videos.map((video, index) =>
+      restoreFromRecycleBin(video.name, video.size, path.resolve(video.path), { recycleRecord: proofs[index]?.recycleRecord })
+        .catch(() => false)))
     if (restored.every(ok => ok)) clearBatchDelete(batchId)
+    logRecycleTiming(`batch delete rolled back (${videos.length} file(s))`, startedAt, stages)
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Batch delete failed' })
     return
   }
   clearBatchDelete(batchId)
   invalidateScanCache()
+  logRecycleTiming(`batch delete of ${videos.length} file(s)`, startedAt, stages)
   const responseBody = { success: true, data: { deleted, kept, permanentDeleted } }
   rememberIdempotentBatch(req, 200, responseBody)
   res.json(responseBody)
@@ -238,7 +263,7 @@ app.post('/api/videos/batch-delete', async (req, res) => {
 export async function findRecycleBinQuotaOverflows(videos: VideoInfo[]): Promise<Array<{ id: string; name: string; drive: string }>> {
   let quotas: RecycleBinQuota[]
   try {
-    quotas = await getRecycleBinQuotas()
+    quotas = await getRecycleBinQuotas({}, videos.map(video => video.path))
   } catch {
     return []
   }

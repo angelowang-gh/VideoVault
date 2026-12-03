@@ -103,7 +103,10 @@ CREATE TABLE IF NOT EXISTS recently_deleted (
   tag_ids TEXT NOT NULL,
   watch TEXT,
   profile_meta TEXT,
-  collection_ids TEXT NOT NULL
+  collection_ids TEXT NOT NULL,
+  -- The $I file the Windows recycle bin wrote for it; null on rows that
+  -- predate the column, on other platforms and on imported backups.
+  recycle_record TEXT
 );
 CREATE TABLE IF NOT EXISTS library_snapshot (
   video_id TEXT PRIMARY KEY,

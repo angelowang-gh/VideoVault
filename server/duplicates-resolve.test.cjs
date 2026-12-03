@@ -12,6 +12,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { test } = require('node:test')
 const { makeIsolatedProcess } = require('./test-process.cjs')
+const { createFakeRecycleBin } = require('./test-recycle-bin.cjs')
 const vm = require('node:vm')
 
 const projectRoot = path.resolve(__dirname, '..')
@@ -30,34 +31,11 @@ function generateVideoId(filePath) {
   return 'v_' + Math.abs(hash).toString(36)
 }
 
-function makeFakeSpawn() {
-  return (command, args) => {
-    const child = new (projectRequire('events').EventEmitter)()
-    child.unref = () => {}
-    // The recycle-bin helper passes the PowerShell script as one -Command
-    // argument; extract the quoted paths and delete them, which is what a
-    // successful SendToRecycleBin would look like to the caller.
-    const script = Array.isArray(args) ? args.join(' ') : String(args ?? '')
-    if (script.includes('$items = @(')) {
-      // The presence-proof pass: every listed file counts as "in the bin".
-      const count = (script.match(/n='/g) || []).length
-      child.stdout = { on: (_evt, cb) => process.nextTick(() => cb(Buffer.from('1'.repeat(count)))) }
-    } else if (script.includes('BitBucket')) {
-      // The quota probe: no volume caps a quota.
-      child.stdout = { on: (_evt, cb) => process.nextTick(() => cb(Buffer.from('[]'))) }
-    }
-    const matches = [...script.matchAll(/'((?:[^']|'')*)'/g)].map(match => match[1].replace(/''/g, "'"))
-    setTimeout(() => {
-      for (const candidate of matches) {
-        try { fs.rmSync(candidate, { force: true }) } catch { /* best effort */ }
-      }
-      child.emit('close', 0)
-    }, 5)
-    return child
-  }
-}
-
-async function startServer(tempRoot) {
+// The recycle-bin step shells out to PowerShell. A fake bin answers it
+// (test-recycle-bin.cjs): the donors are moved into a directory of the
+// fixture as $I/$R pairs, which is what a successful SendToRecycleBin looks
+// like to the route.
+async function startServer(tempRoot, binRoot) {
   let capturedApp
   const remotes = new Map()
   let requestNumber = 0
@@ -67,13 +45,17 @@ async function startServer(tempRoot) {
     capturedApp.listen = () => capturedApp
     return capturedApp
   }, express)
-  const isolatedProcess = makeIsolatedProcess( { cwd: { value: () => tempRoot } })
+  const isolatedProcess = makeIsolatedProcess({
+    cwd: { value: () => tempRoot },
+    env: { value: { ...process.env, VIDEOVAULT_RECYCLE_BIN_ROOT: binRoot } },
+  })
+  const spawn = createFakeRecycleBin({ binRoot, behavior: { deleteFiles: true } })
   const module = { exports: {} }
   vm.runInNewContext(compiledServer, {
     require: id => {
       if (id === 'express') return wrappedExpress
       if (id === 'child_process' || id === 'node:child_process') {
-        return { ...projectRequire('child_process'), spawn: makeFakeSpawn() }
+        return { ...projectRequire('child_process'), spawn }
       }
       return projectRequire(id)
     },
@@ -165,7 +147,8 @@ async function fixture(t) {
   const videoPath = path.join(dirA, 'clip.mp4')
   fs.writeFileSync(videoPath, Buffer.alloc(2048, 7))
   const id = generateVideoId(videoPath)
-  server = await startServer(root)
+  const binRoot = path.join(root, 'fake-recycle-bin')
+  server = await startServer(root, binRoot)
   const scan = await server.request('POST', '/api/scan-paths', { body: { path: dirA } })
   assert.equal(scan.status, 200)
   const warm = await server.request('GET', '/api/videos')
@@ -245,6 +228,12 @@ test('resolve merges tags/rating/watch into the keeper and recycles the donors r
   assert.equal(state.watchState[`default:${f.id}`].position, 80, "the further watch position wins")
   assert.equal(state.watchState[`default:${twinId}`], undefined, "the donor rows are gone")
   assert.equal(getRecentlyDeletedCount(f), 1, "the donor is restorable from the trash")
+  // The trash row names the bin record the shell wrote, so the donor's
+  // restore goes straight to it.
+  const [donorRow] = f.server.state.select("SELECT recycle_record FROM recently_deleted")
+  assert.ok(donorRow.recycle_record, "the donor's bin record is stored with its trash row")
+  assert.equal(path.basename(donorRow.recycle_record).slice(0, 2), "$I")
+  assert.ok(fs.existsSync(donorRow.recycle_record), "the record is the fake bin's own $I file")
 })
 
 test('resolve refuses ids outside the confirmed group', async t => {

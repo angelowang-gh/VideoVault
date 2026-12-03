@@ -58,10 +58,10 @@ async function startServer(tempRoot) {
   // a dozen extra records. The app trash path is a genuine production path
   // (macOS/Linux), is deterministic, and these assertions are about the routes
   // (stash → restore → metadata comes back), not about the PowerShell script.
-  // The real recycle bin therefore has no automated coverage left: its input
-  // (the host's whole bin) cannot be made deterministic, so it stays a
-  // manual/smoke path — see crossplatform-trash.test.cjs for the app-trash
-  // helper coverage.
+  // The Windows branch itself is covered without the real bin: its helpers
+  // run against a fake bin in windows-recycle.test.cjs, and the routes do too
+  // in video-files.test.cjs and duplicates-resolve.test.cjs, through the
+  // VIDEOVAULT_RECYCLE_BIN_ROOT seam.
   const isolatedProcess = makeIsolatedProcess({
     cwd: { value: () => tempRoot },
     platform: { value: 'linux' },

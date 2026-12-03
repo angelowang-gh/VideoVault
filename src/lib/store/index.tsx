@@ -1,7 +1,8 @@
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react'
 import { api, type ProgressMeta } from '../api'
 import { buildSeriesIndex } from '../series'
-import { toast } from '../../components/ui/toast'
+import { toast, withSlowHint } from '../../components/ui/toast'
+import { t } from '../i18n'
 import type { Collection, VideoFile, VideoMeta, VideoClassification, VideoTagChanges, SortField, SortDirection, PersonNameConfirmation, WatchState } from '../types'
 import type { AppContextType, AppState, Filters } from './types'
 import { defaultFilters } from './types'
@@ -462,7 +463,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const restoreFromTrash = useCallback(async (videoId: string) => {
-    await api.restoreFromTrash(videoId)
+    await withSlowHint(() => api.restoreFromTrash(videoId), t('toast.slowRecycle'))
     setState(s => ({ ...s, trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
     // The restored file may carry back its old id; reload the library.
     await refreshVideos()
@@ -488,7 +489,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       }
     }
-    await Promise.all(Array.from({ length: Math.min(4, videoIds.length) }, worker))
+    await withSlowHint(
+      () => Promise.all(Array.from({ length: Math.min(4, videoIds.length) }, worker)),
+      t('toast.slowRecycle'),
+    )
     if (restored.length > 0) {
       const done = new Set(restored)
       setState(s => ({ ...s, trashItems: s.trashItems.filter(item => !done.has(item.videoId)) }))
@@ -503,7 +507,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const purgeTrashItem = useCallback(async (videoId: string, previewToken: string) => {
-    const result = await api.purgeTrashItem(videoId, previewToken)
+    const result = await withSlowHint(() => api.purgeTrashItem(videoId, previewToken), t('toast.slowRecycle'))
     setState(s => ({ ...s, trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
     return result
   }, [])
@@ -800,7 +804,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const deleteVideos = useCallback(async (videoIds: string[], options: { permanent?: boolean } = {}) => {
     // Keep the server's per-file reasons: "3 of 10 could not be deleted" without
     // saying why is exactly the silent failure the batch bar had.
-    const { deleted, kept, permanentDeleted } = await api.deleteVideos(videoIds, options)
+    const { deleted, kept, permanentDeleted } = await withSlowHint(
+      () => api.deleteVideos(videoIds, options), t('toast.slowRecycle'))
     if (deleted.length > 0) {
       const removed = new Set(deleted)
       setState(s => ({ ...s, videos: s.videos.filter(v => !removed.has(v.id)) }))

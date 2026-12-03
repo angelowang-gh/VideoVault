@@ -39,6 +39,50 @@
 
 ### Fixed
 
+- **A Windows recycle-bin operation took 10–25 seconds, and under load it
+  failed.** Every delete ran three full PowerShell scans of the bin (quota,
+  verification, and the restore's own search), each reading every `$I` record
+  on every volume, and the restore script then polled for up to 30 seconds. On
+  this machine's bin of 26,462 records a single-file delete went from 23.5 s to
+  **1.7–1.8 s**, a restore from 6.6 s to **2.0–2.1 s**, a purge to 4 ms. What
+  replaced the scans:
+  - *Verification* lists the bin's `$I` names before the delete and reads only
+    the records that appeared since (about 40 ms at 52,000 entries). A record
+    can reuse a name the snapshot already held — six random hex digits against
+    26,000 existing names is about one delete in 700 — so a file the diff does
+    not account for is confirmed against the live records of its volume before
+    it counts as permanently deleted. The verdict is never weaker than the old
+    full scan; only the common case is faster.
+  - *Restore and purge* go straight to the `$I` record stored with the trash
+    row (`recently_deleted.recycle_record`, added automatically to existing
+    databases). Rows from before the column, and records that no longer
+    describe the file, fall back to searching the file's volume — 5.8 s here,
+    once per such row.
+  - *Quota* reads the capacity from the registry alone and caches it for ten
+    minutes. The old lookup compared a whole device id against a key named by
+    volume GUID, so it never matched and `maxBytes` was always null: the
+    "recycle bin full" precheck had never refused anything. Now it reports
+    27.0 GiB for `C:` here. The used bytes are counted by Node once at startup
+    (about 5 s in the background, never on a request), corrected by every
+    delete, restore and purge, and re-counted when the figure is a minute old.
+  - Two facts about the real shell, measured with 10 ms polling, are now
+    covered by tests that imitate them: the `$I` record is written 33–41 ms
+    **after** the delete call returns, so the proof is repeated over the first
+    second; and the shell's restore verb moves the file back but leaves the
+    `$I` behind for good (51 orphan records were in this bin, one per restore
+    the E2E suite had ever performed). A restore now removes the spent record,
+    and a record without its content file is neither found nor counted.
+  Each delete, restore, purge and duplicate resolve writes one line with the
+    duration of every stage, so a slow one can be attributed from the log:
+    `[recycle] batch delete of 3 file(s): quota 0ms, delete 1614ms, verify
+    41ms, total 1697ms`.
+
+- **A slow recycle-bin operation no longer looks like a hang.** Deleting,
+  restoring, purging and resolving duplicates show a notice only when the call
+  is still running after three seconds — "Still working — a large recycle bin
+  can take a while to answer" — and take it back the moment the call settles,
+  whether it succeeded or failed. A call that answers quickly shows nothing.
+
 - **A settings deep link only worked inside the panel's own unit test.** The
   page deleted `?settings=` whenever the panel was closed — including at the
   moment a link loaded, before the panel had mounted to read it. The page now
@@ -167,6 +211,32 @@
   by measurement rather than habit: with every stream route blocked, the
   Playwright WebKit build issues no media request at all, so that failure
   cannot be staged there — and its recovery is an HLS ladder.
+- **The Windows recycle-bin branch is covered without touching the real bin.**
+  `server/core/windows-bin.test.cjs` (11 cases) reads the `$I` record format,
+  the name snapshot, and the matching rules from temporary files.
+  `server/windows-recycle.test.cjs` (14) drives the branch's delete, verify,
+  restore, purge and quota against a fake bin whose shell keeps the real one's
+  timings: the content leaves before the call answers, the record lands
+  afterwards, a restore keeps the record. The route fixtures in
+  `video-files.test.cjs` and `duplicates-resolve.test.cjs` use the same fake
+  (`test-recycle-bin.cjs`) through `VIDEOVAULT_RECYCLE_BIN_ROOT` instead of
+  recognising PowerShell scripts by their text, and gain the round trip
+  delete → restore → delete → purge through the stored record. The seam
+  answers for volume roots only, and that is not a detail: the first version
+  mapped any path to the fake bin, a lookup that passed a file path where a
+  volume root belongs passed every test and returned nothing on the real bin.
+  It surfaced only by measuring on the real bin, and the unit tests of the
+  reader failed the moment the seam was tightened — four of them had the same
+  mix-up.
+- **A recycle-bin E2E teardown can no longer hide the assertion that failed.**
+  The specs' `finally` blocks restore the clip they recycled, and on a loaded
+  machine that request was reset at the socket; a reset thrown from a `finally`
+  replaced the test's own error, so the report said `ECONNRESET` on
+  `GET /api/trash` and nothing about what actually broke. `withCleanup` runs
+  the teardown after the body failed and keeps its failure as an annotation on
+  the test instead. Listing and restoring retry through a connection-level
+  error, the record wait and the restore toast get 60 seconds, and the README
+  and release checklist say not to run `test:all` beside another heavy job.
 
 ## [0.3.2] - 2026-11-29
 

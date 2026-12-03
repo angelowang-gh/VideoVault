@@ -1867,6 +1867,11 @@ export interface DeletedVideoRecord {
   // restore reinstates them for the members that still exist.
   profileMetas: StashedProfileMeta[]
   collectionIds: string[]
+  // The `$I` file the Windows recycle bin wrote for the recycled file; a
+  // restore or purge then goes straight to the entry. Null on rows from
+  // before the column, on other platforms, and on imported backups, which
+  // locate their entry by searching the bin instead.
+  recycleRecord?: string | null
 }
 
 // The stash `watch` column carries either the legacy single WatchState object
@@ -1894,10 +1899,11 @@ function parseStashedWatch(raw: string | null): { watch: WatchState | null; watc
 
 function loadRecentlyDeleted(): void {
   recentlyDeleted = (db.prepare(
-    'SELECT video_id, path, name, size, deleted_at, meta, tag_ids, watch, profile_meta, collection_ids FROM recently_deleted'
+    'SELECT video_id, path, name, size, deleted_at, meta, tag_ids, watch, profile_meta, collection_ids, recycle_record FROM recently_deleted'
   ).all() as Array<{
     video_id: string; path: string; name: string; size: number; deleted_at: number;
-    meta: string | null; tag_ids: string; watch: string | null; profile_meta: string | null; collection_ids: string
+    meta: string | null; tag_ids: string; watch: string | null; profile_meta: string | null; collection_ids: string;
+    recycle_record: string | null;
   }>).map(row => {
     const stashed = parseStashedWatch(row.watch)
     let profileMetas: StashedProfileMeta[] = []
@@ -1922,14 +1928,16 @@ function loadRecentlyDeleted(): void {
       watches: stashed.watches,
       profileMetas,
       collectionIds: JSON.parse(row.collection_ids) as string[],
+      recycleRecord: row.recycle_record ?? null,
     }
   }).sort((a, b) => b.deletedAt - a.deletedAt)
 }
 
 const upsertDeletedRow = () => db.prepare(
-  'INSERT INTO recently_deleted (video_id, path, name, size, deleted_at, meta, tag_ids, watch, profile_meta, collection_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+  'INSERT INTO recently_deleted (video_id, path, name, size, deleted_at, meta, tag_ids, watch, profile_meta, collection_ids, recycle_record) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
   + 'ON CONFLICT(video_id) DO UPDATE SET path = excluded.path, name = excluded.name, size = excluded.size, deleted_at = excluded.deleted_at, '
-  + 'meta = excluded.meta, tag_ids = excluded.tag_ids, watch = excluded.watch, profile_meta = excluded.profile_meta, collection_ids = excluded.collection_ids'
+  + 'meta = excluded.meta, tag_ids = excluded.tag_ids, watch = excluded.watch, profile_meta = excluded.profile_meta, collection_ids = excluded.collection_ids, '
+  + 'recycle_record = excluded.recycle_record'
 )
 
 // The stash column keeps this build's per-profile array. The legacy single
@@ -1948,6 +1956,7 @@ function persistDeletedRecord(record: DeletedVideoRecord): void {
     stashWatchJson(record),
     record.profileMetas.length > 0 ? JSON.stringify(record.profileMetas) : null,
     JSON.stringify(record.collectionIds),
+    record.recycleRecord ?? null,
   ))
 }
 
@@ -1955,8 +1964,9 @@ function deleteDeletedRow(videoId: string): void {
   guardedPersist(() => db.prepare('DELETE FROM recently_deleted WHERE video_id = ?').run(videoId))
 }
 
-// Stash metadata for a video that is about to be recycled.
-function stashDeletedVideo(data: AppData, video: VideoInfo): void {
+// Stash metadata for a video that is about to be recycled. `recycleRecord`
+// is the Windows bin's `$I` path for it, when the caller has one.
+function stashDeletedVideo(data: AppData, video: VideoInfo, recycleRecord?: string | null): void {
   const collectionIds = (data.collections ?? [])
     .filter(collection => collection.items.some(item => item.videoId === video.id))
     .map(collection => collection.id)
@@ -1987,6 +1997,7 @@ function stashDeletedVideo(data: AppData, video: VideoInfo): void {
     watches,
     profileMetas,
     collectionIds,
+    recycleRecord: recycleRecord ?? null,
   }
   recentlyDeleted = [record, ...recentlyDeleted.filter(entry => entry.videoId !== video.id)]
   persistDeletedRecord(record)
