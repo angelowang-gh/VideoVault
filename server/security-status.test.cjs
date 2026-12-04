@@ -169,6 +169,39 @@ test('LAN trust is an explicit, persisted decision', async t => {
   assert.equal(after.bindLoopback, false)
 })
 
+test('LAN trust can be revoked again, and the revocation is what survives a restart', async t => {
+  const f = await fixture(t)
+  await f.api('POST', '/auth/trust-lan', {})
+  const exposureFile = path.join(f.root, 'data', 'exposure.json')
+  assert.equal(fs.existsSync(exposureFile), true, 'trusting writes the decision next to the database')
+
+  const revoked = await f.api('POST', '/auth/untrust-lan', {})
+  assert.equal(revoked.lanTrusted, false)
+  assert.equal(revoked.bindLoopback, true, 'no password and no trust: the listener returns to loopback')
+  assert.match(revoked.message, /back to this machine only/)
+  assert.equal(fs.existsSync(exposureFile), false, 'the stored decision is removed, not flipped to false')
+
+  const version = await f.api('GET', '/api/library-version')
+  assert.equal(version.lanTrusted, false)
+  assert.equal(version.bindLoopback, true)
+  const status = await f.api('GET', '/auth/status')
+  assert.equal(status.lanTrusted, false)
+  assert.equal(status.lanTrustedByEnv, false)
+
+  // Trusting again and revoking again is the same round trip, so the switch is
+  // not a one-way door in either direction.
+  await f.api('POST', '/auth/trust-lan', {})
+  assert.equal(fs.existsSync(exposureFile), true)
+  await f.api('POST', '/auth/untrust-lan', {})
+
+  // A restart must not resurrect the trust from anywhere.
+  await f.restart()
+  const after = await f.api('GET', '/api/library-version')
+  assert.equal(after.lanTrusted, false, 'the revocation survives a restart')
+  assert.equal(after.bindLoopback, true)
+  assert.equal((await f.api('GET', '/auth/status')).lanTrusted, false)
+})
+
 test('DLNA stays off by default and the enable route keeps the password interplay', async t => {
   const f = await fixture(t)
   const settings = await f.api('GET', '/api/library/dlna')

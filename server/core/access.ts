@@ -218,43 +218,55 @@ function isTrustedWriteRequest(req: express.Request): boolean {
   }
 }
 
-// Key for the per-client rate limiters. Behind a proxy that was explicitly
-// declared via VIDEOVAULT_TRUST_PROXY, the last X-Forwarded-For entry is the
-// address that our own hop appended — the part a client cannot choose — so it
-// keeps each household device in its own bucket (a docker-network proxy would
-// otherwise merge them all into one). Only a literal IP is accepted: a forged
-// header value must not be able to mint an unbounded number of buckets.
+// Key for the per-client rate limiters.
+//
+// Behind a proxy that was explicitly declared via VIDEOVAULT_TRUST_PROXY, the
+// address comes from req.ip: Express resolves it against the declared hop
+// count (VIDEOVAULT_TRUST_PROXY_HOPS), walking back exactly that many trusted
+// hops from the socket. With one proxy that is the last X-Forwarded-For entry;
+// with two in front of the app it is the second-to-last — the entry our own
+// edge appended. Reading the last entry unconditionally put every household
+// device behind that second proxy into one bucket, because the last entry was
+// the proxy they share. It is also the same address isLocalControlRequest
+// judges, so the limiter and the access decision can no longer disagree about
+// who the client is. Only a literal IP is accepted, in its plain form; a
+// non-literal peer (a Unix socket) falls back to the socket address instead of
+// to a value a client could choose.
 //
 // Without that opt-in the socket address is the only trustworthy peer, and a
 // direct loopback script cannot escape its bucket by sending a header — which
 // is exactly the bypass the old unconditional XFF read allowed. The header is
 // never used for access decisions, only for bucketing.
 export function clientKey(req: express.Request): string {
+  const socketAddress = req.socket.remoteAddress || ''
   if (TRUST_PROXY) {
-    const forwarded = req.get('X-Forwarded-For')
-    if (forwarded) {
-      const last = forwarded.split(',').map(part => part.trim()).filter(Boolean).pop()
-      // Express may present IPv4 peers as ::ffff:a.b.c.d; both forms are valid.
-      if (last && net.isIP(last) !== 0) return last
-    }
-    const ip = req.ip || ''
-    if (ip && net.isIP(ip.replace(/^::ffff:/, '')) !== 0) return ip
-    return req.socket.remoteAddress || 'local'
+    const ip = normalizeIp(req.ip)
+    if (ip) return ip
+    return normalizeIp(socketAddress) || socketAddress || 'local'
   }
   // Same unwinding as isLocalControlRequest for the dev Vite proxy: a
   // loopback peer carrying X-Forwarded-For buckets by the address our own
   // hop appended, so LAN visitors behind `vite --host` do not all share one
   // rate-limit bucket. A non-loopback peer keeps the socket address — its
   // header is never believed.
-  const socketAddress = req.socket.remoteAddress || ''
   if (isLoopbackAddress(socketAddress)) {
     const forwarded = req.get('X-Forwarded-For')
     if (forwarded) {
       const last = forwarded.split(',').map(part => part.trim()).filter(Boolean).pop()
+      // Express may present IPv4 peers as ::ffff:a.b.c.d; both forms are valid.
       if (last && net.isIP(last) !== 0) return last
     }
   }
   return socketAddress || 'local'
+}
+
+// A bare IP literal in its plain form, or null for anything else. Express
+// reports an IPv4 socket peer as ::ffff:a.b.c.d; the two spellings must land
+// in the same bucket as the plain form a proxy would write into a header.
+function normalizeIp(value: string | undefined): string | null {
+  if (!value) return null
+  const bare = value.replace(/^::ffff:/, '')
+  return net.isIP(bare) !== 0 ? bare : null
 }
 
 export { isLocalControlRequest, isTrustedWriteRequest, hostAllowed, allowedHostsSummary, linkableAllowedHosts }

@@ -72,17 +72,40 @@ export async function getAllowedHosts(): Promise<{ hosts: string[] }> {
   return json.data as { hosts: string[] }
 }
 
-export async function getAuthStatus(): Promise<{ enabled: boolean; authenticated: boolean; managerPasswordEnabled: boolean; lanTrusted: boolean; bindLoopback: boolean }> {
+export interface AuthStatus {
+  enabled: boolean
+  authenticated: boolean
+  managerPasswordEnabled: boolean
+  lanTrusted: boolean
+  // The trust comes from VIDEOVAULT_TRUST_LAN and cannot be revoked in the app.
+  lanTrustedByEnv: boolean
+  bindLoopback: boolean
+}
+
+export async function getAuthStatus(): Promise<AuthStatus> {
   const res = await fetch('/auth/status')
-  const json: ApiResponse<{ enabled: boolean; authenticated: boolean; managerPasswordEnabled: boolean; lanTrusted: boolean; bindLoopback: boolean }> = await res.json()
+  const json: ApiResponse<AuthStatus> = await res.json()
   if (!res.ok || !json.success) throw new ApiError(json.error || 'Request failed', res.status)
-  return json.data as { enabled: boolean; authenticated: boolean; managerPasswordEnabled: boolean; lanTrusted: boolean; bindLoopback: boolean }
+  return json.data as AuthStatus
 }
 
 // Host-only opt-in to the old open-LAN behaviour when no access password is
 // set. The server persists the decision and moves its listener immediately.
 export async function trustLan(): Promise<{ lanTrusted: boolean; bindLoopback: boolean; message: string }> {
   const res = await fetch('/auth/trust-lan', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-VideoVault-Client': '1' },
+    body: '{}',
+  })
+  const json: ApiResponse<{ lanTrusted: boolean; bindLoopback: boolean; message: string }> = await res.json()
+  if (!res.ok || !json.success) throw new ApiError(json.error || 'Request failed', res.status)
+  return json.data as { lanTrusted: boolean; bindLoopback: boolean; message: string }
+}
+
+// The reverse decision, host-only too: drops the stored trust, and with no
+// password set the listener returns to 127.0.0.1 as soon as the answer has left.
+export async function untrustLan(): Promise<{ lanTrusted: boolean; bindLoopback: boolean; message: string }> {
+  const res = await fetch('/auth/untrust-lan', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-VideoVault-Client': '1' },
     body: '{}',

@@ -4,7 +4,7 @@ import { loadData } from '../core/data'
 import { getRemuxPath } from '../core/paths'
 import { lookupVideoRaw } from '../core/scan'
 import { streamFile, parseRangeHeader, captureProbeMeta, waitProbeJobsIdle } from '../core/media'
-import { clientKey } from '../core/access'
+import { clientKey, isTrustedWriteRequest } from '../core/access'
 import { createCastToken } from '../core/auth'
 import {
   planLiveTranscode,
@@ -50,8 +50,15 @@ export { prewarmHlsTranscode, type HlsPrewarmReason, type HlsPrewarmResult } fro
 
 // The signed-in browser asks for a token before handing a media URL to a TV.
 // The token is bound to this video and to a two-hour lifetime; the stream and
-// thumbnail routes accept it when the session cookie cannot travel.
+// thumbnail routes accept it when the session cookie cannot travel. Minting is
+// a write for the same reason every other one is: with no password set a
+// foreign page could otherwise mint tokens from a LAN visitor's browser — it
+// cannot read the answer, so this is defence in depth, not the whole door.
 app.post('/api/videos/:videoId/cast-token', (req, res) => {
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Cast tokens are only available to the host machine or same-origin clients' })
+    return
+  }
   if (!lookupVideoRaw(req.params.videoId)) {
     res.status(404).json({ success: false, error: 'Video not found' })
     return

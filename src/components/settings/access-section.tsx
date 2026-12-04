@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react'
-import { getAuthStatus, getAllowedHosts, setAccessPassword, setManagerPassword, trustLan, clientSecurity } from '@/lib/api'
+import {
+  getAuthStatus, getAllowedHosts, setAccessPassword, setManagerPassword, trustLan, untrustLan,
+  applyClientContext, clientCapability, clientSecurity, isLocalClient, type ClientSecurity,
+} from '@/lib/api'
 import { Lock, Loader2, ShieldCheck, Tv, Wifi, WifiOff } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Button } from '../ui/button'
@@ -15,6 +18,7 @@ export function AccessSection() {
   const [managerEnabled, setManagerEnabled] = useState<boolean | null>(null)
   const [allowedHosts, setAllowedHosts] = useState<string[] | null>(null)
   const [lanTrusted, setLanTrusted] = useState(false)
+  const [lanTrustedByEnv, setLanTrustedByEnv] = useState(false)
   const [loopback, setLoopback] = useState(true)
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
@@ -26,6 +30,7 @@ export function AccessSection() {
       setEnabled(data.enabled)
       setManagerEnabled(data.managerPasswordEnabled)
       setLanTrusted(data.lanTrusted)
+      setLanTrustedByEnv(data.lanTrustedByEnv === true)
       setLoopback(data.bindLoopback)
     }).catch(() => setEnabled(null))
     getAllowedHosts().then(data => setAllowedHosts(data.hosts)).catch(() => setAllowedHosts(null))
@@ -59,6 +64,14 @@ export function AccessSection() {
     setConfirm('')
   }
 
+  // The settings panel is a tab of its own, so the first-run banner (which
+  // lives on the Videos tab) is not mounted while any of the three handlers
+  // below run: an event alone cannot reach it. Each handler therefore also
+  // writes the answer into the shared client posture, which is what the banner
+  // reads when it mounts again; the event is for whatever is on the page.
+  const syncPosture = (security: Partial<ClientSecurity>) =>
+    applyClientContext(isLocalClient, clientCapability, security)
+
   const save = async (next: string) => {
     setBusy(true)
     try {
@@ -67,6 +80,7 @@ export function AccessSection() {
       setLoopback(result.bindLoopback)
       setPassword('')
       setConfirm('')
+      syncPosture({ hasPassword: result.enabled, bindLoopback: result.bindLoopback })
       toast(result.message, 'success')
       // A password is the other way to settle the first-run question.
       window.dispatchEvent(new Event('vv:security-changed'))
@@ -111,10 +125,45 @@ export function AccessSection() {
       const result = await trustLan()
       setLanTrusted(result.lanTrusted)
       setLoopback(result.bindLoopback)
-      toast(result.message, 'success')
+      syncPosture({ lanTrusted: result.lanTrusted, bindLoopback: result.bindLoopback })
+      // A pinned server only stores the decision: nothing changed for the
+      // other devices, so that answer is a warning, not a success.
+      toast(result.message, result.bindLoopback ? 'error' : 'success')
       window.dispatchEvent(new Event('vv:security-changed'))
     } catch (err) {
       toast(`Could not enable LAN access: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // The reverse decision, so trusting the network is not a one-way door. With
+  // no password the server returns to 127.0.0.1 the moment the answer has left
+  // — and that cuts off a host browser that opened the app through its own
+  // LAN address, so the confirmation names the address to reopen.
+  const untrust = async () => {
+    if (busy) return
+    const viaLan = !['localhost', '127.0.0.1', '[::1]', '::1'].includes(window.location.hostname)
+    const ok = await confirmDialog([
+      enabled
+        ? 'Stop trusting this network? LAN devices still sign in while a password is set; removing the password later will keep the server on this machine only.'
+        : 'Stop trusting this network? Other devices lose access immediately.',
+      viaLan ? `This page was opened through ${window.location.host} and will stop responding — reopen it at http://localhost:${window.location.port || '80'}.` : '',
+    ].filter(Boolean).join('\n'))
+    if (!ok) return
+    setBusy(true)
+    try {
+      const result = await untrustLan()
+      setLanTrusted(result.lanTrusted)
+      setLanTrustedByEnv(false)
+      setLoopback(result.bindLoopback)
+      syncPosture({ lanTrusted: result.lanTrusted, bindLoopback: result.bindLoopback })
+      toast(result.message, 'success')
+      // The other way round from vv:security-changed: the first-run question
+      // (password or trust?) is open again.
+      window.dispatchEvent(new Event('vv:security-closed'))
+    } catch (err) {
+      toast(`Could not revoke LAN trust: ${(err as Error).message}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -138,7 +187,9 @@ export function AccessSection() {
             <span className={cn('inline-block h-2 w-2 rounded-full', enabled || lanTrusted ? 'bg-primary' : 'bg-muted-foreground/40')} />
             <span className={enabled || lanTrusted ? 'text-foreground' : 'text-muted-foreground'}>
               {enabled ? 'Protection is on — LAN devices must sign in'
-                : lanTrusted ? 'No password — this network is trusted; every device can browse and edit'
+                : lanTrusted ? (loopback
+                  ? 'No password — this network is trusted, but the server stays on this machine'
+                  : 'No password — this network is trusted; every device can browse and edit')
                 : 'No password — this machine only; other devices cannot connect'}
             </span>
           </div>
@@ -154,6 +205,30 @@ export function AccessSection() {
               >
                 Trust this network
               </button>
+            </div>
+          )}
+          {lanTrusted && (
+            <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-surface px-2.5 py-2 text-xs">
+              <span className="min-w-0 flex-1 text-muted-foreground">
+                {enabled
+                  ? 'This network is trusted as well: without a password, every device on it could browse and edit the library.'
+                  : loopback
+                    ? 'This network is trusted, but the server is pinned to this machine (VIDEOVAULT_BIND=loopback), so no other device can connect.'
+                    : 'Any device on this network can browse and edit the library without signing in.'}
+              </span>
+              {lanTrustedByEnv ? (
+                <span className="text-muted-foreground">
+                  Forced on by <code className="rounded bg-surface-hover px-1">VIDEOVAULT_TRUST_LAN</code> — remove the variable and restart to close it.
+                </span>
+              ) : (
+                <button
+                  onClick={() => void untrust()}
+                  disabled={busy}
+                  className="rounded-md border border-border px-2 py-1 text-xs font-medium text-muted-foreground transition-smooth hover:border-destructive hover:text-destructive disabled:opacity-40"
+                >
+                  Stop trusting this network
+                </button>
+              )}
             </div>
           )}
           <div className="flex flex-wrap items-center gap-2">

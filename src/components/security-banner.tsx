@@ -21,16 +21,28 @@ export function SecurityBanner() {
   const [dismissed, setDismissed] = useState(() => {
     try { return localStorage.getItem(DISMISSED_KEY) === '1' } catch { return true }
   })
-  const [trusted, setTrusted] = useState(false)
+  // What this session learned about the posture beyond the boot snapshot:
+  // whether the LAN was opened from here, and a change counter. The counter is
+  // never read — it only makes every announcement a new state object, because
+  // clientSecurity is read at render time and a "trust revoked" event has to
+  // repaint even when `trusted` was already false.
+  const [posture, setPosture] = useState({ trusted: false, changes: 0 })
   const [busy, setBusy] = useState(false)
   // The settings panel can resolve the question too; it announces the change
-  // so the banner does not keep claiming the LAN is closed.
+  // so the banner does not keep claiming the LAN is closed. Revoking the trust
+  // is the opposite turn — the server is back to loopback only, so the
+  // question is open again.
   useEffect(() => {
-    const settle = () => setTrusted(true)
+    const settle = () => setPosture(p => ({ ...p, trusted: true }))
+    const reopen = () => setPosture(p => ({ trusted: false, changes: p.changes + 1 }))
     window.addEventListener('vv:security-changed', settle)
-    return () => window.removeEventListener('vv:security-changed', settle)
+    window.addEventListener('vv:security-closed', reopen)
+    return () => {
+      window.removeEventListener('vv:security-changed', settle)
+      window.removeEventListener('vv:security-closed', reopen)
+    }
   }, [])
-  const open = !clientSecurity.hasPassword && !clientSecurity.lanTrusted && !trusted && !dismissed
+  const open = !clientSecurity.hasPassword && !clientSecurity.lanTrusted && !posture.trusted && !dismissed
   if (!open) return null
 
   const dismiss = () => {
@@ -46,7 +58,7 @@ export function SecurityBanner() {
       // The endpoint reports whether the listener actually moved; a pinned
       // server only stores the decision. Keep the warning and flag it as a
       // failure, because nothing changed for the other devices on the LAN.
-      if (!result.bindLoopback) setTrusted(true)
+      if (!result.bindLoopback) setPosture(p => ({ ...p, trusted: true }))
       toast(result.message, result.bindLoopback ? 'error' : 'success')
     } catch (err) {
       toast(`Could not enable LAN access: ${(err as Error).message}`, 'error')

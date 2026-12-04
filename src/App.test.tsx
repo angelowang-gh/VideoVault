@@ -176,12 +176,26 @@ describe('App shell', () => {
   })
 
   it('offers the trash tab only while the recycle bin holds records', async () => {
+    // The bin lists the original paths of deleted files and is host-only on
+    // the server; the store asks for it as the host and as nobody else.
+    applyClientContext(true, 'host')
     stub.scanPaths = ['C:\\Media']
     stub.trash = [{ id: 't1', name: 'Old.mp4', path: 'C:\\Media\\Old.mp4', size: 1024, deletedAt: 1_700_000_000_000, kind: 'video' }]
     render(<App />)
 
     expect(await screen.findByText('No videos found in the scanned folders')).toBeInTheDocument()
     expect(await screen.findByRole('button', { name: 'Trash' })).toBeInTheDocument()
+  })
+
+  it('never asks for the trash list as a LAN client, so the trash tab stays away', async () => {
+    // The default context is a LAN viewer.
+    stub.scanPaths = ['C:\\Media']
+    stub.trash = [{ id: 't1', name: 'Old.mp4', path: 'C:\\Media\\Old.mp4', size: 1024, deletedAt: 1_700_000_000_000, kind: 'video' }]
+    render(<App />)
+    expect(await screen.findByText('No videos found in the scanned folders')).toBeInTheDocument()
+
+    expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).includes('/api/trash'))).toBe(false)
+    expect(screen.queryByRole('button', { name: 'Trash' })).not.toBeInTheDocument()
   })
 
   it('opens the settings tab from the top bar and returns to the previous tab', async () => {
@@ -289,6 +303,7 @@ describe('App shell', () => {
   })
 
   it('renders the trash page itself while records exist', async () => {
+    applyClientContext(true, 'host')
     stub.scanPaths = ['C:\\Media']
     stub.trash = [{ id: 't1', name: 'Old.mp4', path: 'C:\\Media\\Old.mp4', size: 1024, deletedAt: 1_700_000_000_000, kind: 'video' }]
     render(<App />)

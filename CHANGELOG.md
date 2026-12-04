@@ -2,6 +2,52 @@
 
 ## [Unreleased]
 
+### Security
+
+- **Four write endpoints join the same-origin gate.** `POST /api/videos/:id/hls-prewarm`,
+  `POST /api/videos/:id/cast-token`, `POST /api/videos/:id/offline-prepare` and
+  `DELETE /api/videos/:id/offline-file` had no `isTrustedWriteRequest` check.
+  Prewarm was the real hole: it reads no body and required no content type, so
+  a cross-site `<form action>` — which a browser submits without any preflight —
+  could start an encoder run on every LAN visitor's host. The other three were
+  narrower than they looked (the answer to cast-token cannot be read cross-origin,
+  offline-prepare already insisted on JSON, and a cross-origin DELETE never gets
+  its preflight), but they now carry the same check. Prewarm and cast-token stay
+  open to viewers — the manifest GET starts the identical transcode for anyone
+  who may watch — while the offline pair keeps its manager requirement. All 120
+  mutating routes were audited; these four were the only ones without a
+  same-origin or stronger host-only check.
+- **The trash list is host-only.** `GET /api/trash` named the original absolute
+  path of every deleted file for anyone, viewers and password-less LAN clients
+  included, while every other route on the same resource was host-only. It now
+  answers 403 off the host, and the store only asks for it as the host (a LAN
+  client no longer collects a 403 toast on every load).
+- **LAN trust can be revoked in the app.** "Trust this network" was a one-way
+  door: `setLanTrusted(false)` existed and had no caller. The Access Password
+  section now shows "Stop trusting this network" while the network is trusted
+  (confirmation included; when the page itself was opened through a LAN address
+  it names the `localhost` URL to reopen, because the listener returns to
+  loopback the moment the answer has left). Host-only, persisted, and the
+  first-run banner comes back with the question open again. A trust forced by
+  `VIDEOVAULT_TRUST_LAN=1` cannot be revoked this way; `/auth/status` reports
+  `lanTrustedByEnv` and the panel explains instead of offering the button.
+- **Rate-limit buckets follow the declared proxy hop count.** `clientKey()`
+  always took the last `X-Forwarded-For` entry, so behind two proxies every
+  device shared the one bucket keyed by the proxy they all went through — one
+  device failing eight logins locked the whole household out for 15 minutes. It
+  now uses the hop-resolved `req.ip` (the same address the local-control gate
+  judges) and falls back to the socket only when that is not an IP literal.
+- **A malformed share cookie is no cookie.** `decodeURIComponent` on the share
+  grant cookie had no `try/catch`; a bare `%` turned every page of a
+  password-protected share link into a 500 for that browser. It is now treated
+  as absent (401, password form). The grant table is bounded on all three
+  sides: at most 50 grants per link (oldest evicted), dropped at once when the
+  link is revoked, and pruned with the link list when a link expires.
+- **Cast tokens do not outlive the access password.** The signing secret is
+  rotated whenever the access password changes, so a token minted while the
+  library was open stops working the moment a password goes on — the same rule
+  live sessions already followed.
+
 ### Changed
 
 - **Settings is split into Common and Advanced.** The panel used to stack all
@@ -36,6 +82,19 @@
   single-item deletes that cannot (an offline copy has to be re-downloaded, a
   revoked share link cannot be un-revoked, a cleared watch state is gone) keep
   their confirmation.
+
+- **The settings panel and the first-run banner agree with each other.** The
+  panel is a tab of its own and the banner lives on the Videos tab, so the
+  banner was never mounted to hear the `vv:security-changed` event the panel
+  dispatches, and it remounted with the boot-time posture: it still offered
+  "Trust this network" after the network had just been trusted, showed the
+  loopback warning after a password went on, and stayed silent after a password
+  was removed. Every password/trust answer is now written into the shared client
+  posture the banner reads on mount. In the same section a trust that was saved
+  but pinned by `VIDEOVAULT_BIND=loopback` is reported as a warning (as the
+  banner already did), and the status line no longer claims every device can
+  browse while the server is pinned to the machine. Found while driving the new
+  revoke control in a real browser.
 
 ### Fixed
 
@@ -237,6 +296,27 @@
   the test instead. Listing and restoring retry through a connection-level
   error, the record wait and the restore toast get 60 seconds, and the README
   and release checklist say not to run `test:all` beside another heavy job.
+- **The security gates are pinned by tests that fail on the old code.**
+  `server/security-gates.test.cjs` (6 cases) drives a foreign-origin form POST
+  into each of the four endpoints on a password-less trusted LAN, checks the
+  SPA and each role still get through, the trash list against a viewer, a
+  manager and a password-less LAN client, and the untrust round trip including
+  the host-only and `VIDEOVAULT_TRUST_LAN` answers. The two-proxy bucket lives
+  in `host-allowlist.test.cjs` (one declared hop collapses the household, two
+  declared hops keep the lockout with the device that earned it, and the same
+  resolution decides the local gate); the share cookie and the grant table in
+  `share-link.test.cjs` (malformed values on all four read surfaces, the cap,
+  the revoke and the expiry prune through a `shareGrantCount` seam); the token
+  rotation in `auth.test.cjs`; the persisted revocation in
+  `security-status.test.cjs`. Each group was run once against the pre-fix
+  sources: the foreign prewarm reached the lookup (404, not 403), the trash
+  list answered 200 with its items, the malformed cookie answered 500, device B
+  inherited device A's lockout, and a token minted on the open library kept
+  streaming after the password went on. The component side is covered by the
+  Access Section (confirm, cancel, LAN-address reopen hint, env-forced
+  explanation, the `vv:security-closed` event), the banner returning after a
+  revocation even when it never trusted anything itself, and the store never
+  asking for the trash list as a LAN client.
 
 ## [0.3.2] - 2026-11-29
 

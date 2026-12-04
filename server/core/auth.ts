@@ -85,12 +85,18 @@ export function hasPassword(): boolean {
 // browser mints a short-lived token bound to one video id; the stream routes
 // accept it in the query string and propagate it into the HLS playlists.
 // The secret is per process: restarting the server invalidates outstanding
-// tokens, which is the right lifetime for a casting session.
+// tokens, which is the right lifetime for a casting session. It is also
+// rotated with the access password (see setPassword), so a token minted while
+// the library was open cannot outlive the moment it is locked.
 const CAST_TOKEN_TTL_MS = 2 * 60 * 60 * 1000
-const CAST_SECRET = crypto.randomBytes(32)
+let castSecret = crypto.randomBytes(32)
 
 function castSignature(videoId: string, expiresAt: number): string {
-  return crypto.createHmac('sha256', CAST_SECRET).update(`${videoId}:${expiresAt}`).digest('base64url')
+  return crypto.createHmac('sha256', castSecret).update(`${videoId}:${expiresAt}`).digest('base64url')
+}
+
+export function revokeCastTokens(): void {
+  castSecret = crypto.randomBytes(32)
 }
 
 export function createCastToken(videoId: string, now = Date.now()): { token: string; expiresAt: number } {
@@ -148,7 +154,9 @@ export function verifyPassword(password: string): boolean {
 }
 
 // Empty string clears the password (back to open-LAN mode). Any change drops
-// every live session so stale cookies never outlive their password.
+// every live session and every cast token so no credential issued under the
+// previous setting outlives it — a cast token minted on an open library must
+// not keep streaming after a password goes on.
 export function setPassword(password: string): void {
   if (password.length === 0) {
     storePasswordHash(null)
@@ -156,6 +164,7 @@ export function setPassword(password: string): void {
     storePasswordHash(hashPassword(password))
     destroyAllSessions()
   }
+  revokeCastTokens()
 }
 
 // --- Sessions (in-memory on purpose: a restart signs everyone out instead of

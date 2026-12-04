@@ -10,6 +10,7 @@ import {
   loginRateLimited, noteLoginFailure, noteLoginSuccess,
 } from '../core/auth'
 import { clientKey } from '../core/access'
+import { BIND_LOOPBACK } from '../core/server-config'
 import { isLanTrusted, envTrustsLan, setLanTrusted, shouldBindLoopback, applyLanBinding } from '../core/exposure'
 import { logInfo, logWarn } from '../core/logger'
 
@@ -161,6 +162,9 @@ app.get('/auth/status', (req, res) => {
       // Exposure posture: the settings panel shows whether other devices can
       // reach this install and offers the explicit opt-in when they cannot.
       lanTrusted: isLanTrusted(),
+      // Whether the trust comes from VIDEOVAULT_TRUST_LAN: the settings panel
+      // cannot revoke that, so it explains instead of offering the button.
+      lanTrustedByEnv: envTrustsLan(),
       bindLoopback: shouldBindLoopback(hasPassword()),
     },
   })
@@ -270,4 +274,45 @@ app.post('/auth/trust-lan', (req, res) => {
   })
   // Let the response above leave over the old listener before moving it.
   applyLanBinding(hasPassword())
+})
+
+// The reverse decision, so trusting the network is not a one-way door. With
+// no password it moves the listener back to 127.0.0.1: every LAN device loses
+// the server the moment this response has left, and so does a host browser
+// that opened the app through a LAN address (hence the hint in the message).
+app.post('/auth/untrust-lan', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'LAN trust can only be changed from the host machine' })
+    return
+  }
+  if (envTrustsLan()) {
+    res.json({
+      success: true,
+      data: {
+        lanTrusted: true,
+        bindLoopback: shouldBindLoopback(hasPassword()),
+        message: 'LAN access is forced on by VIDEOVAULT_TRUST_LAN — remove the variable and restart to close it',
+      },
+    })
+    return
+  }
+  const wasTrusted = isLanTrusted()
+  setLanTrusted(false)
+  if (wasTrusted) logInfo(`[security] LAN trust revoked from the host (${clientKey(req)})`)
+  const passwordSet = hasPassword()
+  res.json({
+    success: true,
+    data: {
+      lanTrusted: false,
+      bindLoopback: shouldBindLoopback(passwordSet),
+      message: passwordSet
+        ? 'LAN trust revoked — LAN devices still sign in while a password is set; removing the password will return the server to this machine only'
+        : BIND_LOOPBACK
+          ? 'LAN trust revoked — VIDEOVAULT_BIND=loopback keeps this server on the host machine'
+          : 'LAN access revoked — the server is back to this machine only',
+    },
+  })
+  // Same hand-off as the trust route: the answer leaves over the listener
+  // that is about to close.
+  applyLanBinding(passwordSet)
 })

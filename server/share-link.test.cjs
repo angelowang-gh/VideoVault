@@ -83,6 +83,7 @@ async function startServer(tempRoot, extraEnv = {}) {
     server.listen(0, '127.0.0.1', resolve)
   })
   return {
+    state: module.exports.__test,
     async stop() {
       if (typeof closeDatabase === 'function') closeDatabase()
       if (!server.listening) return
@@ -288,4 +289,100 @@ test('a short share password is rate-limited instead of brute-forceable', async 
   })
   assert.equal(formThrottled.status, 303)
   assert.match(String(formThrottled.headers.location), /locked=1/)
+})
+
+// --- Share grants (the in-memory cookie set behind a password-protected link) ---
+
+async function createLockedLink(f) {
+  const created = await f.server.request('POST', '/api/shares', {
+    body: { videoId: f.id, expiresInDays: 7, password: '1234' },
+  })
+  assert.equal(created.status, 200, created.text)
+  return JSON.parse(created.text).data
+}
+
+// One unlock from one device: the guess throttle is per client, so a test that
+// unlocks many times gives every request its own address.
+async function unlock(f, token, client) {
+  const response = await f.server.request('POST', `/api/share/${token}/unlock`, {
+    body: { password: '1234' }, remoteAddress: client,
+  })
+  assert.equal(response.status, 200, response.text)
+  const header = String(response.headers['set-cookie'])
+  assert.match(header, /^vv_share_grant=/)
+  return header.split(';')[0]
+}
+
+const readMeta = (f, token, cookie) => f.server.request('GET', `/api/share/${token}`, { headers: { Cookie: cookie } })
+
+test('the right password opens a locked link through a grant bound to that link', async t => {
+  const f = await fixture(t)
+  const share = await createLockedLink(f)
+  assert.equal((await readMeta(f, share.token, '')).status, 401, 'locked before the unlock')
+
+  const unlocked = await f.server.request('POST', `/api/share/${share.token}/unlock`, { body: { password: '1234' } })
+  assert.equal(unlocked.status, 200, unlocked.text)
+  const header = String(unlocked.headers['set-cookie'])
+  assert.match(header, /HttpOnly/)
+  assert.match(header, /SameSite=Strict/)
+  const cookie = header.split(';')[0]
+  assert.equal((await readMeta(f, share.token, cookie)).status, 200)
+  assert.equal((await f.server.request('GET', share.url, { headers: { Cookie: cookie } })).status, 200)
+
+  // The grant opens exactly its own link: a forged value, and the same cookie
+  // presented to a second link, are both refused.
+  const other = await createLockedLink(f)
+  assert.equal((await readMeta(f, other.token, cookie)).status, 401)
+  assert.equal((await readMeta(f, share.token, `vv_share_grant=${share.id}.forged`)).status, 401)
+})
+
+test('a malformed grant cookie counts as no cookie instead of crashing the page', async t => {
+  const f = await fixture(t)
+  const share = await createLockedLink(f)
+  const routes = [`/api/share/${share.token}`, `/api/share/${share.token}/poster`,
+    `/api/share/${share.token}/stream`, share.url]
+  // A bare '%', a truncated UTF-8 escape and a bad escape all make
+  // decodeURIComponent throw; none may turn into a 500 on a public page.
+  for (const value of ['%', '%E0%A4%A', 'abc%zz.']) {
+    for (const route of routes) {
+      const response = await f.server.request('GET', route, { headers: { Cookie: `vv_share_grant=${value}; other=1` } })
+      assert.equal(response.status, 401, `${route} with cookie "${value}" must ask for the password, got ${response.status}`)
+    }
+  }
+
+  // An undecodable cookie next to a working grant does not spoil the grant.
+  const cookie = await unlock(f, share.token, '10.0.0.1')
+  const mixed = await readMeta(f, share.token, `junk=%; ${cookie}`)
+  assert.equal(mixed.status, 200, mixed.text)
+})
+
+test('the grant table is bounded: a cap per link, and no grant outlives its link', async t => {
+  const f = await fixture(t)
+  const share = await createLockedLink(f)
+  // Fifty devices unlock, each from its own address.
+  const cookies = []
+  for (let i = 0; i < 50; i++) cookies.push(await unlock(f, share.token, `10.1.${Math.floor(i / 200)}.${(i % 200) + 1}`))
+  assert.equal(f.server.state.shareGrantCount(), 50)
+
+  // The fifty-first evicts the oldest grant: that browser is asked for the
+  // password again, everything minted after it keeps working.
+  const newest = await unlock(f, share.token, '10.9.0.1')
+  assert.equal(f.server.state.shareGrantCount(), 50, 'the cap holds')
+  assert.equal((await readMeta(f, share.token, cookies[0])).status, 401, 'the oldest grant is evicted')
+  assert.equal((await readMeta(f, share.token, cookies[1])).status, 200)
+  assert.equal((await readMeta(f, share.token, newest)).status, 200)
+
+  // A revoked link takes its grants along at once.
+  assert.equal((await f.server.request('DELETE', `/api/shares/${share.id}`)).status, 200)
+  assert.equal(f.server.state.shareGrantCount(), 0, 'revoking drops the grants')
+
+  // An expired link takes its grants along at the next read of the link list.
+  const other = await createLockedLink(f)
+  await unlock(f, other.token, '10.8.0.1')
+  assert.equal(f.server.state.shareGrantCount(), 1)
+  const stored = JSON.parse(f.server.state.select("SELECT value FROM settings WHERE key = 'shareLinks'")[0].value)
+  stored[0].expiresAt = Date.now() - 1000
+  f.server.state.exec("UPDATE settings SET value = ? WHERE key = 'shareLinks'", JSON.stringify(stored))
+  assert.equal((await readMeta(f, other.token, '')).status, 404, 'the expired link is gone')
+  assert.equal(f.server.state.shareGrantCount(), 0, 'and its grant went with it')
 })

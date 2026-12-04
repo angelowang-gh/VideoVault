@@ -72,7 +72,14 @@ function waitForFile(filePath: string, timeoutMs = 10000): Promise<boolean> {
   })
 }
 
-app.get('/api/trash', (_req, res) => {
+// Host-only like every other trash route: the list names the original absolute
+// path of each deleted file, and a viewer or a password-less LAN client has no
+// business enumerating what the host deleted.
+app.get('/api/trash', (req, res) => {
+  if (!isLocalControlRequest(req)) {
+    res.status(403).json({ success: false, error: 'The trash list is only available to local clients' })
+    return
+  }
   res.json({ success: true, data: {
     items: getRecentlyDeleted().map(record => ({
       videoId: record.videoId, path: record.path, name: record.name,

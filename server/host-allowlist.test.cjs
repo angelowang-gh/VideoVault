@@ -264,6 +264,57 @@ test('a prepended X-Forwarded-For entry cannot impersonate the host through a tr
   assert.equal(spoofed.status, 401, 'a forged header must not grant the host bypass')
 })
 
+test('a two-proxy chain keeps each device in its own rate-limit bucket', async t => {
+  // Client → edge proxy → inner proxy → app. Both proxies append (the nginx
+  // $proxy_add_x_forwarded_for preset), so the app sees "<client>, <edge>":
+  // the LAST entry is the edge that every device shares.
+  const viaTwoProxies = (f, client, password) => f.server.request('POST', '/auth/login', {
+    body: { password },
+    remoteAddress: '10.0.0.2', // the inner proxy's own socket
+    headers: { 'X-Forwarded-For': `${client}, 10.0.0.1` },
+  })
+
+  // One declared hop reads that shared edge as the client, so the whole
+  // household sits in one login throttle: the collapse the hop count exists for.
+  const shared = await fixture(t, { VIDEOVAULT_TRUST_PROXY: '1', VIDEOVAULT_PASSWORD: 'trust-no-one' })
+  for (let attempt = 0; attempt < 8; attempt++) {
+    assert.equal((await viaTwoProxies(shared, '192.168.1.10', 'wrong')).status, 401)
+  }
+  assert.equal((await viaTwoProxies(shared, '192.168.1.11', 'trust-no-one')).status, 429,
+    'one declared hop buckets every device behind the second proxy together')
+  await shared.server.stop()
+
+  // Declaring the chain as it is (two hops) keys the bucket by the client the
+  // edge reported: the lockout stays with the device that earned it.
+  const counted = await fixture(t, {
+    VIDEOVAULT_TRUST_PROXY: '1', VIDEOVAULT_TRUST_PROXY_HOPS: '2', VIDEOVAULT_PASSWORD: 'trust-no-one',
+  })
+  for (let attempt = 0; attempt < 8; attempt++) {
+    assert.equal((await viaTwoProxies(counted, '192.168.1.10', 'wrong')).status, 401)
+  }
+  assert.equal((await viaTwoProxies(counted, '192.168.1.10', 'wrong')).status, 429, 'device A is locked out')
+  assert.equal((await viaTwoProxies(counted, '192.168.1.11', 'trust-no-one')).status, 200,
+    'device B shares the edge proxy and must not inherit the lockout')
+
+  // The same resolved address decides the local gate. The host's own browser
+  // behind both proxies is still the host, and a loopback entry prepended by
+  // an outside client is still two hops too far away to count.
+  const folder = path.join(counted.root, 'proxied')
+  fs.mkdirSync(folder)
+  const hostBehindProxies = await counted.server.request('POST', '/api/scan-paths', {
+    body: { path: folder },
+    remoteAddress: '10.0.0.2',
+    headers: { 'X-Forwarded-For': '127.0.0.1, 10.0.0.1' },
+  })
+  assert.equal(hostBehindProxies.status, 200, 'the loopback client the edge reported passes the local gate')
+  const outside = await counted.server.request('POST', '/api/scan-paths', {
+    body: { path: folder },
+    remoteAddress: '10.0.0.2',
+    headers: { 'X-Forwarded-For': '127.0.0.1, 192.0.2.9, 10.0.0.1' },
+  })
+  assert.equal(outside.status, 401, 'a prepended loopback entry must not pass as the host through two hops')
+})
+
 test('a reverse proxy keeps writes working by preserving Host, not rewriting it', async t => {
   // This is the deployment contract documented in docs/远程访问方案.md: the
   // proxy forwards the public name unchanged and writes the real client IP.

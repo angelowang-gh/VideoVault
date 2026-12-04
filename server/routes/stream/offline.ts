@@ -5,6 +5,7 @@ import { loadData } from '../../core/data'
 import { DATA_DIR } from '../../core/paths'
 import { findVideo } from '../../core/scan'
 import { streamFile } from '../../core/media'
+import { isTrustedWriteRequest } from '../../core/access'
 import { capabilityAtLeast } from '../../core/capability'
 
 // Cross-module wiring (symbols moved with their owning state).
@@ -65,8 +66,13 @@ export function forgetOfflinePrepared(videoId: string): void {
 // Offline-prepare: queue a browser-friendly transcode of this video into
 // data/convert (manager-only — it occupies background ffmpeg slots). The
 // strategy (original vs transcode) is the client's decision; this endpoint
-// just executes and reports.
+// just executes and reports. Same-origin proof first, like every write: the
+// role alone is not a CSRF defence while no manager password is configured.
 app.post('/api/videos/:videoId/offline-prepare', (req, res) => {
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Offline preparation is only available to the host machine or same-origin clients' })
+    return
+  }
   if (!capabilityAtLeast(req, 'manager')) {
     res.status(403).json({ success: false, error: 'Offline preparation requires signing in with the manager password' })
     return
@@ -149,6 +155,10 @@ app.get('/api/videos/:videoId/offline-file', (req, res) => {
 // Called by the client once its download succeeded, so the server-side
 // copy does not accumulate.
 app.delete('/api/videos/:videoId/offline-file', (req, res) => {
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Offline copies are only available to the host machine or same-origin clients' })
+    return
+  }
   if (!capabilityAtLeast(req, 'manager')) {
     res.status(403).json({ success: false, error: 'Offline copies require signing in with the manager password' })
     return

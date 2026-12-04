@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, render, waitFor } from '@testing-library/react'
+import { applyClientContext } from '../api'
 import { toast, withSlowHint } from '../../components/ui/toast'
 import { enqueueOfflineProgress, flushOfflineProgress } from '../offline-progress'
 import { t } from '../i18n'
@@ -29,10 +30,16 @@ const api = vi.hoisted(() => {
   return fns
 })
 
-vi.mock('@/lib/api', async importOriginal => ({
-  ...(await importOriginal<typeof import('@/lib/api')>()),
-  api,
-}))
+vi.mock('@/lib/api', async importOriginal => {
+  const actual = await importOriginal<typeof import('@/lib/api')>()
+  return {
+    ...actual,
+    api,
+    // The flag is a live binding the store reads on every call; a plain
+    // spread would freeze the value it had when the mock was built.
+    get isLocalClient() { return actual.isLocalClient },
+  }
+})
 // The toast sink is replaced and withSlowHint wrapped. Whether a slow call is
 // announced is decided inside it and tested in toast.test.tsx; what the store
 // is answerable for is that every recycle-bin call goes through it, with the
@@ -126,6 +133,9 @@ beforeEach(() => {
   vi.clearAllMocks()
   initialUrl = window.location.pathname + window.location.search
   probe.current = null
+  // The trash list is host-only on the server; the store only asks for it as
+  // the host (see "a LAN client never asks for the trash list").
+  applyClientContext(true, 'host')
   api.getVideos.mockResolvedValue({ videos: [], nextCursor: null })
   api.getScanPaths.mockResolvedValue([])
   api.getFaces.mockResolvedValue({ clusters: [], processedVideoIds: [] })
@@ -154,6 +164,19 @@ afterEach(() => {
 })
 
 describe('AppProvider bootstrap', () => {
+  it('a LAN client never asks for the trash list', async () => {
+    api.getVideos.mockResolvedValue({ videos: [video('v1')], nextCursor: null })
+    applyClientContext(false, 'viewer')
+
+    await mount()
+    await act(async () => { await app().refreshTrash() })
+
+    expect(app().videos).toHaveLength(1)
+    expect(app().trashItems).toEqual([])
+    expect(api.getTrash).not.toHaveBeenCalled()
+    expect(toast).not.toHaveBeenCalled()
+  })
+
   it('loads the library, the facet lists and clears the loading flag', async () => {
     api.getVideos.mockResolvedValue({ videos: [video('v1'), video('v2')], nextCursor: null })
     api.getScanPaths.mockResolvedValue(['C:\\Media'])

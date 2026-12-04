@@ -37,15 +37,32 @@ const unlockLimiter = createRateLimiter({ capacity: 10, refillPerSecond: 0.05 })
 
 // An unlock is deliberately in-memory: restarting the server asks the
 // recipient for the password again, and no grant can outlive the token itself.
+// Bounded on all three sides: readShares() drops the grants of every link that
+// was revoked or has expired, a revoke drops them at once, and one link holds
+// at most SHARE_GRANTS_PER_LINK grants — oldest first — so repeated unlocks
+// cannot grow the map without end.
 const shareGrants = new Map<string, Set<string>>()
 const SHARE_GRANT_COOKIE = 'vv_share_grant'
+const SHARE_GRANTS_PER_LINK = 50
+
+// Test seam: the grant table is module state and the VM harness only ever sees
+// index.ts. Counts the live grants so a test can watch the table shrink.
+export function shareGrantCount(): number {
+  let total = 0
+  for (const grants of shareGrants.values()) total += grants.size
+  return total
+}
 
 function readCookie(req: express.Request, name: string): string | null {
   const header = req.headers.cookie
   if (!header) return null
   for (const part of header.split(';')) {
     const [key, ...rest] = part.trim().split('=')
-    if (key === name) return decodeURIComponent(rest.join('='))
+    if (key !== name) continue
+    // A hand-edited or truncated cookie can carry a bare '%', and
+    // decodeURIComponent throws on it — which used to turn every share page
+    // into a 500 for that browser. An unreadable cookie is no cookie.
+    try { return decodeURIComponent(rest.join('=')) } catch { return null }
   }
   return null
 }
@@ -72,11 +89,20 @@ const REMUX_EXTENSIONS = new Set(['mkv', 'avi', 'wmv', 'flv', 'mov', 'mpg', 'mpe
 
 function readShares(): ShareRecord[] {
   const stored = getSettingValue<unknown>(SETTINGS_KEY, [])
-  if (!Array.isArray(stored)) return []
-  const normalized = stored
+  const normalized = (Array.isArray(stored) ? stored : [])
     .filter(isValidShareRecord)
     .map(record => ({ ...record, allowDownload: record.allowDownload !== false, passwordHash: record.passwordHash ?? null }))
-  return pruneShares(normalized)
+  const active = pruneShares(normalized)
+  // Grants are keyed by link id and live only in memory: a link that was
+  // revoked or has expired takes its grants along here, so the map never holds
+  // a grant that cannot still open something.
+  if (shareGrants.size > 0) {
+    const live = new Set(active.map(record => record.id))
+    for (const id of shareGrants.keys()) {
+      if (!live.has(id)) shareGrants.delete(id)
+    }
+  }
+  return active
 }
 
 function writeShares(records: ShareRecord[]): void {
@@ -217,6 +243,9 @@ app.delete('/api/shares/:id', (req, res) => {
     return
   }
   writeShares(next)
+  // The record is gone, so the grants could not open anything any more — drop
+  // them now rather than at the next prune.
+  shareGrants.delete(req.params.id)
   res.json({ success: true, data: { id: req.params.id } })
 })
 
@@ -250,6 +279,13 @@ app.post('/api/share/:token/unlock', (req, res) => {
   const grant = crypto.randomBytes(24).toString('base64url')
   const grants = shareGrants.get(record.id) ?? new Set<string>()
   grants.add(grant)
+  // A Set keeps insertion order: the grant that was minted first goes first,
+  // and the browser holding it is simply asked for the password again.
+  while (grants.size > SHARE_GRANTS_PER_LINK) {
+    const oldest = grants.values().next().value
+    if (oldest === undefined) break
+    grants.delete(oldest)
+  }
   shareGrants.set(record.id, grants)
   const maxAge = Math.max(0, Math.floor((record.expiresAt - Date.now()) / 1000))
   res.setHeader('Set-Cookie', `${SHARE_GRANT_COOKIE}=${record.id}.${grant}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`)

@@ -331,7 +331,9 @@ async function fixture(t, { videos = [video('a'), video('b'), video('c')], tags 
     console: { error: (...args) => errors.push(args) },
     require(name) {
       if (name === 'react') return hooks.react
-      if (name === './api' || name === '../api') return { api: backend.api, ApiError }
+      // The fixture plays the host: the trash list is host-only and the store
+      // asks for it only as isLocalClient.
+      if (name === './api' || name === '../api') return { api: backend.api, ApiError, isLocalClient: true }
       if (name === './series' || name === '../series') return seriesSandbox.exports
       if (name === 'pinyin-pro') return require('pinyin-pro')
       if (name === '../../components/ui/toast') return { toast: (message, type) => toasts.push({ message, type }) }

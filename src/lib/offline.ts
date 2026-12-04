@@ -711,9 +711,13 @@ async function downloadPreparedTranscode(
   events: OfflineDownloadEvents,
 ): Promise<void> {
   const id = encodeURIComponent(video.id)
+  // Both writes carry the client header the same-origin write gate reads when
+  // a request arrives without an Origin (see server/core/access.ts); a
+  // same-origin fetch sends Origin anyway, so this is belt and braces.
+  const trustedWrite = { 'Content-Type': 'application/json', 'X-VideoVault-Client': '1' }
   const prepare = await fetch(`/api/videos/${id}/offline-prepare`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: trustedWrite,
     body: '{}',
     credentials: 'same-origin',
   })
@@ -742,5 +746,7 @@ async function downloadPreparedTranscode(
       onProgress: downloaded => events.onProgress?.(downloaded, Math.max(1, video.size)),
     })
   // The server-side copy served its purpose once downloaded.
-  await fetch(`/api/videos/${id}/offline-file`, { method: 'DELETE', credentials: 'same-origin' }).catch(() => {})
+  await fetch(`/api/videos/${id}/offline-file`, {
+    method: 'DELETE', headers: trustedWrite, credentials: 'same-origin',
+  }).catch(() => {})
 }

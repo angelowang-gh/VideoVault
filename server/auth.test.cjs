@@ -242,6 +242,33 @@ test('a cast token unblocks exactly one video and nothing else', async t => {
   assert.equal(noToken.status, 401, 'the token is the only credential a TV has')
 })
 
+test('a cast token does not outlive the access password it was minted under', async t => {
+  const f = await fixture(t)
+  // Minted while the library was open. A foreign page cannot read this answer
+  // (no CORS), but a LAN device could mint freely — and the token used to stay
+  // valid for two hours after a password went on.
+  const open = await f.server.request('POST', `/api/videos/${f.id}/cast-token`, {
+    remoteAddress: LAN_CLIENT, headers: { 'X-VideoVault-Client': '1' },
+  })
+  assert.equal(open.status, 200, open.text)
+  const openToken = encodeURIComponent(open.body.data.token)
+
+  await enablePassword(f.server, 'hunter2')
+  const survived = await f.server.request('GET', `/video-stream/${f.id}?token=${openToken}`, { remoteAddress: LAN_CLIENT })
+  assert.equal(survived.status, 401, 'a token minted on the open library must die with the password going on')
+
+  // A token minted afterwards works — until the password changes again, the
+  // same rule every live session follows.
+  const fresh = await f.server.request('POST', `/api/videos/${f.id}/cast-token`)
+  assert.equal(fresh.status, 200, fresh.text)
+  const freshToken = encodeURIComponent(fresh.body.data.token)
+  const playing = await f.server.request('GET', `/video-stream/${f.id}?token=${freshToken}`, { remoteAddress: LAN_CLIENT })
+  assert.equal(playing.status, 200, playing.text)
+  await enablePassword(f.server, 'changed-password')
+  const rotated = await f.server.request('GET', `/video-stream/${f.id}?token=${freshToken}`, { remoteAddress: LAN_CLIENT })
+  assert.equal(rotated.status, 401, 'changing the password revokes outstanding cast tokens like sessions')
+})
+
 test('the host machine keeps full access without signing in', async t => {
   const f = await fixture(t)
   await enablePassword(f.server, 'hunter2')
@@ -271,7 +298,7 @@ test('document navigations bounce to the login page, /auth itself stays open', a
   assert.equal(status.status, 200)
   assert.deepEqual(status.body.data, {
     enabled: true, authenticated: false, managerPasswordEnabled: false,
-    lanTrusted: false, bindLoopback: false,
+    lanTrusted: false, lanTrustedByEnv: false, bindLoopback: false,
   })
 })
 
@@ -371,7 +398,7 @@ test('password changes and removal behave like the settings panel expects', asyn
   const status = await f.server.request('GET', '/auth/status', { remoteAddress: LAN_CLIENT })
   assert.deepEqual(status.body.data, {
     enabled: false, authenticated: true, managerPasswordEnabled: false,
-    lanTrusted: false, bindLoopback: true,
+    lanTrusted: false, lanTrustedByEnv: false, bindLoopback: true,
   })
 })
 

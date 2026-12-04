@@ -135,6 +135,33 @@ describe('SecurityBanner', () => {
     expect(screen.queryByRole('button', { name: 'Trust this network' })).not.toBeInTheDocument()
   })
 
+  it('returns when the settings panel revokes the trust', async () => {
+    renderBanner()
+    await screen.findByRole('button', { name: 'Trust this network' })
+    act(() => { window.dispatchEvent(new Event('vv:security-changed')) })
+    expect(screen.queryByRole('button', { name: 'Trust this network' })).not.toBeInTheDocument()
+
+    // The settings section drops clientSecurity.lanTrusted before announcing.
+    clientSecurity.lanTrusted = false
+    act(() => { window.dispatchEvent(new Event('vv:security-closed')) })
+
+    expect(screen.getByRole('button', { name: 'Trust this network' })).toBeInTheDocument()
+  })
+
+  it('returns after a revocation even when it never trusted anything itself', async () => {
+    // Opened on an already-trusted instance: the banner has been hidden since
+    // mount and its own "trusted" flag was never raised, so the announcement
+    // has to repaint on its own.
+    clientSecurity.lanTrusted = true
+    const { container } = renderBanner({ probe: false })
+    expect(container).toBeEmptyDOMElement()
+
+    clientSecurity.lanTrusted = false
+    act(() => { window.dispatchEvent(new Event('vv:security-closed')) })
+
+    expect(screen.getByRole('button', { name: 'Trust this network' })).toBeInTheDocument()
+  })
+
   it('locks the trust button while the request runs', async () => {
     let finish!: (value: { lanTrusted: boolean; bindLoopback: boolean; message: string }) => void
     trustLan.mockImplementation(() => new Promise(resolve => { finish = resolve }))

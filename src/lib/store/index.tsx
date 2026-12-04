@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react'
-import { api, type ProgressMeta } from '../api'
+import { api, isLocalClient, type ProgressMeta } from '../api'
 import { buildSeriesIndex } from '../series'
 import { toast, withSlowHint } from '../../components/ui/toast'
 import { t } from '../i18n'
@@ -452,7 +452,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [])
 
+  // The trash list names the original absolute path of every deleted file and
+  // is host-only on the server; a LAN client would only collect a 403 toast on
+  // every load.
   const refreshTrash = useCallback(async () => {
+    if (!isLocalClient) return
     try {
       const { items } = await api.getTrash()
       setState(s => ({ ...s, trashItems: items }))

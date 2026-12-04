@@ -68,16 +68,33 @@ test('clientKey ignores X-Forwarded-For unless a proxy is declared', () => {
   assert.equal(access.clientKey(direct), '192.168.1.20', 'a direct client cannot mint a new bucket with a header')
 })
 
-test('clientKey uses the last forwarded hop when a proxy is declared', () => {
+test('clientKey buckets by the hop-resolved address when a proxy is declared', () => {
   const access = load('access.ts', { env: { VIDEOVAULT_TRUST_PROXY: '1' } })
-  const proxied = request({ socketAddress: '172.17.0.1', forwarded: '203.0.113.9, 192.168.1.44', ip: '172.17.0.1' })
-  assert.equal(access.clientKey(proxied), '192.168.1.44', 'our own proxy appends the unforgeable peer last')
+  // Express resolves req.ip against VIDEOVAULT_TRUST_PROXY_HOPS before this
+  // runs; host-allowlist.test.cjs drives a two-proxy chain through the real
+  // app to prove that resolution. The header itself is not consulted any more.
+  const proxied = request({ socketAddress: '172.17.0.1', forwarded: '203.0.113.9, 192.168.1.44', ip: '192.168.1.44' })
+  assert.equal(access.clientKey(proxied), '192.168.1.44')
 })
 
-test('clientKey rejects a non-IP forwarded value', () => {
+test('clientKey never lets a header entry choose the bucket', () => {
   const access = load('access.ts', { env: { VIDEOVAULT_TRUST_PROXY: '1' } })
-  const forged = request({ socketAddress: '172.17.0.1', forwarded: 'not-an-ip', ip: '172.17.0.1' })
-  assert.equal(access.clientKey(forged), '172.17.0.1', 'forged text must not create a bucket')
+  const forged = request({ socketAddress: '172.17.0.1', forwarded: '10.0.0.7', ip: '192.168.1.44' })
+  assert.equal(access.clientKey(forged), '192.168.1.44', 'a client-written entry must not mint a bucket')
+})
+
+test('clientKey falls back to the socket address when the resolved peer is not an IP literal', () => {
+  const access = load('access.ts', { env: { VIDEOVAULT_TRUST_PROXY: '1' } })
+  assert.equal(access.clientKey(request({ socketAddress: '172.17.0.1' })), '172.17.0.1')
+  assert.equal(access.clientKey(request({ socketAddress: '172.17.0.1', forwarded: 'not-an-ip', ip: '' })), '172.17.0.1', 'forged text must not create a bucket')
+})
+
+test('clientKey spells an IPv4-mapped peer like its plain form', () => {
+  const access = load('access.ts', { env: { VIDEOVAULT_TRUST_PROXY: '1' } })
+  // Express reports an IPv4 socket peer as ::ffff:a.b.c.d while a proxy
+  // writes the plain form into the header; both must share one bucket.
+  assert.equal(access.clientKey(request({ socketAddress: '::ffff:172.17.0.1', ip: '::ffff:192.168.1.44' })), '192.168.1.44')
+  assert.equal(access.clientKey(request({ socketAddress: '::ffff:172.17.0.1' })), '172.17.0.1')
 })
 
 test('job journal round-trips entries and scopes batches', () => {

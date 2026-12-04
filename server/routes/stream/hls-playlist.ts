@@ -6,7 +6,7 @@ import { loadData } from '../../core/data'
 import { HLS_DIR, getHlsRootDir } from '../../core/paths'
 import { lookupVideoRaw } from '../../core/scan'
 import { streamFile } from '../../core/media'
-import { clientKey } from '../../core/access'
+import { clientKey, isTrustedWriteRequest } from '../../core/access'
 import { createRateLimiter } from '../../core/rate-limit'
 
 // Cross-module wiring (symbols moved with their owning state).
@@ -169,7 +169,17 @@ app.get('/api/videos/:videoId/hls-status', (req, res) => {
 // when it opens a file the browser cannot decode, so the encoder is already
 // working when the viewer hits play. The answer says what happened, so the
 // client can tell "already running" from "not needed at all".
+//
+// The handler never reads a body, so without a same-origin check a cross-site
+// form POST (no content type, no preflight) could start an encoder run on
+// every LAN visitor's host. The proof comes before the budget: a rejected
+// request must not be able to drain a real viewer's bucket. Viewer role stays
+// enough — the manifest GET below starts the identical job for any viewer.
 app.post('/api/videos/:videoId/hls-prewarm', (req, res) => {
+  if (!isTrustedWriteRequest(req)) {
+    res.status(403).json({ success: false, error: 'Transcode prewarming is only available to the host machine or same-origin clients' })
+    return
+  }
   const { videoId } = req.params
   if (!hlsPrewarmLimiter.take(clientKey(req))) {
     res.status(429).json({ success: false, error: 'Too many prewarm requests — try again in a moment' })

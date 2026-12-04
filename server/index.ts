@@ -65,7 +65,7 @@ import './routes/health'
 import './routes/observability'
 import './routes/diagnostics'
 import './routes/online-subtitles'
-import './routes/share'
+import { shareGrantCount } from './routes/share'
 
 // The packaged app is normally launched without a terminal, so stdout-only
 // logs vanish exactly when an overnight failure needs them. File logging is
@@ -682,6 +682,8 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     exec: execSql,
     // Read escape hatch for tests that must verify persisted rows (hash cache).
     select: selectSql,
+    // Share-link grant table size: memory-bounding tests watch it shrink.
+    shareGrantCount,
     // Signature/freshness probe: lets a test assert that an unreadable nested
     // folder does not thrash the scan cache between requests.
     getScanFreshnessStamp,
