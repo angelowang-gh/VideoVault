@@ -337,6 +337,49 @@
   more than 256 MiB over six hours in a process up for more than seven, and
   an API P95 above two seconds. Every threshold is in its expression; the
   ones that depend on the installation are marked CONFIGURABLE.
+- **`check-release` reads the deployment files too.** It verifies that
+  `docker-compose.yml` and `deploy/compose.remote.yml` tag the image they
+  build `videovault:<version>`, and that `deploy/videovault.service` links
+  to the same repository `origin` points at. Both had been wrong for three
+  releases with nothing to notice (see Documentation).
+
+### Documentation
+
+- **The two READMEs stop saying Chromecast cannot write progress back.** Both
+  said neither TV path records playback; the Cast sender has polled the
+  receiver and reported through the same progress PUT as local playback
+  since 0.3.2, with a switch in Settings → LAN Sharing (DLNA). The limit is
+  DLNA's alone now, and the text names the one real Chromecast boundary:
+  the reports come from the browser tab that started the cast, so once it
+  is closed the TV keeps playing with nobody recording.
+- **Where a deleted video goes, by platform.** "Moves to the system recycle
+  bin" was true on Windows only; macOS and Linux use the app's own
+  `data/trash`, which the desktop's bin does not show. Both READMEs say so,
+  with what a delete costs on Windows. Measured on this machine's bin of
+  26,000 records, three scratch clips through the real delete and restore
+  routes: 6.05 s for a delete issued half a second after start — 4.1 s of
+  it the quota precheck waiting for the background census — then 2.17 s and
+  2.16 s; 2.0 s each when the first was issued 15 s after start.
+- **The English README gains the duplicate-check mechanism and the scan path
+  remap**, which had existed in Chinese only, and the remote access guide
+  has an English edition (`docs/remote-access.md`) beside the Chinese one;
+  each names the other and says to keep them in sync.
+- **The deployment files describe the project they belong to.** The two
+  compose files tagged the image `videovault:0.2.0`; the tag is
+  `videovault:<version>` through `VIDEOVAULT_IMAGE` and moves with each
+  release, because `docker compose up -d` reuses an image whose tag already
+  exists. The systemd unit's `Documentation=` pointed at
+  `github.com/your-org`; it is the Gitee repository now. The release
+  workflow states its one platform, `linux/amd64`, in `platforms` and in a
+  comment — the 0.3.0 notes had called the image "multi-arch-friendly", and
+  no arm64 build exists. No `USER` was added to the Dockerfile on purpose: a
+  bind mount keeps its owner, so the image cannot know which uid should run,
+  and fixing one would strand every install whose data directory the root
+  container created. The compose files take `VIDEOVAULT_RUN_AS` instead
+  (default `0:0`, the previous behaviour), and the Dockerfile explains the
+  choice where that line would be. The 0.2.0 notes list "the Docker image
+  is not built in CI" as a known limitation; the tag workflow has built one
+  since 0.3.0 — on GitHub only, which this repository does not push to.
 
 ### Tests
 
@@ -494,6 +537,16 @@
   rules yet. The expressions follow the documented forms
   (`histogram_quantile` over `sum by (le) (rate(...))`, `offset` for the
   memory comparison); that is not the same as a firing test.
+- The release gate has six more cases (22 → 28): a stale image tag in either
+  compose file, a tag written without the `VIDEOVAULT_IMAGE` default, a unit
+  that documents another repository, a unit with no `Documentation=` at all,
+  and the plain web form of the right URL passing. The gate was then run
+  against the repository with each deployment file put back as it was — the
+  hard-coded `0.2.0`, the `your-org` placeholder — and refused each. There
+  is no Docker on the development machine: the compose files were parsed
+  and their interpolation checked with the variables unset and set, not
+  run, and the non-root path (`VIDEOVAULT_RUN_AS`) has not been exercised
+  in a container.
 
 ## [0.3.2] - 2026-11-29
 

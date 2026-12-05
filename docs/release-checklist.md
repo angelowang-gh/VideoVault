@@ -8,6 +8,7 @@
 ## 第 0 步：前置条件
 
 - 版本准备提交已经完成：`package.json` 与 `package-lock.json` 的 `version` 一致，`CHANGELOG.md` 顶部有 `## [<版本>] - <日期>` 小节且条目齐全，`[Unreleased]` 里没有本次要发的内容。
+- 两份 compose 文件（`docker-compose.yml`、`deploy/compose.remote.yml`）里 `image:` 的默认标签是 `videovault:<版本>`。标签随版本走，门禁会拒绝落后于 `package.json` 的标签——`docker compose up -d` 会复用本地已存在的同名镜像，标签不变的话，升级了代码也还在跑旧版。
 - 工作树干净（`git status` 无已跟踪文件的改动）。
 - 在版本准备提交上跑完完整门禁 `npm run test:all`（typecheck、lint、三组测试含覆盖率门槛、构建、浏览器 E2E、首播冒烟）。仓库当前没有在跑的 CI，`release:win` 本身也不跑任何测试，这一步是「标签指向的提交被验证过」的唯一依据。跑的期间不要在同一台机器上并行别的重活（另一次构建、正式库上的查重或元数据补全）：E2E 驱动真实服务端，机器被占满时服务端连接会被重置，回收站用例会以与自身无关的 `ECONNRESET` 失败。
 - 在 master 上快速自检（不要求标签，也不检查包）：`node scripts/check-release.mjs --skip-package`。
@@ -45,7 +46,7 @@ git worktree remove --force ..\VideoVault-release
 
 `npm ci` 要在这个工作树里真正装一遍，**不要用目录联接或符号链接把主检出的 `node_modules` 接过来**——至少 v0.3.2 不能：它的打包脚本（标签指向的提交）用 `fs.cpSync(node_modules, …, { recursive: true })` 复制依赖，遇到联接不会复制目录树，而是在包里重建一个链接。没有创建符号链接权限的机器上直接以 `EPERM` 崩溃；有权限的机器上包里的 `node_modules` 会指向主检出，紧随其后的 `npm prune --omit=dev` 便把开发环境的 devDependencies 一并删掉。master 上的打包脚本已改为 `dereference: true`（复制联接指向的实体目录树），从包含该改动的提交构建时，才可以放心用联接省掉 `npm ci`。
 
-`release:win` 依次做：`check-release --skip-package --require-tag`（版本、CHANGELOG 小节、干净树、标签、远端）→ 构建 + 打包 → `Compress-Archive` → 写 sha256 → 写发布说明 → 完整的 `check-release`（含包内 `build-info.json` 的版本与 commit）。产物在 `release\`：
+`release:win` 依次做：`check-release --skip-package --require-tag`（版本、CHANGELOG 小节、干净树、标签、远端、systemd 单元的仓库地址、两份 compose 文件的镜像标签）→ 构建 + 打包 → `Compress-Archive` → 写 sha256 → 写发布说明 → 完整的 `check-release`（含包内 `build-info.json` 的版本与 commit）。产物在 `release\`：
 
 - `VideoVault-v<版本>-win-x64.zip`
 - `VideoVault-v<版本>-win-x64.zip.sha256`
@@ -119,7 +120,7 @@ curl.exe -s https://gitee.com/api/v5/repos/angelowang/VideoVault/releases/latest
 ## 发布之后
 
 - 回到 master（`git checkout master`），新工作写进 `CHANGELOG.md` 的 `[Unreleased]`。
-- master 上的 `npm run release:check` 此后会（正确地）失败：`tag v<版本> points at … but HEAD is …`。这是在提醒该升版本号了——下次发版前把 `package.json`、`package-lock.json` 改到新版本并整理 CHANGELOG 小节。
+- master 上的 `npm run release:check` 此后会（正确地）失败：`tag v<版本> points at … but HEAD is …`。这是在提醒该升版本号了——下次发版前把 `package.json`、`package-lock.json` 改到新版本，两份 compose 文件的镜像标签跟上，并整理 CHANGELOG 小节。
 
 ## 可选：镜像到 GitHub / Gitee Go
 

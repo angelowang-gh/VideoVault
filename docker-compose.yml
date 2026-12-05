@@ -5,14 +5,32 @@
 # The media directory is mounted read-write on purpose: delete-to-trash,
 # "convert to web copy" and subtitle upload all write beside the source file.
 # Mount it :ro only if that whole group of actions is meant to answer 403.
+#
+# Variables, from the shell or from a .env next to this file (compose reads
+# that one; the server itself reads none of them):
+#   VIDEOVAULT_MEDIA_DIR   host folder with the videos          (./media)
+#   VIDEOVAULT_HOST_PORT   host side of the published port      (3001)
+#   VIDEOVAULT_IMAGE       name and tag of the built image      (videovault:<version>)
+#   VIDEOVAULT_RUN_AS      uid:gid the container runs as         (0:0, i.e. root)
 services:
   videovault:
     build:
       context: .
       dockerfile: Dockerfile
-    image: videovault:0.2.0
+    # The tag carries the app version, and scripts/check-release.mjs refuses a
+    # release while it lags behind package.json. That is not cosmetic: `docker
+    # compose up -d` reuses an image whose tag already exists locally, so an
+    # unchanged tag keeps last version's code running after the checkout moved
+    # on. (--build always rebuilds.)
+    image: ${VIDEOVAULT_IMAGE:-videovault:0.3.2}
     container_name: videovault
     restart: unless-stopped
+    # Root by default, on purpose: a bind mount keeps its owner, so the right
+    # uid is whoever owns the media on the host, which the image cannot know.
+    # Set VIDEOVAULT_RUN_AS to that uid:gid (e.g. 1000:1000) and make ./data
+    # writable for it; what the app writes beside a video then arrives with
+    # the folder's owner instead of root's. The app writes nothing under /app.
+    user: "${VIDEOVAULT_RUN_AS:-0:0}"
     # The container always listens on 3001; PORT only changes the host side.
     # Do not set VIDEOVAULT_BIND=loopback here: inside the container that would
     # bind 127.0.0.1 and the published port would answer nothing.
@@ -27,9 +45,8 @@ services:
       VIDEOVAULT_TRUST_LAN: "1"
     # Deleting a video moves it to /data/trash. /media and /data are separate
     # filesystems on a NAS, so the move becomes a full copy: keep at least one
-    # file's worth of free space on the data volume. To avoid root-owned files
-    # on the share, set `user: "1000:1000"` (your uid:gid) and make /data
-    # writable for it.
+    # file's worth of free space on the data volume. Root-owned files on the
+    # share are avoided with VIDEOVAULT_RUN_AS (above), not by editing here.
     volumes:
       - ./data:/data
       - ${VIDEOVAULT_MEDIA_DIR:-./media}:/media

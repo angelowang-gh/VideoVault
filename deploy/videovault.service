@@ -13,7 +13,7 @@
 # VIDEOVAULT_PASSWORD, ...). That file is read as root and must stay 0600.
 [Unit]
 Description=VideoVault local video library
-Documentation=https://github.com/your-org/videovault
+Documentation=https://gitee.com/angelowang/VideoVault
 After=network-online.target
 Wants=network-online.target
 

@@ -31,6 +31,12 @@ function scaffold(t) {
   write('package-lock.json', JSON.stringify({ ...pkg, lockfileVersion: 3, packages: { '': pkg } }))
   write('CHANGELOG.md', '# Changelog\n\n## [Unreleased]\n\n## [0.3.2] - 2026-11-29\n\n### Fixed\n\n- Something.\n\n## [0.3.1] - 2026-11-26\n\n### Fixed\n\n- Older.\n')
   write('server/core/update-check.ts', "export const UPDATE_REPO = 'angelowang/VideoVault'\n")
+  // What the gate reads besides the version: the compose image tags and the
+  // systemd unit's repository link, at the scaffold's version and repository.
+  for (const file of ['docker-compose.yml', 'deploy/compose.remote.yml']) {
+    write(file, 'services:\n  videovault:\n    build:\n      context: .\n    image: ${VIDEOVAULT_IMAGE:-videovault:0.3.2}\n')
+  }
+  write('deploy/videovault.service', '[Unit]\nDescription=VideoVault local video library\nDocumentation=https://gitee.com/angelowang/VideoVault\n')
   git(root, ['init', '-q'])
   git(root, ['config', 'user.email', 't@t'])
   git(root, ['config', 'user.name', 't'])
@@ -207,6 +213,62 @@ test('an unparseable UPDATE_REPO fails', t => {
   const r = runIn(root, '--skip-package')
   assert.equal(r.status, 1)
   assert.match(r.out, /could not find UPDATE_REPO/)
+})
+
+test('a compose image tag that lags behind the version fails', t => {
+  // Both compose files said videovault:0.2.0 while package.json was on
+  // 0.3.2. `docker compose up -d` reuses an image whose tag already exists,
+  // so a stale tag is how an upgraded checkout keeps running last version.
+  const { root, write } = scaffold(t)
+  write('docker-compose.yml', 'services:\n  videovault:\n    image: ${VIDEOVAULT_IMAGE:-videovault:0.2.0}\n')
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /docker-compose\.yml tags the image videovault:0\.2\.0, package\.json is 0\.3\.2/)
+})
+
+test('the remote-access compose file is held to the same tag', t => {
+  const { root, write } = scaffold(t)
+  write('deploy/compose.remote.yml', 'services:\n  videovault:\n    image: ${VIDEOVAULT_IMAGE:-videovault:0.3.1}\n')
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /deploy\/compose\.remote\.yml tags the image videovault:0\.3\.1/)
+})
+
+test('a compose image tag written without the VIDEOVAULT_IMAGE default fails', t => {
+  // The right number in the wrong shape: hard-coded, there is no line the
+  // next release could be checked against.
+  const { root, write } = scaffold(t)
+  write('docker-compose.yml', 'services:\n  videovault:\n    image: videovault:0.3.2\n')
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /docker-compose\.yml: no "image: \$\{VIDEOVAULT_IMAGE:-videovault:0\.3\.2\}" line/)
+})
+
+test('a systemd unit that documents another repository fails', t => {
+  // deploy/videovault.service linked github.com/your-org/videovault from the
+  // day it was written: a placeholder that survived every release.
+  const { root, write } = scaffold(t)
+  write('deploy/videovault.service', '[Unit]\nDocumentation=https://github.com/your-org/videovault\n')
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /deploy\/videovault\.service documents https:\/\/github\.com\/your-org\/videovault but origin is/)
+})
+
+test('a systemd unit without a Documentation URL fails', t => {
+  const { root, write } = scaffold(t)
+  write('deploy/videovault.service', '[Unit]\nDescription=VideoVault local video library\n')
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /deploy\/videovault\.service has no Documentation= URL/)
+})
+
+test('the systemd unit may name the repository in the plain web form', t => {
+  // Case, a trailing slash and the missing .git do not make it another repo.
+  const { root, write } = scaffold(t)
+  write('deploy/videovault.service', '[Unit]\nDocumentation=https://gitee.com/AngelOwang/VideoVault/\n')
+  const r = runIn(root, '--skip-package', '--allow-dirty')
+  assert.equal(r.status, 0, r.out)
+  assert.match(r.out, /the systemd unit's Documentation= and origin agree on gitee\.com\/angelowang\/videovault/)
 })
 
 test('a packaged build whose manifest version disagrees fails', t => {

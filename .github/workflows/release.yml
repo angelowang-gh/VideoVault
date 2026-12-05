@@ -89,6 +89,14 @@ jobs:
           body_path: release-notes.md
           draft: false
 
+  # One image, for one platform — the runner's own (linux/amd64), stated in
+  # `platforms` so nobody has to infer it. The native dependencies
+  # (better-sqlite3, onnxruntime-node, ffmpeg-static) have only ever been
+  # built and run on x86-64; an arm64 image needs docker/setup-qemu-action,
+  # `platforms: linux/amd64,linux/arm64` below, and a real ARM host to test
+  # the result on before anyone is told it exists. And this job runs on GitHub
+  # alone — the repository's only remote is Gitee, where nothing builds an
+  # image (docs/release-checklist.md).
   docker:
     needs: verify
     runs-on: ubuntu-latest
@@ -114,6 +122,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

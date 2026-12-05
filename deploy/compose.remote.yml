@@ -9,17 +9,25 @@
 #   - the app port is published on 127.0.0.1 only; Caddy is the entrance
 #   - VIDEOVAULT_TRUST_PROXY makes the app trust Caddy's X-Forwarded-For
 #   - VIDEOVAULT_ALLOWED_HOSTS carries the public name Caddy preserves
-# See docs/远程访问方案.md for the security checklist and troubleshooting.
+# See docs/远程访问方案.md (Chinese) or docs/remote-access.md (English) for the
+# security checklist and troubleshooting.
 # Keep this file in sync with ../docker-compose.yml when the app definition changes.
+#
+# VIDEOVAULT_IMAGE and VIDEOVAULT_RUN_AS mean what they mean there: the name
+# and tag of the built image (the tag carries the app version, which
+# scripts/check-release.mjs verifies), and the uid:gid the container runs as
+# (root by default — a bind mount keeps its owner, so the right uid is whoever
+# owns the media on the host).
 
 services:
   videovault:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: videovault:0.2.0
+    image: ${VIDEOVAULT_IMAGE:-videovault:0.3.2}
     container_name: videovault
     restart: unless-stopped
+    user: "${VIDEOVAULT_RUN_AS:-0:0}"
     # Loopback-only: LAN clients must come through Caddy on 443.
     ports:
       - "127.0.0.1:3001:3001"

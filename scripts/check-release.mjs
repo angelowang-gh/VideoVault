@@ -15,11 +15,18 @@
 //      release workflow always pass it, because the 0.3.2 package was built
 //      exactly that way — package.json, CHANGELOG and build-info all said
 //      0.3.2, no tag existed, and the check still printed "consistent"
-//   5. The update check reads UPDATE_REPO, and the `origin` remote is that
-//      repository — otherwise the app polls a different project's releases
+//   5. The update check reads UPDATE_REPO, the `origin` remote is that
+//      repository, and the systemd unit's Documentation= points at it too —
+//      otherwise the app polls, or the unit links to, a different project
+//      (deploy/videovault.service spent its life on
+//      github.com/your-org/videovault, a placeholder nobody replaced)
 //   6. When a packaged build is present, its build-info.json agrees with
 //      package.json (the server refuses to start otherwise; this catches it
 //      before the zip is handed to anyone)
+//   7. The two compose files tag the image they build videovault:<version>.
+//      `docker compose up -d` reuses an image whose tag already exists
+//      locally, so a tag left behind keeps last version's code running after
+//      the checkout moves on — both files said 0.2.0 for three releases
 //
 // Usage: node scripts/check-release.mjs [--allow-dirty] [--skip-package] [--require-tag]
 // Exit code 0 = consistent, 1 = a mismatch was found.
@@ -37,6 +44,19 @@ const requireTag = process.argv.includes('--require-tag')
 const failures = []
 const notes = []
 const fail = (message) => failures.push(message)
+
+// host/owner/repo, lower-cased, so that a web URL and a git remote can be
+// compared: https://gitee.com/Owner/Repo, git@gitee.com:Owner/Repo.git and
+// https://gitee.com/owner/repo/ all name the same repository.
+function repositoryPath(url) {
+  return url.trim().toLowerCase()
+    .replace(/^[a-z]+:\/\//, '')
+    .replace(/^git@/, '')
+    .replace(/^www\./, '')
+    .replace(/^([^/:]+):/, '$1/')
+    .replace(/\.git$/, '')
+    .replace(/\/+$/, '')
+}
 
 function git(args) {
   // Never through a shell: cmd.exe treats `^` as an escape, which turns the
@@ -121,7 +141,8 @@ if (tagged.status === 0 && head.status === 0 && tagged.stdout !== head.stdout) {
   notes.push(`tag ${tag} does not exist yet (create it on the commit you push)`)
 }
 
-// 5. The update check polls the repository this checkout pushes to.
+// 5. The update check polls the repository this checkout pushes to, and the
+// systemd unit links to the same one.
 const updateSource = fs.readFileSync(path.join(root, 'server', 'core', 'update-check.ts'), 'utf8')
 // `UPDATE_REPO = 'owner/repo'`
 const repoMatch = updateSource.match(/UPDATE_REPO\s*=\s*['"]([^'"/]+)\/([^'"/]+)['"]/)
@@ -138,6 +159,30 @@ if (!repoMatch) {
       fail(`origin is ${remotes.stdout} but the update check reads ${expectedRemote}`)
     } else {
       notes.push(`origin and the update check agree on ${expectedRemote}`)
+    }
+  }
+}
+
+// The unit's Documentation= URL, against the same repository.
+const unitPath = path.join(root, 'deploy', 'videovault.service')
+let unit = ''
+try {
+  unit = fs.readFileSync(unitPath, 'utf8')
+} catch (err) {
+  fail(`deploy/videovault.service could not be read (${err.message})`)
+}
+if (unit) {
+  const documentation = unit.match(/^Documentation=(\S+)/m)?.[1]
+  if (!documentation) {
+    fail('deploy/videovault.service has no Documentation= URL')
+  } else {
+    const remotes = git(['remote', 'get-url', 'origin'])
+    if (remotes.status !== 0) {
+      notes.push(`no origin remote; could not confirm the systemd unit's Documentation= (${documentation}) points at it`)
+    } else if (repositoryPath(documentation) !== repositoryPath(remotes.stdout)) {
+      fail(`deploy/videovault.service documents ${documentation} but origin is ${remotes.stdout}`)
+    } else {
+      notes.push(`the systemd unit's Documentation= and origin agree on ${repositoryPath(remotes.stdout)}`)
     }
   }
 }
@@ -167,6 +212,26 @@ if (!skipPackage) {
         notes.push(`packaged build ${manifest.version} from ${String(manifest.commit).slice(0, 12)}`)
       }
     }
+  }
+}
+
+// 7. The compose files tag the image they build at this version. The line is
+// `image: ${VIDEOVAULT_IMAGE:-videovault:<version>}`: the default is what
+// docker compose builds and reuses, and it has to move with the version.
+const COMPOSE_IMAGE_LINE = /^[ \t]*image:[ \t]*\$\{VIDEOVAULT_IMAGE:-videovault:([^}]+)\}[ \t]*\r?$/m
+for (const file of ['docker-compose.yml', 'deploy/compose.remote.yml']) {
+  let compose = ''
+  try {
+    compose = fs.readFileSync(path.join(root, file), 'utf8')
+  } catch (err) {
+    fail(`${file} could not be read (${err.message})`)
+    continue
+  }
+  const tag = compose.match(COMPOSE_IMAGE_LINE)?.[1]
+  if (!tag) {
+    fail(`${file}: no "image: \${VIDEOVAULT_IMAGE:-videovault:${version}}" line — the image tag no longer carries the version`)
+  } else if (tag !== version) {
+    fail(`${file} tags the image videovault:${tag}, package.json is ${version} — bump the tag (docker compose reuses an image whose tag already exists)`)
   }
 }
 

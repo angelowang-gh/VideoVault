@@ -54,6 +54,18 @@ COPY src/lib ./src/lib
 VOLUME ["/data", "/media"]
 EXPOSE 3001
 
+# No USER line, deliberately. The image cannot know which uid owns the media
+# on the host: a bind mount keeps its owner, and what the app writes beside a
+# video — a web copy, an uploaded subtitle, a trash copy — must not arrive
+# root-owned on a share the family writes to under their own account, nor
+# under an arbitrary uid the image picked. Fixing one here would also strand
+# every install whose data directory this root-running container created.
+# The deployment therefore chooses the user: VIDEOVAULT_RUN_AS in the compose
+# files of this repository (passed as the service's `user`), or --user on
+# docker run. Any uid works — the app writes nothing under /app, only under
+# VIDEOVAULT_DATA_DIR and beside the media — once that directory is writable
+# for it.
+
 # node:22 ships fetch; no curl/wget needed in the slim image.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3001) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
