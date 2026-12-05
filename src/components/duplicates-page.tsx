@@ -30,11 +30,38 @@ function bitrateOf(size: number, duration: number | undefined): string | null {
 
 export function DuplicatesPage() {
   const navigate = useNavigate()
-  const { videos, duplicateScan, duplicateError, checkAllDuplicates } = useApp()
+  const {
+    videos, scanPaths, duplicateScan, duplicateError, duplicateControlError, duplicateQueueError,
+    duplicateCheckAllBusy, duplicateCheckAllError, checkAllDuplicates,
+  } = useApp()
   const { confirm, dialog } = useConfirm()
   const [migrate, setMigrate] = useState<ResolveMigrate>({ tags: true, rating: true, favorite: true, watch: true })
   const [busy, setBusy] = useState(false)
   const scanning = duplicateScan?.running === true
+  // The button is disabled only for what the engine would refuse outright. A
+  // library snapshot still on its way is not one of those: the request waits
+  // for it and goes out when it arrives, so the button stays clickable. It
+  // used to be disabled by nothing but a running scan, and a click that the
+  // engine could not act on yet was dropped without a word.
+  const scanRefused = !scanPaths?.length ? 'Add a video folder first'
+    : duplicateScan?.paused ? 'Resume the check first: Scan for duplicates does not unpause it'
+    : null
+  const scanBusy = scanning || duplicateCheckAllBusy
+  const scanLabel = scanning ? 'Scanning…'
+    : duplicateCheckAllBusy ? (duplicateScan?.generation ? 'Submitting…' : 'Waiting for the library…')
+    : 'Scan for duplicates'
+  const scanTitle = duplicateCheckAllError || scanRefused || (scanning
+    ? 'Scanning the whole library'
+    : !duplicateCheckAllBusy
+      ? 'Check the whole library for identical files, ignoring the current filters'
+      : duplicateScan?.generation
+        ? 'Submitting a full-library check'
+        : 'Waiting for the library snapshot; the check starts as soon as it arrives')
+  // Everything the sidebar's status reports about the check, on the page whose
+  // only button starts it: a check-all refused or cancelled used to be visible
+  // in the sidebar's tooltip alone.
+  const problems = [duplicateCheckAllError, duplicateControlError, duplicateQueueError, duplicateError]
+    .filter((problem): problem is string => !!problem)
 
   // Groups come straight from the confirmed scan; members not in the loaded
   // window resolve through the batch-ids endpoint the player already uses.
@@ -104,13 +131,22 @@ export function DuplicatesPage() {
                 : 'No confirmed duplicate groups yet. Click "Scan for duplicates" to compare the whole library.'}
             </p>
           </div>
-          <Button variant="outline" size="sm" disabled={scanning} onClick={() => checkAllDuplicates()}>
-            {scanning ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanSearch className="h-4 w-4" />}
-            {scanning ? 'Scanning…' : 'Scan for duplicates'}
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={scanBusy || !!scanRefused}
+            aria-busy={scanBusy}
+            title={scanTitle}
+            onClick={() => checkAllDuplicates()}
+          >
+            {scanBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanSearch className="h-4 w-4" />}
+            {scanLabel}
           </Button>
         </div>
-        {duplicateError && (
-          <p className="mb-3 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">{duplicateError}</p>
+        {problems.length > 0 && (
+          <div role="alert" className="mb-3 space-y-1 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+            {problems.map(problem => <p key={problem}>{problem}</p>)}
+          </div>
         )}
         {groups.length === 0 && !scanning ? (
           <div className="rounded-lg border border-dashed border-border p-10 text-center text-sm text-muted-foreground">

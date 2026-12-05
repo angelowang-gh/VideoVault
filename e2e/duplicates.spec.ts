@@ -35,3 +35,44 @@ test('a confirmed duplicate group can be resolved from the Duplicates page', asy
     expect(twinsInBin).toHaveLength(1)
   }, () => restoreAllIfStillTrashed(request, ids as string[]))
 })
+
+// The scan is asked for before the page knows the library state: every status
+// request is held back until the button has been clicked, so there is no
+// generation to submit against at that moment. The click used to be dropped
+// there — no scan, no message, the page idle for good — which is what the
+// spec above runs into whenever a restore from an earlier run is still landing.
+//
+// The gate is a page.route(), and a request the service worker takes over
+// never reaches one — whether it does depends on the engine and the moment
+// (WebKit let the first status request through in two of three runs). The
+// worker has nothing to do with the duplicate engine, so this spec runs
+// without it.
+test.describe('without the service worker', () => {
+  test.use({ serviceWorkers: 'block' })
+
+  test('a scan asked for before the library state is known still runs', async ({ page, request }) => {
+    const videos = await waitForLibrary(request)
+    const ids = ['e2e-twin-a.mp4', 'e2e-twin-b.mp4'].map(name => videos.find(video => video.name === name)?.id)
+    expect(ids.every(Boolean), 'the seeded twins are missing').toBe(true)
+    await restoreAllIfStillTrashed(request, ids as string[])
+
+    let openGate!: () => void
+    const gate = new Promise<void>(resolve => { openGate = resolve })
+    let held = 0
+    await page.route('**/api/video-duplicates/refresh', async route => {
+      held += 1
+      await gate
+      await route.continue()
+    })
+
+    await page.goto('/')
+    await page.locator('main').getByRole('button', { name: 'Duplicates', exact: true }).click()
+    // The click has to land inside the window: a status request is out and held.
+    await expect.poll(() => held).toBeGreaterThan(0)
+    await page.getByRole('button', { name: 'Scan for duplicates' }).click()
+    await expect(page.getByRole('button', { name: 'Waiting for the library…' })).toBeVisible()
+
+    openGate()
+    await expect(page.getByText('Group 1 · 2 copies')).toBeVisible({ timeout: 60_000 })
+  })
+})

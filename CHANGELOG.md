@@ -148,6 +148,27 @@
 
 ### Fixed
 
+- **"Scan for duplicates" on the Duplicates page could be clicked with nothing
+  happening, ever.** The button was disabled only while a scan was running.
+  The engine behind it dropped the click without a word whenever the library
+  snapshot was not in yet or a library refresh was in flight, and a request it
+  had accepted was cancelled the same way by the next refresh, a filter
+  change, or the library changing under it. This is the browser-suite flake
+  that earlier rounds put down to machine load: a twin restored from the
+  recycle bin takes about 2.4 s on Windows, its refresh landed after the
+  click, and the page sat idle for the rest of the test. A check-all is now
+  the user's request until it runs or something says why not. It waits for
+  the snapshot and goes out against the library it finds, survives refreshes
+  and filter changes while unsent, and is sent again after a failure — the
+  message said "retrying" while nothing did. It still gives up, with the
+  reason, when the check is paused or the library changed under the request
+  already sent. The page disables its button only for what the engine refuses
+  (no folder, a paused check), shows a waiting or submitting state in between,
+  and shows the check's errors, which had existed only in the sidebar's
+  tooltip. Seven engine tests cover the check-all for the first time, five of
+  them red on the old engine. An end-to-end test holds the status requests so
+  that the click lands before the snapshot exists; it failed on the old build
+  and passes on both engines, as does the resolve test that used to flake.
 - **The release gate would have failed on its first real run.** Neither
   workflow had ever executed: the repository's only remote was Gitee, and
   `.github/workflows` runs on GitHub alone. `release.yml` starts with

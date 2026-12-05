@@ -317,7 +317,7 @@ function createApi(videos, clock, holdGets, tags) {
   return backend
 }
 
-async function fixture(t, { videos = [video('a'), video('b'), video('c')], tags = [], holdGets = false } = {}) {
+async function fixture(t, { videos = [video('a'), video('b'), video('c')], tags = [], holdGets = false, checkAll = false } = {}) {
   const hooks = createHooks()
   const clock = createClock(() => hooks.flush())
   const backend = createApi(videos, clock, holdGets, tags)
@@ -352,7 +352,12 @@ async function fixture(t, { videos = [video('a'), video('b'), video('c')], tags 
     assert.deepEqual(errors, [], 'Fixture initialization must not hide provider errors')
     assert.ok(backend.peakPosts <= 1, 'Duplicate POSTs must be serial, even while aborted POSTs settle')
     for (const call of backend.calls.filter(call => call.kind === 'check')) {
-      assert.equal(Object.hasOwn(call.input, 'all'), false, 'Previewing must never implicitly request all:true')
+      if (call.input.all === true) {
+        // Only the check-all tests ask for the whole library, and that request names no ids.
+        assert.ok(checkAll, 'Previewing must never implicitly request all:true')
+        assert.equal(Object.hasOwn(call.input, 'videoIds'), false, 'A check-all names no ids')
+        continue
+      }
       assert.ok(Array.isArray(call.input.videoIds) && call.input.videoIds.length > 0 && call.input.videoIds.length <= 100,
         'Visible-check batches must contain between 1 and 100 IDs')
     }
@@ -471,6 +476,131 @@ test('failed offscreen checks retry with bounded backoff and deduplicate after s
   f.preview('a')
   await f.advance(60000)
   assert.equal(f.checks.length, 8, 'A successful retry must stop further submissions in this generation')
+})
+
+// --- Check-all: a request the user made must run, or say why it did not -----
+//
+// The 'all' POST of a check-all: at most one per request, naming no ids.
+const allChecks = f => f.backend.calls.filter(call => call.kind === 'check' && call.input.all === true)
+
+test('a check-all asked for before the library state is known is kept, not dropped', async t => {
+  // The Duplicates page's button clicked while the first status poll is still
+  // out — right after a restore, or on a slow server. The click used to return
+  // without a trace: no busy state, no error, no scan, ever.
+  const f = await fixture(t, { holdGets: true, checkAll: true })
+  f.app.checkAllDuplicates()
+  await f.flush()
+  assert.equal(f.app.duplicateCheckAllBusy, true, 'the request is acknowledged at once')
+  assert.equal(f.app.duplicateCheckAllError, null)
+  assert.equal(allChecks(f).length, 0, 'nothing can be sent before the generation is known')
+
+  f.backend.releaseGets()
+  await f.advance(1000)
+  assert.equal(allChecks(f).length, 1, 'it goes out once the snapshot arrives, behind the scope sync')
+  assert.equal(f.scopes.length, 1, 'and the scope is synced first, as for any other request')
+  assert.equal(f.app.duplicateCheckAllBusy, false)
+  assert.equal(f.app.duplicateCheckAllError, null)
+})
+
+test('a waiting check-all goes out against the library it finds, not the one it was asked in', async t => {
+  const f = await fixture(t, { holdGets: true, checkAll: true })
+  f.app.checkAllDuplicates()
+  await f.flush()
+  // The library changes while the request waits: a restore landing, a scan
+  // finishing. The old engine cancelled the request here and told the user to
+  // click again — on a surface the page did not show.
+  f.backend.snapshot.generation = 'g2'
+  f.backend.releaseGets()
+  await f.advance(1000)
+  assert.equal(allChecks(f).length, 1)
+  assert.equal(allChecks(f)[0].input.generation, 'g2')
+  assert.equal(f.app.duplicateCheckAllBusy, false)
+  assert.equal(f.app.duplicateCheckAllError, null, 'nothing asks for a second click: the first one was honoured')
+})
+
+test('a library refresh that starts after the click does not swallow the request', async t => {
+  // refreshVideos resets the queue and, with a fresh scanPaths array, restarts
+  // the effect: the whole request has to live through both. This is the E2E
+  // flake — a twin restored from the recycle bin, the page opened, the button
+  // clicked, the restore's refresh landing a moment later.
+  const f = await fixture(t, { holdGets: true, checkAll: true })
+  f.app.checkAllDuplicates()
+  await f.flush()
+  const refreshing = f.app.refreshVideos()
+  f.backend.releaseGets()
+  await f.flush()
+  await refreshing
+  await f.advance(1000)
+  assert.equal(f.app.duplicateCheckAllBusy, false)
+  assert.equal(allChecks(f).length, 1, 'the request is still the user\'s after the refresh')
+})
+
+test('changing a filter does not cancel a check-all that has not been sent', async t => {
+  const f = await fixture(t, { videos: [video('a', 'keep'), video('b')], holdGets: true, checkAll: true })
+  f.app.checkAllDuplicates()
+  await f.flush()
+  f.app.setFilter('searchQuery', 'keep')
+  f.backend.releaseGets()
+  await f.advance(1500)
+  assert.equal(f.app.duplicateCheckAllBusy, false)
+  assert.equal(allChecks(f).length, 1, 'the check-all follows the scope sync for the new filter: it never depended on it')
+  assert.deepEqual(f.scopes.at(-1).input.videoIds, ['a'])
+})
+
+test('a check-all the server or the network refuses is sent again, as its message says', async t => {
+  const f = await fixture(t, { checkAll: true })
+  await f.ready()
+  f.backend.checkPlans.push({ error: new Error('connection reset') })
+  f.app.checkAllDuplicates()
+  await f.advance(1000)
+  assert.equal(allChecks(f).length, 1)
+  assert.equal(f.app.duplicateCheckAllBusy, true, 'still what the user asked for')
+  assert.match(f.app.duplicateCheckAllError, /Check-all submit failed, retrying: connection reset/)
+  // A first failure backs off for a second, and nothing goes out before it.
+  await f.advance(199)
+  assert.equal(allChecks(f).length, 1, 'The retry must respect its backoff deadline')
+  await f.advance(1)
+  assert.equal(allChecks(f).length, 2)
+  assert.equal(f.app.duplicateCheckAllBusy, false)
+  assert.equal(f.app.duplicateCheckAllError, null)
+})
+
+test('a stale-generation refusal asks for the click again instead of retrying', async t => {
+  // 409 is the server saying the library changed under the request. Whether
+  // the user still wants the check is theirs to say.
+  const f = await fixture(t, { checkAll: true })
+  await f.ready()
+  f.backend.checkPlans.push({ error: new ApiError('The video index changed; refresh before requesting checks', 409) })
+  f.app.checkAllDuplicates()
+  await f.advance(60000)
+  assert.equal(allChecks(f).length, 1, 'a refused check-all is not sent again on its own')
+  assert.equal(f.app.duplicateCheckAllBusy, false)
+  assert.equal(f.app.duplicateCheckAllError, 'Library updated — click "Check all" again')
+})
+
+test('a paused check says so instead of ignoring the click', async t => {
+  const f = await fixture(t, { holdGets: true })
+  f.backend.snapshot.paused = true
+  f.backend.releaseGets()
+  await f.advance(1000)
+  f.app.checkAllDuplicates()
+  await f.advance(1000)
+  assert.equal(f.app.duplicateCheckAllBusy, false)
+  assert.equal(f.app.duplicateCheckAllError, 'Check is paused — resume it before checking all')
+  assert.equal(allChecks(f).length, 0)
+})
+
+test('a waiting check-all that finds the check paused says so instead of running', async t => {
+  // Asked for before the snapshot existed; the snapshot then says "paused".
+  const f = await fixture(t, { holdGets: true, checkAll: true })
+  f.app.checkAllDuplicates()
+  await f.flush()
+  f.backend.snapshot.paused = true
+  f.backend.releaseGets()
+  await f.advance(1000)
+  assert.equal(allChecks(f).length, 0, 'a paused check is not started from behind')
+  assert.equal(f.app.duplicateCheckAllBusy, false)
+  assert.equal(f.app.duplicateCheckAllError, 'Check is paused — resume it before checking all')
 })
 
 test('filter ID-set changes discard seen-only history, seed live IDs, and ignore a stale POST response', async t => {

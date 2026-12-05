@@ -43,6 +43,14 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
   const [duplicateQueueError, setDuplicateQueueError] = useState<string | null>(null)
   const [duplicateCheckAllBusy, setDuplicateCheckAllBusy] = useState(false)
   const [duplicateCheckAllError, setDuplicateCheckAllError] = useState<string | null>(null)
+  // A check-all the user asked for that has not been sent yet. It lives
+  // outside the queue effect on purpose: every library refresh resets the
+  // queue and restarts the effect, and a request used to vanish with either —
+  // the button was clicked, nothing ran, nothing said why. "Check all" covers
+  // the whole library, so it is tied to no generation, filter or scope; it is
+  // given up only with a reason (the check is paused, the library changed
+  // under the request already sent) or when there is no folder left to check.
+  const checkAllWanted = useRef(false)
   const [duplicateResult, setDuplicateResult] = useState<{
     paths: string[]
     data: VideoDuplicatesResult | null
@@ -93,7 +101,10 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
   useEffect(() => () => duplicateControlController.current?.abort(), [])
 
   useEffect(() => {
-    setDuplicateCheckAllBusy(false)
+    // No folder, nothing to check. This is the one place a waiting check-all
+    // is given up without a message; the page's button says why it is disabled.
+    if (!scanPaths.length) checkAllWanted.current = false
+    setDuplicateCheckAllBusy(checkAllWanted.current)
     setDuplicateCheckAllError(null)
     setDuplicateQueueError(null)
     setDuplicateScopeBusy(!!scanPaths.length)
@@ -104,7 +115,6 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
     let needsSnapshot = true
     let needsScope = true
     let disposed = false
-    let allRequested = false
     let failures = 0
     let retryAt = 0
     let pollTimer: ReturnType<typeof setTimeout> | undefined
@@ -120,7 +130,7 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
 
     function scheduleSubmit() {
       if (blocked() || post || submitTimer !== undefined || needsSnapshot || !snapshot?.generation) return
-      if (!needsScope && !allRequested && (snapshot.scope === 'all' || !pendingIds().length)) return
+      if (!needsScope && !checkAllWanted.current && (snapshot.scope === 'all' || !pendingIds().length)) return
       // Do not restart this timer on renders, polling, or additional registrations.
       submitTimer = setTimeout(() => {
         submitTimer = undefined
@@ -168,8 +178,9 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
           setDuplicateScopeBusy(true)
           submitted.clear()
           post?.controller.abort()
-          if (allRequested || post?.ids === null) {
-            allRequested = false
+          // Only a request already sent is tied to the generation it named. One
+          // still waiting goes out against the new library when its turn comes.
+          if (post?.ids === null) {
             setDuplicateCheckAllBusy(false)
             setDuplicateCheckAllError('Library updated — click "Check all" again')
           }
@@ -198,17 +209,17 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
 
     async function submit() {
       if (blocked() || post || needsSnapshot || !snapshot?.generation) return
-      if (allRequested && snapshot.paused) {
-        allRequested = false
+      if (checkAllWanted.current && snapshot.paused) {
+        checkAllWanted.current = false
         setDuplicateCheckAllBusy(false)
         setDuplicateCheckAllError('Check is paused — resume it before checking all')
       }
-      const kind = needsScope ? 'scope' : allRequested ? 'all' : 'visible'
+      const kind = needsScope ? 'scope' : checkAllWanted.current ? 'all' : 'visible'
       const checkingAll = kind === 'all'
       const selection = duplicateSelectionRef.current
       const ids = kind === 'scope' ? selection.ids : checkingAll ? null : pendingIds()
       if (kind === 'visible' && (snapshot.scope === 'all' || !ids?.length)) return
-      if (checkingAll) allRequested = false
+      if (checkingAll) checkAllWanted.current = false
       const generation = snapshot.generation
       const revision = libraryRevision.current
       const controller = new AbortController()
@@ -256,6 +267,12 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
           submitted.clear()
         }
         if (checkingAll) {
+          // Sent and refused by the network or the server: still what the user
+          // asked for, so it goes again once the backoff runs out — the message
+          // said "retrying" before anything did. A stale generation is the
+          // exception it names: the library changed under the request, and the
+          // user says again whether they still want it.
+          if (!conflict) checkAllWanted.current = true
           setDuplicateCheckAllError(conflict
             ? 'Library updated — click "Check all" again'
             : `Check-all submit failed, retrying: ${(error as Error).message}`)
@@ -267,7 +284,7 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
       } finally {
         if (post === request) post = null
         if (!disposed && revision === libraryRevision.current) {
-          if (checkingAll) setDuplicateCheckAllBusy(allRequested)
+          if (checkingAll) setDuplicateCheckAllBusy(checkAllWanted.current)
           // Reconcile accepted-but-aborted POSTs without allowing older GETs to overwrite results.
           ++duplicateRequestRevision.current
           refresh()
@@ -280,7 +297,7 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
 
     const actions = {
       visibilityChanged() {
-        if (!needsScope && !allRequested && !pendingIds().length) {
+        if (!needsScope && !checkAllWanted.current && !pendingIds().length) {
           clearTimeout(submitTimer)
           submitTimer = undefined
         }
@@ -292,11 +309,12 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
         needsScope = true
         setDuplicateScopeBusy(true)
         submitted.clear()
-        allRequested = false
         post?.controller.abort()
         clearTimeout(submitTimer)
         submitTimer = undefined
-        setDuplicateCheckAllBusy(false)
+        // The scope starts over; a check-all waiting behind it does not —
+        // it never depended on the filter that changed.
+        setDuplicateCheckAllBusy(checkAllWanted.current)
         setDuplicateCheckAllError(null)
         ++duplicateRequestRevision.current
         refresh()
@@ -307,7 +325,6 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
         setDuplicateScopeBusy(true)
         snapshot = null
         submitted.clear()
-        allRequested = false
         failures = 0
         retryAt = 0
         post?.controller.abort()
@@ -316,17 +333,23 @@ export function useDuplicatesEngine({ filtered, videos, scanPaths, refreshingLib
         clearTimeout(pollTimer)
         clearTimeout(submitTimer)
         submitTimer = undefined
-        setDuplicateCheckAllBusy(false)
+        // Called by every library refresh, and by resume and a comparison-depth
+        // change: none of them revokes a check the user asked for and that has
+        // not run yet. It starts over with everything else.
+        setDuplicateCheckAllBusy(checkAllWanted.current)
         setDuplicateCheckAllError(null)
         setDuplicateQueueError(null)
       },
       checkAll() {
-        if (blocked() || !snapshot?.generation || allRequested || post?.ids === null) return
-        if (!needsSnapshot && snapshot.paused) {
+        if (checkAllWanted.current || post?.ids === null) return
+        // The library state may not be known yet and a refresh may be in
+        // flight: neither is a reason to drop the click. The request waits for
+        // the next snapshot and goes out against whatever the library is then.
+        if (!needsSnapshot && snapshot?.paused) {
           setDuplicateCheckAllError('Check is paused — resume it before checking all')
           return
         }
-        allRequested = true
+        checkAllWanted.current = true
         setDuplicateCheckAllBusy(true)
         setDuplicateCheckAllError(null)
         scheduleSubmit()

@@ -7,13 +7,25 @@ import { DuplicatesPage } from './duplicates-page'
 
 const mocks = vi.hoisted(() => {
   const checkAllDuplicates = vi.fn()
+  // The store members the page reads. The scan button's state is the engine's:
+  // a request asked for before the library snapshot is known is kept and sent
+  // later, and only what the engine refuses disables the button.
+  const freshScanState = () => ({
+    videos: [] as VideoFile[],
+    scanPaths: ['D:\\Videos'] as string[],
+    duplicateScan: null as {
+      generation?: string; running: boolean; paused?: boolean; groups: string[][]
+    } | null,
+    duplicateError: '' as string,
+    duplicateControlError: null as string | null,
+    duplicateQueueError: null as string | null,
+    duplicateCheckAllBusy: false as boolean,
+    duplicateCheckAllError: null as string | null,
+    checkAllDuplicates,
+  })
   return {
-    state: {
-      videos: [] as VideoFile[],
-      duplicateScan: null as { running: boolean; groups: string[][] } | null,
-      duplicateError: '' as string,
-      checkAllDuplicates,
-    },
+    state: freshScanState() as ReturnType<typeof freshScanState>,
+    freshScanState,
     checkAllDuplicates,
     getVideosByIds: vi.fn(),
     resolveDuplicates: vi.fn(),
@@ -56,9 +68,9 @@ describe('DuplicatesPage', () => {
   beforeEach(() => {
     vi.resetAllMocks()
     mocks.canManage.mockReturnValue(true)
-    mocks.state.videos = []
-    mocks.state.duplicateScan = null
-    mocks.state.duplicateError = ''
+    // A fresh state object per test: the page reads the store through this one
+    // reference, and a test that replaces `videos` must not leak into the next.
+    mocks.state = mocks.freshScanState()
     mocks.confirm.mockResolvedValue(true)
     mocks.getVideosByIds.mockResolvedValue([])
     mocks.resolveDuplicates.mockResolvedValue({ deleted: ['v2'], kept: ['v1'] })
@@ -79,6 +91,64 @@ describe('DuplicatesPage', () => {
 
     await userEvent.click(screen.getByRole('button', { name: /Scan for duplicates/ }))
     expect(mocks.checkAllDuplicates).toHaveBeenCalled()
+  })
+
+  it('stays clickable while the library snapshot is still on its way', async () => {
+    // No generation yet: the engine keeps the request and sends it when the
+    // snapshot arrives. Disabling the button here is what the old page did not
+    // do either — it took the click and the engine dropped it.
+    mocks.state.duplicateScan = null
+    renderPage()
+
+    const scanButton = await screen.findByRole('button', { name: 'Scan for duplicates' })
+    expect(scanButton).toBeEnabled()
+    expect(scanButton).toHaveAttribute('title', 'Check the whole library for identical files, ignoring the current filters')
+
+    await userEvent.click(scanButton)
+    expect(mocks.checkAllDuplicates).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows a request made before the snapshot arrived as waiting, not as idle', () => {
+    mocks.state.duplicateScan = null
+    mocks.state.duplicateCheckAllBusy = true
+    renderPage()
+
+    const scanButton = screen.getByRole('button', { name: 'Waiting for the library…' })
+    expect(scanButton).toBeDisabled()
+    expect(scanButton).toHaveAttribute('aria-busy', 'true')
+    expect(scanButton).toHaveAttribute('title', 'Waiting for the library snapshot; the check starts as soon as it arrives')
+  })
+
+  it('says why a check-all did not run, where the button that asked for it is', () => {
+    // "Library updated — click Check all again" used to exist only in the
+    // sidebar's tooltip and its screen-reader-only status.
+    mocks.state.duplicateScan = { generation: 'g2', running: false, groups: [] }
+    mocks.state.duplicateCheckAllError = 'Library updated — click "Check all" again'
+    mocks.state.duplicateQueueError = 'On-demand submit failed, retrying: connection reset'
+    renderPage()
+
+    const alert = screen.getByRole('alert')
+    expect(within(alert).getByText('Library updated — click "Check all" again')).toBeInTheDocument()
+    expect(within(alert).getByText('On-demand submit failed, retrying: connection reset')).toBeInTheDocument()
+    const scanButton = screen.getByRole('button', { name: 'Scan for duplicates' })
+    expect(scanButton).toBeEnabled()
+    expect(scanButton).toHaveAttribute('title', 'Library updated — click "Check all" again')
+  })
+
+  it('disables the button with the reason when the check is paused or there is no folder', () => {
+    mocks.state.duplicateScan = { generation: 'g1', running: false, paused: true, groups: [] }
+    const { unmount } = renderPage()
+    const pausedButton = screen.getByRole('button', { name: 'Scan for duplicates' })
+    expect(pausedButton).toBeDisabled()
+    expect(pausedButton).toHaveAttribute('title', 'Resume the check first: Scan for duplicates does not unpause it')
+    unmount()
+
+    mocks.state = mocks.freshScanState()
+    mocks.state.scanPaths = []
+    renderPage()
+    const noFolderButton = screen.getByRole('button', { name: 'Scan for duplicates' })
+    expect(noFolderButton).toBeDisabled()
+    expect(noFolderButton).toHaveAttribute('title', 'Add a video folder first')
   })
 
   it('compares copies side by side and fetches the ones outside the loaded window', async () => {
