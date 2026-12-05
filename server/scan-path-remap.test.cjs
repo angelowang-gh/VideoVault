@@ -181,17 +181,19 @@ async function fixture(t) {
     readState: () => JSON.parse(JSON.stringify(server.state.getState())),
     snapshot: () => server.state.getSnapshot(),
     // Starts a remap and polls to the final state, collapsing the 202 +
-    // progress contract into the result object the assertions use. Non-202
-    // calls return the raw response body (with .error) for validation cases.
-    async remap(oldPrefix, newPrefix, status = 202) {
+    // progress contract into the result object the assertions use. 'blocked'
+    // is a final state: videos are missing at the new location and nothing
+    // was committed unless `force` was passed. Non-202 calls return the raw
+    // response body (with .error) for validation cases.
+    async remap(oldPrefix, newPrefix, { force = false, status = 202 } = {}) {
       const response = await server.request('POST', '/api/scan-paths/remap', {
-        body: { oldPrefix, newPrefix },
+        body: { oldPrefix, newPrefix, force },
       })
       assert.equal(response.status, status, response.text)
       if (status !== 202) return response.body
       for (;;) {
         const progress = await api('GET', `/api/scan-paths/remap/progress?jobId=${encodeURIComponent(response.body.data.jobId)}`)
-        if (progress.state === 'done' || progress.state === 'failed') return progress
+        if (progress.state === 'done' || progress.state === 'failed' || progress.state === 'blocked') return progress
         await new Promise(resolve => setTimeout(resolve, 20))
       }
     },
@@ -295,7 +297,52 @@ test('a case-only folder rename remaps too', async t => {
   assertLibraryFollowed(f, f.id, newId, faceId, newPath, dirUpper)
 })
 
-test('files that never made it to the new location are reported, not guessed at', async t => {
+test('videos not yet at the new location block the remap: nothing is committed', async t => {
+  // The copy is half done. The folder is on its way from A to B, the old one
+  // is still in place, and one recorded video has not arrived at B yet.
+  const f = await fixture(t)
+  const faceId = seedLibraryData(f)
+  const latePath = path.join(f.dirA, 'late.mp4')
+  fs.writeFileSync(latePath, Buffer.alloc(1024, 3))
+  const lateId = generateVideoId(latePath)
+  await apiList(f)
+  const dirB = path.join(f.root, 'library-b')
+  fs.mkdirSync(dirB)
+  fs.copyFileSync(f.videoPath, path.join(dirB, 'clip.mp4'))
+
+  const result = await f.remap(f.dirA, dirB)
+  assert.equal(result.state, 'blocked')
+  assert.equal(result.migratedCount, 0)
+  assert.deepEqual(result.unmatched, [{ path: latePath, name: 'late.mp4' }])
+
+  // Committing here would point the folders at B while late.mp4 is still only
+  // in A: the next scan would take it for gone and drop its row, and the
+  // orphan cleanup could then erase its records for good. So nothing moved.
+  const data = f.readState()
+  assert.equal(data.videoMeta[f.id].rating, 5, 'the record is still keyed by the old id')
+  assert.deepEqual(data.scanPaths, [f.dirA], 'the configured folders still point at the old location')
+  let snapshot = f.snapshot()
+  assert.equal(snapshot[f.id].path, f.videoPath)
+  assert.equal(snapshot[lateId].path, latePath, 'the late file keeps its row')
+  // An ordinary rescan in the meantime sees both files where they are.
+  assert.equal(await apiList(f), 2, 'the late file is still listed from the old location')
+  snapshot = f.snapshot()
+  assert.equal(snapshot[lateId]?.path, latePath, 'a rescan must not take the late file for gone')
+
+  // The copy finishes; the same remap now goes through whole.
+  fs.copyFileSync(latePath, path.join(dirB, 'late.mp4'))
+  const done = await f.remap(f.dirA, dirB)
+  assert.equal(done.state, 'done')
+  assert.equal(done.migratedCount, 2)
+  assert.deepEqual(done.unmatched, [])
+  assertLibraryFollowed(f, f.id, generateVideoId(path.join(dirB, 'clip.mp4')), faceId, path.join(dirB, 'clip.mp4'), dirB)
+})
+
+test('force commits the videos that are there and reports the rest', async t => {
+  // The files that are missing are not coming — the folder was renamed after
+  // some videos were deleted. The user says so with force; what is there
+  // moves, and the missing ones keep their old records to be dealt with in
+  // the orphan report.
   const f = await fixture(t)
   seedLibraryData(f)
   // A ghost snapshot row whose file exists nowhere: planting it directly into
@@ -310,7 +357,7 @@ test('files that never made it to the new location are reported, not guessed at'
   const newPath = path.join(dirB, 'clip.mp4')
   const newId = generateVideoId(newPath)
 
-  const result = await f.remap(f.dirA, dirB)
+  const result = await f.remap(f.dirA, dirB, { force: true })
   assert.equal(result.state, 'done')
   assert.equal(result.migratedCount, 1)
   assert.deepEqual(result.unmatched, [{ path: ghostPath, name: 'ghost.mp4' }])
@@ -318,12 +365,60 @@ test('files that never made it to the new location are reported, not guessed at'
   const snapshot = f.snapshot()
   assert.equal(snapshot[newId].path, newPath, 'the real file migrated')
   assert.equal(snapshot.v_ghostrow.path, ghostPath, 'the ghost row stays untouched for manual recovery')
+  assert.deepEqual(f.readState().scanPaths, [dirB])
 })
+
+test('after a forced remap the records left behind are what the orphan report lists', async t => {
+  // The cost of force, pinned because the dialog states it: the video that
+  // was not there keeps its record under its old id and is listed as an
+  // orphan at once — it sits outside every configured folder now. A file
+  // that arrives afterwards is a new video; nothing pairs it with the record.
+  const f = await fixture(t)
+  seedLibraryData(f)
+  const latePath = path.join(f.dirA, 'late.mp4')
+  fs.writeFileSync(latePath, Buffer.alloc(1024, 3))
+  const lateId = generateVideoId(latePath)
+  await apiList(f)
+  const seeded = f.readState()
+  seeded.videoMeta[lateId] = { rating: 3, country: '', scene: '', person: '', duration: 100 }
+  f.server.state.setState(seeded)
+  const dirB = path.join(f.root, 'library-b')
+  fs.mkdirSync(dirB)
+  fs.copyFileSync(f.videoPath, path.join(dirB, 'clip.mp4'))
+
+  const result = await f.remap(f.dirA, dirB, { force: true })
+  assert.equal(result.state, 'done')
+  assert.deepEqual(result.unmatched, [{ path: latePath, name: 'late.mp4' }])
+  const orphans = await f.api('GET', '/api/library/orphans')
+  assert.deepEqual(
+    orphans.entries.map(entry => [entry.id, entry.name, entry.kinds]),
+    [[lateId, 'late.mp4', ['meta']]],
+    'the orphan report names the video and nothing else',
+  )
+  assert.equal(f.readState().videoMeta[lateId].rating, 3, 'the record itself is untouched, for the user to deal with')
+
+  // The file turns up at the new location after the folders were moved.
+  const lateAtB = path.join(dirB, 'late.mp4')
+  fs.copyFileSync(latePath, lateAtB)
+  const listed = await f.api('GET', '/api/videos?limit=500')
+  assert.deepEqual(
+    listed.videos.map(video => video.id).sort(),
+    [generateVideoId(lateAtB), generateVideoId(path.join(dirB, 'clip.mp4'))].sort(),
+    'both files are listed from the new location, the late one under a new id',
+  )
+  assert.equal(f.readState().videoMeta[generateVideoId(lateAtB)]?.rating, undefined, 'it comes in as a new video, without the old rating')
+  assert.equal(f.readState().videoMeta[lateId].rating, 3, 'and the old record stays where it was')
+})
+
+// The number of videos /api/videos lists right now.
+async function apiList(f) {
+  return (await f.api('GET', '/api/videos?limit=500')).total
+}
 
 test('remap validates its inputs and stays host-only', async t => {
   const f = await fixture(t)
   fs.mkdirSync(path.join(f.root, 'library-z'))
-  const missing = await f.remap(f.dirA, path.join(f.root, 'nope'), 400)
+  const missing = await f.remap(f.dirA, path.join(f.root, 'nope'), { status: 400 })
   assert.match(missing.error ?? '', /does not exist/)
 
   const same = await f.server.request('POST', '/api/scan-paths/remap', {
@@ -332,7 +427,18 @@ test('remap validates its inputs and stays host-only', async t => {
   assert.equal(same.status, 400)
   assert.match(same.body.error, /must differ/)
 
-  const noEntries = await f.remap(path.join(f.root, 'never-scanned'), path.join(f.root, 'library-z'), 404)
+  // force is a decision, not a string: "yes", 1 and "false" are all refused.
+  const dirY = path.join(f.root, 'library-y')
+  fs.mkdirSync(dirY)
+  for (const force of ['yes', 1, 'false', null]) {
+    const typo = await f.server.request('POST', '/api/scan-paths/remap', {
+      body: { oldPrefix: f.dirA, newPrefix: dirY, force },
+    })
+    assert.equal(typo.status, 400, `${JSON.stringify(force)}: ${typo.text}`)
+    assert.match(typo.body.error, /force must be true or false/)
+  }
+
+  const noEntries = await f.remap(path.join(f.root, 'never-scanned'), path.join(f.root, 'library-z'), { status: 404 })
   assert.match(noEntries.error ?? '', /No library entries/)
 
   const lan = await f.server.request('POST', '/api/scan-paths/remap', {

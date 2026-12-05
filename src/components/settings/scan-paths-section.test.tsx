@@ -446,31 +446,144 @@ describe('ScanPathsSection remap', () => {
     expect(await within(dialog).findByText('Remapped 2 of 2 video(s) to the new location.')).toBeInTheDocument()
     await userEvent.click(within(dialog).getByRole('button', { name: 'Done' }))
     await waitFor(() => expect(mocks.onAdd).toHaveBeenCalledWith('D:\\Picked'))
-    expect(mocks.startScanPathRemap).toHaveBeenCalledWith(LOCAL, 'D:\\Picked')
+    expect(mocks.startScanPathRemap).toHaveBeenCalledWith(LOCAL, 'D:\\Picked', false)
   })
 
-  it('shows progress, the files left behind, then the verdict', async () => {
+  it('stops at blocked when videos are missing and forces only when asked', async () => {
+    // A job that finds videos missing at the new location commits nothing.
+    // The dialog says so, and the second attempt is the user's own word.
+    const missing = [{ path: 'D:\\old\\x.mp4', name: 'x.mp4' }]
     mocks.startScanPathRemap.mockResolvedValue({ jobId: 'j1' })
-    mocks.pollScanPathRemap
-      .mockResolvedValueOnce({
-        state: 'running',
-        migratedCount: 1,
-        total: 3,
-        current: 'b.mp4',
-        unmatched: [{ path: 'D:\\new\\x.mp4', name: 'x.mp4' }],
-      })
-      .mockResolvedValue({ state: 'done', migratedCount: 3, total: 3, unmatched: [] })
+    mocks.pollScanPathRemap.mockResolvedValue({ state: 'blocked', total: 3, migratedCount: 0, current: null, unmatched: missing })
     renderSection([LOCAL])
 
     const dialog = await openRemap()
     await pickNewLocation(dialog)
     await userEvent.click(within(dialog).getByRole('button', { name: /^Remap$/ }))
 
+    expect(await within(dialog).findByText('Not remapped yet: 1 of 3 video(s) were not found at the new location.')).toBeInTheDocument()
+    expect(within(dialog).getByText(/Nothing has been changed\. Finish copying or restoring the folder, then check again\./)).toBeInTheDocument()
+    expect(within(dialog).getByTitle('D:\\old\\x.mp4')).toHaveTextContent('x.mp4')
+    expect(mocks.startScanPathRemap).toHaveBeenCalledTimes(1)
+    expect(mocks.onAdd).not.toHaveBeenCalled()
+
+    mocks.startScanPathRemap.mockResolvedValue({ jobId: 'j2' })
+    mocks.pollScanPathRemap.mockResolvedValue({ state: 'done', total: 3, migratedCount: 2, current: null, unmatched: missing })
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Remap the 2 found' }))
+
+    expect(mocks.startScanPathRemap).toHaveBeenLastCalledWith(LOCAL, 'D:\\Picked', true)
+    expect(await within(dialog).findByText('Remapped 2 of 3 video(s) to the new location.')).toBeInTheDocument()
+    // What became of the ones left behind, said plainly: the orphan report is
+    // where they end up, not another remap.
+    expect(within(dialog).getByText(/Their records stay under the old path and are listed in the orphan report/)).toBeInTheDocument()
+    expect(within(dialog).getByText(/they come in as new videos without their metadata/)).toBeInTheDocument()
+  })
+
+  it('checks again from the blocked panel without forcing', async () => {
+    // The copy is finished while the dialog stays open: one click re-runs the
+    // plain remap against the folder that is already picked.
+    mocks.startScanPathRemap.mockResolvedValueOnce({ jobId: 'j1' }).mockResolvedValueOnce({ jobId: 'j2' })
+    mocks.pollScanPathRemap
+      .mockResolvedValueOnce({ state: 'blocked', total: 2, migratedCount: 0, current: null, unmatched: [{ path: 'D:\\old\\x.mp4', name: 'x.mp4' }] })
+      .mockResolvedValue({ state: 'done', total: 2, migratedCount: 2, current: null, unmatched: [] })
+    renderSection([LOCAL])
+
+    const dialog = await openRemap()
+    await pickNewLocation(dialog)
+    await userEvent.click(within(dialog).getByRole('button', { name: /^Remap$/ }))
+    await within(dialog).findByText('Not remapped yet: 1 of 2 video(s) were not found at the new location.')
+
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Check again' }))
+
+    expect(mocks.startScanPathRemap).toHaveBeenLastCalledWith(LOCAL, 'D:\\Picked', false)
+    expect(await within(dialog).findByText('Remapped 2 of 2 video(s) to the new location.')).toBeInTheDocument()
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Done' }))
+    await waitFor(() => expect(mocks.onAdd).toHaveBeenCalledWith('D:\\Picked'))
+  })
+
+  it('cancels out of blocked without refreshing anything', async () => {
+    mocks.startScanPathRemap.mockResolvedValue({ jobId: 'j1' })
+    mocks.pollScanPathRemap.mockResolvedValue({
+      state: 'blocked', total: 2, migratedCount: 0, current: null, unmatched: [{ path: 'D:\\old\\x.mp4', name: 'x.mp4' }],
+    })
+    renderSection([LOCAL])
+
+    const dialog = await openRemap()
+    await pickNewLocation(dialog)
+    await userEvent.click(within(dialog).getByRole('button', { name: /^Remap$/ }))
+    await within(dialog).findByText('Not remapped yet: 1 of 2 video(s) were not found at the new location.')
+
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /Re-attach/ })).not.toBeInTheDocument())
+    expect(mocks.onAdd).not.toHaveBeenCalled()
+    expect(mocks.startScanPathRemap).toHaveBeenCalledTimes(1)
+  })
+
+  it('offers no forced remap when none of the videos is at the new location', async () => {
+    mocks.startScanPathRemap.mockResolvedValue({ jobId: 'j1' })
+    mocks.pollScanPathRemap.mockResolvedValue({
+      state: 'blocked', total: 2, migratedCount: 0, current: null,
+      unmatched: [{ path: 'D:\\old\\x.mp4', name: 'x.mp4' }, { path: 'D:\\old\\y.mp4', name: 'y.mp4' }],
+    })
+    renderSection([LOCAL])
+
+    const dialog = await openRemap()
+    await pickNewLocation(dialog)
+    await userEvent.click(within(dialog).getByRole('button', { name: /^Remap$/ }))
+
+    expect(await within(dialog).findByText('None of the 2 recorded video(s) is at the new location.')).toBeInTheDocument()
+    // Nothing to commit, so nothing to force: a retry and a way out only.
+    expect(within(dialog).queryByRole('button', { name: /Remap the/ })).not.toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: 'Check again' })).toBeEnabled()
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Close' }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /Re-attach/ })).not.toBeInTheDocument())
+    expect(mocks.onAdd).not.toHaveBeenCalled()
+  })
+
+  it('keeps the blocked panel and re-arms the button when the forced start is refused', async () => {
+    mocks.startScanPathRemap
+      .mockResolvedValueOnce({ jobId: 'j1' })
+      .mockRejectedValueOnce(new Error('a remap is already running'))
+    mocks.pollScanPathRemap.mockResolvedValue({
+      state: 'blocked', total: 3, migratedCount: 0, current: null, unmatched: [{ path: 'D:\\old\\x.mp4', name: 'x.mp4' }],
+    })
+    renderSection([LOCAL])
+
+    const dialog = await openRemap()
+    await pickNewLocation(dialog)
+    await userEvent.click(within(dialog).getByRole('button', { name: /^Remap$/ }))
+    await within(dialog).findByText('Not remapped yet: 1 of 3 video(s) were not found at the new location.')
+
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Remap the 2 found' }))
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('a remap is already running', 'error'))
+
+    expect(within(dialog).getByRole('button', { name: 'Remap the 2 found' })).toBeEnabled()
+    expect(within(dialog).getByRole('button', { name: 'Check again' })).toBeEnabled()
+    expect(within(dialog).getByText('Not remapped yet: 1 of 3 video(s) were not found at the new location.')).toBeInTheDocument()
+  })
+
+  it('shows progress, the files left behind, then the verdict', async () => {
+    // Only a forced job moves while videos are missing, so that is the path:
+    // blocked first, then the migrations, then the verdict with the rest.
+    const missing = [{ path: 'D:\\new\\x.mp4', name: 'x.mp4' }]
+    mocks.startScanPathRemap.mockResolvedValueOnce({ jobId: 'j1' }).mockResolvedValueOnce({ jobId: 'j2' })
+    mocks.pollScanPathRemap
+      .mockResolvedValueOnce({ state: 'blocked', total: 3, migratedCount: 0, current: null, unmatched: missing })
+      .mockResolvedValueOnce({ state: 'migrating', migratedCount: 1, total: 3, current: 'b.mp4', unmatched: missing })
+      .mockResolvedValue({ state: 'done', migratedCount: 2, total: 3, current: null, unmatched: missing })
+    renderSection([LOCAL])
+
+    const dialog = await openRemap()
+    await pickNewLocation(dialog)
+    await userEvent.click(within(dialog).getByRole('button', { name: /^Remap$/ }))
+    await within(dialog).findByText('Not remapped yet: 1 of 3 video(s) were not found at the new location.')
+
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Remap the 2 found' }))
     expect(await within(dialog).findByText('Remapping 1/3 — b.mp4…')).toBeInTheDocument()
     expect(within(dialog).getByText(/1 file\(s\) were not found at the new location/)).toBeInTheDocument()
     expect(within(dialog).getByTitle('D:\\new\\x.mp4')).toHaveTextContent('x.mp4')
     // The next poll lands 800ms later.
-    expect(await within(dialog).findByText('Remapped 3 of 3 video(s) to the new location.', {}, { timeout: 3000 }))
+    expect(await within(dialog).findByText('Remapped 2 of 3 video(s) to the new location.', {}, { timeout: 3000 }))
       .toBeInTheDocument()
   })
 

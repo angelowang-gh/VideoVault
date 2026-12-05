@@ -216,21 +216,31 @@ function RemapDialog({
   const [jobId, setJobId] = useState<string | null>(null)
   const [progress, setProgress] = useState<Awaited<ReturnType<typeof api.pollScanPathRemap>> | null>(null)
   const [busy, setBusy] = useState(false)
+  // True while a forced second attempt is on its way to the server; the
+  // blocked panel stays up (with its button disabled) until it answers.
+  const [forcing, setForcing] = useState(false)
 
-  const start = async () => {
-    if (busy || !target) return
+  // `force` commits the videos that are at the new location even though
+  // others are not; the server refuses to do that on a plain request. `busy`
+  // is cleared when a job ends, so a blocked job leaves the second start open.
+  const start = async (force = false) => {
+    if (!target || busy || forcing) return
     setBusy(true)
+    if (force) setForcing(true)
     try {
-      const { jobId: id } = await api.startScanPathRemap(scanPath, target)
+      const { jobId: id } = await api.startScanPathRemap(scanPath, target, force)
       setJobId(id)
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Failed to start the remap', 'error')
       setBusy(false)
+      setForcing(false)
     }
   }
 
   // Poll the job until a terminal state; the server keeps the result for a
-  // few minutes, so a slow reader still gets the verdict.
+  // few minutes, so a slow reader still gets the verdict. 'blocked' is one:
+  // the user has to finish the move or say "force" before anything happens,
+  // so the job ends there with a second start still possible.
   useEffect(() => {
     if (!jobId) return
     let cancelled = false
@@ -239,7 +249,11 @@ function RemapDialog({
         const next = await api.pollScanPathRemap(jobId)
         if (cancelled) return
         setProgress(next)
-        if (next.state === 'done' || next.state === 'failed') return
+        if (next.state === 'done' || next.state === 'failed' || next.state === 'blocked') {
+          setBusy(false)
+          setForcing(false)
+          return
+        }
       } catch { /* transient — keep polling */ }
       if (!cancelled) setTimeout(() => void poll(), 800)
     }
@@ -248,6 +262,9 @@ function RemapDialog({
   }, [jobId])
 
   const finished = progress?.state === 'done' || progress?.state === 'failed'
+  // The videos the server did find at the new location while others are
+  // missing: what a forced remap would commit.
+  const found = progress ? progress.total - progress.unmatched.length : 0
   const close = async () => {
     if (progress?.state === 'done') {
       // The server already swapped the configured folders; refresh the store
@@ -303,6 +320,39 @@ function RemapDialog({
               <Button variant="outline" size="sm" className="h-8 px-3 text-xs" onClick={() => void close()}>Close</Button>
             </div>
           </>
+        ) : progress.state === 'blocked' ? (
+          <>
+            <p role="status" className="mt-2 text-xs text-foreground">
+              {found === 0
+                ? `None of the ${progress.total} recorded video(s) is at the new location.`
+                : `Not remapped yet: ${progress.unmatched.length} of ${progress.total} video(s) were not found at the new location.`}
+            </p>
+            <div className="mt-2 max-h-32 space-y-1 overflow-y-auto scrollbar-thin rounded-lg border border-dashed border-border p-2">
+              <p className="text-[11px] text-muted-foreground">
+                Nothing has been changed. Finish copying or restoring the folder, then check again.
+                {found > 0 && ' Or continue with the videos that are there: the others keep their old records and are listed in the orphan report. If those files turn up later, they come in as new videos without their tags, ratings or progress.'}
+              </p>
+              {progress.unmatched.map(entry => (
+                <p key={entry.path} className="break-all text-[11px] text-muted-foreground" title={entry.path}>{entry.name}</p>
+              ))}
+            </div>
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              <Button variant="outline" size="sm" className="h-8 px-3 text-xs" onClick={onClose}>{found > 0 ? 'Cancel' : 'Close'}</Button>
+              {/* A plain retry from where the user stands: the folder is picked,
+                  only the files have to arrive. Closing the dialog to start
+                  over costs a trip through the folder picker. */}
+              <Button variant="outline" size="sm" className="h-8 px-3 text-xs" disabled={busy || forcing} onClick={() => void start()}>
+                {busy && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}
+                Check again
+              </Button>
+              {found > 0 && (
+                <Button size="sm" className="h-8 px-3 text-xs" disabled={forcing} onClick={() => void start(true)}>
+                  {forcing && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}
+                  Remap the {found} found
+                </Button>
+              )}
+            </div>
+          </>
         ) : (
           <>
             <p className="mt-2 text-xs text-foreground" role="status">
@@ -313,9 +363,9 @@ function RemapDialog({
             {progress.unmatched.length > 0 && (
               <div className="mt-2 max-h-32 space-y-1 overflow-y-auto scrollbar-thin rounded-lg border border-dashed border-border p-2">
                 <p className="text-[11px] text-muted-foreground">
-                  {progress.unmatched.length} file(s) were not found at the new location and keep their old
-                  records — move them there (or restore the folder) and remap again, or clean them up via the
-                  orphan report.
+                  {progress.unmatched.length} file(s) were not found at the new location. Their records stay under the old
+                  {' '}path and are listed in the orphan report, where they can be cleaned up; should those files turn up
+                  {' '}later, they come in as new videos without their metadata.
                 </p>
                 {progress.unmatched.map(entry => (
                   <p key={entry.path} className="break-all text-[11px] text-muted-foreground" title={entry.path}>{entry.name}</p>

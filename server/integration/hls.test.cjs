@@ -135,7 +135,8 @@ async function startServer(tempRoot) {
 // A real HEVC MP4: a codec most browsers cannot decode, in a container they
 // otherwise understand — the exact case that used to end at the fallback panel.
 // 30s long so a live transcode stays in flight long enough to observe it.
-function makeHevcMp4(dir, name, size = '1280x720') {
+// `extra` appends encoder options (the fingerprint tests add a title).
+function makeHevcMp4(dir, name, size = '1280x720', extra = []) {
   const out = path.join(dir, name)
   const result = spawnSync(ffmpegPath, [
     '-hide_banner', '-loglevel', 'error', '-y',
@@ -145,6 +146,7 @@ function makeHevcMp4(dir, name, size = '1280x720') {
     '-f', 'lavfi', '-i', 'sine=duration=30:frequency=440',
     '-c:v', 'libx265', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-tag:v', 'hvc1',
     '-c:a', 'aac', '-shortest', '-movflags', '+faststart',
+    ...extra,
     '-f', 'mp4', out,
   ], { timeout: 120000 })
   assert.equal(result.status, 0, `ffmpeg could not generate the test HEVC MP4: ${result.stderr}`)
@@ -209,7 +211,7 @@ function makeH264Mp4(dir, name, size = '1280x720') {
   return out
 }
 
-async function fixture(t, files, { dualAudio = false, embeddedSubtitles = false, native = false, size = '1280x720' } = {}) {
+async function fixture(t, files, { dualAudio = false, embeddedSubtitles = false, native = false, size = '1280x720', extra = [] } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-hls-'))
   let server
   t.after(async () => {
@@ -225,7 +227,7 @@ async function fixture(t, files, { dualAudio = false, embeddedSubtitles = false,
   for (const name of files) {
     if (name.endsWith('.mp4')) {
       const seedName = `seed-${Math.random().toString(36).slice(2)}.mp4`
-      make(os.tmpdir(), seedName, size)
+      make(os.tmpdir(), seedName, size, extra)
       fs.copyFileSync(path.join(os.tmpdir(), seedName), path.join(dirA, name))
       fs.rmSync(path.join(os.tmpdir(), seedName), { force: true })
     } else fs.writeFileSync(path.join(dirA, name), Buffer.alloc(2048, 7))
@@ -429,6 +431,82 @@ test('replacing the source file in place invalidates the finished ladder', async
   const done = await waitForHlsDone(f.server, id)
   assert.equal(done.error, undefined)
   assert.match(fs.readFileSync(path.join(dir, 'v0', 'index.m3u8'), 'utf8'), /#EXT-X-ENDLIST/)
+})
+
+// The two tests below need a replacement with the same size AND the same
+// timestamps as the original — what robocopy, rsync -t, cp -p and `touch -r`
+// all produce. Two encodes of one source that differ only in a metadata
+// string of equal length are different files of identical size, and both are
+// videos ffmpeg reads. With +faststart the title sits in the moov box near
+// the head of the file, inside the sampled span.
+const TITLE_A = ['-metadata', 'title=aaaa']
+const TITLE_B = ['-metadata', 'title=bbbb']
+
+test('a replacement that keeps the size and the timestamps is still detected', async t => {
+  const f = await fixture(t, ['clip.mp4'], { extra: TITLE_A })
+  const srcPath = path.join(f.dirA, 'clip.mp4')
+  const id = generateVideoId(srcPath)
+  const dir = path.join(f.dataDir, 'hls', id)
+
+  assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)).status, 200)
+  await waitForHlsDone(f.server, id)
+  const stampBefore = JSON.parse(fs.readFileSync(path.join(dir, 'source.json'), 'utf8'))
+  assert.equal(stampBefore.version, 4)
+  assert.match(stampBefore.sample, /^[0-9a-f]{64}$/, 'the stamp carries the content sample')
+  const previousSegments = fs.readdirSync(path.join(dir, 'v0')).filter(name => name.endsWith('.ts'))
+  assert.ok(previousSegments.length > 0)
+
+  const before = fs.statSync(srcPath)
+  const replacement = makeHevcMp4(os.tmpdir(), `replacement-${process.pid}.mp4`, '1280x720', TITLE_B)
+  assert.equal(fs.statSync(replacement).size, before.size, 'the replacement is the same size as the original')
+  fs.copyFileSync(replacement, srcPath)
+  fs.rmSync(replacement, { force: true })
+  fs.utimesSync(srcPath, before.atimeMs / 1000, before.mtimeMs / 1000)
+  const after = fs.statSync(srcPath)
+  assert.equal(after.size, before.size)
+  assert.equal(Math.round(after.mtimeMs), Math.round(before.mtimeMs), 'the timestamps are the ones the stamp holds')
+
+  const replaced = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
+  assert.equal(replaced.status, 200, replaced.text)
+  const stampAfter = JSON.parse(fs.readFileSync(path.join(dir, 'source.json'), 'utf8'))
+  assert.equal(stampAfter.size, stampBefore.size)
+  assert.equal(stampAfter.mtimeMs, stampBefore.mtimeMs, 'size and mtime alone would have matched')
+  assert.notEqual(stampAfter.sample, stampBefore.sample, 'the content sample is what tells the files apart')
+  for (const name of previousSegments) {
+    assert.ok(!fs.existsSync(path.join(dir, 'v0', name)), 'segments of the replaced video must not be served')
+  }
+  const done = await waitForHlsDone(f.server, id)
+  assert.equal(done.error, undefined)
+  assert.match(fs.readFileSync(path.join(dir, 'v0', 'index.m3u8'), 'utf8'), /#EXT-X-ENDLIST/)
+})
+
+test('an identical copy that keeps the timestamps still reuses the ladder', async t => {
+  const f = await fixture(t, ['clip.mp4'])
+  const srcPath = path.join(f.dirA, 'clip.mp4')
+  const id = generateVideoId(srcPath)
+  const dir = path.join(f.dataDir, 'hls', id)
+
+  assert.equal((await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)).status, 200)
+  await waitForHlsDone(f.server, id)
+  const stampPath = path.join(dir, 'source.json')
+  const stampBefore = fs.readFileSync(stampPath, 'utf8')
+  const stampWritten = fs.statSync(stampPath).mtimeMs
+  const segments = fs.readdirSync(path.join(dir, 'v0')).filter(name => name.endsWith('.ts')).sort()
+
+  // The same bytes written back over the file — a restore from a backup that
+  // kept the timestamps — is not a replacement.
+  const before = fs.statSync(srcPath)
+  const copy = `${srcPath}.copy`
+  fs.copyFileSync(srcPath, copy)
+  fs.copyFileSync(copy, srcPath)
+  fs.rmSync(copy, { force: true })
+  fs.utimesSync(srcPath, before.atimeMs / 1000, before.mtimeMs / 1000)
+
+  const again = await f.server.request('GET', `/video-stream/${id}/hls/master.m3u8`)
+  assert.equal(again.status, 200, again.text)
+  assert.equal(fs.readFileSync(stampPath, 'utf8'), stampBefore, 'the stamp is unchanged: nothing was re-transcoded')
+  assert.equal(fs.statSync(stampPath).mtimeMs, stampWritten)
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'v0')).filter(name => name.endsWith('.ts')).sort(), segments)
 })
 
 test('changing the transcode settings invalidates the finished ladder', async t => {

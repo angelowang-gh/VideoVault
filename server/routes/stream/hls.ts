@@ -1,3 +1,4 @@
+import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import { spawn } from 'child_process'
@@ -196,8 +197,16 @@ export function hlsLadderCompleted(videoId: string): boolean {
 // place keeps the id. The stamp written next to the ladder records what the
 // bytes were and which settings produced them; a mismatch means the cached VOD
 // describes a different video and must never be served.
-export const HLS_CACHE_VERSION = 3
+//
+// v4 added the content sample. A v3 stamp held size and mtime and nothing
+// else about the bytes, and both survive a copy that keeps timestamps or a
+// `touch -r` — so a same-size replacement kept being served as the old
+// transcode. v3 ladders are invalid by version alone and are rebuilt on
+// their next play, once.
+export const HLS_CACHE_VERSION = 4
 export const HLS_FINGERPRINT_FILE = 'source.json'
+// How much of each end of the source file is hashed into the stamp.
+export const HLS_SAMPLE_BYTES = 64 * 1024
 // Bump whenever the rung policy changes: old ladders then fail the fingerprint
 // check and are rebuilt instead of serving a layout the player no longer expects.
 // v2 ("one run per audio track") ladders are invalid by version alone.
@@ -207,6 +216,9 @@ export interface HlsSourceFingerprint {
   version: number
   size: number
   mtimeMs: number
+  // SHA-256 of the file's first and last HLS_SAMPLE_BYTES (of the whole file
+  // when it is shorter). The one field that tells two different files apart.
+  sample: string
   encoder: string
   quality: number
   // How many rungs a software transcode encoded. The ladder's shape is part of
@@ -219,14 +231,54 @@ export interface HlsSourceFingerprint {
   ladder: string
 }
 
+// Size and mtime are a file's label, not its identity: every copy tool worth
+// using carries the timestamps along (robocopy, rsync -t, cp -p), and
+// `touch -r` sets them by hand. A replacement can therefore keep both while
+// the bytes differ. The two ends of the file are where a container keeps what
+// separates two encodes of one source — headers, codec parameters, the index
+// — and reading them costs two short reads, where hashing a multi-gigabyte
+// file on every play request would not be affordable. What this cannot see is
+// a change confined to the middle of the file, which no re-encode produces.
+export function hlsSourceSample(srcPath: string, size: number): string | null {
+  let fd: number
+  try {
+    fd = fs.openSync(srcPath, 'r')
+  } catch {
+    return null
+  }
+  try {
+    const span = Math.min(size, HLS_SAMPLE_BYTES)
+    const hash = crypto.createHash('sha256')
+    const read = (position: number, length: number): boolean => {
+      const chunk = Buffer.alloc(length)
+      if (fs.readSync(fd, chunk, 0, length, position) !== length) return false
+      hash.update(chunk)
+      return true
+    }
+    // A file no longer than two spans is hashed whole; anything larger is
+    // read head first, then tail.
+    if (size <= span * 2) return read(0, size) ? hash.digest('hex') : null
+    return read(0, span) && read(size - span, span) ? hash.digest('hex') : null
+  } catch {
+    return null
+  } finally {
+    try { fs.closeSync(fd) } catch { /* nothing left to close */ }
+  }
+}
+
 export function expectedHlsFingerprint(srcPath: string, audioTracks: number): HlsSourceFingerprint | null {
   try {
     const stat = fs.statSync(srcPath)
+    const sample = hlsSourceSample(srcPath, stat.size)
+    // Bytes that cannot be read are no identity: no stamp at all rather than
+    // one that would vouch for a file nobody can tell apart from another.
+    if (sample === null) return null
     const data = loadData()
     return {
       version: HLS_CACHE_VERSION,
       size: stat.size,
       mtimeMs: Math.round(stat.mtimeMs),
+      sample,
       encoder: data.convertEncoder ?? 'auto',
       quality: data.convertQuality ?? 19,
       softwareRungs: data.convertSoftwareRungs ?? SOFTWARE_LADDER_DEFAULT_RUNGS,
@@ -243,6 +295,7 @@ export function readHlsFingerprint(dir: string): HlsSourceFingerprint | null {
     const parsed = JSON.parse(fs.readFileSync(path.join(dir, HLS_FINGERPRINT_FILE), 'utf8')) as Partial<HlsSourceFingerprint>
     if (parsed.version !== HLS_CACHE_VERSION
       || typeof parsed.size !== 'number' || typeof parsed.mtimeMs !== 'number'
+      || typeof parsed.sample !== 'string'
       || typeof parsed.encoder !== 'string' || typeof parsed.quality !== 'number'
       || typeof parsed.softwareRungs !== 'number' || typeof parsed.audioTracks !== 'number'
       || typeof parsed.ladder !== 'string') return null
@@ -257,6 +310,7 @@ export function sameFingerprint(actual: HlsSourceFingerprint | null, expected: H
   return actual.version === expected.version
     && actual.size === expected.size
     && actual.mtimeMs === expected.mtimeMs
+    && actual.sample === expected.sample
     && actual.encoder === expected.encoder
     && actual.quality === expected.quality
     && actual.softwareRungs === expected.softwareRungs

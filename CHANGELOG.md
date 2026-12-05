@@ -50,6 +50,16 @@
 
 ### Changed
 
+- **The server's test hooks are no longer in the production entry.** 162 lines
+  of `module.exports.__test = { … }` sat in `server/index.ts`, next to imports
+  only they used. They are built by `server/test-hooks.ts` now and registered
+  from the entry's CommonJS guard alone — the branch the packaged app never
+  takes, since it runs the entry as ESM under `"type": "module"`. The entry
+  went from 829 to 652 lines and imports what it uses. A test boots the bundle
+  both ways: with no `module` at all, as production does, and with the one the
+  harness provides. `linkableAllowedHosts()` in `core/access.ts` is gone too —
+  defined, exported, never called.
+
 - **Settings is split into Common and Advanced.** The panel used to stack all
   sixteen sections on one long page, which buried the four things a new user
   actually needs. It now opens on Common — Video Folders, Appearance &
@@ -138,6 +148,30 @@
 
 ### Fixed
 
+- **The HLS cache stamp reads the file, not its label.** `source.json` beside a
+  finished ladder recorded size, mtime and the encoder settings, and nothing
+  about the bytes. Every copy tool worth using carries timestamps along
+  (robocopy, `rsync -t`, `cp -p`) and `touch -r` sets them by hand, so a file
+  replaced in place at the same size kept being served as the old transcode.
+  The stamp (version 4 now) carries a SHA-256 of the first and last 64 KiB of
+  the source — the whole file when it is no longer than 128 KiB. That is two
+  short reads per master-playlist request, where hashing a multi-gigabyte file
+  on every play would not be affordable. Every ladder written before this is
+  retired by its version alone and rebuilt once, on its next play. A source
+  that cannot be read yields no stamp, so nothing vouches for it. The limit,
+  stated: a change confined to the middle of a file is outside the sample, and
+  no re-encode produces one.
+- **A folder that is half copied no longer gets remapped.** The remap reported
+  the videos missing at the new location and went on to rewrite the configured
+  folders anyway; the next scan then took those videos for gone, and the
+  orphan cleanup — which scrubs the daily backups too — could erase their
+  records for good. A job with anything missing now ends `blocked`, with
+  nothing written. The dialog says what to do: finish the copy and check again
+  from where it stands. `force: true` ("Remap the N found") commits the videos
+  that are there; the others keep their records under the old id, are listed
+  in the orphan report at once, and should the files turn up later they come
+  in as new videos without their metadata — the dialog says that too, before
+  the click. `force` has to be the boolean: `"yes"` and `1` are a 400.
 - **A Windows recycle-bin operation took 10–25 seconds, and under load it
   failed.** Every delete ran three full PowerShell scans of the bin (quota,
   verification, and the restore's own search), each reading every `$I` record
@@ -383,6 +417,17 @@
 
 ### Tests
 
+- **Eleven mutations behind the HLS stamp and the remap's `blocked` state, all
+  caught.** Dropping the sample comparison, hashing nothing, and leaving the
+  cache version at 3 each fail a named test. The first cut of the stamp test
+  passed the version mutation: the stamp it wrote back lacked the sample as
+  well, so the missing field retired the ladder, not the version. It now
+  plants each defect on its own, beside a control that a matching stamp keeps
+  the ladder. Never blocking, always forcing, and taking a non-boolean `force`
+  fail the remap suite, which also pins what force costs the videos left
+  behind. Opening the CommonJS guard, or registering an empty hook object,
+  fails the hook contract. A dialog that never sends `force`, never treats
+  `blocked` as final, or sends it on "Check again" fails its component tests.
 - **Coverage counts every client module now, not only the components.** The
   Vitest gate measured `src/**/*.tsx` alone, which kept 37 client `.ts`
   modules — `api.ts`, `offline.ts`, the player hooks, the store's selectors —

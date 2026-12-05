@@ -335,8 +335,18 @@ app.delete('/api/scan-paths', (req, res) => {
 // location migrates its id with the same machinery a batch move uses, so
 // nothing detaches at all. Video files themselves are not touched — only ids,
 // the snapshot, the configured scan paths and the per-id disk caches move.
+//
+// A row whose file is NOT at the new location is reported, never guessed at,
+// and while there is one nothing is committed unless the request says
+// `force: true`. A missing file usually means the move is still running — a
+// copy half done, a folder half restored — and committing then would point
+// the scan paths at the new prefix while that file is still only at the old
+// one. The next scan would take it for gone and drop its snapshot row, after
+// which the orphan cleanup (which scrubs the daily backups too) can erase its
+// records for good. Such a job ends as 'blocked' with the list of what is
+// missing; nothing has changed on disk or in the database.
 export interface ScanPathRemapJob {
-  state: 'planning' | 'migrating' | 'done' | 'failed'
+  state: 'planning' | 'blocked' | 'migrating' | 'done' | 'failed'
   total: number
   migratedCount: number
   current: string | null
@@ -362,9 +372,15 @@ app.post('/api/scan-paths/remap', (req, res) => {
     res.status(415).json({ success: false, error: 'A JSON request is required' })
     return
   }
-  const { oldPrefix, newPrefix } = req.body ?? {}
+  const { oldPrefix, newPrefix, force } = req.body ?? {}
   if (typeof oldPrefix !== 'string' || !oldPrefix.trim() || typeof newPrefix !== 'string' || !newPrefix.trim()) {
     res.status(400).json({ success: false, error: 'An oldPrefix and a newPrefix are required' })
+    return
+  }
+  // `force` commits the files that are there even when others are missing.
+  // It has to be said outright; anything that is not the boolean is a typo.
+  if (force !== undefined && typeof force !== 'boolean') {
+    res.status(400).json({ success: false, error: 'force must be true or false' })
     return
   }
   const resolvedOld = path.resolve(oldPrefix.trim())
@@ -412,7 +428,7 @@ app.post('/api/scan-paths/remap', (req, res) => {
     unmatched: [], error: null, finishedAt: null,
   }
   scanPathRemapJobs.set(jobId, job)
-  pumpScanPathRemap(job, resolvedOld, resolvedNew, candidates)
+  pumpScanPathRemap(job, resolvedOld, resolvedNew, candidates, force === true)
   res.status(202).json({ success: true, data: { started: true, jobId, total: candidates.length } })
 })
 
@@ -421,6 +437,7 @@ export function pumpScanPathRemap(
   resolvedOld: string,
   resolvedNew: string,
   candidates: Array<{ oldId: string; name: string; rel: string }>,
+  force = false,
 ): void {
   void (async () => {
     const data = loadData()
@@ -436,6 +453,13 @@ export function pumpScanPathRemap(
         } else {
           job.unmatched.push({ path: resolvedOld + candidate.rel, name: candidate.name })
         }
+      }
+      // A file not there yet means the move is not finished. Nothing is
+      // written until the caller says so with force: see the comment above
+      // ScanPathRemapJob for what a commit would cost the missing files.
+      if (job.unmatched.length > 0 && !force) {
+        job.state = 'blocked'
+        return
       }
       // Plain ids go to the lexicographically first path, matching how a
       // scanner resolves hash collisions; anything already claimed takes the

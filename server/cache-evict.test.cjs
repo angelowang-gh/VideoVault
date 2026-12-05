@@ -155,18 +155,12 @@ async function fixture(t) {
     fs.writeFileSync(path.join(hlsDir, 'v0', 'segaaa_00001.ts'), Buffer.alloc(512 * 1024, 0x47))
     // A finished ladder is only served when its source stamp still matches the
     // file on disk; planting without one made the server treat the cache as
-    // stale and re-transcode the (fake) fixture.
-    const stat = fs.statSync(f.videoPath)
-    fs.writeFileSync(path.join(hlsDir, 'source.json'), JSON.stringify({
-      version: 3,
-      size: stat.size,
-      mtimeMs: Math.round(stat.mtimeMs),
-      encoder: 'auto',
-      quality: 19,
-      softwareRungs: 1,
-      audioTracks: 1,
-      ladder: 'shared-audio-v1',
-    }))
+    // stale and re-transcode the (fake) fixture. The stamp is the server's own:
+    // its version and its content sample move together, and this fixture is
+    // about eviction, not about the stamp.
+    const stamp = server.state.hlsFingerprint(f.videoPath, 1)
+    assert.ok(stamp, 'the fixture file must yield a source stamp')
+    fs.writeFileSync(path.join(hlsDir, 'source.json'), JSON.stringify(stamp))
     const remuxFile = path.join(f.dataDir, 'remuxed', `${id}.mp4`)
     fs.mkdirSync(path.dirname(remuxFile), { recursive: true })
     fs.writeFileSync(remuxFile, Buffer.alloc(64 * 1024, 1))
@@ -219,9 +213,43 @@ test('playing a cache bumps its recency: the manifest serves and touches the dir
   const manifest = await f.server.request('GET', `/video-stream/${f.id}/hls/master.m3u8`)
   assert.equal(manifest.status, 200, manifest.text)
   assert.ok(manifest.text.includes('#EXTM3U'))
+  // The control for the stamp test below: a ladder whose stamp matches is
+  // left exactly where it was.
+  assert.ok(fs.existsSync(path.join(hlsDir, 'v0', 'segaaa_00000.ts')), 'a ladder with a matching stamp is kept')
 
   const fresh = fs.statSync(hlsDir).mtimeMs
   assert.ok(fresh > planted + 30 * 60 * 1000, 'serving the manifest must refresh the access stamp')
+})
+
+test('a stamp from before the content sample no longer vouches for the ladder', async t => {
+  // A v3 stamp holds size and mtime only, and both survive a copy that keeps
+  // its timestamps — so a ladder carrying one could still be an old
+  // transcode of a replaced file. It is discarded on first play instead of
+  // served, and rebuilt once.
+  const f = await fixture(t)
+  const { hlsDir } = f.plantCaches()
+  const stampFile = path.join(hlsDir, 'source.json')
+  const stamp = JSON.parse(fs.readFileSync(stampFile, 'utf8'))
+  assert.equal(stamp.version, 4)
+  assert.match(stamp.sample, /^[0-9a-f]{64}$/, 'the current stamp carries the content sample')
+  const plantedSegment = path.join(hlsDir, 'v0', 'segaaa_00000.ts')
+  assert.ok(fs.existsSync(plantedSegment))
+
+  // Complete in every other field, only the version is older: the version
+  // alone retires it. Every ladder on disk before this release has one.
+  fs.writeFileSync(stampFile, JSON.stringify({ ...stamp, version: 3 }))
+  const manifest = await f.server.request('GET', `/video-stream/${f.id}/hls/master.m3u8`)
+  assert.ok(!manifest.text.includes('v0/index.m3u8'), 'the stale ladder is not what answers')
+  assert.ok(!fs.existsSync(plantedSegment), 'the ladder an older stamp version vouched for is discarded, not served')
+
+  // And as v3 actually wrote it, with no sample at all.
+  const { sample, ...before } = stamp
+  assert.ok(sample)
+  const replanted = f.plantCaches()
+  fs.writeFileSync(stampFile, JSON.stringify({ ...before, version: 3 }))
+  const second = await f.server.request('GET', `/video-stream/${f.id}/hls/master.m3u8`)
+  assert.ok(!second.text.includes('v0/index.m3u8'), 'the stale ladder is not what answers')
+  assert.ok(!fs.existsSync(path.join(replanted.hlsDir, 'v0', 'segaaa_00000.ts')), 'a stamp without the sample is no stamp')
 })
 
 test('a zero limit disables eviction entirely', async t => {

@@ -438,15 +438,17 @@ export const api = {
     }>(`/videos/batch-move/progress?batchId=${encodeURIComponent(batchId)}`),
 
   // Scan path remap is a background job like batch move: 202 + progress poll.
-  startScanPathRemap: (oldPrefix: string, newPrefix: string) =>
+  // A video not at the new location blocks the job (state 'blocked', nothing
+  // changed) unless `force` says to remap the ones that are there.
+  startScanPathRemap: (oldPrefix: string, newPrefix: string, force = false) =>
     request<{ started: boolean; jobId: string; total: number }>('/scan-paths/remap', {
       method: 'POST',
-      body: JSON.stringify({ oldPrefix, newPrefix }),
+      body: JSON.stringify({ oldPrefix, newPrefix, force }),
     }),
 
   pollScanPathRemap: (jobId: string) =>
     request<{
-      state: 'planning' | 'migrating' | 'done' | 'failed'
+      state: 'planning' | 'blocked' | 'migrating' | 'done' | 'failed'
       total: number
       migratedCount: number
       current: string | null

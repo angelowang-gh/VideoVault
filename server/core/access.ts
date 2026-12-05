@@ -174,14 +174,6 @@ function allowedHostsSummary(): string[] {
   return [...computeAllowedHosts()].sort()
 }
 
-// The subset that can be turned into a working URL: `*.suffix` is a real
-// policy but not a real hostname, and a link like http://*.suffix:3001 is
-// nonsense. The host-block error page renders only these; the full list
-// stays available to the settings endpoint.
-function linkableAllowedHosts(): string[] {
-  return allowedHostsSummary().filter(host => !host.includes('*'))
-}
-
 // Metadata writes are also trusted from same-origin LAN clients: the SPA
 // served by this very server (a phone at http://192.168.x.x:3001) either sends
 // no Origin header (same-origin PUT) or one whose host matches the request's
@@ -269,4 +261,4 @@ function normalizeIp(value: string | undefined): string | null {
   return net.isIP(bare) !== 0 ? bare : null
 }
 
-export { isLocalControlRequest, isTrustedWriteRequest, hostAllowed, allowedHostsSummary, linkableAllowedHosts }
+export { isLocalControlRequest, isTrustedWriteRequest, hostAllowed, allowedHostsSummary }
