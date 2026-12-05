@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import type { VideoFile } from '@/lib/types'
 import { VideoPlayerPage } from './video-player'
 
@@ -9,12 +10,18 @@ const mocks = vi.hoisted(() => ({
   registryHas: vi.fn(),
   loadOfflinePlaybackUrl: vi.fn(),
   loadOfflineMeta: vi.fn(),
+  recordDeviceDownload: vi.fn(),
+  offlineSupported: true,
 }))
 
 vi.mock('@/lib/offline', () => ({
   loadOfflinePlaybackUrl: (...args: unknown[]) => mocks.loadOfflinePlaybackUrl(...args),
   loadOfflineMeta: (...args: unknown[]) => mocks.loadOfflineMeta(...args),
   registryHas: (...args: unknown[]) => mocks.registryHas(...args),
+  detectOfflinePlaybackSupport: () => ({ supported: mocks.offlineSupported }),
+}))
+vi.mock('@/lib/device-downloads', () => ({
+  recordDeviceDownload: (...args: unknown[]) => mocks.recordDeviceDownload(...args),
 }))
 
 const video = {
@@ -49,8 +56,14 @@ vi.mock('@/lib/store', () => ({
 
 vi.mock('@/lib/api', () => ({
   // The page probes several endpoints on mount; any of them may be added
-  // without breaking this smoke test.
-  api: new Proxy({}, { get: () => vi.fn().mockResolvedValue({}) }),
+  // without breaking this smoke test. The tracks are the exception: the
+  // page renders their arrays, so a re-render after they load needs the real
+  // shape rather than the bare {} every other call answers with.
+  api: new Proxy({}, {
+    get: (_target, name) => name === 'getPlaybackTracks'
+      ? vi.fn().mockResolvedValue({ subtitles: [], audio: [] })
+      : vi.fn().mockResolvedValue({}),
+  }),
   ApiError: class extends Error {},
   getSubtitleUrl: () => '/subtitle.vtt',
   getVideoStreamUrl: () => '/video-stream/v1',
@@ -119,6 +132,7 @@ vi.mock('./ui/toast', () => ({ toast: vi.fn() }))
 describe('VideoPlayerPage', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.offlineSupported = true
     // jsdom does not implement media playback.
     Object.defineProperty(window.HTMLMediaElement.prototype, 'play', {
       configurable: true,
@@ -136,6 +150,34 @@ describe('VideoPlayerPage', () => {
     expect(screen.getByRole('button', { name: 'Share' })).toBeInTheDocument()
     expect(document.querySelector('video')).not.toBeNull()
     expect(screen.getByText('Save an offline copy')).toBeInTheDocument()
+  })
+
+  // The header has two ways to take a file: the in-app copy ("Save an offline
+  // copy", where the engine can play one) and the plain download, which every
+  // engine has. The download is named for what it does and promises nothing
+  // about playing offline.
+  it('offers "Download to device" as a plain file and notes the download', async () => {
+    render(<VideoPlayerPage />)
+    const link = screen.getByRole('link', { name: 'Download to device' })
+    expect(link).toHaveAttribute('download', 'Sunrise.mp4')
+    expect(link).toHaveAttribute('href', '/video-stream/v1')
+    expect(link).not.toHaveAttribute('title', /offline/i)
+    // Next to "Save an offline copy" it is the secondary of the two.
+    expect(link.className).toContain('text-muted-foreground')
+
+    // jsdom has no navigation; stopping the default action keeps its console
+    // quiet while the click still reaches the page's own handler.
+    link.addEventListener('click', event => event.preventDefault())
+    await userEvent.click(link)
+    expect(mocks.recordDeviceDownload).toHaveBeenCalledWith(video)
+  })
+
+  it('makes the plain download the primary control where in-app copies are not offered', () => {
+    mocks.offlineSupported = false
+    render(<VideoPlayerPage />)
+    const link = screen.getByRole('link', { name: 'Download to device' })
+    expect(link.className).toContain('text-foreground')
+    expect(link.className).not.toContain('text-muted-foreground')
   })
 })
 

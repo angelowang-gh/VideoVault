@@ -66,4 +66,16 @@ describe('AppearanceSection', () => {
     render(<AppearanceSection />)
     expect(screen.getAllByRole('button', { name: 'appearance.system' })).toHaveLength(2)
   })
+
+  it('states the range of the language choice next to the choice', () => {
+    render(<AppearanceSection />)
+    // The dictionary is stubbed to its keys here; the wording itself is
+    // pinned in src/lib/i18n.test.ts. What matters in the markup: the note is
+    // inside the language block, above its buttons, and is not a label that
+    // would rename every button for assistive technology.
+    const note = screen.getByTestId('language-coverage')
+    expect(note).toHaveTextContent('appearance.languageNote')
+    expect(screen.getByRole('group', { name: 'appearance.language' })).not.toContainElement(note)
+    expect(note.compareDocumentPosition(screen.getByRole('group', { name: 'appearance.language' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
 })

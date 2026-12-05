@@ -173,6 +173,85 @@ describe('SettingsNav behaviour carried over', () => {
   })
 })
 
+describe('SettingsNav section sheet (phones)', () => {
+  // The rail is not rendered under md; the bar at the top of the content
+  // stands in for it. Same list, same rules — only the surface is different.
+  const trigger = () => screen.getByRole('button', { name: 'Section: Video Folders' })
+  const sheet = () => screen.getByRole('dialog', { name: 'Settings sections' })
+
+  it('names the section the page is showing on its bar', () => {
+    renderNav({ active: 'access' })
+    expect(screen.getByRole('button', { name: 'Section: Access Password' })).toBeInTheDocument()
+    // Nothing is open until it is asked for.
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('opens on the current section, and a pick jumps and closes it', async () => {
+    const onJump = vi.fn()
+    renderNav({ onJump })
+    await userEvent.click(trigger())
+
+    expect(sheet()).toHaveAttribute('aria-modal', 'true')
+    // It opens on where the page is, not at the top of the list.
+    expect(document.activeElement).toBe(within(sheet()).getByRole('button', { name: 'Video Folders' }))
+    expect(within(sheet()).getByRole('button', { name: 'Video Folders' })).toHaveAttribute('aria-current', 'true')
+
+    await userEvent.click(within(sheet()).getByRole('button', { name: 'Appearance & Language' }))
+    expect(onJump).toHaveBeenCalledWith('appearance')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    // Focus goes back to the bar rather than falling to the document.
+    expect(document.activeElement).toBe(trigger())
+  })
+
+  it('keeps the tier rule: nothing the page has not mounted, and the disclosure reports', async () => {
+    const { onToggleAdvanced } = renderNav()
+    await userEvent.click(trigger())
+
+    expect(within(sheet()).queryByRole('button', { name: 'Transcoding' })).not.toBeInTheDocument()
+    await userEvent.click(within(sheet()).getByRole('button', { name: 'Advanced' }))
+    expect(onToggleAdvanced).toHaveBeenCalledTimes(1)
+    // The sheet stays: the page answers the disclosure and the list grows in place.
+    expect(sheet()).toBeInTheDocument()
+  })
+
+  it('lists an Advanced section once the page has mounted it', async () => {
+    const onJump = vi.fn()
+    renderNav({ onJump, visibleIds: ALL, advancedOpen: true })
+    await userEvent.click(trigger())
+
+    await userEvent.click(within(sheet()).getByRole('button', { name: 'Transcoding' }))
+    expect(onJump).toHaveBeenCalledWith('transcoding')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('closes on Escape and on the backdrop without jumping', async () => {
+    const onJump = vi.fn()
+    const { container } = renderNav({ onJump })
+    await userEvent.click(trigger())
+    await userEvent.keyboard('{Escape}')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+    await userEvent.click(trigger())
+    await userEvent.click(container.querySelector('[aria-hidden="true"]')!)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(onJump).not.toHaveBeenCalled()
+  })
+
+  it('searches the way the rail does, and a hit reports the section', async () => {
+    const onJump = vi.fn()
+    const onSearch = vi.fn()
+    renderNav({ onJump, onSearch })
+    await userEvent.click(trigger())
+
+    await userEvent.type(within(sheet()).getByRole('searchbox'), 'password')
+    expect(within(sheet()).queryByRole('button', { name: 'Video Folders' })).not.toBeInTheDocument()
+    expect(onSearch).toHaveBeenLastCalledWith(['access'])
+    await userEvent.click(within(sheet()).getByRole('button', { name: 'Access Password' }))
+    expect(onJump).toHaveBeenCalledWith('access')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+})
+
 describe('NavSection', () => {
   it('gives the section the id the rail scrolls to', () => {
     render(<NavSection id="stats"><p>the stats</p></NavSection>)

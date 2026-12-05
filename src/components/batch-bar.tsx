@@ -129,8 +129,11 @@ export function BatchActionBar() {
   return (
     <>
       <div className="fixed bottom-6 left-1/2 z-40 -translate-x-1/2 animate-fade-in">
-        <div className="flex max-w-[calc(100vw-2rem)] flex-wrap items-center justify-center gap-2 rounded-xl border border-border bg-card/95 px-4 py-2.5 shadow-card-hover backdrop-blur-sm">
-          <span className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+        {/* One scrollable line on a phone. Wrapped, the dozen actions stacked
+            into a column taller than half the screen and covered the very
+            cards the user was there to tick. Wide screens still wrap centred. */}
+        <div data-testid="batch-bar" className="flex max-w-[calc(100vw-2rem)] flex-nowrap items-center gap-2 overflow-x-auto rounded-xl border border-border bg-card/95 px-4 py-2.5 shadow-card-hover backdrop-blur-sm scrollbar-thin md:flex-wrap md:justify-center md:overflow-visible">
+          <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-sm font-medium text-foreground">
             <CheckSquare className="h-4 w-4 text-primary" />
             Selected {count}
           </span>

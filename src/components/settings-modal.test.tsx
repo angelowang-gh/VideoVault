@@ -83,6 +83,23 @@ describe('SettingsPanel', () => {
     })
   })
 
+  // Phones have the section sheet instead of the rail. A pick from it is a
+  // jump like any other: an Advanced section reveals the tier and mounts.
+  it('a pick from the phone sheet mounts an Advanced section and the bar follows', async () => {
+    renderPanel()
+    expect(screen.queryByText('section:offline')).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Section: Video Folders' }))
+    const sheet = screen.getByRole('dialog', { name: 'Settings sections' })
+    await userEvent.click(within(sheet).getByRole('button', { name: 'Advanced' }))
+    await userEvent.click(within(sheet).getByRole('button', { name: 'Offline Content' }))
+
+    expect(screen.getByText('section:offline')).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Section: Offline Content' })).toBeInTheDocument()
+    expect(screen.getByTestId('location')).toHaveTextContent('settings=offline')
+  })
+
   it('opens on the Common tier only', () => {
     renderPanel()
     expect(screen.getByText('section:folders')).toBeInTheDocument()

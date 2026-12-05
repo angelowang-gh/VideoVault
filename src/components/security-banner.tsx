@@ -68,14 +68,18 @@ export function SecurityBanner() {
   }
 
   return (
-    <div role="status" className="mx-4 mt-3 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-sm">
+    // The actions wrap under the sentence on a narrow screen. Kept on one
+    // line they squeezed the sentence to a word or two per line, and the
+    // banner grew to two thirds of a phone screen — with the library pushed
+    // below it.
+    <div role="status" className="mx-4 mt-3 flex flex-wrap items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-sm">
       <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
       <p className="min-w-0 flex-1 text-foreground">
         This server is listening on <span className="font-medium">127.0.0.1 only</span> — other devices on the
         network cannot open the library yet. Set an access password, or explicitly trust this network if every
         device on it should be able to browse and edit.
       </p>
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex w-full shrink-0 items-center gap-4 sm:w-auto sm:gap-2">
         <button
           onClick={() => { dismiss(); openSettings('access') }}
           className="font-medium text-amber-400 underline underline-offset-2 hover:text-amber-300"

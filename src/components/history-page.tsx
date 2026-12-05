@@ -9,6 +9,7 @@ import { Button } from './ui/button'
 import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { saveManyOffline } from './player/offline-button'
+import { detectOfflinePlaybackSupport } from '@/lib/offline'
 import { Thumbnail } from './video-card'
 import { cn } from '@/lib/utils'
 
@@ -21,7 +22,7 @@ function formatTotalDuration(seconds: number): string {
 }
 
 export function HistoryPage() {
-  const { videos, clearWatchHistory, setVideoWatched } = useApp()
+  const { videos, clearWatchHistory, setVideoWatched, memberRevision } = useApp()
   const { confirm, dialog } = useConfirm()
   const [busy, setBusy] = useState(false)
   const [statsBusy, setStatsBusy] = useState(false)
@@ -40,8 +41,9 @@ export function HistoryPage() {
   const refreshHistory = useCallback(() => {
     api.getWatchHistory().then(result => setRemoteEntries(result.entries)).catch(() => setRemoteEntries(null))
   }, [])
-  useEffect(() => { refreshStats() }, [refreshStats])
-  useEffect(() => { refreshHistory() }, [refreshHistory])
+  // Both answer for the current member, so a member switch re-reads them.
+  useEffect(() => { refreshStats() }, [refreshStats, memberRevision])
+  useEffect(() => { refreshHistory() }, [refreshHistory, memberRevision])
 
   const loadedById = useMemo(() => new Map(videos.map(v => [v.id, v])), [videos])
   const entries = useMemo<WatchHistoryEntry[]>(() => {
@@ -64,8 +66,10 @@ export function HistoryPage() {
   })
 
   // Recent-plays prefetch: download the 5 most recently played videos as
-  // offline copies, one by one.
+  // offline copies, one by one. It writes the same copies the player's "Save
+  // an offline copy" does, so it is offered exactly where that button is.
   const [savingOffline, setSavingOffline] = useState<{ done: number; total: number } | null>(null)
+  const offlinePlayback = detectOfflinePlaybackSupport()
   const handleSaveRecent = async () => {
     if (savingOffline) return
     const recent = entries.slice(0, 5).map(entry => ({ id: entry.id, name: entry.name, size: entry.size }))
@@ -142,16 +146,18 @@ export function HistoryPage() {
           <span className="text-xs text-muted-foreground">{entries.length} entries</span>
         </div>
         <div className="flex items-center gap-2">
-          <Button
-            variant="ghost"
-            size="sm"
-            disabled={!!savingOffline || entries.length === 0}
-            title="Download the 5 most recently played videos as offline copies"
-            onClick={() => void handleSaveRecent()}
-          >
-            {savingOffline ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Download className="mr-1 h-3.5 w-3.5" />}
-            {savingOffline ? `Caching recent plays ${savingOffline.done}/${savingOffline.total}` : 'Cache recent plays'}
-          </Button>
+          {offlinePlayback.supported && (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={!!savingOffline || entries.length === 0}
+              title="Download the 5 most recently played videos as offline copies"
+              onClick={() => void handleSaveRecent()}
+            >
+              {savingOffline ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Download className="mr-1 h-3.5 w-3.5" />}
+              {savingOffline ? `Caching recent plays ${savingOffline.done}/${savingOffline.total}` : 'Cache recent plays'}
+            </Button>
+          )}
           {isLocalClient && (
             <>
               <Button

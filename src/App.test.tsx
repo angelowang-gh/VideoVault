@@ -27,6 +27,8 @@ const stub = {
   // A server that neither has a password nor trusts its network shows the
   // first-run security banner on the landing tab.
   lanTrusted: true,
+  profiles: [] as Array<{ id: string; name: string; hasPin: boolean; position: number }>,
+  currentProfile: 'default',
 }
 
 function video(id: string, name: string): VideoFile {
@@ -57,8 +59,17 @@ function route(url: string) {
       const videos = usingQuery
         ? stub.videos.filter(v => v.name.toLowerCase().includes(usingQuery))
         : stub.videos
-      return { videos, total: videos.length, nextCursor: null }
+      // Rows answer as the current member; the member switch case gives the
+      // second member a resume position on the first clip.
+      const rows = videos.map(v => (stub.currentProfile === 'p2' && v.id === 'v1'
+        ? { ...v, watch: { ...v.watch, position: 60 } }
+        : v))
+      return { videos: rows, total: videos.length, nextCursor: null }
     }
+    case '/api/profiles': return { profiles: stub.profiles, current: stub.currentProfile }
+    case '/api/profiles/switch':
+      stub.currentProfile = 'p2'
+      return { current: 'p2', name: 'Bea' }
     case '/api/videos/v1': return stub.videos[0] ?? null
     case '/api/scan-paths': return stub.scanPaths
     // Always an object on the server; the folders section indexes it by path,
@@ -91,6 +102,11 @@ beforeEach(() => {
   stub.failVideos = false
   stub.trash = []
   stub.lanTrusted = true
+  stub.profiles = [
+    { id: 'default', name: 'Alex', hasPin: false, position: 0 },
+    { id: 'p2', name: 'Bea', hasPin: false, position: 1 },
+  ]
+  stub.currentProfile = 'default'
   // main.tsx normally applies the client context before App mounts; the shell
   // test renders App directly, so the tabs that need manager rights are
   // unlocked explicitly where a case asks for them.
@@ -196,6 +212,45 @@ describe('App shell', () => {
 
     expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).includes('/api/trash'))).toBe(false)
     expect(screen.queryByRole('button', { name: 'Trash' })).not.toBeInTheDocument()
+  })
+
+  // The switch used to reload the page. It now re-reads the grid in place, so
+  // what the user had set up is still there afterwards — the open multi-select
+  // among it, which a reload always lost.
+  it('switches member in place and keeps the filter, the query and the open selection', async () => {
+    applyClientContext(true, 'host')
+    stub.scanPaths = ['C:\\Media']
+    stub.videos = [video('v1', 'Sunrise.mp4'), video('v2', 'Night Drive.mp4')]
+    window.history.replaceState({}, '', '/?searchQuery=sun')
+    render(<App />)
+    expect(await screen.findByText('1 videos')).toBeInTheDocument()
+    // Let the query mode's debounced head fetch land before counting reads.
+    await new Promise(resolve => setTimeout(resolve, 400))
+    // Alex has not started the clip, so there is nothing to continue.
+    expect(screen.queryByTitle('Videos you did not finish, most recently played first')).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Select' }))
+    expect(await screen.findByText(/^Selected \d+$/)).toBeInTheDocument()
+    const reads = () => vi.mocked(fetch).mock.calls.filter(([input]) => {
+      const url = String(input)
+      return url.includes('/api/videos') && url.includes('searchQuery=sun')
+    }).length
+    const before = reads()
+
+    await userEvent.click(await screen.findByTitle(/Current member/))
+    await userEvent.click(await screen.findByRole('menuitem', { name: /Bea/ }))
+
+    // The same query is read again, and the page answers as Bea from now on:
+    // she left this clip a minute in, so it is under Continue Watching.
+    await waitFor(() => expect(reads()).toBe(before + 1))
+    expect(await screen.findByTitle('Videos you did not finish, most recently played first')).toHaveTextContent('1')
+    expect(screen.getByTitle(/Current member/)).toHaveTextContent('Bea')
+    // What was on the page before the switch is still on it.
+    expect(new URLSearchParams(window.location.search).get('searchQuery')).toBe('sun')
+    expect(screen.getByRole('textbox')).toHaveValue('sun')
+    expect(screen.getByRole('button', { name: 'Select' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByText(/^Selected \d+$/)).toBeInTheDocument()
+    expect(screen.getByText('1 videos')).toBeInTheDocument()
   })
 
   it('opens the settings tab from the top bar and returns to the previous tab', async () => {

@@ -44,11 +44,19 @@ const STRINGS: Record<string, Entry> = {
 
   'appearance.title': { en: 'Appearance & Language', zh: '外观与语言' },
   'appearance.description': {
-    en: 'Theme and interface language are stored in this browser.',
-    zh: '主题与界面语言保存在当前浏览器中。',
+    en: 'Theme and language are stored in this browser. The theme applies to the whole app; the language covers only the range listed under it.',
+    zh: '主题与语言保存在当前浏览器中。主题对整个应用生效；语言只覆盖下方列出的范围。',
   },
   'appearance.theme': { en: 'Theme', zh: '主题' },
-  'appearance.language': { en: 'Language', zh: '语言' },
+  // The entry says what the choice really covers. The dictionary below is the
+  // whole truth of it — tabs, the Settings panel, these two sections and the
+  // Undo notice — so the label names that range instead of "Language", which
+  // promised the entire interface.
+  'appearance.language': { en: 'Navigation & settings language (Beta)', zh: '导航与设置语言（测试版）' },
+  'appearance.languageNote': {
+    en: 'For now this covers the main tabs, the Settings panel (its section names and search box), the Appearance and About sections, and the Undo notice. The library, the player, the lists and every other message stay in English.',
+    zh: '目前覆盖范围：主标签页、设置面板（分区名称与搜索框）、「外观与语言」与「关于」两个分区，以及「撤销」提示。媒体库、播放器、各类列表及其余提示仍为英文。',
+  },
   'appearance.system': { en: 'Follow system', zh: '跟随系统' },
   'appearance.dark': { en: 'Dark', zh: '暗色' },
   'appearance.light': { en: 'Light', zh: '亮色' },
@@ -86,6 +94,10 @@ const STRINGS: Record<string, Entry> = {
   'settings.search.clear': { en: 'Clear search', zh: '清除搜索' },
   'settings.search.noResults': { en: 'No matching settings', zh: '没有匹配的设置项' },
   'settings.search.results': { en: '{count} match(es)', zh: '{count} 个匹配' },
+  // The phone sheet that stands in for the settings rail.
+  'settings.section.title': { en: 'Settings sections', zh: '设置分区' },
+  'settings.section.current': { en: 'Section: {label}', zh: '分区：{label}' },
+  'settings.section.close': { en: 'Close the section list', zh: '关闭分区列表' },
   'toast.undo': { en: 'Undo', zh: '撤销' },
   'toast.undoDone': { en: 'Undone.', zh: '已撤销。' },
   'toast.slowRecycle': {

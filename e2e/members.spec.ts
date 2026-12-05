@@ -3,8 +3,9 @@ import { waitForLibrary, deleteMemberIfPresent } from './helpers'
 
 // Household members, driven through the switcher in the top bar: a member is
 // created, protected with a PIN, and switched into through the PIN prompt.
-// The profile cookie is what remembers the choice, so a reload lands on the
-// same member — watch progress, ratings and favorites are per member.
+// The switch re-reads the page in place; the profile cookie is what remembers
+// the choice, so a later reload lands on the same member — watch progress,
+// ratings and favorites are per member.
 
 const MEMBER = 'Ada'
 const PIN = '2468'
@@ -34,7 +35,8 @@ test('a member with a PIN is switched into through the prompt and remembered aft
   await deleteMemberIfPresent(request, MEMBER)
 
   try {
-    await page.goto('/')
+    // A list view is a URL filter: it has to come through the switch untouched.
+    await page.goto('/?view=list')
     await openSwitcher(page)
 
     await page.getByRole('menuitem', { name: 'New member' }).click()
@@ -54,10 +56,16 @@ test('a member with a PIN is switched into through the prompt and remembered aft
     await expect(page.getByText('This profile is protected by a PIN')).toBeVisible()
     await expect(page.getByLabel('Profile PIN', { exact: true })).toHaveCount(0)
 
-    // The right one switches: the page reloads on purpose, so every cached view
-    // agrees with the new member's slice.
+    // The right one switches in place: the store re-reads the rows for the new
+    // member and nothing of the page is thrown away. The marker lives on the
+    // window, so a reload would take it — the filter is read back from the URL.
+    await page.evaluate(() => { (window as unknown as { beforeSwitch: boolean }).beforeSwitch = true })
+    const reread = page.waitForResponse(r => r.url().includes('/api/videos') && r.request().method() === 'GET')
     await switchInto(page, MEMBER, PIN)
+    await reread
     await expect(trigger(page)).toContainText(MEMBER)
+    expect(await page.evaluate(() => (window as unknown as { beforeSwitch?: boolean }).beforeSwitch)).toBe(true)
+    expect(new URL(page.url()).searchParams.get('view')).toBe('list')
 
     // The choice is the cookie's, not the page's.
     await page.reload()

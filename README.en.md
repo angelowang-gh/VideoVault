@@ -45,7 +45,7 @@ React 18 + Vite 6 (dist/)  ──HTTP──▶  Express 4 (:3001)
 - **Web-copy transcode**: one-click H.264/AAC copy next to the source, with a serial background queue, hardware encoder detection and per-job progress.
 - **Online metadata (TMDB, optional)**: with `VIDEOVAULT_TMDB_API_KEY` set, the settings page bulk-matches empty title/year/cast, shows a preview-and-confirm table, fills only empty fields (hand-typed values always win) and downloads posters in two tiers into `data/metadata/<video id>/`. Cards use the local poster and fall back to screenshots offline. Douban is linked, never scraped.
 - **Online subtitles (OpenSubtitles, optional)**: with `VIDEOVAULT_OPENSUBTITLES_API_KEY` set, the player's subtitle menu gains an Online section: search by title/year/season/episode in Simplified Chinese, Traditional Chinese, English, Japanese or Korean, pick by release name and download count, and a manager download saves `<video>.<language>.srt` beside the media and selects it. Hidden during offline playback.
-- **Offline copies**: "Save offline" on the player downloads in 8 MB chunks (resumable after an interruption, each chunk length-checked) and caches subtitles and chapter times with it. With the network down the player replays the copy through the service worker's Range handler, so seeking reads only the chunks it needs. **Playback is verified in Chrome, Edge and other Chromium browsers**; WebKit/Safari does not route a `<video>` element's requests through the service worker, so the app warns before saving there instead of leaving a copy that downloads but never decodes. The per-file cap is 4 GB, admission follows the browser's storage estimate, and copies are managed from Settings → Offline Content.
+- **Offline copies**: "Save offline" on the player downloads in 8 MB chunks (resumable after an interruption, each chunk length-checked) and caches subtitles and chapter times with it. With the network down the player replays the copy through the service worker's Range handler, so seeking reads only the chunks it needs. **Playback is verified in Chrome, Edge and other Chromium browsers**; WebKit/Safari does not route a `<video>` element's requests through the service worker, so the in-app copy is not offered there at all — no "offline" in any label. Those engines get one download control, "Download to device", a plain file for the device's Downloads folder that any player on it can open (and "Cache recent plays" on the History page, which writes the same copies, is off there too). Settings → Offline Content keeps the two apart: "In-app offline copies (Chromium)" manages the cached copies, and "Downloaded to device" holds the notes of downloads started from this browser, with "download again" — the app cannot see the Downloads folder, so it cannot list, play or remove those files. The per-file cap is 4 GB, admission follows the browser's storage estimate.
 - **Rule-based tag suggestions**: the Tags page "Suggest" dialog derives tags from probed facts only — 4K/1080p/720p from height, release decades from the year, and Long (≥ 2.5 h) / Short (≤ 10 min). Only videos missing the tag are counted, the preview can be applied wholesale or per tag, and missing tags are created in the same pass. The server recomputes the rules on apply and rejects stale names, so re-running converges. No model inference: fixed, explainable rules.
 - **Storage overview**: Settings → Derived caches shows the database (main file plus WAL/SHM), the sum of every derived tier, the data disk's free/total space and how much a cleanup pass could free right now, alongside the per-tier limits with LRU eviction and one-click rebuild of missing thumbnails and shots. Pre-SQLite leftovers (`app-data.json*`, `library-snapshot.json*`, including migration's `.imported-*` copies) are listed separately and can be removed on the host in one click.
 - **Cleanup views**: a manager-only Cleanup tab lists finished videos that are still on disk (largest first, one-click recycle with confirmation) and duplicate groups where every copy is rated 1–2★, with a jump to the Duplicates page. Both are rule-based and nothing is deleted without a confirmation.
@@ -58,7 +58,7 @@ React 18 + Vite 6 (dist/)  ──HTTP──▶  Express 4 (:3001)
 
 ## Usage
 
-1. **Add a folder**: Settings → Video folders; the scan is recursive.
+1. **Add a folder**: Settings → Video folders; the scan is recursive. On a phone the settings panel has no rail: the bar at the top names the current section and opens a sheet with every section, Advanced included.
 2. **Browse**: grid or list, search across filename/description/tags/people/country/scene/device (`Ctrl + K`, pinyin full and initials work for Chinese), with folder/year/tag facets on the left.
 3. **Play**: a card opens the player in place; `←`/`→` seek 5 seconds, a click pauses, a double-click toggles fullscreen. Progress saves every 5 seconds and reopening an unfinished video asks to resume. The folder button reveals the file in Explorer (host only).
 4. **Watch state**: auto-marked watched at ≥95%, or toggled manually; History lists every play with the position reached.
@@ -66,8 +66,8 @@ React 18 + Vite 6 (dist/)  ──HTTP──▶  Express 4 (:3001)
 6. **Collections and series**: add to ordered collections from a card, the player or multi-select; `S01E02`-style names group into series with 10-second next-episode autoplay. "Play all" follows the server-side order even when only part of a long collection is loaded.
 7. **Cleanup**: the manager-only Cleanup tab lists finished videos still on disk (largest first, recycle with confirmation) and duplicate groups where every copy is rated 1–2★.
 8. **Duplicates**: confirmed only by full SHA-256 inside size groups (first/middle/last sampling just decides what gets hashed). Keep one copy, merge the tags/rating/progress of the rest, then recycle them (restorable).
-9. **Offline copies**: "Save offline" per device; the copy replays through the service worker with the network down, subtitles and chapters included.
-10. **Household profiles**: the member menu switches profiles for watch state, ratings, favourites and history; the host can add members and set a 4–8 digit switch PIN. Profiles are a convenience switch, not accounts (see Notes).
+9. **Offline copies**: "Save an offline copy" per device, Chromium only; the copy replays through the service worker with the network down, subtitles and chapters included. Every other browser offers "Download to device" instead.
+10. **Household profiles**: the member menu switches profiles for watch state, ratings, favourites and history, in place — the page is not reloaded, so the filter, the scroll position, an open selection and whatever is playing all stay (an open video asks about resuming only if the new member left it mid-way). The host can add members and set a 4–8 digit switch PIN. Profiles are a convenience switch, not accounts (see Notes): members share the library password, and switching only changes whose progress, ratings and favourites this browser records.
 
 ## Files: move, rename, delete
 
@@ -204,14 +204,14 @@ npm run test:unit
 npm run test:components   # Vitest + Testing Library, with coverage
 npm run test:integration
 npm run build
-npm run test:e2e          # Playwright; build first, runs Chromium + WebKit + a phone viewport
+npm run test:e2e          # Playwright; build first, runs Chromium + WebKit + four Pixel 7 tests
 ```
 
 Frontend: React 18, React Router 7, Vite 6, Tailwind CSS 3. Backend: Express 4, better-sqlite3, FFmpeg, onnxruntime-node.
 
 ## Notes
 
-**Interface language.** The UI is English-first: source strings, code comments and the settings panel are written in English, and the Chinese dictionary covers a small set of navigation labels. This is a deliberate scope choice for a single-family tool, not a promise of a fully localised interface.
+**Interface language.** The UI is English-first: source strings, code comments and the settings panel are written in English, and the Chinese dictionary covers a small set of navigation labels. This is a deliberate scope choice for a single-family tool, not a promise of a fully localised interface. The setting says so: it is labelled "Navigation & settings language (Beta)", and the line under it lists what follows the choice — the main tabs, the Settings panel (section names and search box), the Appearance and About sections, and the Undo notice — while the library, the player, the lists and every other message stay in English.
 
 **Single-family network.** VideoVault is not a multi-user product. It has one household password plus an optional manager password, and profiles are a convenience switch without authentication: anyone who can open the app can switch to any profile. That is the intended boundary — it keeps accidental deletions away from family members, while real per-user accounts are left to a future version.
 

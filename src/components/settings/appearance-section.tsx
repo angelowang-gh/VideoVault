@@ -56,6 +56,9 @@ export function AppearanceSection() {
             <Languages className="h-3.5 w-3.5" />
             {t('appearance.language')}
           </p>
+          {/* The range, stated where the choice is made: the label alone
+              cannot hold it, and "Beta" invites the question. */}
+          <p data-testid="language-coverage" className="mb-2 text-xs text-muted-foreground">{t('appearance.languageNote')}</p>
           <div className="flex flex-wrap gap-2" role="group" aria-label={t('appearance.language')}>
             {languageOptions.map(option => (
               <button

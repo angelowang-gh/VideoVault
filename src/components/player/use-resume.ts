@@ -47,5 +47,30 @@ export function useResume(
     videoRef.current?.play().catch(() => {})
   }
 
-  return { resumeInfo, resumePendingRef, resumePlayback, startFromBeginning }
+  // A member switch while the video is open: the record belongs to someone
+  // else from now on. If that member left this video mid-way, their position
+  // is offered through the same prompt as on open — the viewer chooses, and
+  // nothing is written to the record until they do. Playback is wound to the
+  // start first, so "start from beginning" means it even mid-playback. A
+  // member with nothing to resume keeps the video exactly where it is — unless
+  // a prompt is already up: that one belongs to the previous member, and its
+  // position must never land in this record, so it comes down and the video
+  // starts the way it would have for this member on open.
+  // Answers whether a prompt is up.
+  const offerResume = (watch: WatchState | null | undefined): boolean => {
+    const held = resumePendingRef.current
+    if (!(watch && !watch.watched && watch.position >= 15)) {
+      if (held) startFromBeginning()
+      return false
+    }
+    resumePendingRef.current = true
+    setResumeInfo({ position: watch.position, duration: watch.duration })
+    const el = videoRef.current
+    if (!el) return true
+    el.pause()
+    try { el.currentTime = 0 } catch { /* metadata not ready */ }
+    return true
+  }
+
+  return { resumeInfo, resumePendingRef, resumePlayback, startFromBeginning, offerResume }
 }

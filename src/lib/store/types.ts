@@ -72,6 +72,12 @@ export interface AppState {
   lastScanMigrations: VideoMigration[]
   lastScanMigrationRejections: MigrationRejection[]
   shuffleSeed: number | null
+  // Bumped by a member switch, in the same update that replaces the rows with
+  // the new member's. Anything that fetches member-scoped data of its own —
+  // the history page, the player's recommendations and resume decision —
+  // re-runs on it. Views that only read the store need nothing: their rows
+  // have already changed.
+  memberRevision: number
 }
 
 export interface AppContextType extends AppState {
@@ -135,6 +141,12 @@ export interface AppContextType extends AppState {
   saveProgress: (videoId: string, position: number, duration: number, meta?: { session: string; seq: number }) => Promise<void>
   setVideoWatched: (videoId: string, watched: boolean) => Promise<void>
   clearWatchHistory: () => Promise<number>
+  // Switches the household member without leaving the page: the server starts
+  // answering as the new member and the loaded rows are re-read in place.
+  // Rejects when the switch itself was refused (nothing has changed then);
+  // reloads the page only when the switch succeeded but the rows could not be
+  // re-read. Resolves once the store holds the new member's rows.
+  switchMember: (profileId: string, pin?: string) => Promise<void>
   setSelectionMode: (on: boolean) => void
   setSelectedVideoIds: (ids: string[]) => void
   continueCount: number

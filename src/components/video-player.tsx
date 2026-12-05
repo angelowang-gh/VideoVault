@@ -13,7 +13,8 @@ import { RatioMenu, SpeedMenu, ChapterMenu, QualityMenu, SubtitleMenu, AudioMenu
 import { useSubtitleSettings, useSubtitlePreferenceEffects, pickDefaultTrack } from './player/use-subtitle-settings'
 import { OfflineSaveButton } from './player/offline-button'
 import { ShareButton } from './player/share-dialog'
-import { loadOfflinePlaybackUrl, loadOfflineMeta, registryHas, type OfflinePlaybackMeta } from '@/lib/offline'
+import { loadOfflinePlaybackUrl, loadOfflineMeta, registryHas, detectOfflinePlaybackSupport, type OfflinePlaybackMeta } from '@/lib/offline'
+import { recordDeviceDownload } from '@/lib/device-downloads'
 import { canManage } from '@/lib/api'
 import { castSource } from '@/lib/cast-source'
 import type { FitMode, RatioOption, QualityChoice } from './player/controls'
@@ -62,7 +63,7 @@ const DEFAULT_ONLINE_LANGUAGES: OnlineSubtitleLanguageOption[] = [
 export function VideoPlayerPage() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
-  const { videos, filteredVideos, loading, saveProgress, collections, seriesGroups, faceClusters } = useApp()
+  const { videos, filteredVideos, loading, saveProgress, collections, seriesGroups, faceClusters, memberRevision } = useApp()
   // The store only holds the first paginated window of the library, so a deep
   // link (refresh, bookmark, history entry) can point at a video that is not
   // loaded yet — fetch its record by id instead of giving up on it.
@@ -204,6 +205,10 @@ export function VideoPlayerPage() {
   }
 
   const videoId = video?.id
+  // One place decides whether the player offers an in-app offline copy; where
+  // it does not, the header's "Download to device" is the only way to take
+  // the file, and it is styled as the primary action there.
+  const offlinePlayback = detectOfflinePlaybackSupport()
 
   // Offline playback: when the network is down (or the online stream just
   // failed) and a saved copy exists, play it from the Cache API as a blob
@@ -642,7 +647,39 @@ export function VideoPlayerPage() {
 
   // Resume prompt: pause on load when the video was previously left mid-way.
   // The pending ref is shared with the progress saver below and the shortcuts.
-  const { resumeInfo, resumePendingRef, resumePlayback, startFromBeginning } = useResume(videoRef, videoId, video?.watch)
+  const { resumeInfo, resumePendingRef, resumePlayback, startFromBeginning, offerResume } = useResume(videoRef, videoId, video?.watch)
+
+  // A member switch on this page (the compact switcher sits in this header)
+  // changes two things for the video that is open: what counts as "unwatched"
+  // for the recommendations, and whose record the next progress report lands
+  // in. The resume decision is asked of the server rather than read from the
+  // row in the store, because the open video is not necessarily one of those
+  // rows — a deep link keeps the record it fetched on its own.
+  const seenMemberRevision = useRef(memberRevision)
+  const memberVideoRef = useRef(video)
+  memberVideoRef.current = video
+  const memberCheckRef = useRef(0)
+  const offerResumeRef = useRef(offerResume)
+  offerResumeRef.current = offerResume
+  useEffect(() => {
+    if (seenMemberRevision.current === memberRevision) return
+    seenMemberRevision.current = memberRevision
+    const current = memberVideoRef.current
+    if (!current) return
+    refreshRecommendationsRef.current(current)
+    const run = ++memberCheckRef.current
+    api.getVideo(current.id)
+      .then(fresh => {
+        // Another switch, or another video, happened while this was in flight.
+        if (run !== memberCheckRef.current || memberVideoRef.current?.id !== current.id) return
+        offerResumeRef.current(fresh?.watch)
+      })
+      .catch(() => { /* offline: there is nothing to offer, playback goes on */ })
+    // Runs once per switch. The refs above are read for their latest value on
+    // purpose: the effect must not fire again when the video or the callbacks
+    // change, only when the member does.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [memberRevision])
 
   // Chromecast sender (moved below useResume because its progress reporter
   // shares the resume guard and the progress session with the local saver).
@@ -1067,21 +1104,37 @@ export function VideoPlayerPage() {
             </div>
           )}
 
-          {/* Playback speed + quality + aspect ratio / fit menu */}
-          <div className="absolute right-3 top-3 z-20 flex items-start gap-2">
-            {/* Save the stream to this device — the LAN phone has no Explorer
-                menu, so this is its only "take the file with me" entry. */}
+          {/* Playback speed + quality + aspect ratio / fit menu. Up to a dozen
+              controls: on a phone they do not fit one line, so the row wraps
+              instead of running off the left edge of the screen. The max width
+              is the container minus the row's own right offset. */}
+          <div
+            data-testid="player-controls"
+            className="absolute right-3 top-3 z-20 flex max-w-[calc(100%-1.5rem)] flex-wrap items-start justify-end gap-2"
+          >
+            {/* Download to device — the browser puts the file in this device's
+                Downloads folder, where any player can open it. The LAN phone
+                has no Explorer menu, so this is its "take the file with me"
+                entry; where in-app offline copies are not offered (see
+                detectOfflinePlaybackSupport) it is also the only one, so it
+                carries no word about offline playback — just what it does. */}
             <a
               href={getVideoStreamUrl(video.id)}
               download={video.name}
-              title="Download this video to this device"
-              className="rounded-md bg-background/70 px-1.5 py-1.5 text-muted-foreground transition-smooth hover:text-foreground"
+              onClick={() => recordDeviceDownload(video)}
+              aria-label="Download to device"
+              title="Download to device — saves the file to this device's Downloads folder, where any player on it can open it"
+              className={cn(
+                'rounded-md bg-background/70 px-1.5 py-1.5 transition-smooth',
+                offlinePlayback.supported ? 'text-muted-foreground hover:text-foreground' : 'text-foreground hover:text-primary',
+              )}
             >
               <Download className="h-4 w-4" />
             </a>
             <button
               onClick={toggleFullscreen}
               title="Fullscreen"
+              aria-label="Fullscreen"
               className="rounded-md bg-background/70 px-1.5 py-1.5 text-muted-foreground transition-smooth hover:text-foreground"
             >
               <Maximize className="h-4 w-4" />
@@ -1090,6 +1143,7 @@ export function VideoPlayerPage() {
               <button
                 onClick={() => void togglePip()}
                 title={pipActive ? 'Exit picture-in-picture' : 'Picture-in-picture'}
+                aria-label={pipActive ? 'Exit picture-in-picture' : 'Picture-in-picture'}
                 aria-pressed={pipActive}
                 className="rounded-md bg-background/70 px-1.5 py-1.5 text-muted-foreground transition-smooth hover:text-foreground"
               >
@@ -1158,6 +1212,7 @@ export function VideoPlayerPage() {
               <button
                 onClick={() => (casting ? castStop() : castRequestConnect())}
                 title={casting ? `Casting to ${castDevice ?? 'Chromecast'} — click to stop` : 'Cast to a Chromecast device'}
+                aria-label={casting ? `Casting to ${castDevice ?? 'Chromecast'} — click to stop` : 'Cast to a Chromecast device'}
                 className={cn(
                   'flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold transition-smooth hover:text-foreground',
                   casting ? 'text-primary' : 'text-muted-foreground',
@@ -1172,6 +1227,7 @@ export function VideoPlayerPage() {
               <button
                 onClick={() => void revealFolder()}
                 title="Open this file's folder in Explorer"
+                aria-label="Open this file's folder in Explorer"
                 className="rounded-md bg-background/70 px-1.5 py-1.5 text-muted-foreground hover:text-foreground transition-smooth"
               >
                 <FolderOpen className="h-4 w-4" />

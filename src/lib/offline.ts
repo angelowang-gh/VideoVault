@@ -548,8 +548,10 @@ export function detectOfflinePlaybackSupport(): OfflinePlaybackSupport {
 // One sentence a user can act on, shared by every surface that mentions the
 // limitation so the wording cannot drift. The list is the set of engines where
 // this was actually verified, not an attempt to enumerate every failing one.
+// It says what the app does about it: the player and the history page offer
+// no in-app copy off Chromium, and point at "Download to device" instead.
 export const OFFLINE_PLAYBACK_UNSUPPORTED_HINT =
-  'Offline copies are only verified to play in Chrome, Edge or another Chromium browser. Safari and other engines do not route video playback through the service worker, so a saved copy downloads but may not decode offline.'
+  'In-app offline copies are only verified to play in Chrome, Edge or another Chromium browser. Other engines — Safari among them — have not been shown to play a saved copy without the network, so VideoVault does not offer the feature there. "Download to device" hands over a plain file instead.'
 
 // A saved copy plays back through the service worker's Range handler when the
 // page is controlled, so seeking reads only the chunks it needs. Without a

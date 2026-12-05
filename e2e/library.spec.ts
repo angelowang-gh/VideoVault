@@ -34,7 +34,10 @@ test('a share link can be created from the player', async ({ page, request }) =>
 
 // Saving an offline copy exercises the chunked download and the Cache API; the
 // button settles on its saved state without any network round trip afterwards.
-test('an offline copy can be saved from the player', async ({ page, request }) => {
+// The copy is offered on Chromium only; every other engine gets the plain
+// "Download to device" instead (offline-replay.spec.ts asserts that split).
+test('an offline copy can be saved from the player', async ({ page, request, browserName }) => {
+  test.skip(browserName !== 'chromium', 'in-app offline copies are offered on Chromium only')
   await waitForLibrary(request)
 
   await page.goto('/')

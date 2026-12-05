@@ -245,7 +245,9 @@ export function SettingsPanel() {
   }, [visibleIds, scanPaths, countries, scenes, persons, faceClusters, addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons, renameFaceCluster, deleteFaceCluster, mergeFaceClusters])
 
   return (
-    <div className="flex min-h-0 flex-1">
+    // A column on phones (the section bar sits above the content, because the
+    // rail is not rendered there) and the rail row from md up.
+    <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       <SettingsNav
         active={activeSection}
         onJump={jumpRevealing}
@@ -254,7 +256,7 @@ export function SettingsPanel() {
         onToggleAdvanced={toggleAdvanced}
         onSearch={onSearch}
       />
-      <div ref={contentRef} className="min-w-0 flex-1 overflow-y-auto scrollbar-thin p-6 space-y-8">
+      <div ref={contentRef} className="min-h-0 min-w-0 flex-1 overflow-y-auto scrollbar-thin p-4 space-y-8 md:p-6">
         {sections.length > 0 ? sections : (
           <p className="text-sm text-muted-foreground">{t('settings.search.noResults')}</p>
         )}

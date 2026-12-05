@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, isLocalClient } from '@/lib/api'
+import { useApp } from '@/lib/store'
 import { toast } from '@/components/ui/toast'
 import { cn } from '@/lib/utils'
 import { Button } from './ui/button'
@@ -7,8 +8,9 @@ import { useConfirm } from './ui/confirm'
 import { ChevronDown, UserRound, Trash2, KeyRound, Plus } from 'lucide-react'
 
 // Household profile switcher: pick the member whose progress, ratings and
-// favorites this browser records. Switching reloads the page so every view
-// (resume positions, counts, history) re-derives from the new member's slice.
+// favorites this browser records. Switching happens in place (the store
+// re-reads the rows it holds as the new member), so the tab, the filters, the
+// scroll position and anything open on the page survive it.
 // Member management (create/rename/delete/PIN) is a host-machine affordance
 // and only renders there.
 
@@ -25,6 +27,7 @@ interface ProfilesPayload {
 }
 
 export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
+  const { switchMember } = useApp()
   const [state, setState] = useState<ProfilesPayload | null>(null)
   const [open, setOpen] = useState(false)
   const [pendingPin, setPendingPin] = useState<ProfileInfo | null>(null)
@@ -66,11 +69,18 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
 
   const doSwitch = async (profile: ProfileInfo, pin?: string) => {
     try {
-      await api.switchProfile(profile.id, pin)
-      // A full reload is the cheapest way to make every cached view, scroll
-      // position and derived count agree with the new member's slice.
-      window.location.reload()
+      await switchMember(profile.id, pin)
+      setPendingPin(null)
+      setPinInput('')
+      // The store already holds the new member's rows; the trigger says so at
+      // once instead of a round trip later.
+      setState(prev => (prev ? { ...prev, current: profile.id } : prev))
+      load()
+      // The page no longer reloads, so the change needs a word of its own.
+      toast(`Switched to "${profile.name}" — progress, ratings and favorites are now kept for ${profile.name}`)
     } catch (err) {
+      // The switch itself was refused (wrong PIN, server unreachable): nothing
+      // has changed and the page stays on this member.
       toast(err instanceof Error ? err.message : 'Switching profiles failed', 'error')
       setPendingPin(null)
       setPinInput('')
@@ -230,84 +240,95 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
       )}
 
       {open && (
-        <div className="absolute right-0 top-full z-40 mt-1 w-60 rounded-lg border border-border bg-background p-1 shadow-lg" role="menu">
-          {state.profiles.map(profile => (
-            <div key={profile.id} className="group flex items-center">
-              <button
-                role="menuitem"
-                onClick={() => startSwitch(profile)}
-                className={cn(
-                  'flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-smooth hover:bg-surface-hover',
-                  profile.id === state.current && 'text-primary',
-                )}
-              >
-                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary/15 text-[11px] font-semibold text-primary">
-                  {profile.name.slice(0, 1)}
-                </span>
-                <span className="truncate">{profile.name}</span>
-                {profile.hasPin && <KeyRound className="h-3 w-3 shrink-0 text-muted-foreground" />}
-                {profile.id === state.current && <span className="ml-auto text-xs text-muted-foreground">current</span>}
-              </button>
+        <div className="absolute right-0 top-full z-40 mt-1 w-60">
+          <div className="rounded-lg border border-border bg-background p-1 shadow-lg" role="menu">
+              {state.profiles.map(profile => (
+                <div key={profile.id} className="group flex items-center">
+                  <button
+                    role="menuitem"
+                    onClick={() => startSwitch(profile)}
+                    className={cn(
+                      'flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-smooth hover:bg-surface-hover',
+                      profile.id === state.current && 'text-primary',
+                    )}
+                  >
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary/15 text-[11px] font-semibold text-primary">
+                      {profile.name.slice(0, 1)}
+                    </span>
+                    <span className="truncate">{profile.name}</span>
+                    {profile.hasPin && <KeyRound className="h-3 w-3 shrink-0 text-muted-foreground" />}
+                    {profile.id === state.current && <span className="ml-auto text-xs text-muted-foreground">current</span>}
+                  </button>
+                  {isLocalClient && (
+                    <div className="flex shrink-0 items-center pr-1 opacity-0 transition-opacity group-hover:opacity-100">
+                      <button
+                        title={profile.hasPin ? 'Remove PIN' : 'Set PIN'}
+                        aria-label={profile.hasPin ? 'Remove PIN' : 'Set PIN'}
+                        className="rounded p-1 text-muted-foreground hover:text-foreground"
+                        onClick={() => void togglePin(profile)}
+                      >
+                        <KeyRound className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        title="Rename"
+                        aria-label="Rename member"
+                        className="rounded p-1 text-muted-foreground hover:text-foreground"
+                        onClick={() => { setRenaming(profile); setRenameInput(profile.name) }}
+                      >
+                        <UserRound className="h-3.5 w-3.5" />
+                      </button>
+                      {profile.id !== 'default' && (
+                        <button
+                          title="Delete member"
+                          aria-label="Delete member"
+                          className="rounded p-1 text-muted-foreground hover:text-destructive"
+                          onClick={() => void removeProfile(profile)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+    
               {isLocalClient && (
-                <div className="flex shrink-0 items-center pr-1 opacity-0 transition-opacity group-hover:opacity-100">
-                  <button
-                    title={profile.hasPin ? 'Remove PIN' : 'Set PIN'}
-                    aria-label={profile.hasPin ? 'Remove PIN' : 'Set PIN'}
-                    className="rounded p-1 text-muted-foreground hover:text-foreground"
-                    onClick={() => void togglePin(profile)}
-                  >
-                    <KeyRound className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    title="Rename"
-                    aria-label="Rename member"
-                    className="rounded p-1 text-muted-foreground hover:text-foreground"
-                    onClick={() => { setRenaming(profile); setRenameInput(profile.name) }}
-                  >
-                    <UserRound className="h-3.5 w-3.5" />
-                  </button>
-                  {profile.id !== 'default' && (
+                <div className="mt-1 border-t border-border pt-1">
+                  {newName === null ? (
                     <button
-                      title="Delete member"
-                      aria-label="Delete member"
-                      className="rounded p-1 text-muted-foreground hover:text-destructive"
-                      onClick={() => void removeProfile(profile)}
+                      role="menuitem"
+                      onClick={() => setNewName('')}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      <Plus className="h-3.5 w-3.5" /> New member
                     </button>
+                  ) : (
+                    <div className="flex items-center gap-1 px-1 py-1">
+                      <input
+                        autoFocus
+                        value={newName}
+                        maxLength={40}
+                        placeholder="Member name"
+                        onChange={event => setNewName(event.target.value)}
+                        onKeyDown={event => { if (event.key === 'Enter') void createProfile(); if (event.key === 'Escape') setNewName(null) }}
+                        className="min-w-0 flex-1 rounded-md border border-border bg-surface px-2 py-1 text-sm outline-none focus:ring-1 focus:ring-primary"
+                      />
+                      <Button size="sm" variant="ghost" onClick={() => setNewName(null)}>Cancel</Button>
+                      <Button size="sm" onClick={() => void createProfile()}>Add</Button>
+                    </div>
                   )}
                 </div>
               )}
-            </div>
-          ))}
+          </div>
 
-          {isLocalClient && (
-            <div className="mt-1 border-t border-border pt-1">
-              {newName === null ? (
-                <button
-                  role="menuitem"
-                  onClick={() => setNewName('')}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground"
-                >
-                  <Plus className="h-3.5 w-3.5" /> New member
-                </button>
-              ) : (
-                <div className="flex items-center gap-1 px-1 py-1">
-                  <input
-                    autoFocus
-                    value={newName}
-                    maxLength={40}
-                    placeholder="Member name"
-                    onChange={event => setNewName(event.target.value)}
-                    onKeyDown={event => { if (event.key === 'Enter') void createProfile(); if (event.key === 'Escape') setNewName(null) }}
-                    className="min-w-0 flex-1 rounded-md border border-border bg-surface px-2 py-1 text-sm outline-none focus:ring-1 focus:ring-primary"
-                  />
-                  <Button size="sm" variant="ghost" onClick={() => setNewName(null)}>Cancel</Button>
-                  <Button size="sm" onClick={() => void createProfile()}>Add</Button>
-                </div>
-              )}
-            </div>
-          )}
+          {/* Outside the menu role on purpose: a paragraph is not a menu item,
+              and inside one, assistive technology would skip the one sentence
+              that says a member is a slice of one shared library, not an
+              account. */}
+          <p className="mt-1 rounded-lg border border-border bg-background p-2 text-[11px] leading-snug text-muted-foreground shadow-lg">
+            Members share this library&apos;s password — a member is not a separate sign-in. Switching only
+            changes whose progress, ratings and favorites this browser records.
+          </p>
         </div>
       )}
 

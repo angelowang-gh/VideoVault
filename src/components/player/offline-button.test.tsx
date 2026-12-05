@@ -19,7 +19,6 @@ vi.mock('@/lib/offline', () => ({
   progressFraction: () => 0.5,
   OFFLINE_MAX_FILE_BYTES: 1024 * 1024 * 1024,
   detectOfflinePlaybackSupport: () => detectOfflinePlaybackSupport(),
-  OFFLINE_PLAYBACK_UNSUPPORTED_HINT: 'Offline copies are only verified to play in Chromium browsers.',
 }))
 
 const toast = vi.fn()
@@ -72,33 +71,16 @@ describe('OfflineSaveButton', () => {
     await waitFor(() => expect(toast).toHaveBeenCalledWith('network died', 'error'))
   })
 
-  it('warns in the label, not in a failed download, where the copy may not decode', async () => {
+  it('is not offered where a saved copy is not known to play', () => {
+    // The player header's "Download to device" takes its place there. A copy
+    // with a warning attached is not offered at all — not under an "offline"
+    // name, and not after an hour of downloading.
     detectOfflinePlaybackSupport.mockReturnValue({ supported: false, reason: 'webkit-media' })
-    render(<OfflineSaveButton video={video} />)
+    const { container } = render(<OfflineSaveButton video={video} />)
 
-    const button = screen.getByRole('button', { name: 'Save an offline copy (may not play offline in this browser)' })
-    // Still actionable — a copy is still a copy — but the caveat is announced
-    // before the click and repeated once the download finishes.
-    expect(button).toBeEnabled()
-    expect(button).toHaveAttribute('title', expect.stringContaining('may not play offline'))
-
-    await userEvent.click(button)
-    await waitFor(() => expect(downloadVideoOffline).toHaveBeenCalledTimes(1))
-    await waitFor(() => expect(toast).toHaveBeenCalledWith(
-      expect.stringContaining('may not play it offline'),
-      'success',
-    ))
-  })
-
-  it('carries the caveat into the saved state too', () => {
-    registryHas.mockReturnValue(true)
-    detectOfflinePlaybackSupport.mockReturnValue({ supported: false, reason: 'webkit-media' })
-    render(<OfflineSaveButton video={video} />)
-
-    expect(screen.getByRole('button', { name: 'Offline copy saved' })).toHaveAttribute(
-      'title',
-      'Offline copies are only verified to play in Chromium browsers. (manage it in Settings)',
-    )
+    expect(container).toBeEmptyDOMElement()
+    expect(downloadVideoOffline).not.toHaveBeenCalled()
+    expect(toast).not.toHaveBeenCalled()
   })
 
   it('fills the progress strip while the download runs', async () => {

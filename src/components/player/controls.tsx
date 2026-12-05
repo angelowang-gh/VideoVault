@@ -58,6 +58,11 @@ export function RatioMenu({
       <button
         onClick={() => setOpen(!open)}
         title="Aspect ratio / fit mode"
+        // The triggers carry an explicit name: a bare icon or a bare value
+        // ("1x", "3") says nothing about which setting the button opens, and
+        // the name is what a phone user's screen reader — and the phone E2E —
+        // address the control by.
+        aria-label="Aspect ratio and fit mode"
         aria-haspopup="menu"
         aria-expanded={open}
         className="rounded-md bg-background/70 p-1.5 text-muted-foreground hover:text-foreground transition-smooth"
@@ -103,6 +108,7 @@ export function SpeedMenu({ rate, onRate }: {
       <button
         onClick={() => setOpen(!open)}
         title="Playback speed"
+        aria-label={`Playback speed, ${rate}x`}
         aria-haspopup="menu"
         aria-expanded={open}
         className="rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
@@ -158,6 +164,7 @@ export function QualityMenu({ value, onPick, software = false, activeTier, tiers
       <button
         onClick={() => setOpen(!open)}
         title="Playback quality: original file or live-transcode tier"
+        aria-label={`Playback quality, ${value === 'source' ? 'source' : value === 'auto' ? `auto${activeTier ? ` · ${activeTier}p` : ''}` : `${value}p`}`}
         aria-haspopup="menu"
         aria-expanded={open}
         className="flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
@@ -219,6 +226,7 @@ export function ChapterMenu({ times, onSeek }: {
       <button
         onClick={() => setOpen(!open)}
         title="Chapters: jump by scene cuts (Shift+←/→ prev/next)"
+        aria-label={`Chapters, ${times.length}`}
         aria-haspopup="menu"
         aria-expanded={open}
         className="flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth"
@@ -297,6 +305,7 @@ export function SubtitleMenu({ tracks, value, onPick, offset, onNudgeOffset, onR
       <button
         onClick={() => setOpen(!open)}
         title="Subtitles"
+        aria-label="Subtitles"
         aria-haspopup="menu"
         aria-expanded={open}
         className={cn(
@@ -471,6 +480,7 @@ export function AudioMenu({ tracks, value, onPick, disabled = false, disabledRea
         onClick={() => setOpen(!open)}
         disabled={disabled}
         title={disabled ? (disabledReason ?? 'Switching audio is not available in this player') : 'Audio track'}
+        aria-label={disabled ? (disabledReason ?? 'Switching audio is not available in this player') : `Audio track, ${tracks[value]?.language ?? value + 1}`}
         aria-haspopup="menu"
         aria-expanded={open}
         className="flex items-center gap-1 rounded-md bg-background/70 px-1.5 py-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-smooth disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:text-muted-foreground"

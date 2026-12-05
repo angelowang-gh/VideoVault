@@ -96,6 +96,46 @@
   browse while the server is pinned to the machine. Found while driving the new
   revoke control in a real browser.
 
+- **Switching member no longer reloads the page.** The member menu called
+  `window.location.reload()`, which threw away the multi-selection, the open
+  dialogs and whatever was playing (the scroll position and the URL filters
+  already came back through sessionStorage and the address bar). The store now
+  performs the switch: it flushes the offline progress parked for the old
+  member, flips the profile cookie, re-reads exactly the window of rows that
+  was loaded — same pages, same order, so the scroll position holds — and
+  bumps a `memberRevision` for everything that reads member data of its own:
+  the History page's stats and entries, the player's recommendations, and the
+  open video, which asks the server whose record it now has and offers
+  "resume" only if the new member left it mid-way. A refused switch (wrong
+  PIN) rejects and changes nothing; a switch that succeeded but whose rows
+  could not be re-read falls back to the reload. The menu also says what a
+  member is: the library password is shared, a member is not a separate
+  sign-in, and switching only changes whose progress, ratings and favourites
+  this browser records.
+
+- **Off Chromium the player offers "Download to device", not an in-app offline
+  copy.** On Safari and other engines the save button still read "Save an
+  offline copy (may not play offline in this browser)" and then toasted
+  "Offline copy saved" — an offline promise, next to the plain download link,
+  with two controls meaning different things. The in-app copy is now offered
+  only where it is known to play (Chromium). Everywhere else the header has
+  one download control, "Download to device", named for what it does, and the
+  History page's "Cache recent plays" — which writes the same copies — is off
+  there too. Settings → Offline Content is split accordingly: "In-app offline
+  copies (Chromium)" (the Cache API list; where copies are not offered it says
+  so, and copies saved by an older build can still be removed) and "Downloaded
+  to device", the notes of the downloads started from this browser, with
+  "download again" and "forget". The notes say what they are: a web app cannot
+  see the Downloads folder, so it cannot list, play or remove the files.
+
+- **The language setting names its range.** The entry said "Language" while
+  the dictionary covered the tabs and the Settings panel. It is "Navigation &
+  settings language (Beta)" now, with one line under it listing what follows
+  the choice and what stays English. The dictionary grew by four strings for
+  this round and nothing else — the range note itself and three for the
+  phone's section sheet (64 → 68 keys); finishing the rest of the interface
+  is a batch of its own.
+
 ### Fixed
 
 - **A Windows recycle-bin operation took 10–25 seconds, and under load it
@@ -183,6 +223,21 @@
   Persons) was an icon with no accessible name. It is announced as
   "Remove <entry>" now.
 
+- **On a phone, Select mode hid the cards it was there to tick.** The batch
+  bar wrapped its dozen actions into a column about half the screen tall, and
+  the first-run banner — its two actions kept on one line — squeezed its
+  sentence to a word or two per line, growing to two thirds of the height and
+  leaving the grid a 125 px strip underneath. The banner's actions now wrap
+  under the sentence and the bar is one scrollable line along the bottom.
+  Measured at 412×839: the library went from 125 px to 571 px of height. The
+  phone E2E for Select is what found it.
+
+- **The player header ran off the left edge of a phone.** Up to a dozen icon
+  controls sat on one line anchored to the right. The row wraps inside the
+  screen now, and each control carries a name that says what it opens
+  ("Playback speed, 1x", "Chapters, 3", "Audio track, eng") where an icon or a
+  bare value used to be the whole name.
+
 ### Added
 
 - **`check-release --require-tag`: a missing `v<version>` tag is a failure.**
@@ -214,6 +269,14 @@
   where the symlink privilege is missing and, where it is not, the packager's
   own `npm prune --omit=dev` ran through the link and removed the dev
   checkout's devDependencies. Verified on a scratch directory before and after.
+
+- **A section sheet for Settings on a phone.** Under `md` the rail is not
+  rendered at all, which left a phone on the Common four with no way to any
+  other section. A bar above the content names the section on the page and
+  opens a bottom sheet with the rail's own list — Common, the Advanced
+  disclosure, the search — and picking one jumps and closes it. Focus opens
+  on the current section and returns to the bar; Escape and the backdrop close
+  the sheet without leaving Settings.
 
 ### Tests
 
@@ -317,6 +380,33 @@
   explanation, the `vv:security-closed` event), the banner returning after a
   revocation even when it never trusted anything itself, and the store never
   asking for the trash list as a LAN client.
+
+- **The phone suite has four E2E tests, up from one** (`mobile.spec.ts`,
+  Pixel 7): browse and open a clip; change the playback speed from the header
+  and, at 320 px wide, prove the row wraps with nothing past the left edge;
+  enter Select mode and tick a card, with the library keeping more than half
+  the screen and the batch bar one line tall; reach an Advanced settings
+  section through the sheet. `members.spec.ts` proves on both engines that the
+  switch happens without a navigation (a marker on `window` survives it and
+  the list view in the URL comes through). `offline-replay.spec.ts` asserts
+  the engine split: on WebKit no control on the player is named "offline", the
+  one download control really downloads (the `download` event, with the
+  suggested file name) and Settings shows both blocks; on Chromium "Save an
+  offline copy" is there without a caveat. The save-and-replay test is
+  Chromium-only now, because there is no save control to click on WebKit; its
+  WebKit run only ever re-showed the worker's 206, and the evidence it rested
+  on is recorded in `src/lib/offline.ts`.
+- Component and unit side of the same round: the store's member switch (five
+  cases — in place with the filter, the sort and the selection kept; following
+  the cursor; the reload fallback; the refused switch; the offline flush), the
+  player's reaction to a switch under an open video (the record is asked of
+  the server; one that arrives after the video changed is ignored), the
+  switcher (no reload, the footnote outside the menu role), `offerResume`, the
+  offline button's absence off Chromium, the History page's bulk cache gating,
+  the two Settings blocks and the device-download notes (registry: six cases
+  under node:test), the section sheet (six cases, plus one through the panel)
+  and the language entry. Each guard was run once against the pre-fix source
+  and failed as it should.
 
 ## [0.3.2] - 2026-11-29
 

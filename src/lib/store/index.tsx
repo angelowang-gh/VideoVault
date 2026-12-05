@@ -125,6 +125,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     lastScanMigrationRejections: [],
     shuffleSeed: initialViewFromLocation().shuffleSeed ?? null,
     loadError: null,
+    memberRevision: 0,
   })
 
   const { filters } = state
@@ -386,6 +387,70 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }))
     } catch { /* transient; the next meta-delta re-runs the convergence */ }
   }, [])
+
+  // Re-reads exactly the window the grid holds, in either mode: the same pages
+  // in the same order, so the row set — and with it the scroll position —
+  // survives and only the row contents change. The member switch is the
+  // customer: watch state, rating and favorite belong to the member, while the
+  // id set and its order do not (unless the query itself asks for them, as an
+  // "unwatched" filter does; then the window simply is a different one).
+  const refetchLoadedWindow = useCallback(async (): Promise<'replaced' | 'superseded' | 'failed'> => {
+    const revision = ++libraryRevision.current
+    const queryRevision = ++queryRequestRevision.current
+    const criteria = queryCriteriaRef.current
+    try {
+      const loadedCount = Math.max(loadedCountRef.current, 1)
+      const collected: VideoFile[] = []
+      let counts: Awaited<ReturnType<typeof api.getVideos>>['counts']
+      let total = 0
+      let cursor: string | null = null
+      for (let guard = 0; guard < 40; guard++) {
+        const result = await api.getVideos({
+          cursor: cursor ?? undefined,
+          limit: VIDEO_PAGE_SIZE,
+          query: criteria ?? undefined,
+        })
+        // A library refresh or a criteria change that began after this one
+        // owns the grid now; its rows answer as the new member as well.
+        if (revision !== libraryRevision.current || queryRevision !== queryRequestRevision.current) return 'superseded'
+        counts ??= result.counts
+        collected.push(...result.videos)
+        total = result.total
+        cursor = result.nextCursor ?? null
+        if (!cursor || collected.length >= loadedCount) break
+      }
+      videosCursor.current = cursor
+      setState(s => ({
+        ...s,
+        videos: collected,
+        videosFullyLoaded: cursor == null,
+        queryTotal: criteria ? total : null,
+        libraryCounts: counts ?? null,
+      }))
+      return 'replaced'
+    } catch {
+      return 'failed'
+    }
+  }, [])
+
+  // A member switch keeps the page. The server starts answering as the new
+  // member, so every row in the store is stale — but filters (they live in the
+  // URL), the active tab, the scroll position, the selection and every open
+  // dialog are the user's and stay exactly where they are; only the rows are
+  // read again. A page that cannot re-read them must not keep showing the
+  // previous member's slice under the new member's name, so that one case
+  // still reloads.
+  const switchMember = useCallback(async (profileId: string, pin?: string) => {
+    // Progress parked while this device was offline belongs to the member who
+    // watched; it has to leave before the cookie names someone else.
+    await flushOfflineProgress()
+    await api.switchProfile(profileId, pin)
+    if (await refetchLoadedWindow() === 'failed') {
+      if (typeof window !== 'undefined') window.location.reload()
+      return
+    }
+    setState(s => ({ ...s, memberRevision: s.memberRevision + 1 }))
+  }, [refetchLoadedWindow])
 
   // Leaving query mode returns to plain library browsing: the grid still holds
   // a narrow filtered window, so pull a fresh default page.
@@ -955,7 +1020,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       addToCollection, removeFromCollection, setCollectionOrder,
       updateVideoTags, updateVideoClassification, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,
       batchUpdateTags, deleteVideos, moveVideos, setSelectionMode, setSelectedVideoIds,
-      saveProgress, setVideoWatched, clearWatchHistory,
+      saveProgress, setVideoWatched, clearWatchHistory, switchMember,
       addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons,
       refreshCountries, refreshScenes, refreshPersons,
       refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,

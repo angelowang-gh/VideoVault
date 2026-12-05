@@ -49,18 +49,20 @@ describe('RatioMenu', () => {
 })
 
 describe('SpeedMenu', () => {
+  // The trigger is named for the setting it opens and carries the current
+  // value: "1x" on its own told a screen reader nothing about what it was.
   it('shows the current rate and reports a new one', async () => {
     const onRate = vi.fn()
     render(<SpeedMenu rate={1} onRate={onRate} />)
 
-    await userEvent.click(screen.getByRole('button', { name: '1x' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Playback speed, 1x' }))
     await userEvent.click(screen.getByRole('button', { name: '1.5x' }))
     expect(onRate).toHaveBeenCalledWith(1.5)
   })
 
   it('labels the normal speed explicitly', async () => {
     render(<SpeedMenu rate={0.5} onRate={() => {}} />)
-    await userEvent.click(screen.getByRole('button', { name: '0.5x' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Playback speed, 0.5x' }))
     expect(screen.getByRole('button', { name: '1x (normal)' })).toBeInTheDocument()
   })
 })
@@ -86,7 +88,7 @@ describe('QualityMenu', () => {
 
   it('shows what adaptive currently means while auto is active', async () => {
     render(<QualityMenu value="auto" activeTier={720} onPick={() => {}} tiers={[720]} />)
-    expect(screen.getByRole('button', { name: /Auto · 720p/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Playback quality, auto · 720p' })).toBeInTheDocument()
   })
 
   it('flags a software transcode without claiming it for the source stream', async () => {
@@ -108,7 +110,7 @@ describe('ChapterMenu', () => {
     const onSeek = vi.fn()
     render(<ChapterMenu times={[0, 65, 3725]} onSeek={onSeek} />)
 
-    await userEvent.click(screen.getByRole('button', { name: '3' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Chapters, 3' }))
     expect(screen.getByText('Scene chapters (3)')).toBeInTheDocument()
     expect(screen.getByText('1:05')).toBeInTheDocument()
     expect(screen.getByText('1:02:05')).toBeInTheDocument()
@@ -366,7 +368,7 @@ describe('menu dismissal', () => {
 
   it('closes the speed menu on Escape', async () => {
     render(<SpeedMenu rate={1} onRate={() => {}} />)
-    await userEvent.click(screen.getByRole('button', { name: '1x' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Playback speed, 1x' }))
     await userEvent.keyboard('{Escape}')
 
     expect(screen.queryByRole('button', { name: '1.5x' })).not.toBeInTheDocument()
@@ -398,11 +400,11 @@ describe('menu dismissal', () => {
 
   it('closes the chapter menu on Escape and on the backdrop', async () => {
     const { container } = render(<ChapterMenu times={[10, 200]} onSeek={() => {}} />)
-    await userEvent.click(screen.getByRole('button', { name: '2' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Chapters, 2' }))
     await userEvent.keyboard('{Escape}')
     expect(screen.queryByText('Scene chapters (2)')).not.toBeInTheDocument()
 
-    await userEvent.click(screen.getByRole('button', { name: '2' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Chapters, 2' }))
     await userEvent.click(container.querySelector('[aria-hidden="true"]') as Element)
     expect(screen.queryByText('Scene chapters (2)')).not.toBeInTheDocument()
   })

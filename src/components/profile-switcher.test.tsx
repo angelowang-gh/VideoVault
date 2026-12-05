@@ -10,7 +10,9 @@ import { ProfileSwitcher } from './profile-switcher'
 
 const mocks = vi.hoisted(() => ({
   getProfiles: vi.fn(),
-  switchProfile: vi.fn(),
+  // The store owns the switch (it re-reads the rows in place); the switcher
+  // only reports the outcome.
+  switchMember: vi.fn(),
   createProfile: vi.fn(),
   renameProfile: vi.fn(),
   deleteProfile: vi.fn(),
@@ -28,7 +30,6 @@ vi.mock('@/lib/api', async importOriginal => {
     api: {
       ...actual.api,
       getProfiles: mocks.getProfiles,
-      switchProfile: mocks.switchProfile,
       createProfile: mocks.createProfile,
       renameProfile: mocks.renameProfile,
       deleteProfile: mocks.deleteProfile,
@@ -37,6 +38,7 @@ vi.mock('@/lib/api', async importOriginal => {
     get isLocalClient() { return mocks.local },
   }
 })
+vi.mock('@/lib/store', () => ({ useApp: () => ({ switchMember: mocks.switchMember }) }))
 vi.mock('./ui/confirm', () => ({ useConfirm: () => ({ confirm: mocks.confirm, dialog: null }) }))
 vi.mock('./ui/toast', () => ({ toast: mocks.toast }))
 
@@ -53,7 +55,7 @@ beforeEach(() => {
   mocks.local = true
   mocks.confirm.mockResolvedValue(true)
   mocks.getProfiles.mockResolvedValue(profiles)
-  mocks.switchProfile.mockResolvedValue(undefined)
+  mocks.switchMember.mockResolvedValue(undefined)
   mocks.createProfile.mockResolvedValue({ id: 'p3', name: 'Cara', hasPin: false, position: 2 })
   mocks.renameProfile.mockResolvedValue(undefined)
   mocks.deleteProfile.mockResolvedValue(undefined)
@@ -107,29 +109,41 @@ describe('profile switching', () => {
     expect(menu).toHaveTextContent('Bea')
   })
 
-  it('switches straight through for a member without a PIN and reloads', async () => {
+  it('switches straight through for a member without a PIN, on the same page', async () => {
     mocks.getProfiles.mockResolvedValue({ profiles: [{ id: 'p2', name: 'Bea', hasPin: false, position: 1 }], current: 'p1' })
     render(<ProfileSwitcher />)
     const menu = await openMenu(/Bea/)
     expect(menu).toHaveTextContent('Bea')
 
     await userEvent.click(screen.getByRole('menuitem', { name: /Bea/ }))
-    await waitFor(() => expect(mocks.switchProfile).toHaveBeenCalledWith('p2', undefined))
-    expect(mocks.reload).toHaveBeenCalled()
+    await waitFor(() => expect(mocks.switchMember).toHaveBeenCalledWith('p2', undefined))
+    // The page is not reloaded any more: the store re-reads the rows in place.
+    expect(mocks.reload).not.toHaveBeenCalled()
+    expect(mocks.toast).toHaveBeenCalledWith('Switched to "Bea" — progress, ratings and favorites are now kept for Bea')
+    // The list is read again, so the trigger shows the new current member.
+    expect(mocks.getProfiles).toHaveBeenCalledTimes(2)
   })
 
-  it('demands the PIN before switching into a protected member', async () => {
+  it('closes the PIN prompt once a protected member was switched into', async () => {
     render(<ProfileSwitcher />)
     await openMenu()
 
     await userEvent.click(screen.getByRole('menuitem', { name: /Bea/ }))
-    expect(screen.getByText(/Enter the PIN for/)).toBeInTheDocument()
-    expect(mocks.switchProfile).not.toHaveBeenCalled()
-
     await userEvent.type(screen.getByLabelText('Profile PIN'), '1234')
     await userEvent.click(screen.getByRole('button', { name: 'Enter' }))
-    await waitFor(() => expect(mocks.switchProfile).toHaveBeenCalledWith('p2', '1234'))
-    expect(mocks.reload).toHaveBeenCalled()
+    await waitFor(() => expect(mocks.switchMember).toHaveBeenCalledWith('p2', '1234'))
+    expect(screen.queryByText(/Enter the PIN for/)).not.toBeInTheDocument()
+    expect(mocks.reload).not.toHaveBeenCalled()
+  })
+
+  it('says that a member shares the library password and is not a sign-in', async () => {
+    render(<ProfileSwitcher />)
+    const menu = await openMenu()
+
+    const note = screen.getByText(/a member is not a separate sign-in/)
+    // Not a menu item: a paragraph inside a menu is skipped by assistive
+    // technology, which is exactly who must not miss it.
+    expect(menu).not.toContainElement(note)
   })
 
   it('strips non-digits from the PIN and submits on Enter', async () => {
@@ -137,13 +151,15 @@ describe('profile switching', () => {
     await openMenu()
 
     await userEvent.click(screen.getByRole('menuitem', { name: /Bea/ }))
-    await userEvent.type(screen.getByLabelText('Profile PIN'), '1a2b{Enter}')
+    await userEvent.type(screen.getByLabelText('Profile PIN'), '1a2b')
     expect(screen.getByLabelText('Profile PIN')).toHaveValue('12')
-    await waitFor(() => expect(mocks.switchProfile).toHaveBeenCalledWith('p2', '12'))
+    await userEvent.keyboard('{Enter}')
+    await waitFor(() => expect(mocks.switchMember).toHaveBeenCalledWith('p2', '12'))
+    expect(screen.queryByLabelText('Profile PIN')).not.toBeInTheDocument()
   })
 
-  it('reports a rejected switch, closes the prompt and stays on this member', async () => {
-    mocks.switchProfile.mockRejectedValue(new Error('Wrong PIN'))
+  it('reports a refused switch, closes the prompt and stays on this member', async () => {
+    mocks.switchMember.mockRejectedValue(new Error('Wrong PIN'))
     render(<ProfileSwitcher />)
     await openMenu()
 
@@ -153,6 +169,7 @@ describe('profile switching', () => {
 
     await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith('Wrong PIN', 'error'))
     expect(screen.queryByText(/Enter the PIN for/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Switched to/)).not.toBeInTheDocument()
     expect(mocks.reload).not.toHaveBeenCalled()
   })
 
@@ -163,7 +180,7 @@ describe('profile switching', () => {
     await userEvent.click(screen.getByRole('menuitem', { name: /Bea/ }))
     await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(screen.queryByText(/Enter the PIN for/)).not.toBeInTheDocument()
-    expect(mocks.switchProfile).not.toHaveBeenCalled()
+    expect(mocks.switchMember).not.toHaveBeenCalled()
   })
 })
 

@@ -1,10 +1,9 @@
 import { useEffect, useState } from 'react'
 import { toast } from '../ui/toast'
-import { cn } from '@/lib/utils'
-import { Download, Check, Loader2, ShieldAlert } from 'lucide-react'
+import { Download, Check, Loader2 } from 'lucide-react'
 import {
   registryHas, downloadVideoOffline, downloadOfflineExtras, progressFraction,
-  OFFLINE_MAX_FILE_BYTES, detectOfflinePlaybackSupport, OFFLINE_PLAYBACK_UNSUPPORTED_HINT,
+  OFFLINE_MAX_FILE_BYTES, detectOfflinePlaybackSupport,
 } from '@/lib/offline'
 
 // "Save offline": streams the full file into the Cache API so the video
@@ -12,11 +11,11 @@ import {
 // the stream fails). Progress is per-download; the saved state reads the
 // localStorage registry.
 //
-// Saving stays available everywhere the Cache API exists (a copy is still a
-// copy), but a browser that cannot decode one says so before the download and
-// again afterwards — never silently, and never after the user has waited an
-// hour for a file that would not play. See detectOfflinePlaybackSupport in
-// src/lib/offline.ts for the evidence behind the browser list.
+// The button exists only where a saved copy is known to play, which today is
+// Chromium (see detectOfflinePlaybackSupport in src/lib/offline.ts for the
+// evidence). Every other engine is not offered a copy with a warning
+// attached — it gets the player header's "Download to device" instead, a
+// plain file for the device that promises nothing about playing offline.
 export function OfflineSaveButton({ video }: {
   video: { id: string; name: string; size: number; meta?: { codec?: string; undecodable?: boolean }; extension?: string }
 }) {
@@ -50,11 +49,7 @@ export function OfflineSaveButton({ video }: {
       // is reachable at save time.
       await downloadOfflineExtras(video.id).catch(() => {})
       setSaved(true)
-      // Saving still told the truth; say it again at the moment the user is
-      // most likely to try playing the copy.
-      toast(playback.supported
-        ? 'Offline copy saved'
-        : 'Offline copy saved — this browser may not play it offline. Chrome, Edge or another Chromium browser can.', 'success')
+      toast('Offline copy saved', 'success')
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Saving the offline copy failed', 'error')
     } finally {
@@ -62,14 +57,14 @@ export function OfflineSaveButton({ video }: {
     }
   }
 
+  if (!playback.supported) return null
+
   if (saved) {
     return (
       <button
-        title={playback.supported
-          ? 'Offline copy saved (manage it in Settings)'
-          : `${OFFLINE_PLAYBACK_UNSUPPORTED_HINT} (manage it in Settings)`}
+        title="Offline copy saved (manage it in Settings)"
         aria-label="Offline copy saved"
-        className={cn('rounded-md bg-background/70 p-1.5 text-primary transition-smooth hover:text-foreground')}
+        className="rounded-md bg-background/70 p-1.5 text-primary transition-smooth hover:text-foreground"
       >
         <Check className="h-4 w-4" />
       </button>
@@ -81,7 +76,7 @@ export function OfflineSaveButton({ video }: {
       <span
         title={`Downloading the offline copy ${Math.round(progress * 100)}%`}
         aria-label="Downloading the offline copy"
-        className={cn('relative rounded-md bg-background/70 p-1.5 text-muted-foreground')}
+        className="relative rounded-md bg-background/70 p-1.5 text-muted-foreground"
       >
         <Download className="h-4 w-4" />
         <span className="absolute inset-x-1 bottom-0.5 h-0.5 overflow-hidden rounded bg-surface-hover">
@@ -94,28 +89,11 @@ export function OfflineSaveButton({ video }: {
   return (
     <button
       onClick={() => void start()}
-      title={playback.supported
-        ? 'Save an offline copy (downloads in chunks, seekable without the network; cached on this device, visible to every member here)'
-        : `${OFFLINE_PLAYBACK_UNSUPPORTED_HINT} You can still download it here, but it may not play offline.`}
-      // The label carries the caveat, so a screen reader hears the limitation
-      // before activating the control rather than after a failed download.
-      aria-label={playback.supported
-        ? 'Save an offline copy'
-        : 'Save an offline copy (may not play offline in this browser)'}
-      className={cn(
-        'relative rounded-md bg-background/70 p-1.5 transition-smooth',
-        playback.supported
-          ? 'text-muted-foreground hover:text-foreground'
-          : 'text-amber-300 hover:text-amber-200',
-      )}
+      title="Save an offline copy (downloads in chunks, seekable without the network; cached on this device, visible to every member here)"
+      aria-label="Save an offline copy"
+      className="relative rounded-md bg-background/70 p-1.5 text-muted-foreground transition-smooth hover:text-foreground"
     >
       <Download className="h-4 w-4" />
-      {!playback.supported && (
-        <ShieldAlert
-          aria-hidden="true"
-          className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full bg-background text-amber-300"
-        />
-      )}
     </button>
   )
 }

@@ -68,6 +68,7 @@ const mocks = vi.hoisted(() => {
       resumePendingRef: { current: false },
       resumePlayback: vi.fn(),
       startFromBeginning: vi.fn(),
+      offerResume: vi.fn(),
     },
     timeline: {
       chapterTimes: [] as number[],
@@ -143,6 +144,7 @@ vi.mock('@/lib/offline', () => ({
   registryHas: (...args: unknown[]) => mocks.state.registryHas(...args),
   loadOfflinePlaybackUrl: (...args: unknown[]) => mocks.state.loadOfflinePlaybackUrl(...args),
   loadOfflineMeta: (...args: unknown[]) => mocks.state.loadOfflineMeta(...args),
+  detectOfflinePlaybackSupport: () => ({ supported: true }),
 }))
 vi.mock('@/lib/remux-progress', () => ({
   subscribeRemuxProgress: (...args: unknown[]) => mocks.state.remuxSubscribe(...args),
@@ -381,7 +383,8 @@ beforeEach(() => {
     playUpNextNow: vi.fn(),
     playUpNextNowRef: { current: vi.fn() },
   }
-  mocks.state.resume = { resumeInfo: null, resumePendingRef: { current: false }, resumePlayback: vi.fn(), startFromBeginning: vi.fn() }
+  mocks.state.resume = { resumeInfo: null, resumePendingRef: { current: false }, resumePlayback: vi.fn(), startFromBeginning: vi.fn(), offerResume: vi.fn() }
+  mocks.state.app.memberRevision = 0
   mocks.state.timeline = { chapterTimes: [], hoverPreview: null, hoverShot: null, handleTimelineHover: vi.fn(), clearHoverPreview: vi.fn() }
   mocks.state.app.saveProgress.mockResolvedValue(undefined)
   mocks.state.getVideo.mockResolvedValue(null)
@@ -578,6 +581,47 @@ describe('progress reporting', () => {
     await waitFor(() => expect(mocks.state.app.saveProgress).toHaveBeenCalledWith('v1', 100, 100))
     expect(mocks.state.recommend.refreshRecommendationsRef.current).toHaveBeenCalled()
     expect(mocks.state.recommend.setShowRecommend).toHaveBeenCalledWith(true)
+  })
+})
+
+describe('member switch under an open video', () => {
+  it('re-ranks the picks and asks the server for the new member’s record', async () => {
+    const current = player()
+    // The previous member had not started the clip; the new one left it a minute in.
+    mocks.state.getVideo.mockResolvedValue({ ...current, watch: { position: 60, duration: 40, watched: false, lastPlayedAt: 1 } })
+    const view = render(<VideoPlayerPage />)
+    await screen.findByTestId('header')
+    expect(mocks.state.resume.offerResume).not.toHaveBeenCalled()
+
+    // The store bumps the revision once it holds the new member's rows.
+    mocks.state.app.memberRevision = 1
+    view.rerender(<VideoPlayerPage />)
+
+    await waitFor(() => expect(mocks.state.resume.offerResume).toHaveBeenCalledTimes(1))
+    expect(mocks.state.resume.offerResume).toHaveBeenCalledWith({ position: 60, duration: 40, watched: false, lastPlayedAt: 1 })
+    expect(mocks.state.getVideo).toHaveBeenCalledWith('v1')
+    expect(mocks.state.recommend.refreshRecommendationsRef.current).toHaveBeenCalledWith(current)
+  })
+
+  it('ignores a record that arrives after the video changed', async () => {
+    player()
+    let resolve!: (value: VideoFile) => void
+    mocks.state.getVideo.mockReturnValue(new Promise<VideoFile>(done => { resolve = done }))
+    const view = render(<VideoPlayerPage />)
+    await screen.findByTestId('header')
+    mocks.state.app.memberRevision = 1
+    view.rerender(<VideoPlayerPage />)
+
+    // The viewer opened another video before the answer came back.
+    const next = video({ id: 'v2', name: 'Harbor.mp4' })
+    mocks.state.app.videos = [next]
+    mocks.state.app.filteredVideos = [next]
+    mocks.state.id = 'v2'
+    view.rerender(<VideoPlayerPage />)
+    resolve(video({ watch: { position: 60, duration: 40, watched: false, lastPlayedAt: 1 } }))
+    await act(async () => { await Promise.resolve() })
+
+    expect(mocks.state.resume.offerResume).not.toHaveBeenCalled()
   })
 })
 

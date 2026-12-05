@@ -23,7 +23,7 @@ const api = vi.hoisted(() => {
     'updateVideoTags', 'updateVideoClassification', 'updateVideoMeta', 'setVideoCover',
     'confirmPersonName', 'batchUpdateMeta', 'batchUpdateTags',
     'deleteVideos', 'startBatchMove', 'pollBatchMoveProgress',
-    'saveProgress', 'setVideoWatched', 'clearWatchHistory',
+    'saveProgress', 'setVideoWatched', 'clearWatchHistory', 'switchProfile',
     'addScanPath', 'removeScanPath', 'updateCountries', 'updateScenes', 'updatePersons',
     'renameFaceCluster', 'deleteFaceCluster', 'mergeFaceClusters',
   ]) fns[name] = vi.fn()
@@ -152,6 +152,7 @@ beforeEach(() => {
   api.purgeTrashItem.mockResolvedValue({ purged: 1, backupsScrubbed: 0 })
   api.deleteVideos.mockResolvedValue({ deleted: [], kept: [], permanentDeleted: [] })
   api.clearWatchHistory.mockResolvedValue({ cleared: 3 })
+  api.switchProfile.mockResolvedValue({ current: 'p2' })
 })
 
 afterEach(() => {
@@ -813,6 +814,102 @@ describe('query mode', () => {
 
     await act(async () => { app().setFilter('searchQuery', 'sun') })
     await waitFor(() => expect(toast).toHaveBeenCalledWith('Search failed: timeout', 'error'), { timeout: 1500 })
+  })
+})
+
+describe('member switch', () => {
+  const stoppedAt = (base: VideoFile, position: number): VideoFile => ({ ...base, watch: { ...base.watch!, position } })
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 300)) })
+
+  it('re-reads the loaded rows in place and leaves the view state alone', async () => {
+    window.history.replaceState({}, '', '/?searchQuery=sun&sort=size')
+    api.getVideos.mockResolvedValue({ videos: [video('v1'), video('v2')], nextCursor: null, total: 2 })
+    await mount()
+    // Outlive the query mode's debounced head fetch before counting calls.
+    await settle()
+    await act(async () => { app().setSelectionMode(true); app().setSelectedVideoIds(['v1']) })
+    expect(app().sortField).toBe('size')
+
+    const before = api.getVideos.mock.calls.length
+    api.getVideos.mockResolvedValue({ videos: [stoppedAt(video('v1'), 60), video('v2')], nextCursor: null, total: 2 })
+    await act(async () => { await app().switchMember('p2') })
+
+    expect(api.switchProfile).toHaveBeenCalledWith('p2', undefined)
+    expect(api.getVideos.mock.calls.length).toBe(before + 1)
+    // The re-read is the query the grid is showing, not a fresh first page.
+    const lastCall = api.getVideos.mock.calls[api.getVideos.mock.calls.length - 1][0] as { query?: Record<string, string> }
+    expect(lastCall.query).toMatchObject({ searchQuery: 'sun' })
+    expect(app().videos[0].watch?.position).toBe(60)
+    expect(app().memberRevision).toBe(1)
+    // What a reload used to lose: the filters, the sort and the open selection.
+    expect(app().filters.searchQuery).toBe('sun')
+    expect(app().sortField).toBe('size')
+    expect(app().selectionMode).toBe(true)
+    expect(app().selectedVideoIds).toEqual(['v1'])
+  })
+
+  it('follows the cursor until the window the grid holds is re-read', async () => {
+    api.getVideos.mockResolvedValueOnce({ videos: [video('v1'), video('v2')], nextCursor: 'page2' })
+    await mount()
+    expect(app().videosFullyLoaded).toBe(false)
+    api.getVideos.mockResolvedValueOnce({ videos: [video('v3')], nextCursor: null })
+    await act(async () => { await app().loadMoreVideos() })
+    expect(app().videos.map(v => v.id)).toEqual(['v1', 'v2', 'v3'])
+    expect(app().videosFullyLoaded).toBe(true)
+
+    // The new member's rows arrive on the same pages: two, then one.
+    api.getVideos
+      .mockResolvedValueOnce({ videos: [stoppedAt(video('v1'), 60), stoppedAt(video('v2'), 0)], nextCursor: 'page2' })
+      .mockResolvedValueOnce({ videos: [stoppedAt(video('v3'), 30)], nextCursor: null })
+    await act(async () => { await app().switchMember('p2') })
+
+    const cursors = api.getVideos.mock.calls.slice(-2).map(call => (call[0] as { cursor?: string }).cursor)
+    expect(cursors).toEqual([undefined, 'page2'])
+    expect(app().videos.map(v => [v.id, v.watch?.position])).toEqual([['v1', 60], ['v2', 0], ['v3', 30]])
+    expect(app().videosFullyLoaded).toBe(true)
+  })
+
+  it('reloads only when the switch worked but the rows could not be re-read', async () => {
+    api.getVideos.mockResolvedValue({ videos: [video('v1')], nextCursor: null })
+    await mount()
+    const original = Object.getOwnPropertyDescriptor(window, 'location')
+    const reload = vi.fn()
+    Object.defineProperty(window, 'location', { configurable: true, value: { ...window.location, reload } })
+    try {
+      api.getVideos.mockRejectedValueOnce(new Error('server went away'))
+      await act(async () => { await app().switchMember('p2') })
+      expect(reload).toHaveBeenCalledTimes(1)
+      expect(api.switchProfile).toHaveBeenCalledTimes(1)
+      expect(app().memberRevision).toBe(0)
+    } finally {
+      Object.defineProperty(window, 'location', original!)
+    }
+  })
+
+  it('stays on this member when the switch itself is refused', async () => {
+    api.getVideos.mockResolvedValue({ videos: [video('v1')], nextCursor: null })
+    await mount()
+    api.switchProfile.mockRejectedValueOnce(new Error('Wrong PIN'))
+    const before = api.getVideos.mock.calls.length
+
+    await expect(app().switchMember('p2', '0000')).rejects.toThrow('Wrong PIN')
+
+    expect(api.switchProfile).toHaveBeenCalledWith('p2', '0000')
+    expect(api.getVideos.mock.calls.length).toBe(before)
+    expect(app().memberRevision).toBe(0)
+  })
+
+  it('sends progress parked while offline before the cookie names the new member', async () => {
+    api.getVideos.mockResolvedValue({ videos: [video('v1')], nextCursor: null })
+    await mount()
+    vi.mocked(flushOfflineProgress).mockClear()
+    api.switchProfile.mockClear()
+
+    await act(async () => { await app().switchMember('p2') })
+
+    expect(flushOfflineProgress).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(flushOfflineProgress).mock.invocationCallOrder[0])
+      .toBeLessThan(api.switchProfile.mock.invocationCallOrder[0])
   })
 })
 

@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   confirm: vi.fn(),
   toast: vi.fn(),
   local: true,
+  offlineSupported: true,
 }))
 
 const state = {
@@ -30,6 +31,9 @@ vi.mock('@/lib/api', () => ({
     clearWatchLog: mocks.clearWatchLog,
   },
   get isLocalClient() { return mocks.local },
+}))
+vi.mock('@/lib/offline', () => ({
+  detectOfflinePlaybackSupport: () => ({ supported: mocks.offlineSupported }),
 }))
 vi.mock('./ui/toast', () => ({ toast: mocks.toast }))
 vi.mock('./ui/confirm', () => ({ useConfirm: () => ({ confirm: mocks.confirm, dialog: null }) }))
@@ -82,6 +86,7 @@ describe('HistoryPage', () => {
   beforeEach(() => {
     vi.resetAllMocks()
     mocks.local = true
+    mocks.offlineSupported = true
     state.videos = []
     mocks.confirm.mockResolvedValue(true)
     mocks.clearWatchHistory.mockResolvedValue(undefined)
@@ -224,6 +229,17 @@ describe('HistoryPage', () => {
     expect(screen.queryByRole('button', { name: /Clear stats only/ })).not.toBeInTheDocument()
     // Prefetching for offline viewing is still allowed: it writes only this device.
     expect(screen.getByRole('button', { name: /Cache recent plays/ })).toBeEnabled()
+  })
+
+  it('hides the bulk cache where in-app copies are not offered', async () => {
+    mocks.offlineSupported = false
+    renderPage()
+
+    await screen.findAllByText('Trip abroad.mp4')
+    // The button writes the copies the player's "Save an offline copy" writes;
+    // off Chromium that button is gone, so this one is too.
+    expect(screen.queryByRole('button', { name: /Cache recent plays/ })).not.toBeInTheDocument()
+    expect(mocks.saveManyOffline).not.toHaveBeenCalled()
   })
 
   it('stays usable when the statistics request fails', async () => {
