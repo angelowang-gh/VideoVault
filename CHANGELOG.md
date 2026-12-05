@@ -50,6 +50,33 @@
 
 ### Changed
 
+- **`server/core/data.ts` is split by responsibility.** At 2,513 lines it was
+  the largest single file in the repository, and 14 lines longer than at the
+  previous review. It is a 58-line facade now: `data-core.ts` holds the shared
+  in-memory state and the database lifecycle, and nine modules beside it hold
+  the persist writers — library rows, video metadata, faces, collections,
+  watch progress and play events, the search index, the cache census, the
+  datasets outside AppData, and backup restore. Nothing was rewritten. All 161
+  top-level statements were carried to exactly one file, and `./data` exports
+  the same 102 names with the same value/type kind as before, so not one
+  importer changed. The startup call stays in the facade and still runs after
+  every other module has evaluated. Two groups share a file on purpose: the
+  recycle-bin stash is the one dataset outside AppData that lives in memory and
+  `persistAllData` is one of its writers, and an imported binding cannot be
+  assigned from a second module. Thirteen comment lines were reworded or
+  removed where the move itself made them untrue (position words such as "the
+  persist helpers below", and a dead-zone justification for `cacheStatsMemo`
+  that no longer holds once it has a module of its own).
+- **`src/components/video-card.tsx` gives up its cover, its badges and its
+  progress bar.** `Thumbnail` — with its load scheduler, session caches and
+  hover preview — moved to `video-thumbnail.tsx`, the five overlay components
+  to `video-badges.tsx`, and `WatchProgressBar` to a file of its own. The card
+  went from 1,282 to 757 lines and keeps the two views and the tag dialog. All
+  27 top-level statements were carried verbatim and no comment changed.
+  `Thumbnail` is still exported from `./video-card`, so its five importers and
+  the six tests that mock the module are untouched. One export was added, a
+  type only: `VideoCardProps`, which `DuplicateLinks` takes and could not
+  reach from another file otherwise.
 - **The server's test hooks are no longer in the production entry.** 162 lines
   of `module.exports.__test = { … }` sat in `server/index.ts`, next to imports
   only they used. They are built by `server/test-hooks.ts` now and registered
@@ -448,6 +475,16 @@
 
 ### Tests
 
+- **The data modules are private to the facade, and the rule that says so is
+  tested.** Before the split those names were private by module scope; reaching
+  them is an import now. `no-restricted-imports` refuses `data-core.ts` and the
+  other `data-*.ts` modules everywhere outside the family — `data-backup.ts`
+  excepted, which was always a public module — for imports and re-exports
+  alike. `scripts/lint-data-boundary.test.cjs` lints snippets through the real
+  configuration in both directions, with the module list read from disk so a
+  new `data-*.ts` module is covered without anyone adding it. The first version
+  of the rule used a `regex` pattern, which only inspects imports; its own
+  re-export case is what caught that.
 - **Eleven mutations behind the HLS stamp and the remap's `blocked` state, all
   caught.** Dropping the sample comparison, hashing nothing, and leaving the
   cache version at 3 each fail a named test. The first cut of the stamp test

@@ -25,6 +25,24 @@ export default tseslint.config(
     languageOptions: { globals: globals.node },
   },
   {
+    // data-core.ts and the other data-*.ts modules are one family behind the
+    // './data' facade. Before the split their names were private to data.ts by
+    // module scope; this keeps them private now that reaching them is an import
+    // or a re-export. data-backup.ts is not part of the family and stays
+    // importable. (A `regex` pattern would not do: it only covers imports, so a
+    // re-export slipped through — scripts/lint-data-boundary.test.cjs.)
+    files: ['server/**/*.ts', 'scripts/**/*.ts'],
+    ignores: ['server/core/data*.ts'],
+    rules: {
+      'no-restricted-imports': ['error', {
+        patterns: [{
+          group: ['**/data-*', '!**/data-backup'],
+          message: "Import from './data': data-core.ts and the other data-*.ts modules are private to it.",
+        }],
+      }],
+    },
+  },
+  {
     // Build and release scripts under scripts/ are ESM run directly by Node.
     // Without Node globals every `process`/`console` read as undefined, which
     // kept this whole directory out of lint — including the release gates.
