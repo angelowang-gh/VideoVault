@@ -35,6 +35,11 @@ let lastBackupCheckAt = 0
 // faces, remuxed media, the HLS cache and the model files live outside it and
 // are treated as rebuildable. A disaster-recovery copy of a whole installation
 // still means mirroring the entire data/ directory externally.
+// Wall-clock timestamps of the last published backup and of its quick_check
+// verification. A published backup was verified before it was renamed into
+// place, so in this process the two are the same moment; they stay two
+// values because "when was it written" and "when was it last proven to
+// open" are different questions for a monitor.
 let lastBackupAt = 0
 let lastBackupVerifiedAt = 0
 
@@ -195,10 +200,26 @@ async function backupDatabaseFileAsync(): Promise<string | null> {
 
 // Observability for "is my insurance current": the times are wall-clock
 // timestamps of the last published backup and of its quick_check verification.
-// Both are 0 until the first backup of this process — /api/health surfaces
-// them so an operator can notice a backup pipeline that silently stopped.
+// 0 only when no backup exists at all — see backfillBackupHealthFromDisk.
+// /api/health and /api/metrics surface them so an operator can notice a backup
+// pipeline that silently stopped.
 export function getBackupHealth(): { lastBackupAt: number; lastBackupVerifiedAt: number } {
   return { lastBackupAt, lastBackupVerifiedAt }
+}
+
+// The two timestamps used to live only in this process's memory, so every
+// restart reported "never backed up" until the next snapshot: a false alarm
+// for a monitor, and a real stall hidden behind it for a day. The newest
+// backup file answers instead — its name carries the time it was published,
+// and nothing is published without passing quick_check first. A value this
+// process already holds is never lowered; a legacy JSON backup has no stamp
+// to read and is skipped.
+export function backfillBackupHealthFromDisk(): void {
+  let newest = 0
+  for (const name of listDbBackups()) newest = Math.max(newest, backupStampMs(name))
+  if (newest <= 0) return
+  lastBackupAt = Math.max(lastBackupAt, newest)
+  lastBackupVerifiedAt = Math.max(lastBackupVerifiedAt, newest)
 }
 
 // Startup sweep for files a hard kill leaves behind. Staging copies and staged

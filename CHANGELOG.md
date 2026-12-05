@@ -238,6 +238,28 @@
   ("Playback speed, 1x", "Chapters, 3", "Audio track, eng") where an icon or a
   bare value used to be the whole name.
 
+- **The backup timestamps no longer reset at every restart.** `lastBackupAt`
+  and `lastBackupVerifiedAt` were two variables in memory, so the first
+  scrape after a start read `videovault_last_backup_timestamp_seconds` as 0
+  — "never backed up" — however recent the newest file on disk was. An alert
+  on backup age fired for nothing after each restart, and one adjusted to
+  tolerate the first readings would have missed a backup that really stopped
+  in a process that restarts daily. At startup the newest
+  `videovault.db.bak-*` in the backup directory is read back into both (the
+  stamp is in the file name; a value the process already holds is never
+  lowered, and a legacy `app-data.json.bak-*` does not count).
+- **`videovault_videos_total` counts what the library lists.** It was the row
+  count of the library snapshot, which carries an offline disk's videos
+  forward on purpose — so a detached drive made the number jump while
+  nothing had gone from the UI, and a dashboard could not be reconciled with
+  `/api/videos`. The gauge now follows the listing's rule: an offline root's
+  and an unreadable subfolder's videos are not in it. It reads the rows the
+  list route already holds in memory when they are current and otherwise
+  filters the snapshot by the online roots, so a scrape never walks a folder.
+  The cost of reading instead of walking: a subfolder that became unreadable
+  is excluded once a walk has recorded it — between a restart and the first
+  listing it is still counted.
+
 ### Added
 
 - **`check-release --require-tag`: a missing `v<version>` tag is a failure.**
@@ -277,6 +299,44 @@
   disclosure, the search — and picking one jumps and closes it. Focus opens
   on the current section and returns to the bar; Escape and the backdrop close
   the sheet without leaving Settings.
+
+- **`/api/metrics` is a scrape target an operator can work with.** The
+  endpoint had fourteen numbers and no latency: every request's duration was
+  measured, written to the log and forgotten, so there was no P95 to graph.
+  It now exports a request histogram for the API and stream requests the
+  request log already timed,
+  `videovault_http_request_duration_seconds{method,route}`, where `route` is
+  the matched template (`/api/videos/:videoId`) and never a path — an id
+  does not become a label, a path no route knows is `unrouted`, and past 256
+  series new observations fold into `other` so nothing can grow the
+  exposition without end. Alongside it: the data volume's free and total
+  bytes, the transcode queue (pending, running, failures, HLS and remux jobs
+  in flight, progress entries), decode failures, process start time and the
+  per-cache file and byte counts — twenty-eight metric families in all. Two
+  of them deliberately differ from the `/api/health` fields they mirror. A
+  scrape never starts a cache census — that walk blocks for seconds on a
+  large library — so the gauges report the last one and
+  `videovault_cache_census_timestamp_seconds` says when it ran (0 until the
+  first). And the scan-path gauge counts a folder with no verdict yet as
+  unreachable, the fail-closed reading every destructive gate applies.
+- **`VIDEOVAULT_METRICS_TOKEN`: a scrape token for a monitor on another
+  machine.** `/api/metrics` was readable on the host machine or in a
+  signed-in browser session, which for a Prometheus anywhere else means not
+  at all — and a monitor has no business holding a session that can write. A
+  request carrying the token as a Bearer credential is let through the
+  password gate for that one GET and checked again by the route. The token
+  opens nothing else (with it, `/api/videos` and every mutating route still
+  answer 401), is never accepted from the query string, and is ignored with
+  a line in the log when it is shorter than 16 characters.
+- **`deploy/prometheus.yml` and `deploy/alerts.yml`.** The scrape config —
+  a same-machine target, plus the off-host variant with the Bearer
+  credential file written out — and seven alert rules: down for two minutes,
+  database not writable, data volume under 5% free, a scan path unreachable
+  for ten minutes (a restart's first probes never fire it), newest backup
+  older than 48 hours, resident memory that grew by more than half and by
+  more than 256 MiB over six hours in a process up for more than seven, and
+  an API P95 above two seconds. Every threshold is in its expression; the
+  ones that depend on the installation are marked CONFIGURABLE.
 
 ### Tests
 
@@ -407,6 +467,33 @@
   under node:test), the section sheet (six cases, plus one through the panel)
   and the language entry. Each guard was run once against the pre-fix source
   and failed as it should.
+
+- **`/api/metrics` has a suite of its own** (`server/observability.test.cjs`,
+  12 cases). Requests are filed under their route template and no id from a
+  path reaches a label; the histogram's buckets are in order, cumulative and
+  end at the count; the new gauges are present and a scrape starts no cache
+  census (the census timestamp stays 0 across two scrapes and reports 2048
+  bytes only after one has run); `videos_total` equals the `/api/videos`
+  total before and after a disk goes away — asked before the listing is
+  reloaded, and again first thing after a restart — and leaves out a locked
+  subfolder, which the test makes real through an fs overlay because Windows
+  ignores chmod; the backup timestamps survive a restart and ignore both an
+  older file and a legacy JSON backup; the scrape token is refused without,
+  refused when wrong, refused from the query string, honoured in a header and
+  worthless on every other route, with a password set and without; and the
+  shipped templates parse, name only metrics the server exports and contain
+  the five required alerts. `server/metrics.test.cjs` (7 cases) covers the
+  histogram arithmetic standalone: bucket placement, series order, the
+  256-series cap, readings that are not durations. Twenty-one guards were
+  each run once against the pre-fix source, and the first run found two that
+  did not fail: the `videos_total` test asked the listing before the scrape,
+  so the derived count was never exercised. It is now.
+- One limit on the template checks: they parse the YAML and cross-check it
+  against the exposition. `promtool` and a Prometheus binary are not
+  available on the development machine, so no Prometheus has evaluated the
+  rules yet. The expressions follow the documented forms
+  (`histogram_quantile` over `sum by (le) (rate(...))`, `offset` for the
+  memory comparison); that is not the same as a firing test.
 
 ## [0.3.2] - 2026-11-29
 

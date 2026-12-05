@@ -104,7 +104,7 @@ Quick start (3 minutes):
 3. Click a card once the scan finishes; thumbnails and chapter shots are generated on demand.
 4. For other devices, set an access password or click "Trust this network" in Settings first, then open `http://<host-ip>:3001`.
 
-Settings → About shows the version and build commit. `/api/metrics` serves Prometheus text for monitoring (host machine or a signed-in client only). The same panel can **Download diagnostics**: one JSON with the log tail, health, version and library counts, with home/data/media paths replaced by placeholders and credential-like key/value pairs redacted — host-only, made for attaching to a bug report.
+Settings → About shows the version and build commit. `/api/metrics` serves Prometheus text for monitoring (readable on the host machine, by a signed-in client, or by a scraper carrying `VIDEOVAULT_METRICS_TOKEN` — see Deployment → Monitoring). The same panel can **Download diagnostics**: one JSON with the log tail, health, version and library counts, with home/data/media paths replaced by placeholders and credential-like key/value pairs redacted — host-only, made for attaching to a bug report.
 
 Production:
 
@@ -144,6 +144,14 @@ Run `npm run package:win` on a Windows host with Node 22+. The output in `releas
 
 To hand a build to someone else, run `npm run release:win`: one command builds, packages and zips `release/VideoVault-v<version>-win-x64.zip`, then writes the matching `.sha256` and `RELEASE-NOTES-<version>.md` taken from that version's `CHANGELOG.md` section. The tag-triggered GitHub workflow performs the same steps; the script covers manual releases on Gitee.
 
+**Monitoring (Prometheus, optional)**
+
+Scrape `http://127.0.0.1:3001/api/metrics` (Prometheus text format). Three callers may read it: the host machine, a signed-in browser session, and a scraper presenting `VIDEOVAULT_METRICS_TOKEN` as a Bearer token. A Prometheus on the same machine needs nothing; one on another machine needs the variable set on the server (16 characters or more) and an `authorization: type: Bearer` block in its scrape config. The token opens that one read-only endpoint and nothing else.
+
+What it exports: liveness and memory, request counts by status class, a **request-latency histogram by route template** `videovault_http_request_duration_seconds` (covering requests under `/api` and `/video-stream`; the labels are `method` and `route` only — a video id in a path never becomes a label; `histogram_quantile` gives the P95), `videovault_videos_total` (the same count as `/api/videos`: videos on an offline disk or in an unreadable subfolder are not included), unreachable scan paths, database writability, the transcode queue and its failures, free space on the data volume, and the backup timestamps (read back from the newest backup file at startup, so a restart does not reset them). The cache byte counts are those of the **last cache census**, and `videovault_cache_census_timestamp_seconds` says when it ran (0 until the first one): a scrape reports the census, it does not start one.
+
+Two templates ship with it: [deploy/prometheus.yml](deploy/prometheus.yml) (the scrape config, with the off-host variant written out) and [deploy/alerts.yml](deploy/alerts.yml) (7 rules: down, database not writable, data volume under 5% free, a scan path unreachable, newest backup older than 48 h, memory growing, API P95 above 2 s; the thresholds are in the expressions — change them to fit the installation).
+
 **Environment variables**
 
 The server does **not** read `.env` automatically; export variables in the shell, use a systemd `EnvironmentFile` or the compose `environment:` block. [.env.example](.env.example) documents everything.
@@ -158,6 +166,7 @@ The server does **not** read `.env` automatically; export variables in the shell
 | `VIDEOVAULT_ALLOWED_HOSTS` | empty | Extra allowed Host values, comma separated, `*.example.com` matches subdomains |
 | `VIDEOVAULT_TRUST_PROXY` | off | `1` / `true` trusts the proxy's `X-Forwarded-For`; the proxy must preserve the browser's `Host` (rewriting it breaks the Origin write check) and the app password still applies |
 | `VIDEOVAULT_TRUST_PROXY_HOPS` | `1` | Trusted proxy hops (1–10), counted from the connecting side |
+| `VIDEOVAULT_METRICS_TOKEN` | unset | A random string of 16+ characters; a scraper sending `Authorization: Bearer <token>` can read `/api/metrics` from any machine (that read-only endpoint only) — for a Prometheus on another computer |
 | `VIDEOVAULT_SHUTDOWN_DRAIN_MS` | `3500` | Milliseconds to wait for in-flight requests after SIGINT/SIGTERM |
 | `VIDEOVAULT_FACE_THREADS` | half the CPU cores | Face inference threads; the settings panel wins |
 | `VIDEOVAULT_FFMPEG_BG_THREADS` | half the CPU cores | Decode threads for background transcode/thumbnails |

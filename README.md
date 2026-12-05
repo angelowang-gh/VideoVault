@@ -121,7 +121,7 @@ VideoVault 是一个基于 Web 的本地视频库管理应用。它扫描你指�
 3.  扫描完成后直接点卡片播放；首次播放会按需生成缩略图与截图。
 4.  其他设备要访问时，先在 设置 →「访问密码」设密码或点「Trust this network」，再用 `http://<主机 IP>:3001` 打开。
 
-版本与构建信息见 设置 →「关于」；需要接监控时抓取 `/api/metrics`（Prometheus 文本，仅本机或已登录客户端可读）。同页的「导出诊断包」会把日志尾部、健康状态、版本与库统计打成单个 JSON（自动把主目录/数据目录/媒体路径替换为占位符，并抹掉口令类键值），仅主机可用，适合附在问题反馈里。
+版本与构建信息见 设置 →「关于」；需要接监控时抓取 `/api/metrics`（Prometheus 文本格式；本机、已登录客户端可读，另一台机器上的监控用 `VIDEOVAULT_METRICS_TOKEN`，见「生产运行 → 监控」）。同页的「导出诊断包」会把日志尾部、健康状态、版本与库统计打成单个 JSON（自动把主目录/数据目录/媒体路径替换为占位符，并抹掉口令类键值），仅主机可用，适合附在问题反馈里。
 
 #### 安装教程
 
@@ -148,6 +148,14 @@ FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里
 2.  默认访问 <http://localhost:3001>；端口用 `PORT` 覆盖，例如 `PORT=4000 npm start`。开发模式下 Vite 代理读取同一个 `PORT`，不会再把请求打到写死的 3001。
 3.  **默认只监听 127.0.0.1**：未设置访问密码时，其他设备无法连接。放行方式有两种——在应用里设置访问密码，或在首启横幅 / 设置 →「Access Password」点「Trust this network」显式信任当前网络（容器与 systemd 部署可用 `VIDEOVAULT_TRUST_LAN=1`）。`VIDEOVAULT_BIND=loopback` 始终强制仅本机。开发时同理：`npm run dev` 的后端默认只监听 127.0.0.1，用 `vite --host` 给手机预览前先设密码或信任网络，或用 `VIDEOVAULT_TRUST_LAN=1 npm run dev`。
 4.  反向代理、访问密码与 Host 白名单的配置方式见下方「数据与使用边界」。
+
+**监控（Prometheus，可选）**
+
+抓取 `http://127.0.0.1:3001/api/metrics`（Prometheus 文本格式）。能读它的只有三种来源：主机本机、已登录的浏览器会话、带 `VIDEOVAULT_METRICS_TOKEN` Bearer 令牌的抓取端——Prometheus 与 VideoVault 同机时什么都不用配；在另一台机器上时，给服务端设这个变量（至少 16 位），抓取配置里用 `authorization: type: Bearer` 带上。令牌只对这一个只读端点有效，借它浏览或修改不了任何数据。
+
+导出内容：存活与内存、按状态类别的请求计数、**按路由模板聚合的请求延迟直方图** `videovault_http_request_duration_seconds`（统计 `/api` 与 `/video-stream` 下的请求；标签只有 `method` 与 `route`，路径里的视频 id 不进标签；`histogram_quantile` 即可算 P95）、`videovault_videos_total`（与 `/api/videos` 同口径：掉线硬盘与读不了的子目录里的视频不计）、扫描路径不可达数、数据库可写、转码队列与失败数、数据盘剩余空间、备份时间戳（启动时从最新快照文件回填，重启不归零）。缓存字节数取**最近一次缓存普查**的结果，`videovault_cache_census_timestamp_seconds` 是普查时间（0 表示启动以来还没普查过）：抓取请求只读结果，不去遍历缓存目录。
+
+随附两份模板：[deploy/prometheus.yml](deploy/prometheus.yml)（抓取配置，含跨机器抓取的写法）与 [deploy/alerts.yml](deploy/alerts.yml)（7 条告警：服务失联、数据库不可写、数据盘剩余不足 5%、扫描路径不可达、最新备份超过 48 小时、内存持续增长、API P95 超过 2 秒；阈值写在表达式里，按部署改）。
 
 **Docker / NAS**
 
@@ -200,6 +208,7 @@ FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里
 | `VIDEOVAULT_ALLOWED_HOSTS` | 空 | 额外允许的 Host，逗号分隔，`*.example.com` 覆盖子域名 |
 | `VIDEOVAULT_TRUST_PROXY` | 未启用 | `1` / `true` 时信任 `X-Forwarded-*`；认证责任转移给代理 |
 | `VIDEOVAULT_TRUST_PROXY_HOPS` | `1` | 反代链跳数（1–10），从连接端往回数；本机判定与限流桶都按它解析出的地址计算 |
+| `VIDEOVAULT_METRICS_TOKEN` | 未设置 | 至少 16 位的随机串；带上 `Authorization: Bearer <令牌>` 的抓取端可从任何机器读取 `/api/metrics`（仅此只读端点），供另一台机器上的 Prometheus 使用 |
 | `VIDEOVAULT_SHUTDOWN_DRAIN_MS` | `3500` | 收到 SIGINT/SIGTERM 后等待在途 HTTP 请求的毫秒数 |
 | `VIDEOVAULT_FACE_THREADS` | CPU 核数的一半 | 人脸推理线程数；设置面板中的值优先 |
 | `VIDEOVAULT_FFMPEG_BG_THREADS` | CPU 核数的一半 | 后台转码/截图的解码线程数 |

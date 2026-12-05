@@ -231,6 +231,14 @@ export function convertQueueSnapshot() {
   }
 }
 
+// The three numbers /api/metrics exports. Unlike the snapshot this reads no
+// progress entry and allocates nothing, so a scrape every few seconds is free.
+// `failed` counts the conversions currently recorded as failed — an entry
+// leaves the list when the same video is queued again, so it is a gauge.
+export function convertQueueDepth(): { pending: number; running: boolean; failed: number } {
+  return { pending: convertPending.length, running: convertRunning, failed: convertFailures.length }
+}
+
 // Validation shared by the single and batch convert endpoints: returns the
 // queue item, or the reason the video cannot be converted.
 export async function buildConvertItem(data: AppData, videoId: string): Promise<ConvertQueueItem | string> {

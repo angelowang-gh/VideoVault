@@ -43,7 +43,7 @@ export { remuxToMp4, cancelRemux } from './stream/remux'
 export { enforceDerivedCacheLimit, getTranscodeRuntimeStats, type CacheEvictionResult } from './stream/cache'
 export { ensureThumbnail } from './stream/thumbnails'
 export { ensureShots } from './stream/shots'
-export { restoreConvertQueue, runTranscode, type ConvertQueueItem } from './stream/convert'
+export { restoreConvertQueue, runTranscode, convertQueueDepth, type ConvertQueueItem } from './stream/convert'
 export { cleanupStaleHlsDirs, markShutdown, killAllHlsTranscodes, setHlsIdleMs, setHlsPrewarmIdleMs,
   stopAllHlsJobs, waitHlsIdle, type HlsQuality, type HlsProgress, type HlsJob } from './stream/hls'
 export { prewarmHlsTranscode, type HlsPrewarmReason, type HlsPrewarmResult } from './stream/hls-playlist'

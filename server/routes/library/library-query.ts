@@ -1,7 +1,7 @@
 import path from 'path'
 import type { AppData, Collection, VideoInfo, VideoMeta } from '../../core/types'
 import express from 'express'
-import { defaultMeta, searchFtsVideoIds, getWatchState, getProfileMeta, effectiveMeta, DEFAULT_PROFILE_ID } from '../../core/data'
+import { defaultMeta, searchFtsVideoIds, getWatchState, getProfileMeta, effectiveMeta, DEFAULT_PROFILE_ID, readLibrarySnapshotRows } from '../../core/data'
 import {
   getScanFreshnessStamp,
   scanDirectoryRaw,
@@ -773,18 +773,66 @@ export function ensureLibraryRows(data: AppData): LibraryRowsMemo {
   // fail-closed default. A provisional 'offline' here would blank the whole
   // listing on the first request after boot.
   const health = scanPathsHealthCached(data.scanPaths, 'online')
-  const keyOf = () => JSON.stringify([
+  const key = rowsKeyOf(data, health)
+  let memo = libraryRowsMemo
+  if (!memo || memo.sourceData !== data || memo.key !== key) {
+    memo = buildLibraryRowsMemo(data, health)
+    // Cold fills change the generation, so retain the post-build stamp.
+    memo.key = rowsKeyOf(data, health)
+    libraryRowsMemo = memo
+  }
+  return memo
+}
+
+// Everything that decides whether the served row set is still the one the memo
+// was built from.
+function rowsKeyOf(data: AppData, health: ScanPathHealth[]): string {
+  return JSON.stringify([
     getScanFreshnessStamp(data.scanPaths),
     health.map(entry => [entry.path, entry.status]),
     data.scanPathDefaults,
   ])
-  let memo = libraryRowsMemo
-  if (!memo || memo.sourceData !== data || memo.key !== keyOf()) {
-    memo = buildLibraryRowsMemo(data, health)
-    // Cold fills change the generation, so retain the post-build stamp.
-    memo.key = keyOf()
-    libraryRowsMemo = memo
+}
+
+// Is `candidate` the root itself or something below it? Stored paths and
+// configured roots are both absolute; on Windows the same folder can be
+// spelled with either case, so the comparison folds case there.
+function isUnderRoot(candidate: string, root: string): boolean {
+  const fold = (value: string): string => {
+    const unified = process.platform === 'win32' ? value.replace(/\//g, '\\').toLowerCase() : value
+    return unified.length > 1 && unified.endsWith(path.sep) ? unified.slice(0, -1) : unified
   }
-  return memo
+  const base = fold(root)
+  const target = fold(candidate)
+  return target === base || target.startsWith(base.endsWith(path.sep) ? base : base + path.sep)
+}
+
+// How many rows /api/videos serves — answered without doing the list route's
+// work. A memo that is still current is exact. Otherwise the snapshot is
+// filtered by the rules the row builder applies: only a root that is online is
+// listed, and only the part of it the last walk could read. (An offline disk's
+// and a locked subfolder's videos stay in the snapshot so their thumbnails and
+// records are not swept, but nobody can browse them.) That costs one table
+// read, where building the memo would walk every folder — a scrape every few
+// seconds must not be able to stall the event loop on a slow share.
+// The limit of reading instead of walking: a subfolder that became unreadable
+// is known only once a walk recorded it, so between a restart and the first
+// listing its rows are counted.
+export function servedLibraryRowCount(data: AppData): number {
+  // Same provisional verdict as the row builder: until the first health
+  // answer arrives, counting nothing would report an empty library at boot.
+  const health = scanPathsHealthCached(data.scanPaths, 'online')
+  const memo = libraryRowsMemo
+  if (memo && memo.sourceData === data && memo.key === rowsKeyOf(data, health)) return memo.rows.length
+  const browsable: Array<{ root: string; locked: string[] }> = []
+  for (const entry of health) {
+    if (entry.status !== 'online') continue
+    browsable.push({ root: entry.path, locked: scanUnreadableDirPaths(entry.path).map(dir => path.resolve(dir)) })
+  }
+  let count = 0
+  for (const row of Object.values(readLibrarySnapshotRows())) {
+    if (browsable.some(({ root, locked }) => isUnderRoot(row.path, root) && !locked.some(dir => isUnderRoot(row.path, dir)))) count++
+  }
+  return count
 }
 

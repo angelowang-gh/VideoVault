@@ -7,7 +7,7 @@ import {
   loadData, backupDatabaseFile, listDbBackups, closeDatabase, getState,
   readLibrarySnapshotRows, execSql, selectSql, reloadData, resetBackupCheckGate, seedState,
   listDatabaseBackupsDetailed, restoreDatabaseBackup, stopWalCheckpointTimer,
-  registerBackgroundWriters, DB_FILE, DATA_DIR, collectCacheStats, resetCacheStatsMemo,
+  registerBackgroundWriters, DB_FILE, DATA_DIR, collectCacheStats, resetCacheStatsMemo, peekCacheStats,
   waitForPendingAutoBackup, enableBackgroundBackupScrub, checkScheduledBackup,
 } from './core/data'
 import { syncLibraryWatchers, closeLibraryWatchers, markProductionListening, verifyCopiedFile, getScanFreshnessStamp } from './core/scan'
@@ -16,6 +16,7 @@ import { cleanupStaleHlsDirs, killAllHlsTranscodes, markShutdown, setHlsIdleMs, 
 import { startDlna, stopDlna } from './routes/dlna'
 import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode, planLiveLadder, planLadderTiers } from './routes/stream'
+import { convertFailures } from './routes/stream/convert'
 import { seedEncoderProbeForTests, resetEncoderProbeForTests, probeEncoders, cachedEncoders, hasSettledEncoderProbe, probeFilterSupport, setFilterProbeRetryTtlForTests } from './core/transcode-plan'
 import { acquireFfmpegSlot, releaseFfmpegSlot, deferFfmpegLaunch, terminateAllFfmpeg, suspendFfmpegLaunch, drainFfmpeg, activeFfmpegCount, recordDecodeFailure, isDecodeFailureCached, decodeFailureTtlMs, FFMPEG_MAX_CONCURRENT, FFMPEG_BACKGROUND_LIMIT, parseProbeOutput } from './core/media'
 import { __subtitleTest } from './core/subtitles'
@@ -793,6 +794,11 @@ if (typeof module !== 'undefined' && module && typeof (module as { exports?: Rec
     // The census memoizes for a few seconds; tests reset or read it directly.
     collectCacheStats,
     resetCacheStatsMemo,
+    // Reads the census without ever starting one, and the live convert-failure
+    // list: the metrics gauges test plants a failure and checks the gauge
+    // follows, and proves a scrape reports the census instead of running it.
+    peekCacheStats,
+    convertFailures,
     // Observes how many times the whole-library facet census actually
     // recomputed — the memo behind buildLibraryCountsCached is transparent
     // over HTTP by design.

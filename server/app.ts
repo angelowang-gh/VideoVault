@@ -1,9 +1,10 @@
 import express from 'express'
 import compression from 'compression'
+import { performance } from 'node:perf_hooks'
 import { isLocalControlRequest, hostAllowed, clientKey } from './core/access'
 import { authGate } from './core/auth'
 import { logInfo } from './core/logger'
-import { recordRequest } from './core/metrics'
+import { recordRequest, routeTemplateOf } from './core/metrics'
 import { TRUST_PROXY, TRUST_PROXY_HOPS } from './core/server-config'
 
 const app = express()
@@ -116,10 +117,15 @@ app.use((req, res, next) => {
 // logged too — a diagnosis problem should not need a reproduction.
 app.use((req, res, next) => {
   if (!req.path.startsWith('/api') && !req.path.startsWith('/video-stream')) { next(); return }
-  const startedAt = Date.now()
+  // A monotonic clock: Date.now() jumps with the wall clock, and a request
+  // that straddles a time adjustment must not be filed as instant or eternal.
+  const startedAt = performance.now()
   res.on('finish', () => {
-    recordRequest(res.statusCode)
-    logInfo(`${req.method} ${req.originalUrl} ${res.statusCode} ${Date.now() - startedAt}ms`)
+    const elapsedMs = performance.now() - startedAt
+    // The same measurement feeds the log line and the latency histogram, filed
+    // under the route's template so a series per video id can never appear.
+    recordRequest(res.statusCode, { method: req.method, route: routeTemplateOf(req), seconds: elapsedMs / 1000 })
+    logInfo(`${req.method} ${req.originalUrl} ${res.statusCode} ${Math.round(elapsedMs)}ms`)
     // Durable audit line for every mutation: who (client address), from where
     // (host or LAN), what and the outcome. The plain request line above stays
     // as the compact diagnosis view; this one is what a "who deleted this?"

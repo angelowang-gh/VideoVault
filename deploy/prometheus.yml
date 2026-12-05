@@ -1,0 +1,70 @@
+# Prometheus scrape config for VideoVault.
+#
+# VideoVault serves /api/metrics in the Prometheus text format: request
+# counts, a request-latency histogram by route, the library census, scan-path
+# reachability, database writability, the transcode queue, the derived caches,
+# disk headroom and the backup timestamps. server/routes/observability.ts is
+# the list, each with its HELP text.
+#
+# Who may scrape, on the VideoVault side:
+#   - the host machine, always (and by default that is the only place the
+#     server listens: 127.0.0.1);
+#   - a signed-in browser session, when an access password is set;
+#   - a caller that presents VIDEOVAULT_METRICS_TOKEN as a Bearer token. This
+#     is how a monitor on ANOTHER machine gets in: set the variable on the
+#     server (16 characters or more), then use the `authorization` block
+#     below.
+#
+# Install:  prometheus --config.file=/etc/prometheus/prometheus.yml
+# The alert rules are pulled in through `rule_files`.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  # deploy/alerts.yml, copied next to this file.
+  - /etc/prometheus/alerts/videovault-alerts.yml
+
+alerting:
+  # Rules fire without an Alertmanager (they show under Alerts in the
+  # Prometheus UI); delivering them needs one, configured per deployment:
+  # alertmanagers:
+  #   - static_configs:
+  #       - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: videovault
+    metrics_path: /api/metrics
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    static_configs:
+      # Prometheus on the same machine as VideoVault. Nothing else is needed:
+      # a loopback request is the host, and the host is always answered.
+      - targets: ["127.0.0.1:3001"]
+        labels:
+          service: videovault
+          # `instance` defaults to "host:port"; a fixed name keeps graphs and
+          # alerts stable if the port ever changes.
+          instance: videovault
+
+    # --- Scraping from another machine ------------------------------------
+    # VideoVault answers /api/metrics off the host only to the scrape token,
+    # so both halves are needed:
+    #   1. on the server:  VIDEOVAULT_METRICS_TOKEN=<random string, 16+ chars>
+    #      and a way to reach it — directly on the LAN (VIDEOVAULT_BIND, plus
+    #      an access password), or through the Caddy entrance of
+    #      compose.remote.yml (scheme https, port 443, the public name in
+    #      VIDEOVAULT_ALLOWED_HOSTS);
+    #   2. here: the target below, and the token in a file (chmod 600) so it
+    #      is in neither this config nor a process listing.
+    #
+    # static_configs:
+    #   - targets: ["media.example.net:443"]
+    #     labels:
+    #       service: videovault
+    #       instance: videovault
+    # scheme: https
+    # authorization:
+    #   type: Bearer
+    #   credentials_file: /etc/prometheus/videovault-metrics.token

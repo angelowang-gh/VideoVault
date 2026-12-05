@@ -4,6 +4,7 @@ import path from 'path'
 import express from 'express'
 import { clientKey, isLocalControlRequest } from './access'
 import { DATA_DIR } from './paths'
+import { METRICS_PATH, requestHasMetricsToken } from './metrics-token'
 
 // --- Access password (opt-in LAN protection) ---
 // One shared password for the whole household: while set, only the host
@@ -309,6 +310,11 @@ function authGate(req: express.Request, res: express.Response, next: express.Nex
   // Health is the one API a monitor must reach without credentials; it exposes
   // no library data, only whether the service is alive and its dependencies are.
   if (req.path === '/api/health') { next(); return }
+  // The scrape token is the credential for exactly one read-only route. It has
+  // to be honoured here, ahead of the session check, or a monitor on another
+  // machine could never reach /api/metrics to present it; the route itself
+  // checks it again, so nothing else is ever answered to a token bearer.
+  if (req.path === METRICS_PATH && (req.method === 'GET' || req.method === 'HEAD') && requestHasMetricsToken(req)) { next(); return }
   // A share link is itself the credential: the manager mints it deliberately,
   // and the recipient has no account. Only the public read-only surfaces are
   // exempt — /api/shares (create/list/revoke) stays behind the gate.

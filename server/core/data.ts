@@ -10,7 +10,7 @@ import { getPinyinKeys } from '../../src/lib/pinyin'
 import { migrateDatabase, SchemaVersionError, LEGACY_FACE_ENGINE_ID } from './schema-migrations'
 import { verifyDatabaseFile, backupDatabaseFile, restoreJobJournalSidecar, recoverInterruptedDatabaseRestore,
   cleanupStaleBackupArtifacts, listDbBackups, listDbBackupLocations, listLegacyBackups, backupStampMs,
-  resolveDbBackupPath, maybeAutoBackupDatabase, markBackupChecked } from './data-backup'
+  resolveDbBackupPath, maybeAutoBackupDatabase, markBackupChecked, backfillBackupHealthFromDisk } from './data-backup'
 
 // Backup/snapshot surface keeps resolving from './data' for every existing
 // importer; the implementations now live in data-backup.ts.
@@ -1446,6 +1446,11 @@ function initializePersistence(): void {
       openAndLoadDatabase()
     }
   }
+  // The database is open, so the configured backup directory is known: take
+  // the backup timestamps from the newest file on disk. They used to live only
+  // in memory, and every restart read "never backed up" until the next
+  // snapshot — a day away on an idle library.
+  backfillBackupHealthFromDisk()
 }
 
 // Opens the database and loads the shared in-memory state. Returns true when
@@ -2251,6 +2256,15 @@ export function collectCacheStats(): Record<string, { files: number; bytes: numb
 export function collectCacheStatsFresh(): Record<string, { files: number; bytes: number }> {
   cacheStatsMemo = null
   return collectCacheStats()
+}
+
+// The last census as it stands, however old, without walking a single
+// directory. /api/metrics reports it together with its timestamp: asking the
+// census itself would rewalk every cache on each scrape once the 5s memo
+// expired, and a large library turns that walk into seconds of blocked event
+// loop. A settings page or the daily backup refreshes it; a scrape only reads.
+export function peekCacheStats(): { stats: Record<string, { files: number; bytes: number }>; at: number } | null {
+  return cacheStatsMemo
 }
 
 

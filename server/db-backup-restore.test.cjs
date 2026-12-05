@@ -372,4 +372,18 @@ test('/api/health reports backup freshness timestamps', async t => {
   assert.equal(typeof after.ffmpegActive, 'number')
   assert.equal(typeof after.decodeFailures, 'number')
   assert.ok(after.status === 'ok' || after.status === 'degraded')
+
+  // A restart used to read "never backed up" until the next snapshot — a day
+  // away on an idle library. The newest backup file answers now: its name
+  // carries the publish time, and nothing is published without quick_check.
+  const newest = f.state.listDbBackups().at(-1)
+  const [, y, mo, d, h, mi, s] = /(\d{4})-(\d{2})-(\d{2})-(\d{2})-(\d{2})-(\d{2})/.exec(newest).map(Number)
+  const published = Date.UTC(y, mo - 1, d, h, mi, s)
+  // An older database backup and a legacy JSON one must not win, in either direction.
+  fs.writeFileSync(path.join(f.dataDir, 'videovault.db.bak-2020-01-01-00-00-00'), 'older')
+  fs.writeFileSync(path.join(f.dataDir, 'app-data.json.bak-2099-01-01-00-00-00'), 'legacy')
+  await f.restart()
+  const restarted = await f.api('GET', '/api/health')
+  assert.equal(restarted.backups.lastBackupAt, published, 'the newest backup on disk answers after a restart')
+  assert.equal(restarted.backups.lastBackupVerifiedAt, published)
 })

@@ -1,0 +1,129 @@
+# Alert rules for VideoVault.
+#
+# A Prometheus rule file, loaded through `rule_files` in deploy/prometheus.yml:
+#
+#   rule_files:
+#     - /etc/prometheus/alerts/videovault-alerts.yml
+#
+# Every `for` is deliberate: a monitor should say when something is wrong, not
+# when something blinked. A scrape is 15 s, so VideoVaultDown waits eight
+# missed scrapes, and a restart — a minute at most — never pages.
+#
+# The thresholds are the numbers in the expressions. Two of them are choices
+# about a particular installation rather than facts about VideoVault, and are
+# marked CONFIGURABLE.
+
+groups:
+  - name: videovault
+    rules:
+      # --- Is it there -----------------------------------------------------
+      - alert: VideoVaultDown
+        expr: up{job="videovault"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "VideoVault is not answering scrapes"
+          description: "Prometheus has failed to scrape {{ $labels.instance }} for two minutes. The process is down, stuck, or no longer listening where this job expects it."
+
+      # --- Can it do its job -----------------------------------------------
+      - alert: VideoVaultDatabaseNotWritable
+        expr: videovault_database_writable{job="videovault"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The VideoVault database rejects writes"
+          description: "Every change on {{ $labels.instance }} is failing: progress, ratings, tags, scans. Check that the data volume is not full or read-only, and the server log for [data] lines."
+
+      - alert: VideoVaultDataDiskAlmostFull
+        # The database lives on this volume; when it fills, the line above
+        # follows. CONFIGURABLE: 5%.
+        expr: |
+          videovault_data_disk_free_bytes{job="videovault"}
+            / videovault_data_disk_total_bytes{job="videovault"} < 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The VideoVault data volume is {{ $value | humanizePercentage }} free"
+          description: "Less than 5% of the volume holding the data directory on {{ $labels.instance }} is free. Transcode caches live there too; a full volume stops every database write."
+
+      - alert: VideoVaultScanPathUnreachable
+        # 10 minutes, not 10 seconds: after a restart every folder counts as
+        # unreachable until the first probe answers, and a slow NAS takes its
+        # time. A disk that is really gone stays gone.
+        expr: videovault_scan_paths_unreachable{job="videovault"} > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} VideoVault scan path(s) unreachable"
+          description: "{{ $value }} folder(s) on {{ $labels.instance }} have been offline or unreadable for ten minutes. Their videos are hidden from the library until the disk is back; nothing is deleted."
+
+      # --- Is the insurance current ----------------------------------------
+      # The timestamp is read back from the newest backup file at startup, so a
+      # restart does not read as "never backed up"; 0 means no backup exists.
+      # Snapshots run daily, which leaves a day of grace. CONFIGURABLE: 48 h —
+      # the same number in both lines of the expression.
+      - alert: VideoVaultBackupStale
+        expr: time() - videovault_last_backup_timestamp_seconds{job="videovault"} > 48 * 3600
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The newest VideoVault backup is {{ $value | humanizeDuration }} old"
+          description: "No database backup has been published on {{ $labels.instance }} for 48 hours, or none exists at all. Check the configured backup directory (a vanished drive falls back to the data directory with a note in the log) and the [backup] lines."
+
+      # --- Long-run health -------------------------------------------------
+      # Resident memory grows for hours after a start while caches warm, so
+      # the rule only looks at a process that has been up for 7 hours, and
+      # compares half-hour averages six hours apart rather than single
+      # samples. Both a ratio and an absolute amount must be exceeded: a
+      # small process doubling from 40 MB is not a leak. CONFIGURABLE: 1.5x,
+      # 256 MiB, 6 h.
+      - alert: VideoVaultMemoryGrowing
+        expr: |
+          (
+            avg_over_time(videovault_process_resident_memory_bytes{job="videovault"}[30m])
+              > 1.5 * avg_over_time(videovault_process_resident_memory_bytes{job="videovault"}[30m] offset 6h)
+            and
+            avg_over_time(videovault_process_resident_memory_bytes{job="videovault"}[30m])
+              - avg_over_time(videovault_process_resident_memory_bytes{job="videovault"}[30m] offset 6h) > 256 * 1024 * 1024
+            and
+            time() - videovault_process_start_time_seconds{job="videovault"} > 7 * 3600
+          )
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "VideoVault's memory keeps growing"
+          description: "Resident memory on {{ $labels.instance }} has averaged {{ $value | humanize1024 }}B over the last half hour — more than half again as much as, and more than 256 MiB above, what it averaged six hours ago. Watch it, and file the numbers with a bug report if it keeps climbing."
+
+      # --- Is it fast ------------------------------------------------------
+      # The P95 of the API calls the interface makes. Playback is left out on
+      # purpose — a video that plays for an hour is an hour-long request, not
+      # a slow one. The stream routes live under /video-stream and never match
+      # the first selector; two long transfers sit under /api and are taken out
+      # by the second: the share page's stream, and the in-app offline copy (a
+      # whole-file download). CONFIGURABLE: 2 s.
+      - alert: VideoVaultApiSlow
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (
+              rate(
+                videovault_http_request_duration_seconds_bucket{
+                  job="videovault",
+                  route=~"/api.*",
+                  route!~"/api/(share/[^/]+/stream|videos/[^/]+/offline-file)"
+                }[15m]
+              )
+            )
+          ) > 2
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "VideoVault API calls are slow (P95 {{ $value | humanizeDuration }})"
+          description: "For a quarter of an hour, 1 in 20 API calls on {{ $labels.instance }} has taken longer than two seconds. Check CPU and disk contention — a transcode or a scan running flat out — before looking for a regression."
