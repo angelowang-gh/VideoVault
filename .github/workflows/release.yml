@@ -2,6 +2,16 @@ name: release
 
 # Tag pushes are the only release trigger: the same commit that passed CI on
 # master is tagged, and this workflow turns it into downloadable artifacts.
+#
+# It runs on the GitHub mirror only. A tag pushed to Gitee triggers nothing,
+# so a release is `git push github v<version>` (or both remotes at once, see
+# docs/release-checklist.md) — and only the tag being released: every `v*` tag
+# that reaches GitHub runs this workflow and publishes a Release, including
+# the old ones.
+#
+# The GitHub Release this publishes is not what the in-app update check reads:
+# that is the Gitee Release (server/core/update-check.ts), which is still
+# created by hand from the same artifacts.
 on:
   push:
     tags: ['v*']
@@ -74,6 +84,13 @@ jobs:
       # against partial copies); releases want a single downloadable file.
       - name: Zip the portable package
         run: Compress-Archive -Path "release\VideoVault-*-win-x64" -DestinationPath "VideoVault-${{ github.ref_name }}-win-x64.zip"
+      # The digest file scripts/release-windows.mjs writes beside the zip, in
+      # the same "<hex>  <name>" form, so a download is checked the same way
+      # whichever host it came from.
+      - name: SHA-256 of the zip
+        run: |
+          $zip = "VideoVault-${{ github.ref_name }}-win-x64.zip"
+          "{0}  {1}" -f (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower(), $zip | Set-Content "$zip.sha256"
       # Only the pushed tag's own CHANGELOG section. `body_path: CHANGELOG.md`
       # used to publish the whole history — [Unreleased] first, every older
       # version after it — as this release's "what's new". The same module
@@ -83,7 +100,9 @@ jobs:
         run: node scripts/release-notes.mjs "${{ github.ref_name }}" --out release-notes.md
       - uses: softprops/action-gh-release@v2
         with:
-          files: VideoVault-${{ github.ref_name }}-win-x64.zip
+          files: |
+            VideoVault-${{ github.ref_name }}-win-x64.zip
+            VideoVault-${{ github.ref_name }}-win-x64.zip.sha256
           generate_release_notes: true
           # CHANGELOG.md is the curated list; generated notes only supplement it.
           body_path: release-notes.md
@@ -94,9 +113,9 @@ jobs:
   # (better-sqlite3, onnxruntime-node, ffmpeg-static) have only ever been
   # built and run on x86-64; an arm64 image needs docker/setup-qemu-action,
   # `platforms: linux/amd64,linux/arm64` below, and a real ARM host to test
-  # the result on before anyone is told it exists. And this job runs on GitHub
-  # alone — the repository's only remote is Gitee, where nothing builds an
-  # image (docs/release-checklist.md).
+  # the result on before anyone is told it exists. And it needs a host that
+  # builds images: GitHub, the mirror. Gitee builds nothing
+  # (docs/release-checklist.md).
   docker:
     needs: verify
     runs-on: ubuntu-latest

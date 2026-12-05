@@ -19,7 +19,11 @@
 //      repository, and the systemd unit's Documentation= points at it too —
 //      otherwise the app polls, or the unit links to, a different project
 //      (deploy/videovault.service spent its life on
-//      github.com/your-org/videovault, a placeholder nobody replaced)
+//      github.com/your-org/videovault, a placeholder nobody replaced).
+//      "That repository" is its owner/repo, on either host: the project
+//      lives on Gitee (origin of the development checkout, where the update
+//      check reads releases) and as a mirror on GitHub, where ci.yml and
+//      release.yml run and name the mirror as their origin.
 //   6. When a packaged build is present, its build-info.json agrees with
 //      package.json (the server refuses to start otherwise; this catches it
 //      before the zip is handed to anyone)
@@ -56,6 +60,14 @@ function repositoryPath(url) {
     .replace(/^([^/:]+):/, '$1/')
     .replace(/\.git$/, '')
     .replace(/\/+$/, '')
+}
+
+// The owner/repo a URL or remote names, without the host and without .git.
+// The gate runs on both hosts of one repository, so the host is not part of
+// its identity here — and actions/checkout names the origin without a .git
+// suffix, which an equality test on the raw URL used to require.
+function ownerRepo(url) {
+  return repositoryPath(url).split('/').slice(-2).join('/')
 }
 
 function git(args) {
@@ -149,17 +161,14 @@ const repoMatch = updateSource.match(/UPDATE_REPO\s*=\s*['"]([^'"/]+)\/([^'"/]+)
 if (!repoMatch) {
   fail('server/core/update-check.ts: could not find UPDATE_REPO — the update check would not know which releases to read')
 } else {
-  const expectedRemote = `${repoMatch[1]}/${repoMatch[2]}.git`
+  const expectedRepository = `${repoMatch[1]}/${repoMatch[2]}`
   const remotes = git(['remote', 'get-url', 'origin'])
   if (remotes.status !== 0) {
-    notes.push(`no origin remote; could not confirm it is ${expectedRemote}`)
+    notes.push(`no origin remote; could not confirm it is ${expectedRepository}`)
+  } else if (ownerRepo(remotes.stdout) !== expectedRepository.toLowerCase()) {
+    fail(`origin is ${remotes.stdout} but the update check reads ${expectedRepository}`)
   } else {
-    const normalised = remotes.stdout.replace(/\s+/g, '').replace(/^(https?:\/\/|git@)([^:]+)[:/]/, '$1$2/')
-    if (!normalised.endsWith(expectedRemote)) {
-      fail(`origin is ${remotes.stdout} but the update check reads ${expectedRemote}`)
-    } else {
-      notes.push(`origin and the update check agree on ${expectedRemote}`)
-    }
+    notes.push(`origin and the update check agree on ${expectedRepository}`)
   }
 }
 
@@ -179,10 +188,10 @@ if (unit) {
     const remotes = git(['remote', 'get-url', 'origin'])
     if (remotes.status !== 0) {
       notes.push(`no origin remote; could not confirm the systemd unit's Documentation= (${documentation}) points at it`)
-    } else if (repositoryPath(documentation) !== repositoryPath(remotes.stdout)) {
+    } else if (ownerRepo(documentation) !== ownerRepo(remotes.stdout)) {
       fail(`deploy/videovault.service documents ${documentation} but origin is ${remotes.stdout}`)
     } else {
-      notes.push(`the systemd unit's Documentation= and origin agree on ${repositoryPath(remotes.stdout)}`)
+      notes.push(`the systemd unit's Documentation= and origin agree on ${ownerRepo(remotes.stdout)}`)
     }
   }
 }

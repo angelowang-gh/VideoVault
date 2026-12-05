@@ -1,39 +1,79 @@
-# 发版清单（Gitee 手动发版）
+# 发版清单（GitHub 出包，Gitee 建 Release）
 
-本仓库唯一的远端是 Gitee（`origin` → `angelowang/VideoVault`），`.github/workflows/` 下的 `ci.yml` 与 `release.yml` 只在 GitHub 上运行，当前处于休眠状态。发版全部在本机手动完成，按下面五步走。把发版时要知道、但代码里看不出来的事实写在前面：
+同一个仓库有两个远端，各管一半：
 
-- **应用内「检查更新」读的是 Gitee 的 Release，不是 git 标签。** `server/core/update-check.ts` 请求 `GET /api/v5/repos/angelowang/VideoVault/releases/latest`，只推标签不建 Release，这个接口就返回 404，About 面板里看到的是「无法检查」而不是「已是最新」。截至 2026-12-01，Gitee 上 v0.2.0 / v0.3.0 / v0.3.1 都只有标签、没有任何 Release——v0.3.2 的 Release 建好后，这条链路才第一次接通。
+| 远端 | 地址 | 管什么 |
+|---|---|---|
+| `origin` | `https://gitee.com/angelowang/VideoVault.git` | 开发检出的主远端。**应用内「检查更新」读的是这里的 Release。** |
+| `github` | `https://github.com/angelowang/VideoVault.git` | 镜像。`.github/workflows/` 下的 `ci.yml` 与 `release.yml` **只在这里运行**。 |
+
+发版因此是两段：标签推到 GitHub，`release.yml` 自己跑完整门禁并出包；然后到 Gitee 手工建 Release，把包交给「检查更新」。把发版时要知道、但代码里看不出来的事实写在前面：
+
+- **应用内「检查更新」读的是 Gitee 的 Release，不是 GitHub 的，也不是 git 标签。** `server/core/update-check.ts` 请求 `GET /api/v5/repos/angelowang/VideoVault/releases/latest`，只推标签不建 Release，这个接口就返回 404，About 面板里看到的是「无法检查」而不是「已是最新」。截至 2026-12-05，Gitee 上 v0.2.0 / v0.3.0 / v0.3.1 / v0.3.2 都只有标签、没有任何 Release——第一个 Gitee Release 建好后，这条链路才第一次接通。
+- **每个到达 GitHub 的 `v*` 标签都会触发 `release.yml`，发布一个 GitHub Release。** 只推本次要发的那个标签，不要 `--tags`：旧标签推上去会各跑一遍完整门禁、各发一个旧版本的 Release，外加它们的 Docker 镜像。
 - **Gitee 社区版附件单文件上限 100MB，单仓库附件总容量 1GB**（[Gitee 产品配额说明](https://help.gitee.com/questions/Gitee产品配额说明)）。v0.3.2 的 zip 压缩后 208.6 MiB，无法整包上传，见第 3 步的分卷做法。
+- **门禁最近一次在哪里跑过**：见文末「CI 与镜像」。写在 `.github/workflows` 里的东西不等于门禁存在，看得到那次运行才算数。
+
+## 一次性准备：GitHub 镜像
+
+在 GitHub 上建一个**空**仓库 `angelowang/VideoVault`（不要勾选 README、.gitignore 或许可证，否则两条历史要先合并），然后在开发检出里加上远端并推送：
+
+```powershell
+git remote add github https://github.com/angelowang/VideoVault.git
+git push github master
+```
+
+推送 `master` 会触发 `ci.yml`。镜像建立后 `v0.2.0`–`v0.3.2` 的旧标签**不要**推过去（原因见上）。
+
+可选：让 `git push origin` 一次推到两边，省得漏掉镜像。
+
+```powershell
+git remote set-url --add --push origin https://gitee.com/angelowang/VideoVault.git
+git remote set-url --add --push origin https://github.com/angelowang/VideoVault.git
+```
+
+第一条不能省：一旦设置了任何推送地址，默认的「推到抓取地址」就不再生效。这样配过之后 `--tags` 会把旧标签同时推到 GitHub，更不要用。`check-release` 读的是 `origin` 的抓取地址，不受影响。
 
 ## 第 0 步：前置条件
 
 - 版本准备提交已经完成：`package.json` 与 `package-lock.json` 的 `version` 一致，`CHANGELOG.md` 顶部有 `## [<版本>] - <日期>` 小节且条目齐全，`[Unreleased]` 里没有本次要发的内容。
 - 两份 compose 文件（`docker-compose.yml`、`deploy/compose.remote.yml`）里 `image:` 的默认标签是 `videovault:<版本>`。标签随版本走，门禁会拒绝落后于 `package.json` 的标签——`docker compose up -d` 会复用本地已存在的同名镜像，标签不变的话，升级了代码也还在跑旧版。
 - 工作树干净（`git status` 无已跟踪文件的改动）。
-- 在版本准备提交上跑完完整门禁 `npm run test:all`（typecheck、lint、三组测试含覆盖率门槛、构建、浏览器 E2E、首播冒烟）。仓库当前没有在跑的 CI，`release:win` 本身也不跑任何测试，这一步是「标签指向的提交被验证过」的唯一依据。跑的期间不要在同一台机器上并行别的重活（另一次构建、正式库上的查重或元数据补全）：E2E 驱动真实服务端，机器被占满时服务端连接会被重置，回收站用例会以与自身无关的 `ECONNRESET` 失败。
+- `master` 最近一次推送到 GitHub 的 CI 是绿的（`https://github.com/angelowang/VideoVault/actions`）。「标签指向的提交被验证过」的依据不再只有开发者的记忆：标签一到 GitHub，`release.yml` 的 `verify` 作业会把整套门禁（typecheck、lint、三组测试含覆盖率门槛、浏览器 E2E、首播冒烟，外加 `check-release --require-tag`）原样再跑一次，跑不过就没有包。本地的 `npm run test:all` 仍可在打标签前先跑一遍，少一次白等的往返；跑的期间不要在同一台机器上并行别的重活（另一次构建、正式库上的查重或元数据补全）：E2E 驱动真实服务端，机器被占满时服务端连接会被重置，回收站用例会以与自身无关的 `ECONNRESET` 失败。
 - 在 master 上快速自检（不要求标签，也不检查包）：`node scripts/check-release.mjs --skip-package`。
 
-## 第 1 步：打标签并推送
+## 第 1 步：打标签并推送到两个远端
 
-在版本准备提交上打**附注标签**（历次版本的惯例，消息格式为 `VideoVault <版本>`）：
+在版本准备提交上打**附注标签**（历次版本的惯例，消息格式为 `VideoVault <版本>`），然后只推这一个标签：
 
 ```powershell
 git tag -a v<版本> -m "VideoVault <版本>"
-git push origin v<版本>
+git push origin master v<版本>     # Gitee：代码与标签
+git push github master v<版本>     # GitHub：代码与标签；标签触发 release.yml
 ```
 
-核对远端标签指向的提交就是本地这个：
+核对两个远端的标签指向同一个提交，且就是本地这个：
 
 ```powershell
 git ls-remote --tags origin v<版本>
-git rev-parse "v<版本>^{commit}"     # 两行里的 commit 必须相同
+git ls-remote --tags github v<版本>
+git rev-parse v<版本>
 ```
 
-标签必须在构建之前存在：`release:win` 现在带着 `--require-tag` 运行，没有标签会直接拒绝；`build-info.json` 记录的提交也要有标签可对应，否则包打好了却没有可上传的发行版。
+三行必须相同。带模式查询时远端列出的是附注标签**自己的对象**，不是它指向的提交，所以本地那行也不带 `^{commit}`；标签对象相同，指向的提交自然相同。
 
-## 第 2 步：从标签检出构建，产出 zip 与 sha256
+标签必须在构建之前存在：`release:win` 带着 `--require-tag` 运行，`release.yml` 的第一步也是；`build-info.json` 记录的提交要有标签可对应，否则包打好了却没有可上传的发行版。
 
-HEAD 必须就是标签指向的提交。master 通常已经往前走了，所以单独检出一个工作树，不动主检出：
+## 第 2 步：出包
+
+**默认：让 `release.yml` 出包。** 标签到达 GitHub 后依次是 `verify`（完整门禁）→ `windows-package`（构建、打包、压缩、写 `.sha256`、抽出该版本的发布说明、发布 GitHub Release）→ `docker`（`ghcr.io/angelowang/videovault`）。进度看 `https://github.com/angelowang/VideoVault/actions`，完成后 Release 页面上有两个附件：
+
+- `VideoVault-v<版本>-win-x64.zip`
+- `VideoVault-v<版本>-win-x64.zip.sha256`
+
+包里捆绑的是 runner 上的 Node 24（LTS）。
+
+**备选：本机 `release:win`。** GitHub 不可达，或者想换一个捆绑的 Node 版本时用它。它和 workflow 做的是同一件事——同一个打包脚本、同一种 sha256 格式、同一个发布说明模块——产出 `release\` 下的 zip、`.sha256` 与 `RELEASE-NOTES-<版本>.md`。HEAD 必须就是标签指向的提交；master 通常已经往前走了，所以单独检出一个工作树，不动主检出：
 
 ```powershell
 git worktree add ..\VideoVault-release v<版本>
@@ -46,26 +86,17 @@ git worktree remove --force ..\VideoVault-release
 
 `npm ci` 要在这个工作树里真正装一遍，**不要用目录联接或符号链接把主检出的 `node_modules` 接过来**——至少 v0.3.2 不能：它的打包脚本（标签指向的提交）用 `fs.cpSync(node_modules, …, { recursive: true })` 复制依赖，遇到联接不会复制目录树，而是在包里重建一个链接。没有创建符号链接权限的机器上直接以 `EPERM` 崩溃；有权限的机器上包里的 `node_modules` 会指向主检出，紧随其后的 `npm prune --omit=dev` 便把开发环境的 devDependencies 一并删掉。master 上的打包脚本已改为 `dereference: true`（复制联接指向的实体目录树），从包含该改动的提交构建时，才可以放心用联接省掉 `npm ci`。
 
-`release:win` 依次做：`check-release --skip-package --require-tag`（版本、CHANGELOG 小节、干净树、标签、远端、systemd 单元的仓库地址、两份 compose 文件的镜像标签）→ 构建 + 打包 → `Compress-Archive` → 写 sha256 → 写发布说明 → 完整的 `check-release`（含包内 `build-info.json` 的版本与 commit）。产物在 `release\`：
+`release:win` 依次做：`check-release --skip-package --require-tag`（版本、CHANGELOG 小节、干净树、标签、远端、systemd 单元的仓库地址、两份 compose 文件的镜像标签）→ 构建 + 打包 → `Compress-Archive` → 写 sha256 → 写发布说明 → 完整的 `check-release`（含包内 `build-info.json` 的版本与 commit）。脚本把**运行它的那个 `node.exe`**（`process.execPath`）原样打进包里，构建前先看一眼 `node --version`，并把内置版本写进发版说明。
 
-- `VideoVault-v<版本>-win-x64.zip`
-- `VideoVault-v<版本>-win-x64.zip.sha256`
-- `RELEASE-NOTES-<版本>.md`（内容取自 `CHANGELOG.md` 的该版本小节）
+两种包是同一提交的两个构建：`build-info.json` 里的 commit 相同，zip 的 sha256 不同。拿去建 Gitee Release 的是哪一个，就以哪一个的 `.sha256` 为准。
 
-两点提醒：
-
-- 脚本把**运行它的那个 `node.exe`**（`process.execPath`）原样打进包里，包的运行时因此取决于构建时 PATH 上是哪个 Node。本机留存的记录：v0.1.0、v0.2.0 的包内置 v25.2.1，v0.3.2 的包内置 v22.23.2。构建前先看一眼 `node --version`，并把内置版本写进发版说明；要和某个版本保持一致，就在同一个 Node 下构建。
-- 不要在 master 上构建后再把标签打到别的提交上——`build-info.json` 记的是构建时的 HEAD，两边对不上时第 4 步之外的任何机器都无法证明这个包对应哪个提交。
-
-**v0.3.2 这一次可以不重新构建。** 2026-11-29 16:08 那次 `release:win` 就是在版本准备提交 `9e5f642` 上、工作树干净的情况下跑的，随后才提交了 `4793cb5`；zip 内的 `build-info.json` 记录的 commit 是 `9e5f6423…`，29 个 dist 文件的指纹与包内文件逐一吻合，`.sha256` 与 zip 实际摘要一致。标签 `v0.3.2` 已打在 `9e5f642` 上，现有产物就是该标签的产物。要重新打包（例如想内置新版 Node）时，按上面的步骤从标签检出构建。
-
-## 第 3 步：在 Gitee 创建 Release，上传分卷，粘贴版本说明
+## 第 3 步：在 Gitee 创建 Release，上传附件，粘贴版本说明
 
 仓库页 →「发行版」→「创建发行版」：
 
 1. **标签**：选择**已存在的 `v<版本>`**。不要手输一个不存在的名字——Gitee 会在默认分支的最新提交上新建标签，那样标签指向的就不是 zip 的构建提交。
 2. **标题**：`VideoVault <版本>`。
-3. **正文**：粘贴 `release\RELEASE-NOTES-<版本>.md` 的内容（或 `node scripts/release-notes.mjs <版本>` 的输出）。**不要贴整个 `CHANGELOG.md`**——那会把 `[Unreleased]` 和全部历史版本当成这个版本的"新特性"。
+3. **正文**：粘贴 `release\RELEASE-NOTES-<版本>.md` 的内容（或 `node scripts/release-notes.mjs <版本>` 的输出；GitHub Release 的正文也出自同一个模块）。**不要贴整个 `CHANGELOG.md`**——那会把 `[Unreleased]` 和全部历史版本当成这个版本的"新特性"。
 4. **不要勾选「预发布」**：更新检查取的是 `releases/latest`，预发布可能不在其中。
 5. **附件**：上传分卷、每个分卷的 `.sha256`，以及整包的 `.sha256`。
 
@@ -97,7 +128,7 @@ certutil -hashfile VideoVault-v<版本>-win-x64.zip SHA256
 
 输出的摘要应与整包的 `.sha256` 一致。单仓库附件总容量 1GB：v0.3.2 三个分卷约 209MB，大约容纳四个版本的产物，建新 Release 前把旧版本的附件清掉。
 
-替代做法：把 zip 放在别处（网盘、GitHub Release 等），把下载链接写进 Gitee Release 的正文——更新检查跳转到的就是这个页面。两种做法不冲突，分卷保证国内网络下也能从 Gitee 直接取到。
+替代做法：把 zip 放在别处（GitHub Release 等），把下载链接写进 Gitee Release 的正文——更新检查跳转到的就是这个页面。两种做法不冲突，分卷保证国内网络下也能从 Gitee 直接取到。
 
 配套的长期减重项（不改也能发）：`onnxruntime-node` 在包里占 288MB，其中 155MB 是 darwin / linux 的二进制，Windows 包永远不会加载（加载器按 `process.platform` 取路径）；`node_modules/.vite` 是开发缓存，14MB；`src/lib/store/index.test.tsx` 漏进了包。清掉之后压缩包预计从约 209MB 降到 140MB 左右，仍超过 100MB，所以分卷或外链暂时省不掉。
 
@@ -121,16 +152,15 @@ curl.exe -s https://gitee.com/api/v5/repos/angelowang/VideoVault/releases/latest
 
 - 回到 master（`git checkout master`），新工作写进 `CHANGELOG.md` 的 `[Unreleased]`。
 - master 上的 `npm run release:check` 此后会（正确地）失败：`tag v<版本> points at … but HEAD is …`。这是在提醒该升版本号了——下次发版前把 `package.json`、`package-lock.json` 改到新版本，两份 compose 文件的镜像标签跟上，并整理 CHANGELOG 小节。
+- 记得两个远端都要在：`git push origin master` 之后还有 `git push github master`，否则 CI 停在上一次推送，而且不会有任何提示（配了「一次推送同时到两边」就没有这一步）。
 
-## 可选：镜像到 GitHub / Gitee Go
+## CI 与镜像
 
-`release.yml` 在标签推送时构建同一个 zip 并发布到 GitHub Releases，`ci.yml` 在每次推送 master 时跑完整测试套件。要让它们跑起来，需要一个 GitHub 远端：
+- `ci.yml`：`master` 每次推送到 GitHub 时运行。`test` 作业在 Ubuntu 与 Windows 上跑 typecheck、lint、全部单元/组件/集成测试（含覆盖率门槛）和前端构建；`e2e` 作业在 Windows 上装 Chromium 与 WebKit，跑浏览器套件和首播冒烟。
+- `release.yml`：`v*` 标签推送到 GitHub 时运行，见第 2 步。
+- 运行记录：`https://github.com/angelowang/VideoVault/actions`。
+- 新克隆要补上镜像远端：`git remote add github https://github.com/angelowang/VideoVault.git`。
 
-```powershell
-git remote add github <GitHub 仓库地址>
-git push github master --tags
-```
+**门禁最近一次真实运行**：还没有。截至 2026-12-05，两份 workflow 自写下以来没有在任何宿主上执行过；上面的流程按文件内容写就。镜像建立、首跑有结果后，在这里记下日期、提交、结论和链接——说不出来「上次在哪跑的」，就当这道门禁不存在。
 
-`release.yml` 现在只把该标签对应的 CHANGELOG 小节作为发布正文，并用 `node scripts/check-release.mjs --skip-package --require-tag` 直接调用门禁。GitHub 的 Release 附件没有 100MB 的限制，可以作为整包的外链来源。
-
-Gitee Go 流水线（仓库根目录的 `.workflow/`）尚未编写：它的语法与 GitHub Actions 不同，需要能在 Gitee 上实际触发验证后再加入，避免写一条永远不跑的流水线。
+Gitee Go 流水线（仓库根目录的 `.workflow/`）没有写，也不打算写：两份 workflow 已经齐备，把它们移植到另一套语法等于重写一遍门禁，而 Windows runner 与 Playwright 在 Gitee Go 上的可用性还要另验。

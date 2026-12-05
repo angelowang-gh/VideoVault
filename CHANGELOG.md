@@ -148,6 +148,16 @@
 
 ### Fixed
 
+- **The release gate would have failed on its first real run.** Neither
+  workflow had ever executed: the repository's only remote was Gitee, and
+  `.github/workflows` runs on GitHub alone. `release.yml` starts with
+  `check-release`, and on a GitHub runner `actions/checkout` names the
+  origin `https://github.com/angelowang/VideoVault` — no `.git` suffix, and
+  not the host the systemd unit documents. The gate demanded both. It now
+  compares repositories by owner/repo, which is what the update check, the
+  unit and the two remotes share; a test builds the runner's exact checkout
+  shape and failed on the old gate. The workflow also publishes the zip's
+  `.sha256` beside it, in the form `release:win` writes.
 - **The HLS cache stamp reads the file, not its label.** `source.json` beside a
   finished ladder recorded size, mtime and the encoder settings, and nothing
   about the bytes. Every copy tool worth using carries timestamps along

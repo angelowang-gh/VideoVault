@@ -197,13 +197,42 @@ test('an origin that is not the repository the update check reads fails', t => {
   git(root, ['remote', 'set-url', 'origin', 'https://github.com/someone-else/VideoVault.git'])
   const r = runIn(root, '--skip-package')
   assert.equal(r.status, 1)
-  assert.match(r.out, /origin is .* but the update check reads angelowang\/VideoVault\.git/)
+  assert.match(r.out, /origin is .* but the update check reads angelowang\/VideoVault/)
 })
 
 test('an ssh origin for the right repository passes', t => {
   const { root } = scaffold(t)
   git(root, ['remote', 'set-url', 'origin', 'git@gitee.com:angelowang/VideoVault.git'])
   const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 0, r.out)
+})
+
+test('the gate passes where the release workflow runs: a GitHub checkout', t => {
+  // actions/checkout names the origin without a .git suffix, and on the
+  // GitHub mirror rather than on Gitee, where the update check reads and the
+  // systemd unit points. The gate used to require both the suffix and the
+  // host, so its first real run — the first step of release.yml — would have
+  // failed on either.
+  const { root } = scaffold(t)
+  git(root, ['remote', 'set-url', 'origin', 'https://github.com/angelowang/VideoVault'])
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 0, r.out)
+  assert.match(r.out, /origin and the update check agree on angelowang\/VideoVault/)
+  assert.match(r.out, /the systemd unit's Documentation= and origin agree on angelowang\/videovault/)
+})
+
+test('a mirror host does not excuse another repository', t => {
+  const { root } = scaffold(t)
+  git(root, ['remote', 'set-url', 'origin', 'https://github.com/angelowang/VideoVault-fork'])
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /origin is https:\/\/github\.com\/angelowang\/VideoVault-fork but the update check reads angelowang\/VideoVault/)
+})
+
+test('the unit may link the mirror of the same repository', t => {
+  const { root, write } = scaffold(t)
+  write('deploy/videovault.service', '[Unit]\nDocumentation=https://github.com/angelowang/VideoVault\n')
+  const r = runIn(root, '--skip-package', '--allow-dirty')
   assert.equal(r.status, 0, r.out)
 })
 
@@ -268,7 +297,7 @@ test('the systemd unit may name the repository in the plain web form', t => {
   write('deploy/videovault.service', '[Unit]\nDocumentation=https://gitee.com/AngelOwang/VideoVault/\n')
   const r = runIn(root, '--skip-package', '--allow-dirty')
   assert.equal(r.status, 0, r.out)
-  assert.match(r.out, /the systemd unit's Documentation= and origin agree on gitee\.com\/angelowang\/videovault/)
+  assert.match(r.out, /the systemd unit's Documentation= and origin agree on angelowang\/videovault/)
 })
 
 test('a packaged build whose manifest version disagrees fails', t => {
