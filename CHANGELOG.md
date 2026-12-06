@@ -175,6 +175,18 @@
 
 ### Fixed
 
+- **The API-latency alert fired without naming the host, and without the
+  labels every other alert carries.** `VideoVaultApiSlow` summed its buckets
+  `by (le)`, which leaves nothing for the alert to be labelled with — so it was
+  the one alert of the seven without `job` or `instance`, an Alertmanager route
+  that matches on `job` would never have received it, and its description read
+  "1 in 20 API calls on  has taken longer than two seconds", with a hole where
+  the name goes. An alert is labelled with whatever its expression leaves, so
+  the sum keeps both now (`sum by (job, instance, le)`). The numbers do not
+  move: the selector already pins `job`, and the scrape config gives the job a
+  single instance. Found by running the rules through promtool's rule engine
+  for the first time; the parse check passes both versions, which is the
+  difference between the two.
 - **"Scan for duplicates" on the Duplicates page could be clicked with nothing
   happening, ever.** The button was disabled only while a scan was running.
   The engine behind it dropped the click without a word whenever the library
@@ -475,6 +487,37 @@
 
 ### Tests
 
+- **The alert rules are run through Prometheus's own rule engine.** Until now
+  nothing had evaluated them: `server/observability.test.cjs` parsed the YAML
+  and crossed the metric names against a live scrape, and neither can see a
+  `for` that never elapses, an exclusion that excludes nothing, or an
+  annotation naming a label the expression dropped. `deploy/alerts.test.yml`
+  holds 16 cases for `promtool test rules`. Every rule fires on the scrapes
+  that should fire it and stays quiet on the rest — a one-minute restart, 6%
+  free, a fresh backup, flat memory, a young process, fast calls, and the two
+  long transfers the rule leaves out — with each rule checked a quarter of a
+  minute before its `for` runs out and again once it has, and with the label
+  set and the rendered annotations compared in full. CI downloads a
+  checksum-pinned promtool (v3.16.0) and runs `check config`, `check rules`
+  and `test rules` in a job of its own. The other half, what promtool cannot
+  see, is one more case in `server/observability.test.cjs`: every selector's
+  labels and both route regexes are checked against a live scrape and against
+  the routes the server really registers.
+  Twenty-two mutations of the rules — every `for` shortened or lengthened, a
+  selector spelled another way, each threshold moved across its case, the
+  exclusion removed, the aggregation losing its labels again — were run
+  against the tests on copies, and all 22 failed at the case built for them;
+  eight of the same kind against the selector test failed there too. That run
+  is also what showed the first draft of the file pinned its `for` values far
+  more loosely than its comments claimed: a series such as `1x40 0x40` changes
+  on its 41st sample, not its 40th, so "nothing at 11m" only proved that the
+  rule waits 45 seconds, and one control still passed with its condition
+  deleted outright. Every case was rebuilt on an exact timeline afterwards.
+  What this does not say: no live Prometheus has fired one of these rules yet,
+  and the CI job has not run. Its three commands were rehearsed on the
+  development machine with the same promtool version (the Windows build of the
+  same release, checksum matched against the published list); the Linux
+  binary, the download and the unpacking have not been exercised.
 - **The data modules are private to the facade, and the rule that says so is
   tested.** Before the split those names were private by module scope; reaching
   them is an import now. `no-restricted-imports` refuses `data-core.ts` and the

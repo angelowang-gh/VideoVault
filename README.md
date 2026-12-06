@@ -157,6 +157,8 @@ FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里
 
 随附两份模板：[deploy/prometheus.yml](deploy/prometheus.yml)（抓取配置，含跨机器抓取的写法）与 [deploy/alerts.yml](deploy/alerts.yml)（7 条告警：服务失联、数据库不可写、数据盘剩余不足 5%、扫描路径不可达、最新备份超过 48 小时、内存持续增长、API P95 超过 2 秒；阈值写在表达式里，按部署改）。
 
+规则是测过的，不只是模板：[deploy/alerts.test.yml](deploy/alerts.test.yml) 让 7 条规则在 Prometheus 自己的规则引擎里各跑一遍（`promtool test rules deploy/alerts.test.yml`）——该触发的抓取必须触发，重启一分钟、剩余 6%、备份是新的这些必须保持安静，触发后的等待时间和渲染出来的告警文字都逐项比对。改了阈值或 `for`，这份测试会跟着红，照着实情改期望值即可。
+
 **Docker / NAS**
 
 1.  根目录自带多阶段 `Dockerfile` 与 `docker-compose.yml`，宿主只需 Docker，不必安装 Node、FFmpeg 或编译工具（原生依赖都在镜像里编译好）。

@@ -37,6 +37,38 @@ jobs:
       # chunk-splitting regression should fail here, not on `npm start`.
       - run: npx vite build
 
+  alerts:
+    # The alert rules were written with no Prometheus anywhere near them, and
+    # a rule that is merely wrong fails nowhere: on a real machine it looks
+    # exactly like nothing being wrong. promtool parses both templates, then
+    # runs the rules through the rule engine Prometheus itself uses — every
+    # alert has to fire on the scrapes that should fire it and stay quiet on
+    # the rest (deploy/alerts.test.yml). It cannot see what the server
+    # exports; the selectors are checked against a live scrape by
+    # server/observability.test.cjs.
+    # The binary is pinned by version and by the release's own checksum.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: promtool
+        env:
+          PROMETHEUS_VERSION: v3.16.0
+          # prometheus-3.16.0.linux-amd64.tar.gz, as listed in the release's sha256sums.txt
+          PROMETHEUS_SHA256: 68727009472a2c02e1ff7f062fd5b3e637285bffc8fc2d340c76fb449d6e0f34
+        run: |
+          version="${PROMETHEUS_VERSION#v}"
+          archive="prometheus-${version}.linux-amd64.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/prometheus/prometheus/releases/download/${PROMETHEUS_VERSION}/${archive}"
+          echo "${PROMETHEUS_SHA256}  ${archive}" | sha256sum --check --strict
+          tar -xzf "$archive" --wildcards '*/promtool'
+          promtool="prometheus-${version}.linux-amd64/promtool"
+          # Syntax only: the config names the rule file where the unit file
+          # installs it, which is not where it sits in a checkout.
+          "$promtool" check config --syntax-only deploy/prometheus.yml
+          "$promtool" check rules deploy/alerts.yml
+          "$promtool" test rules deploy/alerts.test.yml
+
   e2e:
     # The app ships on Windows (Explorer reveal, the PowerShell recycle bin,
     # ffmpeg-static's Windows binary), so the browser suite runs there too. It is

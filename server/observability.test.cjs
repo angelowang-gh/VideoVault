@@ -119,6 +119,15 @@ async function startServer(tempRoot, env = {}, fsOverlay = null) {
   return {
     port: server.address().port,
     test: module.exports.__test,
+    // Every path a route was registered with — the label the request log and
+    // the latency histogram file a request under (core/metrics.ts builds it
+    // from the same value). A selector can then be checked against the routes
+    // this server really has, not against a path written from memory.
+    routeTemplates: () => capturedApp._router.stack
+      .filter(layer => layer.route)
+      .flatMap(layer => [].concat(layer.route.path))
+      .filter(route => typeof route === 'string')
+      .sort(),
     async stop() {
       if (typeof closeDatabase === 'function') closeDatabase()
       if (!server.listening) return
@@ -553,5 +562,101 @@ test('the shipped alert rules name only metrics the server exports', () => {
     assert.equal(job.metrics_path, '/api/metrics')
     assert.deepEqual(job.static_configs[0].targets, ['127.0.0.1:3001'])
     assert.equal(job.static_configs[0].labels.instance, 'videovault')
+  }
+})
+
+// The routes a PromQL regex stands for: one per top-level alternative of each
+// group. "/api/(share/[^/]+/stream|videos/[^/]+/offline-file)" gives the two.
+// Groups are split from the outside in, so deeper ones survive intact.
+function expandedAlternatives(pattern) {
+  const open = pattern.indexOf('(')
+  if (open === -1) return pattern.split('|')
+  const close = pattern.lastIndexOf(')')
+  const head = pattern.slice(0, open)
+  const tail = pattern.slice(close + 1)
+  return pattern.slice(open + 1, close).replace(/^\?:/, '').split('|')
+    .flatMap(body => expandedAlternatives(`${head}${body}${tail}`))
+}
+
+// Where a rule goes silent without an error is its selector: a label spelled
+// another way, or an exclusion written for a route that has since been
+// renamed, parses cleanly and matches nothing forever. So the selectors are
+// read off each expression and checked against the two things that are real
+// — what a scrape of this server returns, and the paths its routes were
+// registered with. (promtool cannot do this: it has no idea what the server
+// exports. What it can do — whether a rule fires, how long it waits, what it
+// prints — is deploy/alerts.test.yml's half.)
+test('the shipped alert rules select on labels and routes that exist', async t => {
+  const f = await fixture(t)
+  for (let attempt = 0; attempt < 2; attempt++) await f.server.request('GET', '/api/about')
+  const exposition = await scrape(f.server)
+  const alerts = fs.readFileSync(path.join(projectRoot, 'deploy', 'alerts.yml'), 'utf8')
+  const scrapeConfig = fs.readFileSync(path.join(projectRoot, 'deploy', 'prometheus.yml'), 'utf8')
+  const jobName = /^\s*-?\s*job_name:\s*(\S+)/m.exec(scrapeConfig)?.[1]
+  assert.ok(jobName, 'the scrape config names its job')
+  const routes = f.server.routeTemplates()
+  assert.ok(routes.includes('/api/videos/:videoId/offline-file'), 'the server registers the offline-file route')
+
+  // What a scrape really carries: the label names on each metric's samples.
+  const exportedLabels = new Map()
+  for (const line of exposition.split('\n')) {
+    const match = /^([a-z_]+)(?:\{([^}]*)\})? \S+$/.exec(line)
+    if (!match) continue
+    const names = exportedLabels.get(match[1]) ?? new Set()
+    for (const label of match[2]?.matchAll(/([a-z_]+)="/g) ?? []) names.add(label[1])
+    exportedLabels.set(match[1], names)
+  }
+  assert.ok(exportedLabels.get('videovault_http_request_duration_seconds_bucket')?.has('route'), 'the histogram carries a route label')
+  // The labels the scrape attaches to every series, whichever metric it is.
+  const attachedByScrape = new Set(['job', 'instance'])
+
+  // The expression of one rule: an inline value, or the indented block that
+  // follows `expr: |` (continuation lines may be indented further).
+  const expressionOf = rule => {
+    const lines = rule.split('\n')
+    const at = lines.findIndex(line => /^\s*expr:/.test(line))
+    const inline = lines[at].replace(/^\s*expr:\s*\|?\s*/, '')
+    const block = []
+    for (const line of lines.slice(at + 1)) {
+      if (/^\s{10,}\S/.test(line)) block.push(line)
+      else break
+    }
+    return [inline, ...block].join('\n')
+  }
+  // PromQL regexes are anchored; a JavaScript one is not, so it is here.
+  const anchored = pattern => new RegExp(`^(?:${pattern})$`)
+
+  const rules = alerts.split(/\n {6}- alert: /).slice(1)
+  assert.ok(rules.length >= 5)
+  for (const rule of rules) {
+    const name = /^(\w+)/.exec(rule)[1]
+    const expression = expressionOf(rule)
+    // Every series a rule reads is scoped to this job — otherwise the rule
+    // follows whichever job exports a like-named metric — and every
+    // VideoVault series in it exists in a scrape of this server. `up` is the
+    // one series Prometheus synthesises itself.
+    const mentions = [...expression.matchAll(/\b(videovault_[a-z_]+|up)(\{[^}]*\})?/g)]
+    assert.ok(mentions.length > 0, `${name} reads a series`)
+    for (const [mention, metric, selector] of mentions) {
+      if (metric !== 'up') assert.ok(exportedLabels.has(metric), `${name}: a scrape of this server does not export ${metric}`)
+      assert.ok(selector, `${name}: ${mention} has no selector; it must name the job`)
+      assert.match(selector, new RegExp(`\\bjob="${jobName}"`), `${name}: ${mention} must select job="${jobName}", the job the scrape config defines`)
+      for (const [, label] of selector.matchAll(/([a-z_]+)\s*(?:!=|!~|=~|=)\s*"/g)) {
+        assert.ok(
+          attachedByScrape.has(label) || exportedLabels.get(metric)?.has(label),
+          `${name}: ${mention} selects a label "${label}" that is on none of its samples`,
+        )
+      }
+    }
+    for (const [, pattern] of expression.matchAll(/\broute=~"([^"]+)"/g)) {
+      assert.ok(routes.some(route => anchored(pattern).test(route)), `${name}: route=~"${pattern}" matches no route the server registers`)
+    }
+    // An exclusion has to keep matching the routes it was written for: rename
+    // one of them and an hour-long download is back inside the P95.
+    for (const [, pattern] of expression.matchAll(/\broute!~"([^"]+)"/g)) {
+      for (const alternative of expandedAlternatives(pattern)) {
+        assert.ok(routes.some(route => anchored(alternative).test(route)), `${name}: "${alternative}" excludes a route the server does not register`)
+      }
+    }
   }
 })

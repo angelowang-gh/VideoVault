@@ -156,11 +156,11 @@ curl.exe -s https://gitee.com/api/v5/repos/angelowang/VideoVault/releases/latest
 
 ## CI 与镜像
 
-- `ci.yml`：`master` 每次推送到 GitHub 时运行。`test` 作业在 Ubuntu 与 Windows 上跑 typecheck、lint、全部单元/组件/集成测试（含覆盖率门槛）和前端构建；`e2e` 作业在 Windows 上装 Chromium 与 WebKit，跑浏览器套件和首播冒烟。
+- `ci.yml`：`master` 每次推送到 GitHub 时运行。`test` 作业在 Ubuntu 与 Windows 上跑 typecheck、lint、全部单元/组件/集成测试（含覆盖率门槛）和前端构建；`alerts` 作业下载固定了校验和的 promtool（v3.16.0），解析两份模板，再把 7 条告警规则放进 Prometheus 自己的规则引擎里跑一遍（`deploy/alerts.test.yml`）；`e2e` 作业在 Windows 上装 Chromium 与 WebKit，跑浏览器套件和首播冒烟。
 - `release.yml`：`v*` 标签推送到 GitHub 时运行，见第 2 步。
 - 运行记录：`https://github.com/angelowang/VideoVault/actions`。
 - 新克隆要补上镜像远端：`git remote add github https://github.com/angelowang/VideoVault.git`。
 
-**门禁最近一次真实运行**：还没有。截至 2026-12-05，两份 workflow 自写下以来没有在任何宿主上执行过；上面的流程按文件内容写就。镜像建立、首跑有结果后，在这里记下日期、提交、结论和链接——说不出来「上次在哪跑的」，就当这道门禁不存在。
+**门禁最近一次真实运行**：还没有。截至 2026-12-05，两份 workflow 自写下以来没有在任何宿主上执行过；上面的流程按文件内容写就。镜像建立、首跑有结果后，在这里记下日期、提交、结论和链接——说不出来「上次在哪跑的」，就当这道门禁不存在。（`alerts` 作业是唯一有本地预演的：2026-12-06 在开发机上用同一版本的 promtool——Windows 构建，官方校验和一致——跑过它那三条命令；Linux 二进制、从 GitHub 下载和解包这几步没有。）
 
 Gitee Go 流水线（仓库根目录的 `.workflow/`）没有写，也不打算写：两份 workflow 已经齐备，把它们移植到另一套语法等于重写一遍门禁，而 Windows runner 与 Playwright 在 Gitee Go 上的可用性还要另验。

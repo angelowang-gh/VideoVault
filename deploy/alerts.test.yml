@@ -1,0 +1,367 @@
+# promtool unit tests for deploy/alerts.yml.
+#
+#   promtool check rules deploy/alerts.yml
+#   promtool test rules deploy/alerts.test.yml
+#
+# `check rules` only parses. These cases run every rule through the rule
+# engine that is inside Prometheus, against synthetic scrapes, so a rule that
+# would never fire on a real machine fails here instead of staying silent.
+# Each series carries the labels the scrape config in deploy/prometheus.yml
+# attaches: job="videovault" and a fixed instance. Every rule is checked
+# twice — a quarter of a minute before its `for` runs out, and when it has —
+# so the wait is pinned to within those fifteen seconds. The labels and the
+# rendered annotations are compared in full: an alert that lost the labels the
+# others carry, or prints a name its expression dropped, fails here.
+#
+# The clock starts at the Unix epoch, so timestamps are small negative or
+# positive numbers relative to it. In a series 'x' counts the repeats, not the
+# total: '1x39 0x40' is 40 scrapes of 1 followed by 41 of 0, so with 15 s
+# between scrapes the change lands on the 40th scrape, at 10 minutes exactly.
+
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  # --- Is it there -------------------------------------------------------
+  - interval: 15s
+    input_series:
+      - series: 'up{job="videovault",instance="videovault"}'
+        # Answering for ten minutes, then gone.
+        values: '1x39 0x40'
+    alert_rule_test:
+      - eval_time: 11m45s
+        alertname: VideoVaultDown
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: VideoVaultDown
+        exp_alerts:
+          - exp_labels:
+              job: videovault
+              instance: videovault
+              severity: critical
+            exp_annotations:
+              summary: "VideoVault is not answering scrapes"
+              description: "Prometheus has failed to scrape videovault for two minutes. The process is down, stuck, or no longer listening where this job expects it."
+
+  - interval: 15s
+    input_series:
+      - series: 'up{job="videovault",instance="videovault"}'
+        # A restart: gone for a minute (five scrapes), then back.
+        values: '1x39 0x4 1x40'
+    alert_rule_test:
+      # Looked at while it is still down, a minute into it — just under what
+      # the rule waits. At 20m it is back and the alert would be resolved
+      # either way, which proves nothing on its own.
+      - eval_time: 11m
+        alertname: VideoVaultDown
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: VideoVaultDown
+        exp_alerts: []
+
+  # --- Can it do its job -------------------------------------------------
+  - interval: 15s
+    input_series:
+      - series: 'videovault_database_writable{job="videovault",instance="videovault"}'
+        # Writes start failing at 10 minutes.
+        values: '1x39 0x80'
+    alert_rule_test:
+      - eval_time: 14m45s
+        alertname: VideoVaultDatabaseNotWritable
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: VideoVaultDatabaseNotWritable
+        exp_alerts:
+          - exp_labels:
+              job: videovault
+              instance: videovault
+              severity: critical
+            exp_annotations:
+              summary: "The VideoVault database rejects writes"
+              description: "Every change on videovault is failing: progress, ratings, tags, scans. Check that the data volume is not full or read-only, and the server log for [data] lines."
+
+  # 100 GiB in total, a tenth of it free. At 10 minutes only 4 GiB are left,
+  # which is 4%.
+  - interval: 15s
+    input_series:
+      - series: 'videovault_data_disk_total_bytes{job="videovault",instance="videovault"}'
+        values: '107374182400x80'
+      - series: 'videovault_data_disk_free_bytes{job="videovault",instance="videovault"}'
+        values: '10737418240x39 4294967296x80'
+    alert_rule_test:
+      - eval_time: 19m45s
+        alertname: VideoVaultDataDiskAlmostFull
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: VideoVaultDataDiskAlmostFull
+        exp_alerts:
+          - exp_labels:
+              job: videovault
+              instance: videovault
+              severity: warning
+            exp_annotations:
+              summary: "The VideoVault data volume is 4% free"
+              description: "Less than 5% of the volume holding the data directory on videovault is free. Transcode caches live there too; a full volume stops every database write."
+
+  # 6% free is above the line: no alert, however long it stays there.
+  - interval: 15s
+    input_series:
+      - series: 'videovault_data_disk_total_bytes{job="videovault",instance="videovault"}'
+        values: '107374182400x80'
+      - series: 'videovault_data_disk_free_bytes{job="videovault",instance="videovault"}'
+        values: '6442450944x80'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: VideoVaultDataDiskAlmostFull
+        exp_alerts: []
+
+  - interval: 15s
+    input_series:
+      - series: 'videovault_scan_paths_unreachable{job="videovault",instance="videovault"}'
+        # Two folders go offline at 10 minutes.
+        values: '0x39 2x80'
+    alert_rule_test:
+      - eval_time: 19m45s
+        alertname: VideoVaultScanPathUnreachable
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: VideoVaultScanPathUnreachable
+        exp_alerts:
+          - exp_labels:
+              job: videovault
+              instance: videovault
+              severity: warning
+            exp_annotations:
+              summary: "2 VideoVault scan path(s) unreachable"
+              description: "2 folder(s) on videovault have been offline or unreadable for ten minutes. Their videos are hidden from the library until the disk is back; nothing is deleted."
+
+  # --- Is the insurance current ------------------------------------------
+  # The newest backup is 60 hours old: the condition is true from the first
+  # evaluation and waits out the rule's half hour. At 30 minutes the backup is
+  # 60 h 30 m old.
+  - interval: 15s
+    input_series:
+      - series: 'videovault_last_backup_timestamp_seconds{job="videovault",instance="videovault"}'
+        values: '-216000x120'
+    alert_rule_test:
+      - eval_time: 29m45s
+        alertname: VideoVaultBackupStale
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: VideoVaultBackupStale
+        exp_alerts:
+          - exp_labels:
+              job: videovault
+              instance: videovault
+              severity: warning
+            exp_annotations:
+              summary: "The newest VideoVault backup is 2d 12h 30m 0s old"
+              description: "No database backup has been published on videovault for 48 hours, or none exists at all. Check the configured backup directory (a vanished drive falls back to the data directory with a note in the log) and the [backup] lines."
+
+  # A backup an hour old is current, however long the window runs.
+  - interval: 15s
+    input_series:
+      - series: 'videovault_last_backup_timestamp_seconds{job="videovault",instance="videovault"}'
+        values: '-3600x480'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: VideoVaultBackupStale
+        exp_alerts: []
+
+  # 0 means no backup exists at all, and must read as stale. The gauge is a
+  # timestamp, so with the clock at the epoch it only clears 48 hours at
+  # 48 h 15 s, and the rule then waits its half hour. That makes this the one
+  # long case in the file.
+  - interval: 15s
+    input_series:
+      - series: 'videovault_last_backup_timestamp_seconds{job="videovault",instance="videovault"}'
+        values: '0x11760'
+    alert_rule_test:
+      - eval_time: 48h30m
+        alertname: VideoVaultBackupStale
+        exp_alerts: []
+      - eval_time: 48h30m15s
+        alertname: VideoVaultBackupStale
+        exp_alerts:
+          - exp_labels:
+              job: videovault
+              instance: videovault
+              severity: warning
+            exp_annotations:
+              # 48 h 30 m 15 s after the epoch, the "backup" is that old.
+              summary: "The newest VideoVault backup is 2d 0h 30m 15s old"
+              description: "No database backup has been published on videovault for 48 hours, or none exists at all. Check the configured backup directory (a vanished drive falls back to the data directory with a note in the log) and the [backup] lines."
+
+  # --- Long-run health ---------------------------------------------------
+  # The process started at -3615 s: an hour before the window plus one scrape,
+  # so it has been up for just over seven hours at 6 h. 300 MiB for three
+  # hours, then 800 MiB and flat: more than half again as much, and more than
+  # 256 MiB above. All three conditions hold from 6 h, and the rule waits an
+  # hour once they do.
+  - interval: 15s
+    input_series:
+      - series: 'videovault_process_start_time_seconds{job="videovault",instance="videovault"}'
+        values: '-3615x1800'
+      - series: 'videovault_process_resident_memory_bytes{job="videovault",instance="videovault"}'
+        values: '314572800x720 838860800x1680'
+    alert_rule_test:
+      - eval_time: 6h45m
+        alertname: VideoVaultMemoryGrowing
+        exp_alerts: []
+      - eval_time: 7h
+        alertname: VideoVaultMemoryGrowing
+        exp_alerts:
+          - exp_labels:
+              job: videovault
+              instance: videovault
+              severity: warning
+            exp_annotations:
+              summary: "VideoVault's memory keeps growing"
+              # The value is the left side of the `and`: the half-hour average.
+              # humanize1024 gives "800Mi"; the B is the rule's own.
+              description: "Resident memory on videovault has averaged 800MiB over the last half hour — more than half again as much as, and more than 256 MiB above, what it averaged six hours ago. Watch it, and file the numbers with a bug report if it keeps climbing."
+
+  # Flat memory, up for the same eleven hours.
+  - interval: 15s
+    input_series:
+      - series: 'videovault_process_start_time_seconds{job="videovault",instance="videovault"}'
+        values: '-3615x2640'
+      - series: 'videovault_process_resident_memory_bytes{job="videovault",instance="videovault"}'
+        values: '314572800x2640'
+    alert_rule_test:
+      - eval_time: 11h
+        alertname: VideoVaultMemoryGrowing
+        exp_alerts: []
+
+  # The same growth in a process that started five hours into the window. It
+  # is checked at 9 h: memory has nearly tripled since three hours earlier,
+  # the process has been up for four hours, not seven, and the rule must stay
+  # quiet. (Later than about 9 h the six-hours-ago window holds the grown
+  # value too, and the case would pass with the uptime condition removed.)
+  - interval: 15s
+    input_series:
+      - series: 'videovault_process_start_time_seconds{job="videovault",instance="videovault"}'
+        values: '18000x2160'
+      - series: 'videovault_process_resident_memory_bytes{job="videovault",instance="videovault"}'
+        values: '314572800x720 838860800x1680'
+    alert_rule_test:
+      - eval_time: 9h
+        alertname: VideoVaultMemoryGrowing
+        exp_alerts: []
+
+  # --- Is it fast --------------------------------------------------------
+  # Ten API calls a scrape on /api/videos: nine answer within 100 ms, one
+  # takes between 2.5 and 5 seconds. One in ten that slow puts the P95 at
+  # 3.75 s — the middle of that bucket. rate() needs two scrapes, so the
+  # condition holds from the second one, at 15 s.
+  - interval: 15s
+    input_series:
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="0.005"}'
+        values: '0x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="0.01"}'
+        values: '0x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="0.025"}'
+        values: '0x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="0.05"}'
+        values: '0x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="0.1"}'
+        values: '0+9x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="0.25"}'
+        values: '0+9x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="0.5"}'
+        values: '0+9x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="1"}'
+        values: '0+9x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="2.5"}'
+        values: '0+9x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="5"}'
+        values: '0+10x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="10"}'
+        values: '0+10x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="30"}'
+        values: '0+10x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="60"}'
+        values: '0+10x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="300"}'
+        values: '0+10x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="+Inf"}'
+        values: '0+10x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: VideoVaultApiSlow
+        exp_alerts: []
+      - eval_time: 15m30s
+        alertname: VideoVaultApiSlow
+        exp_alerts:
+          # job and instance are in the list: the rule sums by them, so this
+          # alert is labelled like the other six.
+          - exp_labels:
+              job: videovault
+              instance: videovault
+              severity: warning
+            exp_annotations:
+              summary: "VideoVault API calls are slow (P95 3.75s)"
+              description: "For a quarter of an hour, 1 in 20 API calls on videovault has taken longer than two seconds. Check CPU and disk contention — a transcode or a scan running flat out — before looking for a regression."
+
+  # The same ten calls, all within 100 ms: nothing to say.
+  - interval: 15s
+    input_series:
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="0.1"}'
+        values: '0+10x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="+Inf"}'
+        values: '0+10x80'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: VideoVaultApiSlow
+        exp_alerts: []
+
+  # Playback is not slowness. The two long transfers under /api are as slow
+  # as a transfer gets — every one of them over five minutes — while ordinary
+  # calls stay fast: the exclusion in the rule must keep the alert quiet.
+  # (With the exclusion gone, their five-minute bucket is the highest finite
+  # one and the P95 reads 300 s, so a broken exclusion fails this case.)
+  - interval: 15s
+    input_series:
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/share/:token/stream",le="300"}'
+        values: '0+10x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/share/:token/stream",le="+Inf"}'
+        values: '0+10x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos/:videoId/offline-file",le="300"}'
+        values: '0+10x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos/:videoId/offline-file",le="+Inf"}'
+        values: '0+10x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="0.1"}'
+        values: '0+10x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="+Inf"}'
+        values: '0+10x80'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: VideoVaultApiSlow
+        exp_alerts: []
+
+  # The same slow traffic on an ordinary API route — one the exclusion does
+  # not name — is exactly what the rule is for. The P95 lands above the
+  # five-minute bucket, which reads as that bucket's bound.
+  - interval: 15s
+    input_series:
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos/:videoId/progress",le="300"}'
+        values: '0+10x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos/:videoId/progress",le="+Inf"}'
+        values: '0+10x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="0.1"}'
+        values: '0+10x80'
+      - series: 'videovault_http_request_duration_seconds_bucket{job="videovault",instance="videovault",method="GET",route="/api/videos",le="+Inf"}'
+        values: '0+10x80'
+    alert_rule_test:
+      - eval_time: 15m30s
+        alertname: VideoVaultApiSlow
+        exp_alerts:
+          - exp_labels:
+              job: videovault
+              instance: videovault
+              severity: warning
+            exp_annotations:
+              summary: "VideoVault API calls are slow (P95 5m 0s)"
+              description: "For a quarter of an hour, 1 in 20 API calls on videovault has taken longer than two seconds. Check CPU and disk contention — a transcode or a scan running flat out — before looking for a regression."

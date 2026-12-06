@@ -12,6 +12,11 @@
 # The thresholds are the numbers in the expressions. Two of them are choices
 # about a particular installation rather than facts about VideoVault, and are
 # marked CONFIGURABLE.
+#
+# deploy/alerts.test.yml runs every rule below through the rule engine
+# Prometheus itself uses (`promtool test rules deploy/alerts.test.yml`), so a
+# change here has to keep each alert firing on the scrapes that should fire it
+# and quiet on the rest.
 
 groups:
   - name: videovault
@@ -107,11 +112,16 @@ groups:
       # the first selector; two long transfers sit under /api and are taken out
       # by the second: the share page's stream, and the in-app offline copy (a
       # whole-file download). CONFIGURABLE: 2 s.
+      #
+      # The sum keeps job and instance: an alert is labelled with whatever the
+      # expression leaves, so `by (le)` alone gave this one no job and no
+      # instance — unlike every alert above — and the description named an
+      # empty host.
       - alert: VideoVaultApiSlow
         expr: |
           histogram_quantile(
             0.95,
-            sum by (le) (
+            sum by (job, instance, le) (
               rate(
                 videovault_http_request_duration_seconds_bucket{
                   job="videovault",

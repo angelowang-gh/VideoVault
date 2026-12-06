@@ -180,6 +180,8 @@ What it exports: liveness and memory, request counts by status class, a **reques
 
 Two templates ship with it: [deploy/prometheus.yml](deploy/prometheus.yml) (the scrape config, with the off-host variant written out) and [deploy/alerts.yml](deploy/alerts.yml) (7 rules: down, database not writable, data volume under 5% free, a scan path unreachable, newest backup older than 48 h, memory growing, API P95 above 2 s; the thresholds are in the expressions — change them to fit the installation).
 
+The rules are tested, not only shipped: [deploy/alerts.test.yml](deploy/alerts.test.yml) runs each of the seven through the rule engine Prometheus itself uses (`promtool test rules deploy/alerts.test.yml`). A rule has to fire on the scrapes that should fire it and stay quiet on the rest — a one-minute restart, 6% free, a fresh backup — with the time it waits and the text it renders both compared. Change a threshold or a `for` and this test goes red with it; update the expectation to match what you meant.
+
 **Environment variables**
 
 The server does **not** read `.env` automatically; export variables in the shell, use a systemd `EnvironmentFile` or the compose `environment:` block. [.env.example](.env.example) documents everything.
