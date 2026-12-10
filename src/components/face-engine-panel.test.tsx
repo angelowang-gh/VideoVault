@@ -11,6 +11,8 @@ const mocks = vi.hoisted(() => ({
   setFaceEnginePaused: vi.fn(),
   setFaceEngineConfig: vi.fn(),
   downloadFaceModel: vi.fn(),
+  importFaceModel: vi.fn(),
+  getBrowseDir: vi.fn(),
   reanalyzeFaces: vi.fn(),
 }))
 
@@ -20,6 +22,8 @@ vi.mock('@/lib/api', () => ({
     setFaceEnginePaused: (...args: unknown[]) => mocks.setFaceEnginePaused(...args),
     setFaceEngineConfig: (...args: unknown[]) => mocks.setFaceEngineConfig(...args),
     downloadFaceModel: (...args: unknown[]) => mocks.downloadFaceModel(...args),
+    importFaceModel: (...args: unknown[]) => mocks.importFaceModel(...args),
+    getBrowseDir: (...args: unknown[]) => mocks.getBrowseDir(...args),
     reanalyzeFaces: (...args: unknown[]) => mocks.reanalyzeFaces(...args),
   },
 }))
@@ -54,6 +58,12 @@ beforeEach(() => {
   mocks.setFaceEnginePaused.mockResolvedValue(status({ paused: true }))
   mocks.setFaceEngineConfig.mockResolvedValue(status({ nightOnly: true }))
   mocks.downloadFaceModel.mockResolvedValue(status({ model: { state: 'downloading', receivedBytes: 0, totalBytes: 1 } }))
+  mocks.importFaceModel.mockResolvedValue(status({ model: { state: 'ready', receivedBytes: 1, totalBytes: 1 } }))
+  mocks.getBrowseDir.mockResolvedValue({
+    current: 'C:\\Downloads',
+    parent: 'C:\\',
+    entries: [{ name: 'buffalo_l.zip', path: 'C:\\Downloads\\buffalo_l.zip', kind: 'zip' }],
+  })
   mocks.reanalyzeFaces.mockResolvedValue({ queued: 5 })
 })
 
@@ -119,6 +129,32 @@ describe('FaceEnginePanel', () => {
 
     await waitFor(() => expect(mocks.downloadFaceModel).toHaveBeenCalled())
     expect(toast).toHaveBeenCalledWith('Model download started — progress appears in this panel', 'success')
+  })
+
+  it('imports a picked model archive through the zip picker', async () => {
+    mocks.getFaceEngineStatus.mockResolvedValue(status({ model: { state: 'missing', receivedBytes: 0, totalBytes: 0 } }))
+    render(<FaceEnginePanel />)
+
+    await userEvent.click(await screen.findByRole('button', { name: /Import zip/ }))
+    expect(await screen.findByRole('dialog', { name: 'Import the model archive (buffalo_l.zip)' })).toBeInTheDocument()
+    expect(await screen.findByText('buffalo_l.zip')).toBeInTheDocument()
+    await userEvent.click(screen.getByText('buffalo_l.zip'))
+
+    await waitFor(() => expect(mocks.importFaceModel).toHaveBeenCalledWith('C:\\Downloads\\buffalo_l.zip'))
+    expect(toast).toHaveBeenCalledWith('Model archive imported — the pipeline can start now', 'success')
+    expect(await screen.findByText('model ready')).toBeInTheDocument()
+  })
+
+  it('reports a failed model import without flipping the model state', async () => {
+    mocks.getFaceEngineStatus.mockResolvedValue(status({ model: { state: 'missing', receivedBytes: 0, totalBytes: 0 } }))
+    mocks.importFaceModel.mockRejectedValueOnce(new Error('package is missing w600k_r50.onnx'))
+    render(<FaceEnginePanel />)
+
+    await userEvent.click(await screen.findByRole('button', { name: /Import zip/ }))
+    await userEvent.click(await screen.findByText('buffalo_l.zip'))
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Could not import the model archive: package is missing w600k_r50.onnx', 'error'))
+    expect(screen.getByText('model not downloaded')).toBeInTheDocument()
   })
 
   it('keeps the model hidden when it is ready', async () => {

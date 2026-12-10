@@ -140,7 +140,7 @@ VideoVault 是一个基于 Web 的本地视频库管理应用。它扫描你指�
 
 4.  打开浏览器访问 <http://localhost:5173>。后端默认监听 `3001`，开发时由 Vite 代理 API 请求。
 
-FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里：首次启用人脸功能时，服务端从 insightface 官方发布页（`deepinsight/insightface` v0.7 的 `buffalo_l.zip`）下载 `det_10g.onnx` 与 `w600k_r50.onnx`（约 16MB + 166MB）到 `data/models/`，下载完成前「人物整理」会显示 missing。内网或离线机器需手动把这两个文件放进 `data/models/`。后端以启动工作目录下的 `data/` 保存运行数据，请始终从项目根目录启动。
+FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里：首次启用人脸功能时，服务端按顺序尝试下载 insightface 官方发布包（`deepinsight/insightface` v0.7 的 `buffalo_l.zip`，263 MiB）：先走 GitHub API 资产端点（`api.github.com` 及其资产 CDN 在 github.com 直链不可达的网络里通常仍可达），再走 release 页直链，最后是 `VIDEOVAULT_MODEL_URL` 指定的镜像地址。解压出的 `det_10g.onnx` 与 `w600k_r50.onnx`（约 16 MB + 166 MB）落在 `data/models/`，下载完成前「人物整理」会显示 missing。拿不到模型有三条路：自动下载（上面三个来源按顺序尝试，支持 `HTTPS_PROXY`）；设置 → Face Recognition Engine → 「Import zip」，从服务端磁盘浏览导入已下载好的 `buffalo_l.zip`；或手动把两个 `.onnx` 文件放进 `data/models/`。后端以启动工作目录下的 `data/` 保存运行数据，请始终从项目根目录启动。
 
 #### 生产运行
 
@@ -171,7 +171,7 @@ FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里
 3.  运行数据挂到 `./data`（容器内 `/data`）；媒体目录挂到 `/media`，在应用「设置 → 扫描路径」里添加 `/media` 或它的子目录。
 4.  媒体卷默认**读写**挂载：删除到回收站、转码网页副本、上传字幕都要写源文件旁边。只有确定不需要这些操作时才改成 `:ro`。
 5.  healthcheck 请求容器内 `/api/health`，`docker compose ps` 显示 healthy 后再打开 <http://NAS-IP:3001>。宿主机端口用 `VIDEOVAULT_HOST_PORT` 覆盖。
-6.  **不要**在容器里设 `VIDEOVAULT_BIND=loopback`：容器内绑定 127.0.0.1 后，映射出去的端口不会有任何响应。群晖/威联通在「项目」里导入本仓库或先 `docker compose build` 均可；首次启动会下载人脸模型（约 190MB），不需要人脸功能可忽略。
+6.  **不要**在容器里设 `VIDEOVAULT_BIND=loopback`：容器内绑定 127.0.0.1 后，映射出去的端口不会有任何响应。群晖/威联通在「项目」里导入本仓库或先 `docker compose build` 均可；首次启动会下载人脸模型（约 263MB，github.com 不可达的网络可用 `VIDEOVAULT_MODEL_URL` 指镜像或在设置页导入），不需要人脸功能可忽略。
 7.  NAS 上 `/media` 与 `/data` 通常不是同一个文件系统：应用内删除要先把文件复制进 `/data/trash`（跨设备无法原子重命名），所以删除大文件前确认数据卷剩余空间不小于该文件；条目仍可在「回收站」页还原或彻底删除。容器默认以 root 运行（镜像刻意不写死用户——挂载进来的目录保留宿主机的属主，合适的 uid 取决于谁拥有媒体文件），新增的字幕/回收站文件会归 root；需要与媒体目录所有者一致时，设 `VIDEOVAULT_RUN_AS=1000:1000`（改成实际 uid:gid，compose 文件会把它作为服务的 `user` 传入），并确保 `/data` 对该用户可写。
 8.  镜像标签随版本走：两份 compose 文件把构建出的镜像标记为 `videovault:<版本>`（可用 `VIDEOVAULT_IMAGE` 覆盖），发版门禁会拒绝落后于 `package.json` 的标签——`docker compose up -d` 会直接复用本地已存在的同名镜像，标签不变的话升级了代码也还在跑旧版；带 `--build` 则总是重建。镜像需要在宿主机上构建：随标签发布镜像的 `release.yml` 只在 GitHub 上运行，而本仓库唯一的远端是 Gitee；该工作流也只构建 `linux/amd64` 一个平台。
 9.  部署后可运行 `npm run smoke` 做一次端到端自检：用内置 FFmpeg 生成 2 秒样片，临时实例依次验证 `/api/health`、扫描、缩略图与首个 Range 播放请求，并打印本机「下载→首次播放」耗时。它验证的是同一套服务端代码，容器与便携包也可用同样顺序手工核对。
@@ -195,7 +195,7 @@ FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里
 3.  打包时会生成 `build-info.json`（提交号、构建时间、`dist/` 每个文件的 SHA-256）。服务启动前会校验；**只要 `dist/` 与清单不一致就拒绝启动**，避免「复用旧 dist 导致 service worker 与图标不更新」——替换前端请重新打包，而不是拷贝别的构建的 `dist/`。
 4.  运行数据在便携包目录下的 `data/`；卸载即删除整个目录。
 
-发布给别人时用 `npm run release:win`：一条命令完成构建、打包并由 PowerShell 压成 `release/VideoVault-v<版本>-win-x64.zip`，同时写出对应的 `.sha256` 和 `RELEASE-NOTES-<版本>.md`（内容取自 `CHANGELOG.md` 的该版本小节）。GitHub Actions 的 tag 工作流做的是同一件事，脚本用于 Gitee 上手动发版。
+发布给别人时用 `npm run release:win`：一条命令完成构建、打包并用 7-Zip 压成 `release/VideoVault-v<版本>-win-x64.zip`（约 97MB，单附件可传；压缩器缺位时回落 PowerShell），同时写出对应的 `.sha256` 和 `RELEASE-NOTES-<版本>.md`（内容取自 `CHANGELOG.md` 的该版本小节）。GitHub Actions 的 tag 工作流做的是同一件事，脚本用于 Gitee 上手动发版。
 
 **环境变量**
 
@@ -229,6 +229,7 @@ FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里
 | `VIDEOVAULT_OPENSUBTITLES_API_KEY` | 未设置 | OpenSubtitles API Key；设置后在播放器字幕菜单启用在线搜索/下载，留空则隐藏 |
 | `VIDEOVAULT_OPENSUBTITLES_USER_AGENT` | `VideoVault` | 请求 OpenSubtitles 时发送的 User-Agent（其 API 要求可识别标识） |
 | `HTTPS_PROXY` / `NO_PROXY` | 未设置 | 人脸模型与更新检查遵循标准代理变量 |
+| `VIDEOVAULT_MODEL_URL` | 未设置 | 人脸模型的自定义下载地址（镜像）；排在内置两个来源之后尝试，供内网或特殊网络使用 |
 | `VIDEOVAULT_UPDATE_CHECK` | 启用 | 设为 `0` 关闭设置 →「关于」的手动检查更新（只在点击时请求 Gitee 发布接口） |
 
 #### 使用说明

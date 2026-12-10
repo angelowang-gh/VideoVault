@@ -112,7 +112,14 @@ The check only reads source files: it does not modify the database, and it never
 - Node.js 22 or 24 LTS (22 minimum: `better-sqlite3` 13 requires it; 20 and 18 are not supported).
 - Windows is the primary target (Explorer reveal, recycle bin).
 - `ffmpeg-static` supplies the FFmpeg binary; hardware encoders are probed at runtime.
-- Face models are loaded by `onnxruntime-node` on the server.
+- Face models are loaded by `onnxruntime-node` on the server. The weights
+  (`buffalo_l.zip`, 263 MiB) are not in the repository: on first use the
+  server downloads them, trying the GitHub API asset endpoint first (its
+  host and CDN answer on networks where plain github.com does not), then the
+  release-page link, then `VIDEOVAULT_MODEL_URL` as a mirror. If no route
+  works, import the archive from disk in Settings → Face Recognition Engine →
+  "Import zip", or drop the extracted `.onnx` files into `data/models/`
+  (about 16 MB + 166 MB) by hand.
 
 ## Quick start
 
@@ -170,7 +177,7 @@ Do not forward port 3001 on the router. Two supported routes: a **Tailscale priv
 
 Run `npm run package:win` on a Windows host with Node 22+. The output in `release/VideoVault-<version>-win-x64/` bundles `node.exe`, the built frontend, the server and production dependencies. Double-click **Start VideoVault.vbs** to start it without a console window and open the browser once `/api/health` responds; `VideoVault.cmd` does the same with visible output. The package ships `build-info.json` (commit, build time, SHA-256 of every `dist/` file) and the server refuses to start when `dist/` does not match it — replace a frontend by rebuilding the package, never by copying another build's `dist/`. Runtime data stays in `data/` inside the package folder.
 
-To hand a build to someone else, run `npm run release:win`: one command builds, packages and zips `release/VideoVault-v<version>-win-x64.zip`, then writes the matching `.sha256` and `RELEASE-NOTES-<version>.md` taken from that version's `CHANGELOG.md` section. The tag-triggered GitHub workflow performs the same steps; the script covers manual releases on Gitee.
+To hand a build to someone else, run `npm run release:win`: one command builds, packages and zips `release/VideoVault-v<version>-win-x64.zip` (about 97 MB — a single Gitee attachment; PowerShell is the fallback compressor), then writes the matching `.sha256` and `RELEASE-NOTES-<version>.md` taken from that version's `CHANGELOG.md` section. The tag-triggered GitHub workflow performs the same steps; the script covers manual releases on Gitee.
 
 **Monitoring (Prometheus, optional)**
 
@@ -214,6 +221,7 @@ The server does **not** read `.env` automatically; export variables in the shell
 | `VIDEOVAULT_OPENSUBTITLES_API_KEY` | unset | OpenSubtitles API key; enables online subtitle search/download in the player (hidden when empty) |
 | `VIDEOVAULT_OPENSUBTITLES_USER_AGENT` | `VideoVault` | User-Agent sent to OpenSubtitles (their API requires an identifying one) |
 | `HTTPS_PROXY` / `NO_PROXY` | unset | The face model download and the update check honour the standard proxy variables |
+| `VIDEOVAULT_MODEL_URL` | unset | Custom (mirror) download URL for the face model; tried after the two built-in sources, for intranets and restrictive networks |
 | `VIDEOVAULT_UPDATE_CHECK` | on | `0` hides the manual update button in Settings → About (which only calls the Gitee release API when clicked) |
 
 

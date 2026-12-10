@@ -82,8 +82,17 @@ jobs:
       - run: npm run package:win
       # The packaging script writes a directory (build-info.json protects it
       # against partial copies); releases want a single downloadable file.
+      # 7-Zip's zip writer is ~4% tighter than Compress-Archive on this tree —
+      # the difference between one Gitee attachment and three split volumes.
+      # The binary comes from the 7zip-bin dev dependency npm ci installed,
+      # the same path scripts/release-windows.mjs uses locally, and the
+      # package directory stays the zip's top-level entry, the layout the
+      # clean-machine walkthrough documents.
       - name: Zip the portable package
-        run: Compress-Archive -Path "release\VideoVault-*-win-x64" -DestinationPath "VideoVault-${{ github.ref_name }}-win-x64.zip"
+        run: |
+          $sz = "node_modules\7zip-bin\win\x64\7za.exe"
+          & $sz a -tzip -mx=9 "VideoVault-${{ github.ref_name }}-win-x64.zip" "release\VideoVault-*-win-x64"
+          & $sz t "VideoVault-${{ github.ref_name }}-win-x64.zip"
       # The digest file scripts/release-windows.mjs writes beside the zip, in
       # the same "<hex>  <name>" form, so a download is checked the same way
       # whichever host it came from.

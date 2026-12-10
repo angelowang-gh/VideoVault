@@ -50,7 +50,7 @@ describe('FolderPicker', () => {
     expect(screen.getByTitle('Up one level')).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Select this folder' })).toBeDisabled()
     expect(screen.getByText('This PC')).toBeInTheDocument()
-    expect(getBrowseDir).toHaveBeenCalledWith(undefined)
+    expect(getBrowseDir).toHaveBeenCalledWith(undefined, undefined)
   })
 
   it('descends into a folder and lets the current one be selected', async () => {
@@ -80,7 +80,7 @@ describe('FolderPicker', () => {
 
     await userEvent.click(screen.getByTitle('Up one level'))
     expect(await screen.findByText('This PC')).toBeInTheDocument()
-    expect(getBrowseDir).toHaveBeenLastCalledWith('C:\\')
+    expect(getBrowseDir).toHaveBeenLastCalledWith('C:\\', undefined)
   })
 
   it('explains an empty folder instead of rendering a blank panel', async () => {
@@ -138,5 +138,59 @@ describe('FolderPicker', () => {
     renderPicker(true, 'Add a scan folder')
     expect(screen.getByRole('dialog', { name: 'Add a scan folder' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'Add a scan folder' })).toBeInTheDocument()
+  })
+})
+
+describe('FolderPicker in model-zip mode', () => {
+  const DOWNLOADS = () => ({
+    current: 'C:\\Downloads',
+    parent: 'C:\\',
+    entries: [
+      { name: 'Keep', path: 'C:\\Downloads\\Keep', kind: 'dir' as const },
+      { name: 'buffalo_l.zip', path: 'C:\\Downloads\\buffalo_l.zip', kind: 'zip' as const },
+      { name: 'notes.zip', path: 'C:\\Downloads\\notes.zip', kind: 'zip' as const },
+    ],
+  })
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    getBrowseDir.mockResolvedValue(DOWNLOADS())
+  })
+
+  function renderZipPicker() {
+    return render(
+      <FolderPicker open title="Import the model archive" onClose={onClose} onPick={onPick} select="model-zip" />
+    )
+  }
+
+  it('lists zip files and offers no folder-select button', async () => {
+    renderZipPicker()
+
+    expect(getBrowseDir).toHaveBeenCalledWith(undefined, 'zip')
+    expect(await screen.findByText('buffalo_l.zip')).toBeInTheDocument()
+    expect(screen.getByText('notes.zip')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Select this folder' })).not.toBeInTheDocument()
+    expect(screen.getByText('Choose a .zip file above to import it')).toBeInTheDocument()
+  })
+
+  it('hands the clicked archive straight to onPick', async () => {
+    renderZipPicker()
+
+    await userEvent.click(await screen.findByText('buffalo_l.zip'))
+    expect(onPick).toHaveBeenCalledWith('C:\\Downloads\\buffalo_l.zip')
+    expect(onPick).toHaveBeenCalledTimes(1)
+  })
+
+  it('still descends into folders instead of picking them', async () => {
+    getBrowseDir.mockImplementation(async (path?: string) =>
+      path === 'C:\\Downloads\\Keep'
+        ? { current: 'C:\\Downloads\\Keep', parent: 'C:\\Downloads', entries: [] }
+        : DOWNLOADS())
+    renderZipPicker()
+
+    await userEvent.click(await screen.findByText('Keep'))
+    expect(await screen.findByText('No subfolders here')).toBeInTheDocument()
+    expect(getBrowseDir).toHaveBeenLastCalledWith('C:\\Downloads\\Keep', 'zip')
+    expect(onPick).not.toHaveBeenCalled()
   })
 })

@@ -653,8 +653,15 @@ export const api = {
     request<Collection>(`/collections/${id}/videos`, { method: 'PUT', body: JSON.stringify({ videoIds }) }),
 
   getScanPaths: () => request<string[]>('/scan-paths'),
-  getBrowseDir: (path?: string) =>
-    request<FolderListing>(`/browse-dir${path ? `?path=${encodeURIComponent(path)}` : ''}`),
+  // `files` makes the listing include that kind of file beside the folders —
+  // the model-import picker browses for a .zip the same way it browses dirs.
+  getBrowseDir: (path?: string, files?: 'zip') => {
+    const params = new URLSearchParams()
+    if (path) params.set('path', path)
+    if (files) params.set('files', files)
+    const query = params.toString()
+    return request<FolderListing>(`/browse-dir${query ? `?${query}` : ''}`)
+  },
   getLanAddresses: () => request<{ addresses: string[] }>('/lan-addresses'),
   // A cast receiver cannot carry the session cookie, so it gets a short-lived
   // token bound to this video instead.
@@ -780,6 +787,10 @@ export const api = {
   getFaceEngineStatus: () => request<FaceEngineStatus>('/faces/engine/status'),
   // The explicit model download: nothing downloads until this is called.
   downloadFaceModel: () => request<FaceEngineStatus>('/faces/engine/model-download', { method: 'POST', body: JSON.stringify({}) }),
+  // Weights from a buffalo_l.zip already on the server's disks, for machines
+  // without a route to GitHub.
+  importFaceModel: (path: string) =>
+    request<FaceEngineStatus>('/faces/engine/model-import', { method: 'POST', body: JSON.stringify({ path }) }),
   setFaceEnginePaused: (paused: boolean) =>
     request<FaceEngineStatus>('/faces/engine/pause', { method: 'POST', body: JSON.stringify({ paused }) }),
   // One round trip for the panel's pipeline controls; `paused` is required by

@@ -13,7 +13,7 @@
 
 - **应用内「检查更新」读的是 Gitee 的 Release，不是 GitHub 的，也不是 git 标签。** `server/core/update-check.ts` 请求 `GET /api/v5/repos/angelowang/VideoVault/releases/latest`，只推标签不建 Release，这个接口就返回 404，About 面板里看到的是「无法检查」而不是「已是最新」。截至 2026-12-05，Gitee 上 v0.2.0 / v0.3.0 / v0.3.1 / v0.3.2 都只有标签、没有任何 Release——第一个 Gitee Release 建好后，这条链路才第一次接通。
 - **每个到达 GitHub 的 `v*` 标签都会触发 `release.yml`，发布一个 GitHub Release。** 只推本次要发的那个标签，不要 `--tags`：旧标签推上去会各跑一遍完整门禁、各发一个旧版本的 Release，外加它们的 Docker 镜像。
-- **Gitee 社区版附件单文件上限 100MB，单仓库附件总容量 1GB**（[Gitee 产品配额说明](https://help.gitee.com/questions/Gitee产品配额说明)）。v0.3.2 的 zip 压缩后 208.6 MiB，无法整包上传，见第 3 步的分卷做法。
+- **Gitee 社区版附件单文件上限 100MB，单仓库附件总容量 1GB**（[Gitee 产品配额说明](https://help.gitee.com/questions/Gitee产品配额说明)）。2026-12-10 打包瘦身落地后，zip（7-Zip `-tzip -mx=9`）实测 **94.3 MiB（96.6 MB），单个附件放得下**；瘦身前是 208.6 MiB，只能切三个分卷。分卷做法保留在下方作后备——版本增长再越过 100MB 时接着用。
 - **门禁最近一次在哪里跑过**：见文末「CI 与镜像」。写在 `.github/workflows` 里的东西不等于门禁存在，看得到那次运行才算数。
 
 ## 一次性准备：GitHub 镜像
@@ -104,7 +104,7 @@ git worktree remove --force ..\VideoVault-release
 4. **不要勾选「预发布」**：更新检查取的是 `releases/latest`，预发布可能不在其中。
 5. **附件**：上传分卷、每个分卷的 `.sha256`，以及整包的 `.sha256`。
 
-### 分卷（zip 超过 100MB 时）
+### 分卷（后备：zip 再次超过 100MB 时）
 
 整包超限就切成每卷 95MB 的分卷。只用 Windows 自带的 PowerShell，用户侧用 `copy /b` 合并，实测往返无损：
 
@@ -130,11 +130,11 @@ copy /b VideoVault-v<版本>-win-x64.zip.part1+VideoVault-v<版本>-win-x64.zip.
 certutil -hashfile VideoVault-v<版本>-win-x64.zip SHA256
 ```
 
-输出的摘要应与整包的 `.sha256` 一致。单仓库附件总容量 1GB：v0.3.2 三个分卷约 209MB，大约容纳四个版本的产物，建新 Release 前把旧版本的附件清掉。
+输出的摘要应与整包的 `.sha256` 一致。单仓库附件总容量 1GB：瘦身后的 zip 约 97MB，大约容纳十个版本的产物，建新 Release 前把旧版本的附件清掉。
 
 替代做法：把 zip 放在别处（GitHub Release 等），把下载链接写进 Gitee Release 的正文——更新检查跳转到的就是这个页面。两种做法不冲突，分卷保证国内网络下也能从 Gitee 直接取到。
 
-配套的长期减重项（不改也能发）：`onnxruntime-node` 在包里占 288MB，其中 155MB 是 darwin / linux 的二进制，Windows 包永远不会加载（加载器按 `process.platform` 取路径）；`node_modules/.vite` 是开发缓存，14MB；`src/lib/store/index.test.tsx` 漏进了包。清掉之后压缩包预计从约 209MB 降到 140MB 左右，仍超过 100MB，所以分卷或外链暂时省不掉。
+**这项已经做了（2026-12-10），而且比当时的估计走得更远**：打包脚本不再「全量复制再 `npm prune`」，而是按服务端依赖闭包白名单复制（`scripts/package-windows.mjs` 的 `SERVER_DEPENDENCIES` 列出直接依赖，传递闭包由 package-lock 算出，139 个包）；native addon 只带 win32-x64 二进制（onnxruntime-node 288→65MB、better-sqlite3 27→2MB）；前端运行库（react、lucide-react、hls.js 等，服务端一行都不 import，约 85MB）、`node_modules/.vite`（14MB）、包内 coverage 目录与全部 `.d.ts`/`.map`（618 个文件）都不再进包；`fluent-ffmpeg` 经查全仓库零引用，已移出依赖。解压体积 619MB→约 254MB。当时的估计只算了 169MB（非 Windows 平台 + 开发缓存 + 漏网的测试文件），以为清完还剩约 140MB——漏掉了同为 Windows 的 onnx arm64 二进制（70MB）、前端运行库（85MB）和 coverage 目录（12MB）。白名单漏包的兜底是打包末尾的两道探针：包内 node.exe 加载原生模块、加载整张路由图——漏了在打包机上炸，不会到用户手里。压缩也换了：7-Zip 的 zip 模式（devDependency `7zip-bin`，本机与 runner 都经 `npm ci` 就位）比 Compress-Archive 小约 4%，`release:win` 优先用它、找不到二进制时回落 Compress-Archive，压缩后还对包做一次完整性自测。
 
 ## 第 4 步：另一台机器验证「检查更新」
 
@@ -148,7 +148,7 @@ curl.exe -s https://gitee.com/api/v5/repos/angelowang/VideoVault/releases/latest
 
 ## 第 5 步：干净机器走查
 
-在没有开发环境的 Windows 机器上：下载分卷 → 合并 → `certutil` 核对 sha256 → 解压 → 双击 `Start VideoVault.vbs` → About 显示新版本号 → 添加一个含样片的文件夹 → 删除一个视频 → Trash 标签出现 → 点还原 → 视频回到库里。
+在没有开发环境的 Windows 机器上：下载 zip → `certutil` 核对 sha256 → 解压 → 双击 `Start VideoVault.vbs` → About 显示新版本号 → 添加一个含样片的文件夹 → 删除一个视频 → Trash 标签出现 → 点还原 → 视频回到库里。（zip 重新超过 100MB 时，前面接上分卷合并的步骤。）
 
 回收站往返必须在这台机器上做一次：v0.3.2 修的就是这条路径上依赖权限的故障，本机开发环境能过不代表用户机器能过。
 

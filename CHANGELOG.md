@@ -50,6 +50,28 @@
 
 ### Changed
 
+- **The Windows package carries what the server loads, not everything npm
+  installed.** The packager copied every dependency and let
+  `npm prune --omit=dev` trim it — but one dependency list serves both the
+  app and its website, so the package shipped the frontend's runtime
+  libraries (lucide-react, hls.js, react-dom, react-router: ~85 MB the server
+  never imports), onnxruntime-node's four other platforms (224 MB beside the
+  64 this package loads), better-sqlite3's other prebuilds and its whole gyp
+  source tree (~25 MB), the dev install's Vite cache (14 MB), and a 12 MB
+  coverage directory inside a package nothing imports. The zip was 208.6 MiB
+  and its unpacked tree 619 MB, which pushed every Gitee release onto three
+  split volumes under the 100 MB attachment cap and left about four versions'
+  worth of room in the repository's 1 GB budget. What ships now is the
+  lockfile closure of the server's direct dependencies (139 packages), each
+  native addon cut to its win32-x64 binary, and no `.d.ts`/`.map` files —
+  nothing loads them. The package-level probes (native modules load, then
+  the whole route graph loads through tsx) run against the finished tree, so
+  a package this list misses fails the build on the release machine instead
+  of on a user's. Unpacked: 619 MB → 254 MB; the zip (7-Zip's zip writer,
+  about 4% tighter than Compress-Archive, via the `7zip-bin` dev dependency)
+  lands at 94.3 MiB / 96.6 MB — a single Gitee attachment again, with the
+  split-volume recipe kept as the fallback. fluent-ffmpeg turned out to be
+  imported by nothing at all and left the dependency list.
 - **`server/core/data.ts` is split by responsibility.** At 2,513 lines it was
   the largest single file in the repository, and 14 lines longer than at the
   previous review. It is a 58-line facade now: `data-core.ts` holds the shared
@@ -175,6 +197,21 @@
 
 ### Fixed
 
+- **The face-model download could not finish on the network this app is
+  aimed at.** The single URL pointed at github.com's release page, and from
+  networks where github.com is unreachable the download died after three
+  tries, leaving Faces stuck at "missing" behind one opaque line. The
+  download now tries the GitHub API asset endpoint first — api.github.com
+  and its asset CDN host answer where github.com does not, handing out the
+  same archive (275,951,529 bytes ≈ 263 MiB) through a 302 — then the
+  release-page link, then `VIDEOVAULT_MODEL_URL` for deployments with a
+  mirror of their own, and the failure message names every source it tried
+  and why each one failed. Weights can now be imported from disk too:
+  Settings → Face Recognition Engine → "Import zip" browses the server's
+  disks for a buffalo_l.zip fetched elsewhere and runs the same strict entry
+  checks as the download path. The documented sizes now match the archive
+  (the "~280 MB" comments and "190 MB" claims matched neither the zip nor
+  its contents).
 - **The release gate assumed the GitHub mirror shares Gitee's owner name —
   and that owner on GitHub is someone else.** The mirror plan needs
   `github.com/angelowang-gh/VideoVault`: `angelowang` on GitHub is a

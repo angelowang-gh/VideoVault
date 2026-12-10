@@ -66,8 +66,23 @@ export interface FaceModelStatus {
 
 const DETECTOR_FILE = 'det_10g.onnx'
 const RECOGNIZER_FILE = 'w600k_r50.onnx'
-// The official model zoo package; both models ship inside this one archive.
-const MODEL_PACKAGE_URL = 'https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip'
+// The official model zoo package; both models ship inside this one archive
+// (275,951,529 bytes ≈ 263 MiB). Sources are tried in the order below. The
+// GitHub API asset endpoint comes first: on networks where plain github.com
+// is unreachable, api.github.com and its asset CDN host still answer (the
+// API hands out a 302 to that CDN), so it is the one address this download
+// can complete on. The release-page link follows for networks where it is
+// the other way around, and VIDEOVAULT_MODEL_URL last, for deployments with
+// a mirror of their own.
+const MODEL_ASSET_API_URL = 'https://api.github.com/repos/deepinsight/insightface/releases/assets/372348396'
+const MODEL_RELEASE_URL = 'https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip'
+
+function modelPackageUrls(): string[] {
+  const urls = [MODEL_ASSET_API_URL, MODEL_RELEASE_URL]
+  const custom = process.env.VIDEOVAULT_MODEL_URL?.trim()
+  if (custom) urls.push(custom)
+  return urls
+}
 
 function modelPath(file: string): string {
   return path.join(MODELS_DIR, file)
@@ -86,12 +101,13 @@ export function hasFaceModels(): boolean {
 }
 
 // --- One-time model download ---
-// The archive is ~280 MB, so it is streamed to a temporary file (never held in
-// memory), its length is asserted against the server's Content-Length, and the
-// request gets an inactivity timeout plus retries. A proxy is honored through
-// HTTPS_PROXY/HTTP_PROXY (+ NO_PROXY) for installations whose only route to
-// GitHub is an explicit proxy. Nothing here runs unless ensureFaceModels() is
-// called — the pipeline tick never downloads on its own.
+// The archive is ≈263 MiB (275,951,529 bytes), so it is streamed to a
+// temporary file (never held in memory), its length is asserted against the
+// server's Content-Length, and the request gets an inactivity timeout plus
+// retries. A proxy is honored through HTTPS_PROXY/HTTP_PROXY (+ NO_PROXY)
+// for installations whose only route to GitHub is an explicit proxy. Nothing
+// here runs unless ensureFaceModels() is called — the pipeline tick never
+// downloads on its own.
 
 const MODEL_DOWNLOAD_ATTEMPTS = 3
 const MODEL_DOWNLOAD_RETRY_DELAY_MS = 5_000
@@ -248,10 +264,7 @@ function requestOnce(target: URL, redirects: number): Promise<http.IncomingMessa
 
 // Streams the archive to `<zip>.part`, then atomically promotes it once the
 // received byte count matches the advertised Content-Length.
-async function downloadArchive(zipPath: string): Promise<number> {
-  const partPath = `${zipPath}.part`
-  fs.rmSync(partPath, { force: true })
-  const response = await requestOnce(new URL(MODEL_PACKAGE_URL), 0)
+async function streamArchive(response: http.IncomingMessage, partPath: string): Promise<number> {
   const total = Number(response.headers['content-length'] || 0)
   setModelState('downloading', { receivedBytes: 0, totalBytes: total })
   let received = 0
@@ -262,22 +275,41 @@ async function downloadArchive(zipPath: string): Promise<number> {
       callback(null, chunk)
     },
   })
-  try {
-    await pipeline(response, counter, fs.createWriteStream(partPath))
-  } catch (err) {
-    fs.rmSync(partPath, { force: true })
-    throw err
-  }
+  await pipeline(response, counter, fs.createWriteStream(partPath))
   if (total > 0 && received !== total) {
-    fs.rmSync(partPath, { force: true })
     throw new DownloadError(`download truncated: ${received} of ${total} bytes`)
   }
   if (received < MIN_ARCHIVE_BYTES) {
-    fs.rmSync(partPath, { force: true })
     throw new DownloadError(`download is implausibly small: ${received} bytes`)
   }
-  fs.renameSync(partPath, zipPath)
   return received
+}
+
+// Tries every source in order and keeps each failure; the thrown error names
+// all of them, so the operator sees which mirrors were reached and why each
+// one failed instead of one opaque address.
+async function downloadArchive(zipPath: string): Promise<number> {
+  const partPath = `${zipPath}.part`
+  const failures: string[] = []
+  for (const source of modelPackageUrls()) {
+    fs.rmSync(partPath, { force: true })
+    let response: http.IncomingMessage
+    try {
+      response = await requestOnce(new URL(source), 0)
+    } catch (err) {
+      failures.push(`${source}: ${err instanceof Error ? err.message : String(err)}`)
+      continue
+    }
+    try {
+      const received = await streamArchive(response, partPath)
+      fs.renameSync(partPath, zipPath)
+      return received
+    } catch (err) {
+      fs.rmSync(partPath, { force: true })
+      failures.push(`${source}: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+  throw new DownloadError(`all model sources failed — ${failures.join('; ')}`, false)
 }
 
 function extractModels(zipPath: string): void {
@@ -336,8 +368,37 @@ async function downloadModels(): Promise<void> {
       break
     }
   }
-  setModelState('error', { error: lastError?.message ?? 'model download failed', receivedBytes: 0, totalBytes: 0 })
+  setModelState('error', {
+    error: `${lastError?.message ?? 'model download failed'}`
+      + ' Set VIDEOVAULT_MODEL_URL to a reachable mirror, or import buffalo_l.zip from disk (Settings → Face engine → Import model zip).',
+    receivedBytes: 0,
+    totalBytes: 0,
+  })
   throw lastError ?? new Error('model download failed')
+}
+
+// Import from an archive the operator already has — downloaded on a machine
+// with better connectivity, or handed over by an admin. The same strict
+// entry checks as the download path apply. The archive file itself is kept:
+// it is the operator's file, not this function's temporary one. Concurrent
+// with a running download this must not be called (the route refuses).
+export function importModelPackage(zipPath: string): void {
+  ensureDataDir()
+  fs.mkdirSync(MODELS_DIR, { recursive: true })
+  let stat: fs.Stats
+  try {
+    stat = fs.statSync(zipPath)
+  } catch {
+    throw new Error(`no such file: ${zipPath}`)
+  }
+  if (!stat.isFile()) throw new Error(`not a file: ${zipPath}`)
+  extractModels(zipPath)
+  const [detectorBytes, recognizerBytes] = [DETECTOR_FILE, RECOGNIZER_FILE]
+    .map(file => fs.statSync(modelPath(file)).size)
+  setModelState('ready', {
+    receivedBytes: detectorBytes + recognizerBytes,
+    totalBytes: detectorBytes + recognizerBytes,
+  })
 }
 
 // Kick the download off once; `force` lets the settings panel retry after a

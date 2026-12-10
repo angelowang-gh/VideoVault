@@ -625,3 +625,42 @@ test('pose metrics measure frontal geometry, sharpness measures detail', async t
     `striped ${sharpness(striped, size)} must dwarf flat ${sharpness(flat, size)}`)
   assert.ok(sharpness(flat, size) < 1, `flat patch has ~zero variance, got ${sharpness(flat, size)}`)
 })
+
+// The import endpoint is the no-GitHub route to the weights: a buffalo_l.zip
+// fetched elsewhere, handed over as a path. Same entry checks as the download
+// path, and a foreign archive must leave data/models empty — a half-populated
+// models directory would read as "ready" and ship broken inference.
+test('model-import validates its path, refuses a foreign archive and imports the real thing', async t => {
+  const tempRoot = makeTempRoot()
+  const f = await startServer(tempRoot, { quietLogs: true })
+  t.after(async () => {
+    await f.stop()
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  })
+  const AdmZip = projectRequire('adm-zip')
+  const archivePath = path.join(tempRoot, 'buffalo_l.zip')
+
+  const empty = await f.request('POST', '/api/faces/engine/model-import', {})
+  assert.equal(empty.status, 400)
+
+  const missing = await f.request('POST', '/api/faces/engine/model-import', { path: path.join(tempRoot, 'nope.zip') })
+  assert.equal(missing.status, 400)
+  assert.match(missing.body.error, /no such file/)
+
+  const foreign = new AdmZip()
+  foreign.addFile('readme.txt', Buffer.from('not a model package'))
+  foreign.writeZip(archivePath)
+  const refused = await f.request('POST', '/api/faces/engine/model-import', { path: archivePath })
+  assert.equal(refused.status, 400)
+  assert.match(refused.body.error, /missing det_10g\.onnx/)
+  assert.equal(fs.existsSync(path.join(tempRoot, 'data', 'models', 'det_10g.onnx')), false)
+
+  const good = new AdmZip()
+  good.addFile('det_10g.onnx', Buffer.alloc(2 * 1024 * 1024, 1))
+  good.addFile('w600k_r50.onnx', Buffer.alloc(2 * 1024 * 1024, 2))
+  good.writeZip(archivePath)
+  const imported = await f.request('POST', '/api/faces/engine/model-import', { path: archivePath })
+  assert.equal(imported.status, 200)
+  assert.equal(imported.body.data.model.state, 'ready')
+  assert.equal(fs.statSync(path.join(tempRoot, 'data', 'models', 'det_10g.onnx')).size, 2 * 1024 * 1024)
+})

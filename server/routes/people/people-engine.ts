@@ -3,7 +3,7 @@ import { getFacePipelineStatus, configureFacePipeline, reanalyzeFaces, getReanal
 import {
   FACE_THRESHOLD_MIN, FACE_THRESHOLD_MAX, FACE_THREADS_MIN, FACE_THREADS_MAX,
 } from '../../core/face-settings'
-import { ensureFaceModels, hasFaceModels } from '../../core/face-engine'
+import { ensureFaceModels, hasFaceModels, getFaceModelStatus, importModelPackage } from '../../core/face-engine'
 import { isReclusterInFlight, runRecluster } from '../../core/face-recluster'
 // Cross-module wiring (symbols moved with their owning state).
 import { guardEngine } from '../people'
@@ -22,6 +22,36 @@ app.get('/api/faces/engine/status', (_req, res) => {
 app.post('/api/faces/engine/model-download', (req, res) => {
   if (!guardEngine(req, res)) return
   if (!hasFaceModels()) void ensureFaceModels({ force: true }).catch(() => { /* surfaced in the model state */ })
+  res.json({ success: true, data: getFacePipelineStatus() })
+})
+
+// Import weights from an archive already on disk — the download needs a
+// route to GitHub that not every network this app is aimed at has, so the
+// operator can hand over a buffalo_l.zip fetched elsewhere (a mirror, or
+// another machine). Same checks as the download path (strict entry list,
+// per-file minimum size); refused while a download is in flight so the two
+// writers never touch the models directory at once.
+app.post('/api/faces/engine/model-import', (req, res) => {
+  if (!guardEngine(req, res)) return
+  if (!req.is('application/json')) {
+    res.status(415).json({ success: false, error: 'A JSON request is required' })
+    return
+  }
+  const zipPath = typeof req.body?.path === 'string' ? req.body.path.trim() : ''
+  if (!zipPath) {
+    res.status(400).json({ success: false, error: 'A `path` pointing at buffalo_l.zip is required' })
+    return
+  }
+  if (getFaceModelStatus().state === 'downloading') {
+    res.status(409).json({ success: false, error: 'A model download is in flight — let it finish or fail first' })
+    return
+  }
+  try {
+    importModelPackage(zipPath)
+  } catch (err) {
+    res.status(400).json({ success: false, error: err instanceof Error ? err.message : String(err) })
+    return
+  }
   res.json({ success: true, data: getFacePipelineStatus() })
 })
 

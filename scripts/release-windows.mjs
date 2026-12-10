@@ -60,16 +60,45 @@ function run(command, args) {
 // server loads; duplicating any of that here would let the two drift apart.
 run('node', ['scripts/package-windows.mjs'])
 
-// Compress-Archive ships with every supported Windows install, and streaming a
-// 200 MB tree through it beats holding the whole archive in memory.
+// 7-Zip's zip writer beats the .NET one Compress-Archive wraps by ~4% on this
+// tree (97.5 MB vs 103.9 MB) — that is the difference between a single Gitee
+// attachment and three split volumes. 7zip-bin is a dev dependency exactly so
+// the binary exists wherever `npm ci` has run, on this machine and on the
+// release workflow's runner; without it the release still goes out through
+// Compress-Archive, only larger. The package directory itself is the zip's
+// top-level entry, the same layout Compress-Archive produced and the clean
+// machine walkthrough documents: users unpack one folder and start from it.
+// (And `a` into an existing zip appends to it — the old file must go first.)
+const sevenZip = path.join(root, 'node_modules', '7zip-bin', 'win', 'x64', '7za.exe')
 fs.rmSync(zipPath, { force: true })
-const quote = (value) => value.replace(/'/g, "''")
-run('powershell', [
-  '-NoProfile',
-  '-NonInteractive',
-  '-Command',
-  `Compress-Archive -LiteralPath '${quote(packageDir)}' -DestinationPath '${quote(zipPath)}' -Force`,
-])
+if (fs.existsSync(sevenZip)) {
+  const archive = spawnSync(sevenZip, ['a', '-tzip', '-mx=9', zipPath, path.basename(packageDir)], {
+    cwd: releaseDir, stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8',
+  })
+  if (archive.status !== 0) {
+    throw new Error(`7za exited with ${archive.status}: ${archive.stderr}`)
+  }
+  // The zip is what users merge, hash-verify and unpack; a silently damaged
+  // archive is the one defect a matching .sha256 cannot catch (it matches the
+  // broken bytes), so the archive re-reads itself once here.
+  const verify = spawnSync(sevenZip, ['t', zipPath], {
+    cwd: root, stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8',
+  })
+  if (verify.status !== 0) {
+    throw new Error(`the compressed archive failed its own integrity test: ${verify.stderr}`)
+  }
+} else {
+  // Compress-Archive ships with every supported Windows install, and
+  // streaming a 200 MB tree through it beats holding the whole archive in
+  // memory.
+  const quote = (value) => value.replace(/'/g, "''")
+  run('powershell', [
+    '-NoProfile',
+    '-NonInteractive',
+    '-Command',
+    `Compress-Archive -LiteralPath '${quote(packageDir)}' -DestinationPath '${quote(zipPath)}' -Force`,
+  ])
+}
 
 async function sha256(file) {
   const hash = crypto.createHash('sha256')

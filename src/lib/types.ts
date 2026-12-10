@@ -366,11 +366,12 @@ export interface HealthStatus {
 // Live state of the on-the-fly HLS transcode ("transcode while playing") that
 // backs playback of codecs the browser cannot decode.
 // Directory listing behind the folder picker: drives at the root, then
-// subdirectories level by level.
+// subdirectories level by level. The model-zip import picker asks the server
+// to list .zip files too (`kind: 'zip'`); plain pickers only ever see `dir`.
 export interface FolderListing {
   current: string | null
   parent: string | null
-  entries: Array<{ name: string; path: string }>
+  entries: Array<{ name: string; path: string; kind: 'dir' | 'zip' }>
 }
 
 // Manual live-transcode tiers (each caches server-side in its own directory).

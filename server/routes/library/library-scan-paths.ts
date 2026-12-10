@@ -139,10 +139,10 @@ app.get('/api/browse-dir', (req, res) => {
   }
   const raw = typeof req.query.path === 'string' ? req.query.path.trim() : ''
   if (!raw) {
-    const drives: Array<{ name: string; path: string }> = []
+    const drives: Array<{ name: string; path: string; kind: 'dir' | 'zip' }> = []
     for (let code = 65; code <= 90; code++) {
       const drive = `${String.fromCharCode(code)}:\\`
-      try { if (fs.statSync(drive).isDirectory()) drives.push({ name: drive, path: drive }) } catch { /* no such drive */ }
+      try { if (fs.statSync(drive).isDirectory()) drives.push({ name: drive, path: drive, kind: 'dir' }) } catch { /* no such drive */ }
     }
     res.json({ success: true, data: { current: null, parent: null, entries: drives } })
     return
@@ -157,13 +157,23 @@ app.get('/api/browse-dir', (req, res) => {
     res.status(400).json({ success: false, error: 'Path is not a folder' })
     return
   }
-  const entries: Array<{ name: string; path: string }> = []
+  const entries: Array<{ name: string; path: string; kind: 'dir' | 'zip' }> = []
   for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue
     // Windows system folders are never scan candidates and often throw.
     if (entry.name.startsWith('$') || entry.name === 'System Volume Information') continue
     const entryPath = path.join(current, entry.name)
-    try { if (fs.statSync(entryPath).isDirectory()) entries.push({ name: entry.name, path: entryPath }) } catch { /* inaccessible */ }
+    try { if (fs.statSync(entryPath).isDirectory()) entries.push({ name: entry.name, path: entryPath, kind: 'dir' }) } catch { /* inaccessible */ }
+  }
+  // `files=zip` serves the model-import picker: .zip files listed after the
+  // folders. Same host-only capability as the directory walk itself — this
+  // lists one level of one directory the local operator asked for.
+  if (req.query.files === 'zip') {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.toLowerCase().endsWith('.zip')) {
+        entries.push({ name: entry.name, path: path.join(current, entry.name), kind: 'zip' })
+      }
+    }
   }
   entries.sort((a, b) => a.name.localeCompare(b.name))
   const parent = current === path.parse(current).root ? null : path.dirname(current)

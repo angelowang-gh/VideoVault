@@ -6,7 +6,8 @@ import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { cn } from '@/lib/utils'
 import type { FaceEngineStatus } from '@/lib/types'
-import { Pause, Play, Moon, RefreshCw, ScanFace, Download } from 'lucide-react'
+import { Pause, Play, Moon, RefreshCw, ScanFace, Download, Archive } from 'lucide-react'
+import { FolderPicker } from './folder-picker'
 
 // Uncontrolled numeric field that commits on blur/Enter: polling every 5 s
 // must not overwrite what the user is typing, so the value is re-synced by
@@ -118,11 +119,11 @@ export function FaceEnginePanel({ className }: { className?: string }) {
     }
   }
 
-  // The model is ~280 MB and comes from GitHub: the download is an explicit,
+  // The model is ~263 MB and comes from GitHub: the download is an explicit,
   // confirmed action here instead of a side effect of adding a scan folder.
   const downloadModel = async () => {
     const ok = await confirm(
-      'Download the face recognition model (about 280 MB) from GitHub now?\nThe pipeline stays idle until the weights are on disk. Proxy settings are read from HTTPS_PROXY / HTTP_PROXY.'
+      'Download the face recognition model (about 263 MB) from GitHub now?\nThe pipeline stays idle until the weights are on disk. Proxy settings are read from HTTPS_PROXY / HTTP_PROXY; if no mirror is reachable, use Import zip instead.'
     )
     if (!ok) return
     setBusy(true)
@@ -131,6 +132,23 @@ export function FaceEnginePanel({ className }: { className?: string }) {
       toast('Model download started — progress appears in this panel', 'success')
     } catch (err) {
       toast(`Could not start the model download: ${(err as Error).message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // buffalo_l.zip fetched outside this machine (a mirror, another machine).
+  // The picker browses the server's disks for the archive, and the server
+  // runs the same checks on it as on a download.
+  const [importPickerOpen, setImportPickerOpen] = useState(false)
+  const importModel = async (zipPath: string) => {
+    setImportPickerOpen(false)
+    setBusy(true)
+    try {
+      setStatus(await api.importFaceModel(zipPath))
+      toast('Model archive imported — the pipeline can start now', 'success')
+    } catch (err) {
+      toast(`Could not import the model archive: ${(err as Error).message}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -199,16 +217,28 @@ export function FaceEnginePanel({ className }: { className?: string }) {
             {status?.paused ? <><Play className="mr-1 h-3.5 w-3.5" />Resume</> : <><Pause className="mr-1 h-3.5 w-3.5" />Pause</>}
           </Button>
           {(model?.state === 'missing' || model?.state === 'error') && (
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={busy}
-              title="Download the buffalo_l weights (about 280 MB) from GitHub"
-              onClick={() => void downloadModel()}
-            >
-              <Download className="mr-1 h-3.5 w-3.5" />
-              Download model
-            </Button>
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busy}
+                title="Download the buffalo_l weights (about 263 MB) from GitHub"
+                onClick={() => void downloadModel()}
+              >
+                <Download className="mr-1 h-3.5 w-3.5" />
+                Download model
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busy}
+                title="Import buffalo_l.zip from this machine's disks (downloaded elsewhere, or a mirror)"
+                onClick={() => setImportPickerOpen(true)}
+              >
+                <Archive className="mr-1 h-3.5 w-3.5" />
+                Import zip
+              </Button>
+            </>
           )}
           <Button variant="outline" size="sm" disabled={busy || status?.reanalysis?.running} onClick={() => void reanalyzeAll()}>
             <RefreshCw className={cn('mr-1 h-3.5 w-3.5', busy && 'animate-spin')} />
@@ -324,6 +354,13 @@ export function FaceEnginePanel({ className }: { className?: string }) {
         </dl>
       )}
       {dialog}
+      <FolderPicker
+        open={importPickerOpen}
+        title="Import the model archive (buffalo_l.zip)"
+        select="model-zip"
+        onClose={() => setImportPickerOpen(false)}
+        onPick={zipPath => void importModel(zipPath)}
+      />
     </section>
   )
 }

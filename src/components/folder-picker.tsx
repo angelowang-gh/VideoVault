@@ -1,34 +1,40 @@
 import { useCallback, useEffect, useState } from 'react'
-import { ArrowUp, Folder, HardDrive, Loader2 } from 'lucide-react'
+import { Archive, ArrowUp, Folder, HardDrive, Loader2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { useModalA11y } from '@/lib/use-modal-a11y'
 import { Button } from './ui/button'
 import type { FolderListing } from '@/lib/types'
 
-// Modal folder picker over the server's directory-listing endpoint, so adding
-// a scan path never requires typing a Windows path by hand. Renders drives at
-// the root and descends level by level; "Select" picks the current folder.
-export function FolderPicker({ open, title, onClose, onPick }: {
+// Modal picker over the server's directory-listing endpoint, so adding a scan
+// path never requires typing a Windows path by hand. Renders drives at the
+// root and descends level by level; "Select" picks the current folder.
+//
+// `select="model-zip"` lists .zip files beside the folders instead: clicking
+// one hands its full path to onPick (the model import needs a file, not a
+// directory), and the footer explains that instead of offering a folder.
+export function FolderPicker({ open, title, onClose, onPick, select = 'folder' }: {
   open: boolean
   title: string
   onClose: () => void
   onPick: (path: string) => void
+  select?: 'folder' | 'model-zip'
 }) {
   const [listing, setListing] = useState<FolderListing | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const listZips = select === 'model-zip'
 
   const load = useCallback(async (path?: string) => {
     setLoading(true)
     setError(null)
     try {
-      setListing(await api.getBrowseDir(path))
+      setListing(await api.getBrowseDir(path, listZips ? 'zip' : undefined))
     } catch (err) {
       setError((err as Error).message)
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [listZips])
 
   useEffect(() => {
     if (open) void load()
@@ -82,16 +88,27 @@ export function FolderPicker({ open, title, onClose, onPick }: {
           {!loading && !error && listing && (
             <div className="space-y-0.5">
               {listing.entries.map(entry => (
-                <button
-                  key={entry.path}
-                  onClick={() => void load(entry.path)}
-                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-foreground transition-smooth hover:bg-surface-hover"
-                >
-                  {listing.parent === null
-                    ? <HardDrive className="h-4 w-4 shrink-0 text-muted-foreground" />
-                    : <Folder className="h-4 w-4 shrink-0 text-muted-foreground" />}
-                  <span className="truncate">{entry.name}</span>
-                </button>
+                entry.kind === 'zip' ? (
+                  <button
+                    key={entry.path}
+                    onClick={() => onPick(entry.path)}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-foreground transition-smooth hover:bg-surface-hover"
+                  >
+                    <Archive className="h-4 w-4 shrink-0 text-primary" />
+                    <span className="truncate">{entry.name}</span>
+                  </button>
+                ) : (
+                  <button
+                    key={entry.path}
+                    onClick={() => void load(entry.path)}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-foreground transition-smooth hover:bg-surface-hover"
+                  >
+                    {listing.parent === null
+                      ? <HardDrive className="h-4 w-4 shrink-0 text-muted-foreground" />
+                      : <Folder className="h-4 w-4 shrink-0 text-muted-foreground" />}
+                    <span className="truncate">{entry.name}</span>
+                  </button>
+                )
               ))}
               {listing.entries.length === 0 && (
                 <p className="px-3 py-8 text-center text-xs text-muted-foreground">No subfolders here</p>
@@ -101,14 +118,19 @@ export function FolderPicker({ open, title, onClose, onPick }: {
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-border px-4 py-3">
+          {listZips && (
+            <p className="mr-auto text-xs text-muted-foreground">Choose a .zip file above to import it</p>
+          )}
           <Button variant="ghost" size="sm" onClick={onClose}>Cancel</Button>
-          <Button
-            size="sm"
-            disabled={!current || loading}
-            onClick={() => current && onPick(current)}
-          >
-            Select this folder
-          </Button>
+          {!listZips && (
+            <Button
+              size="sm"
+              disabled={!current || loading}
+              onClick={() => current && onPick(current)}
+            >
+              Select this folder
+            </Button>
+          )}
         </div>
       </div>
     </div>
