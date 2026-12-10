@@ -197,6 +197,20 @@
 
 ### Fixed
 
+- **Clicking a member right after setting its PIN hit a 403 instead of the
+  PIN prompt.** The toast announcing the new PIN appeared before the list
+  refresh landed, so a click in that window went through the no-PIN branch:
+  the switch was sent, refused with "This profile is protected by a PIN",
+  and the only thing on screen was the error. Both ends are closed now.
+  Every mutation endpoint already answers with the member's current shape,
+  and the switcher applies that answer in place — set/remove PIN, rename,
+  create and delete rewrite the local list before the reload reconciles
+  behind it — so the window is gone, not shortened. And if staleness ever
+  finds its way back, a switch refused for PIN protection opens the prompt
+  for the member the user actually clicked instead of stopping at the
+  error. The held-response repro (the duplicates suite's route technique,
+  service workers blocked) is an end-to-end test now: red on the old build
+  with the switch hitting 403 and no prompt, green on both engines.
 - **The face-model download could not finish on the network this app is
   aimed at.** The single URL pointed at github.com's release page, and from
   networks where github.com is unreachable the download died after three

@@ -67,6 +67,29 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
 
   const current = state.profiles.find(profile => profile.id === state.current) ?? state.profiles[0]
 
+  // A successful write rewrites the local list in place — every mutation
+  // endpoint answers with the member's current shape — so the menu never
+  // shows a stale member: set/remove PIN flips hasPin at once, create
+  // appends, rename renames, delete removes. The reload that follows still
+  // runs and reconciles anything this local edit got wrong (position,
+  // current), but the window where a click would meet the old state is
+  // closed, not shortened. Real bug this closes: the toast announcing a
+  // fresh PIN beat the list refresh, a click on the member went through the
+  // no-PIN branch and came back 403 instead of the PIN prompt.
+  const applyMember = (member: ProfileInfo) => {
+    setState(prev => {
+      if (!prev) return prev
+      const exists = prev.profiles.some(profile => profile.id === member.id)
+      const profiles = exists
+        ? prev.profiles.map(profile => (profile.id === member.id ? member : profile))
+        : [...prev.profiles, member]
+      return { ...prev, profiles }
+    })
+  }
+  const removeMember = (id: string) => {
+    setState(prev => (prev ? { ...prev, profiles: prev.profiles.filter(profile => profile.id !== id) } : prev))
+  }
+
   const doSwitch = async (profile: ProfileInfo, pin?: string) => {
     try {
       await switchMember(profile.id, pin)
@@ -79,9 +102,20 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
       // The page no longer reloads, so the change needs a word of its own.
       toast(`Switched to "${profile.name}" — progress, ratings and favorites are now kept for ${profile.name}`)
     } catch (err) {
+      const message = err instanceof Error ? err.message : ''
+      // A stale hasPin must not lock a member's door: when the server refuses
+      // the switch because the profile is PIN-protected, open the prompt for
+      // the member the user actually clicked instead of showing a dead end.
+      // The in-place update above closes the known race; this catches any
+      // staleness that finds its way back.
+      if (/protected by a PIN/i.test(message)) {
+        setPendingPin(profile)
+        setPinInput('')
+        return
+      }
       // The switch itself was refused (wrong PIN, server unreachable): nothing
       // has changed and the page stays on this member.
-      toast(err instanceof Error ? err.message : 'Switching profiles failed', 'error')
+      toast(message || 'Switching profiles failed', 'error')
       setPendingPin(null)
       setPinInput('')
     }
@@ -107,7 +141,7 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
     setNewName(null)
     if (!name) return
     try {
-      await api.createProfile(name)
+      applyMember(await api.createProfile(name))
       toast(`Member "${name}" created`)
       load()
     } catch (err) {
@@ -121,7 +155,7 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
     setRenaming(null)
     if (!name) return
     try {
-      await api.renameProfile(renaming.id, name)
+      applyMember(await api.renameProfile(renaming.id, name))
       toast('Member renamed')
       load()
     } catch (err) {
@@ -134,6 +168,7 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
     if (!ok) return
     try {
       await api.deleteProfile(profile.id)
+      removeMember(profile.id)
       toast(`Member "${profile.name}" deleted`)
       load()
     } catch (err) {
@@ -144,7 +179,7 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
   const togglePin = async (profile: ProfileInfo) => {
     if (profile.hasPin) {
       try {
-        await api.setProfilePin(profile.id, null)
+        applyMember(await api.setProfilePin(profile.id, null))
         toast(`PIN removed from "${profile.name}"`)
         load()
       } catch (err) {
@@ -166,7 +201,7 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
     }
     setPinSetup(null)
     try {
-      await api.setProfilePin(profile.id, pin)
+      applyMember(await api.setProfilePin(profile.id, pin))
       toast(`"${profile.name}" is now PIN-protected`)
       load()
     } catch (err) {

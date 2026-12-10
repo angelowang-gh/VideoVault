@@ -57,9 +57,17 @@ beforeEach(() => {
   mocks.getProfiles.mockResolvedValue(profiles)
   mocks.switchMember.mockResolvedValue(undefined)
   mocks.createProfile.mockResolvedValue({ id: 'p3', name: 'Cara', hasPin: false, position: 2 })
-  mocks.renameProfile.mockResolvedValue(undefined)
+  // The real endpoints answer every mutation with the member's current shape
+  // (profileView), and the switcher applies that shape in place — the stubs
+  // must keep the same contract, not resolve to nothing.
+  mocks.renameProfile.mockResolvedValue({ id: 'p2', name: 'Beatrice', hasPin: true, position: 1 })
+  mocks.setProfilePin.mockImplementation(async (id: string, pin: string | null) => ({
+    id,
+    name: id === 'default' ? 'Alex' : 'Bea',
+    hasPin: pin !== null,
+    position: id === 'default' ? 0 : 1,
+  }))
   mocks.deleteProfile.mockResolvedValue(undefined)
-  mocks.setProfilePin.mockResolvedValue(undefined)
   Object.defineProperty(window, 'location', {
     configurable: true,
     value: { ...window.location, reload: mocks.reload },

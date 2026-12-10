@@ -77,3 +77,60 @@ test('a member with a PIN is switched into through the prompt and remembered aft
     await deleteMemberIfPresent(request, MEMBER)
   }
 })
+
+test.describe('the freshly-protected member race', () => {
+  // The switcher's list fetch must be interceptable: the production build's
+  // service worker swallows page.route() (the duplicates suite hit the same
+  // wall).
+  test.use({ serviceWorkers: 'block' })
+
+  test('clicking a freshly PIN-protected member opens the prompt, not a 403', async ({ page, request }) => {
+    // The race the switcher used to lose: the toast announcing the new PIN
+    // appeared before the list refresh landed, and a click in that window went
+    // through the no-PIN branch — the switch came back 403 and no prompt ever
+    // opened. The request that refreshes the list is held below, so the click
+    // here lands squarely inside the old window; it must open the prompt and
+    // the switch must go through with the PIN.
+    const NAME = 'Noor'
+  const PIN = '1357'
+
+  await waitForLibrary(request)
+  await deleteMemberIfPresent(request, NAME)
+  // The list refresh must not land before the click: every GET /api/profiles
+  // is held for four seconds once the flag is up, the same hold that made the
+  // race reproducible on a busy machine.
+  let holdList = false
+  await page.route('**/api/profiles', async route => {
+    if (holdList && route.request().method() === 'GET') {
+      await new Promise(resolve => setTimeout(resolve, 4000))
+    }
+    await route.continue()
+  })
+
+  try {
+    await page.goto('/')
+    await openSwitcher(page)
+    await page.getByRole('menuitem', { name: 'New member' }).click()
+    await page.getByPlaceholder('Member name').fill(NAME)
+    await page.getByRole('button', { name: 'Add', exact: true }).click()
+    await expect(page.getByText(`Member "${NAME}" created`)).toBeVisible()
+
+    holdList = true
+    await memberRow(page, NAME).hover()
+    await memberRow(page, NAME).getByRole('button', { name: 'Set PIN' }).click()
+    await page.getByLabel('New profile PIN', { exact: true }).fill(PIN)
+    await page.getByRole('button', { name: 'Save', exact: true }).click()
+    await expect(page.getByText(`"${NAME}" is now PIN-protected`)).toBeVisible()
+
+    // The click the old build lost: the list has not refreshed yet.
+    await page.getByRole('menuitem', { name: NAME }).click()
+    const pinBox = page.getByLabel('Profile PIN', { exact: true })
+    await expect(pinBox).toBeVisible()
+    await pinBox.fill(PIN)
+    await page.getByRole('button', { name: 'Enter', exact: true }).click()
+    await expect(page.getByText(new RegExp(`Switched to "${NAME}"`))).toBeVisible()
+    } finally {
+      await deleteMemberIfPresent(request, NAME)
+    }
+  })
+})
