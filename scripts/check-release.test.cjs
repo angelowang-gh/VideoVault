@@ -194,10 +194,30 @@ test('--require-tag alone does not skip the packaged-build item', t => {
 
 test('an origin that is not the repository the update check reads fails', t => {
   const { root } = scaffold(t)
-  git(root, ['remote', 'set-url', 'origin', 'https://github.com/someone-else/VideoVault.git'])
+  git(root, ['remote', 'set-url', 'origin', 'https://gitee.com/someone-else/VideoVault.git'])
   const r = runIn(root, '--skip-package')
   assert.equal(r.status, 1)
-  assert.match(r.out, /origin is .* but the update check reads angelowang\/VideoVault/)
+  assert.match(r.out, /origin is .* but the update check reads angelowang\/videovault on Gitee/)
+})
+
+test('the wrong account under the familiar name fails: github.com/angelowang is someone else', t => {
+  // The name the old gate expected — angelowang/VideoVault — is exactly the
+  // URL this project must never push to: on GitHub that owner registered in
+  // 2012 and is not this project's account. The pairing check names the
+  // declared mirror instead of passing a URL that merely looks consistent.
+  const { root } = scaffold(t)
+  git(root, ['remote', 'set-url', 'origin', 'https://github.com/angelowang/VideoVault.git'])
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /the declared GitHub mirror is angelowang-gh\/videovault — github\.com\/angelowang is a different account/)
+})
+
+test('an origin on neither known host fails', t => {
+  const { root } = scaffold(t)
+  git(root, ['remote', 'set-url', 'origin', 'https://gitlab.com/angelowang-gh/VideoVault.git'])
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /neither the Gitee repository \(angelowang\/videovault\) nor the GitHub mirror \(angelowang-gh\/videovault\)/)
 })
 
 test('an ssh origin for the right repository passes', t => {
@@ -210,30 +230,52 @@ test('an ssh origin for the right repository passes', t => {
 test('the gate passes where the release workflow runs: a GitHub checkout', t => {
   // actions/checkout names the origin without a .git suffix, and on the
   // GitHub mirror rather than on Gitee, where the update check reads and the
-  // systemd unit points. The gate used to require both the suffix and the
-  // host, so its first real run — the first step of release.yml — would have
-  // failed on either.
+  // systemd unit points. The gate used to compare every URL with origin, so
+  // its first real run — the first step of release.yml — would have failed
+  // twice over: the mirror's owner is angelowang-gh, not the Gitee owner.
   const { root } = scaffold(t)
-  git(root, ['remote', 'set-url', 'origin', 'https://github.com/angelowang/VideoVault'])
+  git(root, ['remote', 'set-url', 'origin', 'https://github.com/angelowang-gh/VideoVault'])
   const r = runIn(root, '--skip-package')
   assert.equal(r.status, 0, r.out)
-  assert.match(r.out, /origin and the update check agree on angelowang\/VideoVault/)
-  assert.match(r.out, /the systemd unit's Documentation= and origin agree on angelowang\/videovault/)
+  assert.match(r.out, /origin is angelowang-gh\/videovault on github\.com/)
+  assert.match(r.out, /the systemd unit documents angelowang\/videovault on Gitee/)
+})
+
+test('the github remote is held to the declared mirror', t => {
+  // The development checkout names the mirror explicitly, so a `github`
+  // remote created under the wrong account is caught even though origin
+  // (Gitee) is fine. On a runner there is no `github` remote: actions/
+  // checkout sets origin to the mirror itself, and this check is skipped.
+  const { root } = scaffold(t)
+  git(root, ['remote', 'add', 'github', 'https://github.com/angelowang/VideoVault.git'])
+  const r = runIn(root, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /the github remote is .* but the declared GitHub mirror is angelowang-gh\/videovault/)
+  git(root, ['remote', 'set-url', 'github', 'git@github.com:angelowang-gh/VideoVault.git'])
+  const ok = runIn(root, '--skip-package')
+  assert.equal(ok.status, 0, ok.out)
 })
 
 test('a mirror host does not excuse another repository', t => {
   const { root } = scaffold(t)
-  git(root, ['remote', 'set-url', 'origin', 'https://github.com/angelowang/VideoVault-fork'])
+  git(root, ['remote', 'set-url', 'origin', 'https://github.com/angelowang-gh/VideoVault-fork'])
   const r = runIn(root, '--skip-package')
   assert.equal(r.status, 1)
-  assert.match(r.out, /origin is https:\/\/github\.com\/angelowang\/VideoVault-fork but the update check reads angelowang\/VideoVault/)
+  assert.match(r.out, /origin is https:\/\/github\.com\/angelowang-gh\/VideoVault-fork but the declared GitHub mirror is angelowang-gh\/videovault/)
 })
 
-test('the unit may link the mirror of the same repository', t => {
+test('a Documentation= URL on GitHub must name the declared mirror', t => {
+  // A GitHub link in the unit is accepted only with the mirror's own owner:
+  // github.com/angelowang would pass an owner/repo comparison against a
+  // same-named Gitee repository, and that is the account that is not ours.
   const { root, write } = scaffold(t)
-  write('deploy/videovault.service', '[Unit]\nDocumentation=https://github.com/angelowang/VideoVault\n')
+  write('deploy/videovault.service', '[Unit]\nDocumentation=https://github.com/angelowang-gh/VideoVault\n')
   const r = runIn(root, '--skip-package', '--allow-dirty')
   assert.equal(r.status, 0, r.out)
+  write('deploy/videovault.service', '[Unit]\nDocumentation=https://github.com/angelowang/VideoVault\n')
+  const wrong = runIn(root, '--skip-package', '--allow-dirty')
+  assert.equal(wrong.status, 1)
+  assert.match(wrong.out, /the declared GitHub mirror is angelowang-gh\/videovault — github\.com\/angelowang is a different account/)
 })
 
 test('an unparseable UPDATE_REPO fails', t => {
@@ -280,7 +322,7 @@ test('a systemd unit that documents another repository fails', t => {
   write('deploy/videovault.service', '[Unit]\nDocumentation=https://github.com/your-org/videovault\n')
   const r = runIn(root, '--skip-package')
   assert.equal(r.status, 1)
-  assert.match(r.out, /deploy\/videovault\.service documents https:\/\/github\.com\/your-org\/videovault but origin is/)
+  assert.match(r.out, /Documentation= is https:\/\/github\.com\/your-org\/videovault but the declared GitHub mirror is angelowang-gh\/videovault/)
 })
 
 test('a systemd unit without a Documentation URL fails', t => {
@@ -297,7 +339,7 @@ test('the systemd unit may name the repository in the plain web form', t => {
   write('deploy/videovault.service', '[Unit]\nDocumentation=https://gitee.com/AngelOwang/VideoVault/\n')
   const r = runIn(root, '--skip-package', '--allow-dirty')
   assert.equal(r.status, 0, r.out)
-  assert.match(r.out, /the systemd unit's Documentation= and origin agree on angelowang\/videovault/)
+  assert.match(r.out, /the systemd unit documents angelowang\/videovault on Gitee/)
 })
 
 test('a packaged build whose manifest version disagrees fails', t => {

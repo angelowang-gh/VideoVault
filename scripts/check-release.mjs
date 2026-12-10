@@ -15,15 +15,15 @@
 //      release workflow always pass it, because the 0.3.2 package was built
 //      exactly that way — package.json, CHANGELOG and build-info all said
 //      0.3.2, no tag existed, and the check still printed "consistent"
-//   5. The update check reads UPDATE_REPO, the `origin` remote is that
-//      repository, and the systemd unit's Documentation= points at it too —
-//      otherwise the app polls, or the unit links to, a different project
-//      (deploy/videovault.service spent its life on
-//      github.com/your-org/videovault, a placeholder nobody replaced).
-//      "That repository" is its owner/repo, on either host: the project
-//      lives on Gitee (origin of the development checkout, where the update
-//      check reads releases) and as a mirror on GitHub, where ci.yml and
-//      release.yml run and name the mirror as their origin.
+//   5. The update check reads UPDATE_REPO, and every repository URL names
+//      the right project on the right host. The project lives on Gitee as
+//      angelowang/VideoVault (origin of the development checkout, where the
+//      update check reads releases and the systemd unit points) and as a
+//      mirror on GitHub under angelowang-gh, where ci.yml and release.yml
+//      run. The owners differ on purpose — github.com/angelowang is someone
+//      else's account — so no URL is checked against whichever remote
+//      happens to be origin: each URL is paired with the declared name of
+//      its own host.
 //   6. When a packaged build is present, its build-info.json agrees with
 //      package.json (the server refuses to start otherwise; this catches it
 //      before the zip is handed to anyone)
@@ -153,45 +153,74 @@ if (tagged.status === 0 && head.status === 0 && tagged.stdout !== head.stdout) {
   notes.push(`tag ${tag} does not exist yet (create it on the commit you push)`)
 }
 
-// 5. The update check polls the repository this checkout pushes to, and the
-// systemd unit links to the same one.
+// 5. Every repository URL is paired with the declared name of its host. The
+// project lives on Gitee as angelowang/VideoVault (origin of the development
+// checkout, where the update check reads releases and the systemd unit
+// points) and as a mirror on GitHub, where ci.yml and release.yml run and
+// name the mirror as their origin. The owners differ on purpose —
+// github.com/angelowang is someone else's account (registered 2012; this
+// project's GitHub account is angelowang-gh) — so "same name on both hosts"
+// is not an assumption the gate may make: a GitHub URL must be the declared
+// mirror, a Gitee URL must be the repository the update check reads.
+const MIRROR_REPOSITORY = 'angelowang-gh/videovault'
 const updateSource = fs.readFileSync(path.join(root, 'server', 'core', 'update-check.ts'), 'utf8')
 // `UPDATE_REPO = 'owner/repo'`
 const repoMatch = updateSource.match(/UPDATE_REPO\s*=\s*['"]([^'"/]+)\/([^'"/]+)['"]/)
 if (!repoMatch) {
   fail('server/core/update-check.ts: could not find UPDATE_REPO — the update check would not know which releases to read')
 } else {
-  const expectedRepository = `${repoMatch[1]}/${repoMatch[2]}`
-  const remotes = git(['remote', 'get-url', 'origin'])
-  if (remotes.status !== 0) {
-    notes.push(`no origin remote; could not confirm it is ${expectedRepository}`)
-  } else if (ownerRepo(remotes.stdout) !== expectedRepository.toLowerCase()) {
-    fail(`origin is ${remotes.stdout} but the update check reads ${expectedRepository}`)
-  } else {
-    notes.push(`origin and the update check agree on ${expectedRepository}`)
-  }
-}
+  const mainRepository = `${repoMatch[1]}/${repoMatch[2]}`.toLowerCase()
 
-// The unit's Documentation= URL, against the same repository.
-const unitPath = path.join(root, 'deploy', 'videovault.service')
-let unit = ''
-try {
-  unit = fs.readFileSync(unitPath, 'utf8')
-} catch (err) {
-  fail(`deploy/videovault.service could not be read (${err.message})`)
-}
-if (unit) {
-  const documentation = unit.match(/^Documentation=(\S+)/m)?.[1]
-  if (!documentation) {
-    fail('deploy/videovault.service has no Documentation= URL')
-  } else {
-    const remotes = git(['remote', 'get-url', 'origin'])
-    if (remotes.status !== 0) {
-      notes.push(`no origin remote; could not confirm the systemd unit's Documentation= (${documentation}) points at it`)
-    } else if (ownerRepo(documentation) !== ownerRepo(remotes.stdout)) {
-      fail(`deploy/videovault.service documents ${documentation} but origin is ${remotes.stdout}`)
-    } else {
-      notes.push(`the systemd unit's Documentation= and origin agree on ${ownerRepo(remotes.stdout)}`)
+  const checkDeclaredRepository = (role, url) => {
+    const [host, ...segments] = repositoryPath(url).split('/')
+    const ownerRepoPart = segments.slice(-2).join('/')
+    if (host === 'gitee.com') {
+      if (ownerRepoPart !== mainRepository) {
+        fail(`${role} is ${url} but the update check reads ${mainRepository} on Gitee`)
+        return false
+      }
+      return true
+    }
+    if (host === 'github.com') {
+      if (ownerRepoPart !== MIRROR_REPOSITORY) {
+        fail(`${role} is ${url} but the declared GitHub mirror is ${MIRROR_REPOSITORY} — github.com/angelowang is a different account`)
+        return false
+      }
+      return true
+    }
+    fail(`${role} is ${url} — neither the Gitee repository (${mainRepository}) nor the GitHub mirror (${MIRROR_REPOSITORY})`)
+    return false
+  }
+
+  const origin = git(['remote', 'get-url', 'origin'])
+  if (origin.status !== 0) {
+    notes.push(`no origin remote; could not confirm it is ${mainRepository} (Gitee) or ${MIRROR_REPOSITORY} (GitHub)`)
+  } else if (checkDeclaredRepository('origin', origin.stdout)) {
+    notes.push(`origin is ${ownerRepo(origin.stdout)} on ${repositoryPath(origin.stdout).split('/')[0]}`)
+  }
+
+  // The mirror remote lives in the development checkout only: on a runner,
+  // actions/checkout sets origin to the mirror itself, and there is no
+  // separate `github` remote to check.
+  const mirror = git(['remote', 'get-url', 'github'])
+  if (mirror.status === 0) checkDeclaredRepository('the github remote', mirror.stdout)
+
+  // The unit's Documentation= URL — a Gitee URL, wherever the gate runs:
+  // the unit ships to users, and users follow it to the repository, not to
+  // a mirror.
+  const unitPath = path.join(root, 'deploy', 'videovault.service')
+  let unit = ''
+  try {
+    unit = fs.readFileSync(unitPath, 'utf8')
+  } catch (err) {
+    fail(`deploy/videovault.service could not be read (${err.message})`)
+  }
+  if (unit) {
+    const documentation = unit.match(/^Documentation=(\S+)/m)?.[1]
+    if (!documentation) {
+      fail('deploy/videovault.service has no Documentation= URL')
+    } else if (checkDeclaredRepository("the systemd unit's Documentation=", documentation)) {
+      notes.push(`the systemd unit documents ${mainRepository} on Gitee`)
     }
   }
 }

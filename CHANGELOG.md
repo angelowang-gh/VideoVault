@@ -175,6 +175,20 @@
 
 ### Fixed
 
+- **The release gate assumed the GitHub mirror shares Gitee's owner name —
+  and that owner on GitHub is someone else.** The mirror plan needs
+  `github.com/angelowang-gh/VideoVault`: `angelowang` on GitHub is a
+  different person's account (registered 2012), so the name the checklist
+  asked for could never be created; and once the right name exists, the gate
+  would have failed on the runner's first step twice over, comparing origin
+  with both `UPDATE_REPO` (the Gitee repository the update check reads) and
+  the systemd unit's Gitee URL. Every repository URL is now paired with the
+  declared name of its own host instead of with origin: a Gitee URL must be
+  the repository the update check reads, a GitHub URL must be the mirror
+  constant `angelowang-gh/videovault` (checked on the local `github` remote
+  too), and the unit's Documentation= stays a Gitee URL wherever the gate
+  runs. The checklist names `angelowang-gh` throughout; the ghcr.io image
+  follows `GITHUB_REPOSITORY` to `angelowang-gh/videovault` on its own.
 - **The API-latency alert fired without naming the host, and without the
   labels every other alert carries.** `VideoVaultApiSlow` summed its buckets
   `by (le)`, which leaves nothing for the alert to be labelled with — so it was

@@ -5,7 +5,9 @@
 | 远端 | 地址 | 管什么 |
 |---|---|---|
 | `origin` | `https://gitee.com/angelowang/VideoVault.git` | 开发检出的主远端。**应用内「检查更新」读的是这里的 Release。** |
-| `github` | `https://github.com/angelowang/VideoVault.git` | 镜像。`.github/workflows/` 下的 `ci.yml` 与 `release.yml` **只在这里运行**。 |
+| `github` | `https://github.com/angelowang-gh/VideoVault.git` | 镜像。`.github/workflows/` 下的 `ci.yml` 与 `release.yml` **只在这里运行**。 |
+
+两个远端的账号不是同一个名字，这是刻意的：**GitHub 上的 `angelowang` 是另一个人的账号（2012 年注册），本项目的 GitHub 账号是 `angelowang-gh`（2016 年注册）**。`check-release` 按主机配对核对这个事实：GitHub 地址必须是 `angelowang-gh/VideoVault`（门禁脚本里的 `MIRROR_REPOSITORY` 常量），Gitee 地址必须是更新检查读的那个 `angelowang/VideoVault`——哪一边写了错账号，门禁都会失败并指出来。
 
 发版因此是两段：标签推到 GitHub，`release.yml` 自己跑完整门禁并出包；然后到 Gitee 手工建 Release，把包交给「检查更新」。把发版时要知道、但代码里看不出来的事实写在前面：
 
@@ -16,12 +18,14 @@
 
 ## 一次性准备：GitHub 镜像
 
-在 GitHub 上建一个**空**仓库 `angelowang/VideoVault`（不要勾选 README、.gitignore 或许可证，否则两条历史要先合并），然后在开发检出里加上远端并推送：
+在 GitHub 上用 `angelowang-gh` 账号建一个**空**仓库 `angelowang-gh/VideoVault`（不要勾选 README、.gitignore 或许可证，否则两条历史要先合并；账号不能换——`github.com/angelowang` 是别人的账号，仓库建不到那里去），然后在开发检出里加上远端并推送：
 
 ```powershell
-git remote add github https://github.com/angelowang/VideoVault.git
+git remote add github https://github.com/angelowang-gh/VideoVault.git
 git push github master
 ```
+
+**推送通道（2026-12-10 在发版机上实测）**：`github.com` 走 HTTPS 四次尝试仅一次成功（两次超时、一次代理回 `CONNECT tunnel failed, 502`），不可靠；**SSH over 443 可达**。本机已配两处：`~/.ssh/config` 把 `github.com` 的 SSH 流量指到 `ssh.github.com:443`；仓库本地 `url."git@github.com:angelowang-gh/".insteadOf "https://github.com/angelowang-gh/"` 让 https 形式的镜像地址实际走 SSH（远端的字面 URL 不变，`check-release` 读到的也不变）。前置条件还有一条：把 `~/.ssh/id_ed25519.pub` 加到 `angelowang-gh` 账号（Settings → SSH and GPG keys）。换机器或重装后，先验证通道再谈推送：`git ls-remote github` 能拿到服务器响应（建仓前是 not found 也算通）才算数，推不动 A 方案就在这台机器上落不了地。
 
 推送 `master` 会触发 `ci.yml`。镜像建立后 `v0.2.0`–`v0.3.2` 的旧标签**不要**推过去（原因见上）。
 
@@ -29,7 +33,7 @@ git push github master
 
 ```powershell
 git remote set-url --add --push origin https://gitee.com/angelowang/VideoVault.git
-git remote set-url --add --push origin https://github.com/angelowang/VideoVault.git
+git remote set-url --add --push origin https://github.com/angelowang-gh/VideoVault.git
 ```
 
 第一条不能省：一旦设置了任何推送地址，默认的「推到抓取地址」就不再生效。这样配过之后 `--tags` 会把旧标签同时推到 GitHub，更不要用。`check-release` 读的是 `origin` 的抓取地址，不受影响。
@@ -39,7 +43,7 @@ git remote set-url --add --push origin https://github.com/angelowang/VideoVault.
 - 版本准备提交已经完成：`package.json` 与 `package-lock.json` 的 `version` 一致，`CHANGELOG.md` 顶部有 `## [<版本>] - <日期>` 小节且条目齐全，`[Unreleased]` 里没有本次要发的内容。
 - 两份 compose 文件（`docker-compose.yml`、`deploy/compose.remote.yml`）里 `image:` 的默认标签是 `videovault:<版本>`。标签随版本走，门禁会拒绝落后于 `package.json` 的标签——`docker compose up -d` 会复用本地已存在的同名镜像，标签不变的话，升级了代码也还在跑旧版。
 - 工作树干净（`git status` 无已跟踪文件的改动）。
-- `master` 最近一次推送到 GitHub 的 CI 是绿的（`https://github.com/angelowang/VideoVault/actions`）。「标签指向的提交被验证过」的依据不再只有开发者的记忆：标签一到 GitHub，`release.yml` 的 `verify` 作业会把整套门禁（typecheck、lint、三组测试含覆盖率门槛、浏览器 E2E、首播冒烟，外加 `check-release --require-tag`）原样再跑一次，跑不过就没有包。本地的 `npm run test:all` 仍可在打标签前先跑一遍，少一次白等的往返；跑的期间不要在同一台机器上并行别的重活（另一次构建、正式库上的查重或元数据补全）：E2E 驱动真实服务端，机器被占满时服务端连接会被重置，回收站用例会以与自身无关的 `ECONNRESET` 失败。
+- `master` 最近一次推送到 GitHub 的 CI 是绿的（`https://github.com/angelowang-gh/VideoVault/actions`）。「标签指向的提交被验证过」的依据不再只有开发者的记忆：标签一到 GitHub，`release.yml` 的 `verify` 作业会把整套门禁（typecheck、lint、三组测试含覆盖率门槛、浏览器 E2E、首播冒烟，外加 `check-release --require-tag`）原样再跑一次，跑不过就没有包。本地的 `npm run test:all` 仍可在打标签前先跑一遍，少一次白等的往返；跑的期间不要在同一台机器上并行别的重活（另一次构建、正式库上的查重或元数据补全）：E2E 驱动真实服务端，机器被占满时服务端连接会被重置，回收站用例会以与自身无关的 `ECONNRESET` 失败。
 - 在 master 上快速自检（不要求标签，也不检查包）：`node scripts/check-release.mjs --skip-package`。
 
 ## 第 1 步：打标签并推送到两个远端
@@ -66,7 +70,7 @@ git rev-parse v<版本>
 
 ## 第 2 步：出包
 
-**默认：让 `release.yml` 出包。** 标签到达 GitHub 后依次是 `verify`（完整门禁）→ `windows-package`（构建、打包、压缩、写 `.sha256`、抽出该版本的发布说明、发布 GitHub Release）→ `docker`（`ghcr.io/angelowang/videovault`）。进度看 `https://github.com/angelowang/VideoVault/actions`，完成后 Release 页面上有两个附件：
+**默认：让 `release.yml` 出包。** 标签到达 GitHub 后依次是 `verify`（完整门禁）→ `windows-package`（构建、打包、压缩、写 `.sha256`、抽出该版本的发布说明、发布 GitHub Release）→ `docker`（`ghcr.io/angelowang-gh/videovault`，从 `GITHUB_REPOSITORY` 推出来的，跟着仓库走）。进度看 `https://github.com/angelowang-gh/VideoVault/actions`，完成后 Release 页面上有两个附件：
 
 - `VideoVault-v<版本>-win-x64.zip`
 - `VideoVault-v<版本>-win-x64.zip.sha256`
@@ -158,8 +162,8 @@ curl.exe -s https://gitee.com/api/v5/repos/angelowang/VideoVault/releases/latest
 
 - `ci.yml`：`master` 每次推送到 GitHub 时运行。`test` 作业在 Ubuntu 与 Windows 上跑 typecheck、lint、全部单元/组件/集成测试（含覆盖率门槛）和前端构建；`alerts` 作业下载固定了校验和的 promtool（v3.16.0），解析两份模板，再把 7 条告警规则放进 Prometheus 自己的规则引擎里跑一遍（`deploy/alerts.test.yml`）；`e2e` 作业在 Windows 上装 Chromium 与 WebKit，跑浏览器套件和首播冒烟。
 - `release.yml`：`v*` 标签推送到 GitHub 时运行，见第 2 步。
-- 运行记录：`https://github.com/angelowang/VideoVault/actions`。
-- 新克隆要补上镜像远端：`git remote add github https://github.com/angelowang/VideoVault.git`。
+- 运行记录：`https://github.com/angelowang-gh/VideoVault/actions`。
+- 新克隆要补上镜像远端：`git remote add github https://github.com/angelowang-gh/VideoVault.git`（连同步推通道：`~/.ssh/config` 的 443 重定向和 `url.insteadOf` 重写见「一次性准备」）。
 
 **门禁最近一次真实运行**：还没有。截至 2026-12-05，两份 workflow 自写下以来没有在任何宿主上执行过；上面的流程按文件内容写就。镜像建立、首跑有结果后，在这里记下日期、提交、结论和链接——说不出来「上次在哪跑的」，就当这道门禁不存在。（`alerts` 作业是唯一有本地预演的：2026-12-06 在开发机上用同一版本的 promtool——Windows 构建，官方校验和一致——跑过它那三条命令；Linux 二进制、从 GitHub 下载和解包这几步没有。）
 
