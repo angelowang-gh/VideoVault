@@ -180,6 +180,18 @@ describe('TopBar', () => {
     expect(mocks.setShuffleSeed).toHaveBeenCalledWith(null)
   })
 
+  it('keeps icon-only phone controls named and wraps the bar instead of clipping it', () => {
+    const { container } = render(<TopBar />)
+    // The labels collapse under sm, so aria-label is the only name a phone
+    // user gets — the mobile suite clicks these by name.
+    expect(screen.getByRole('button', { name: /^Select$/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^Add Folder$/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Grid view' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'List view' })).toBeInTheDocument()
+    expect(container.querySelector('header')?.className).toContain('flex-wrap')
+    expect(screen.getByPlaceholderText(/Search — words/).parentElement?.className).toContain('min-w-0')
+  })
+
   it('opens the settings panel from Add Folder', async () => {
     render(<TopBar />)
     await userEvent.click(screen.getByRole('button', { name: /Add Folder/ }))

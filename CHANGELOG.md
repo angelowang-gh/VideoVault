@@ -4,6 +4,14 @@
 
 ### Security
 
+- **A transient model-download failure actually retries now.** `downloadArchive`
+  used to collapse every source's failure into one non-retryable error, so the
+  three-attempt loop and each response's `retryable` verdict were dead code:
+  a 500 or a truncated archive gave up immediately. The aggregate now carries
+  "retryable if any source was", while an all-404 refusal still stops at once.
+  Eight tests drive the transport, clock and data directory in a VM: success
+  and extraction, three retries with `.part` cleanup, non-retryable stop,
+  concurrent join, the force/no-op/409 decision and the route wiring.
 - **A wrong PIN says so where it was typed.** The 403 fallback added in
   `b80c27c` reopened an empty PIN prompt for every refusal, so a typo got no
   feedback at all — while the shared limiter's 429 still showed a toast. The
@@ -73,6 +81,13 @@
 
 ### Changed
 
+- **The phone top bar wraps instead of clipping its controls.** One `h-14`
+  row with full text on every button needed ~800px at 375px, and the shell's
+  `overflow-hidden` cut off Add Folder and the member switcher with no other
+  entry point. Search now owns a full-width row on phones with `min-w-0`, the
+  controls wrap to a second row, Select/Add Folder keep icons only under `sm`
+  with `aria-label`s, and the member name gives way to the avatar. A 320px E2E
+  checks every header button is inside the viewport and the switcher opens.
 - **The Docker image gets the same slimming as the Windows package.** The
   runtime copied the whole tree left by `npm ci --omit=dev`, so every frontend
   library and every other platform's native binaries (~340 MB) were pulled,
@@ -587,6 +602,12 @@
 
 ### Tests
 
+- **people / collections / history now have browser-level smoke tests.**
+  These were the three largest tab pages with zero E2E coverage. One case per
+  tab drives the People review entry points, creates/fills/deletes a collection,
+  and records/clears play history — two engines, six green. The People case
+  asserts the no-model empty state rather than faking face inference: no model
+  archive is downloaded by this suite.
 - **The alert rules are run through Prometheus's own rule engine.** Until now
   nothing had evaluated them: `server/observability.test.cjs` parsed the YAML
   and crossed the metric names against a live scrape, and neither can see a

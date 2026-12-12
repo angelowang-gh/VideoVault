@@ -240,7 +240,9 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
         <span className="flex h-5 w-5 items-center justify-center rounded-full bg-primary/15 text-[11px] font-semibold text-primary">
           {current.name.slice(0, 1)}
         </span>
-        {!compact && <span className="max-w-[6rem] truncate">{current.name}</span>}
+        {/* The name is the first thing to go on a phone; the avatar and the
+            switcher itself stay, so the member is still reachable there. */}
+        {!compact && <span className="hidden max-w-[6rem] truncate sm:inline">{current.name}</span>}
         <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
       </Button>
 

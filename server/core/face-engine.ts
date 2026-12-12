@@ -291,12 +291,21 @@ async function streamArchive(response: http.IncomingMessage, partPath: string): 
 async function downloadArchive(zipPath: string): Promise<number> {
   const partPath = `${zipPath}.part`
   const failures: string[] = []
+  // Carry the per-source verdict out of the aggregate: a 404 from every
+  // mirror must stop at once, while a truncated stream or a 500 is worth the
+  // three outer attempts. Collapsing everything to "not retryable" used to
+  // make the retry counter and requestOnce's classification dead code.
+  let retryable = false
+  const record = (err: unknown): void => {
+    if (!(err instanceof DownloadError) || err.retryable) retryable = true
+  }
   for (const source of modelPackageUrls()) {
     fs.rmSync(partPath, { force: true })
     let response: http.IncomingMessage
     try {
       response = await requestOnce(new URL(source), 0)
     } catch (err) {
+      record(err)
       failures.push(`${source}: ${err instanceof Error ? err.message : String(err)}`)
       continue
     }
@@ -305,11 +314,12 @@ async function downloadArchive(zipPath: string): Promise<number> {
       fs.renameSync(partPath, zipPath)
       return received
     } catch (err) {
+      record(err)
       fs.rmSync(partPath, { force: true })
       failures.push(`${source}: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
-  throw new DownloadError(`all model sources failed — ${failures.join('; ')}`, false)
+  throw new DownloadError(`all model sources failed — ${failures.join('; ')}`, retryable)
 }
 
 function extractModels(zipPath: string): void {
@@ -401,10 +411,22 @@ export function importModelPackage(zipPath: string): void {
   })
 }
 
+// What the operator's "download" button may do given the current state. Kept
+// pure so the HTTP layer's force/concurrency contract can be tested without a
+// 263 MiB download: a second request while one is streaming must be a 409,
+// not a silent join, and `force` is what starts a fresh download when the
+// weights are already on disk.
+export function planModelDownload(state: FaceModelState, force: boolean): 'start' | 'noop' | 'conflict' {
+  if (state === 'downloading') return 'conflict'
+  if (force || state !== 'ready') return 'start'
+  return 'noop'
+}
+
 // Kick the download off once; `force` lets the settings panel retry after a
-// failure. Resolves only when the models are on disk.
-export function ensureFaceModels(_options: { force?: boolean } = {}): Promise<void> {
-  if (hasModels()) return Promise.resolve()
+// failure or replace weights already on disk. Resolves only when the models
+// are on disk. Concurrent callers still join the one in-flight writer.
+export function ensureFaceModels(options: { force?: boolean } = {}): Promise<void> {
+  if (!options.force && hasModels()) return Promise.resolve()
   // Never start a second writer on the same `.part` file: two concurrent
   // downloads interleave into one stream and extract a corrupt archive. A
   // force retry only matters after the previous attempt settled (the finally

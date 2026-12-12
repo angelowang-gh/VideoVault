@@ -33,7 +33,12 @@ export function TopBar({ nav }: { nav?: SidebarNav }) {
   const handleRefresh = async () => { setIsRefreshing(true); await refreshVideos(); setIsRefreshing(false) }
 
   return (
-    <header className="flex h-14 items-center gap-4 border-b border-border bg-background px-6">
+    /* Phones get two rows: search (with the drawer in front of it) on the
+       first, controls on the second. The old single h-14 row let ~800px of
+       controls sit inside a 375px viewport; the shell's overflow-hidden then
+       cut them off with no way to reach Add Folder or the member switcher. */
+    <header className="flex min-h-[3.5rem] flex-wrap items-center gap-x-2 gap-y-2 border-b border-border bg-background px-4 py-2 sm:gap-x-4 sm:px-6">
+      <div className="flex min-w-0 basis-full items-center gap-2 sm:basis-auto sm:flex-1 sm:gap-4">
       {nav && (
         <>
           <Button variant="ghost" size="icon" className="md:hidden shrink-0" title="Open navigation" aria-label="Open navigation" onClick={nav.openMobile}>
@@ -46,7 +51,7 @@ export function TopBar({ nav }: { nav?: SidebarNav }) {
           )}
         </>
       )}
-      <div className="relative flex-1 max-w-md">
+      <div className="relative min-w-0 flex-1 sm:max-w-md">
         <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
         <input
           ref={inputRef}
@@ -74,8 +79,9 @@ export function TopBar({ nav }: { nav?: SidebarNav }) {
           <HelpCircle className="h-3.5 w-3.5" />
         </button>
       </div>
-      <div className="flex items-center gap-2">
-        <Button variant="ghost" size="icon" onClick={handleRefresh} title="Refresh">
+      </div>
+      <div className="flex w-full shrink-0 flex-wrap items-center justify-between gap-1 sm:w-auto sm:flex-nowrap sm:justify-start sm:gap-2">
+        <Button variant="ghost" size="icon" onClick={handleRefresh} title="Refresh" aria-label="Refresh">
           <RefreshCw className={cn("h-4 w-4", isRefreshing && "animate-spin")} />
         </Button>
         <Button variant="ghost" size="icon" onClick={() => setShowHelp(true)} title="Keyboard shortcuts and search syntax (?)" aria-label="Help">
@@ -87,17 +93,18 @@ export function TopBar({ nav }: { nav?: SidebarNav }) {
             size="sm"
             title="Batch selection: set tags, rating, country, scene or person for the selected videos. Shift+click a second card to select the whole range between them."
             aria-pressed={selectionMode}
+            aria-label="Select"
             onClick={() => { if (selectionMode) setSelectedVideoIds([]); setSelectionMode(!selectionMode) }}
           >
             <CheckSquare className="h-4 w-4" />
-            Select
+            <span className="hidden sm:inline">Select</span>
           </Button>
         )}
         <div className="flex rounded-lg border border-border bg-surface p-0.5">
-          <button onClick={() => setViewMode('grid')} className={cn("rounded-md p-1.5 transition-smooth", viewMode === 'grid' ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground")}>
+          <button onClick={() => setViewMode('grid')} title="Grid view" aria-label="Grid view" className={cn("rounded-md p-1.5 transition-smooth", viewMode === 'grid' ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground")}>
             <Grid3X3 className="h-4 w-4" />
           </button>
-          <button onClick={() => setViewMode('list')} className={cn("rounded-md p-1.5 transition-smooth", viewMode === 'list' ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground")}>
+          <button onClick={() => setViewMode('list')} title="List view" aria-label="List view" className={cn("rounded-md p-1.5 transition-smooth", viewMode === 'list' ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground")}>
             <List className="h-4 w-4" />
           </button>
         </div>
@@ -128,8 +135,8 @@ export function TopBar({ nav }: { nav?: SidebarNav }) {
             </button>
           )}
         </div>
-        <Button variant="outline" size="sm" onClick={() => setShowSettings(true)}>
-          <Plus className="h-4 w-4 mr-1" /> Add Folder
+        <Button variant="outline" size="sm" onClick={() => setShowSettings(true)} aria-label="Add Folder">
+          <Plus className="h-4 w-4 sm:mr-1" /> <span className="hidden sm:inline">Add Folder</span>
         </Button>
         <ProfileSwitcher />
       </div>

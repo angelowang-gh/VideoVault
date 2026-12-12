@@ -36,6 +36,44 @@ test('a phone viewport can browse the library and open a clip', async ({ page, r
   await expect(page.getByRole('button', { name: 'Back' }).first()).toBeVisible()
 })
 
+// The global bar used to be one h-14 row: with every button carrying its full
+// text it wanted ~800px at 375px, and the shell's overflow-hidden cut the far
+// end away — Add Folder and the member switcher were invisible and unclickable,
+// with no other entry point to either. The bar now wraps into two rows and the
+// low-value labels give way to icons on a phone.
+test('the top bar wraps on a phone and keeps every control on screen', async ({ page, request }) => {
+  await waitForLibrary(request)
+  await page.goto('/')
+  await page.setViewportSize({ width: 320, height: 640 })
+
+  const header = page.locator('header').first()
+  const search = page.getByPlaceholder(/Search — words/)
+  await expect(search).toBeInViewport()
+
+  const boxes = await header.locator('button').evaluateAll(nodes =>
+    nodes.map(node => {
+      const rect = node.getBoundingClientRect()
+      return { left: rect.left, right: rect.right, top: rect.top }
+    }),
+  )
+  expect(boxes.length).toBeGreaterThan(6)
+  for (const box of boxes) {
+    expect(box.left).toBeGreaterThanOrEqual(0)
+    expect(box.right).toBeLessThanOrEqual(320)
+  }
+  // Search on one row, controls on another — the point of the wrap.
+  expect(new Set(boxes.map(box => Math.round(box.top))).size).toBeGreaterThan(1)
+
+  const addFolder = page.getByRole('button', { name: 'Add Folder', exact: true })
+  await expect(addFolder).toBeInViewport()
+  await expect(addFolder).toBeVisible()
+
+  const member = page.getByTitle(/Current member/)
+  await expect(member).toBeInViewport()
+  await member.click()
+  await expect(page.getByRole('menu')).toBeVisible()
+})
+
 // The player header carries up to a dozen icon controls. A phone cannot fit
 // them on one line, so the row has to wrap — not run off the left edge of the
 // screen — and every control is reachable by a name that says what it opens.

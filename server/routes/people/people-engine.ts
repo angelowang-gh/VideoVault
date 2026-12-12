@@ -3,7 +3,7 @@ import { getFacePipelineStatus, configureFacePipeline, reanalyzeFaces, getReanal
 import {
   FACE_THRESHOLD_MIN, FACE_THRESHOLD_MAX, FACE_THREADS_MIN, FACE_THREADS_MAX,
 } from '../../core/face-settings'
-import { ensureFaceModels, hasFaceModels, getFaceModelStatus, importModelPackage } from '../../core/face-engine'
+import { ensureFaceModels, getFaceModelStatus, importModelPackage, planModelDownload } from '../../core/face-engine'
 import { isReclusterInFlight, runRecluster } from '../../core/face-recluster'
 // Cross-module wiring (symbols moved with their owning state).
 import { guardEngine } from '../people'
@@ -21,7 +21,13 @@ app.get('/api/faces/engine/status', (_req, res) => {
 // status endpoint.
 app.post('/api/faces/engine/model-download', (req, res) => {
   if (!guardEngine(req, res)) return
-  if (!hasFaceModels()) void ensureFaceModels({ force: true }).catch(() => { /* surfaced in the model state */ })
+  const force = req.body?.force === true
+  const decision = planModelDownload(getFaceModelStatus().state, force)
+  if (decision === 'conflict') {
+    res.status(409).json({ success: false, error: 'A model download is in flight — wait for it to finish before starting another' })
+    return
+  }
+  if (decision === 'start') void ensureFaceModels({ force }).catch(() => { /* surfaced in the model state */ })
   res.json({ success: true, data: getFacePipelineStatus() })
 })
 
