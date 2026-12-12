@@ -481,6 +481,18 @@
 
 ### Added
 
+- **The player page hands its three inline capabilities to dedicated hooks.**
+  `video-player.tsx` (1310 lines) still carried subtitle discovery/remembering/
+  upload/online-search, the decode-failure escalation ladder (native → lossless
+  remux → fallback panel) and the playback clock inline. Each is now a hook
+  with its own suite: `usePlayerSubtitles` (track discovery, per-video
+  remembered pick, auto-pick chain, uploads, OpenSubtitles search),
+  `useDecodeFallback` (failure ref guard, retry ladder, remux progress) and
+  `useProgressReporter` (periodic/pause/pagehide saves behind the resume
+  guard). Fourteen new tests drive them — the progress clock against fake
+  timers and a plain-object element, including the remount rebinding that
+  once silently stopped saving. The page drops to 1044 lines and keeps its
+  behaviour: HLS/player E2E and the player component suites all pass.
 - **The store is split into domains: library, catalog, view, selection, ui,
   member.** One `useState<AppState>` meant every write — a filter keystroke, a
   watch-state write-through, a tick of the batch-move poller — spread and

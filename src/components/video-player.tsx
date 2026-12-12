@@ -10,7 +10,10 @@ import { useState, useRef, useEffect, useMemo, useCallback } from 'react'
 import type { CSSProperties, MouseEvent as ReactMouseEvent, TouchEvent as ReactTouchEvent } from 'react'
 import { cn } from '@/lib/utils'
 import { RatioMenu, SpeedMenu, ChapterMenu, QualityMenu, SubtitleMenu, AudioMenu, RATIO_VALUES, SPEED_OPTIONS, PLAYBACK_RATE_STORAGE_KEY } from './player/controls'
-import { useSubtitleSettings, useSubtitlePreferenceEffects, pickDefaultTrack } from './player/use-subtitle-settings'
+import { useSubtitleSettings, useSubtitlePreferenceEffects } from './player/use-subtitle-settings'
+import { usePlayerSubtitles, DEFAULT_ONLINE_LANGUAGES } from './player/use-player-subtitles'
+import { useDecodeFallback, usesSoftwareEncoder } from './player/use-decode-fallback'
+import { useProgressReporter } from './player/use-progress-reporter'
 import { OfflineSaveButton } from './player/offline-button'
 import { ShareButton } from './player/share-dialog'
 import { loadOfflinePlaybackUrl, loadOfflineMeta, registryHas, detectOfflinePlaybackSupport, type OfflinePlaybackMeta } from '@/lib/offline'
@@ -18,10 +21,8 @@ import { recordDeviceDownload } from '@/lib/device-downloads'
 import { canManage } from '@/lib/api'
 import { castSource } from '@/lib/cast-source'
 import type { FitMode, RatioOption, QualityChoice } from './player/controls'
-import type { OnlineSubtitleCandidate, OnlineSubtitleLanguageOption } from '@/lib/types'
 import { ResumeOverlay, RemuxOverlay, DecodeFailedPanel, UpNextOverlay, RecommendationsOverlay } from './player/overlays'
 import { useHlsPlayback } from './player/use-hls'
-import { subscribeRemuxProgress } from '@/lib/remux-progress'
 import { useChromecast } from './player/use-chromecast'
 import { useCastProgressEnabled } from './player/use-cast-progress-enabled'
 import { useTimelinePreview } from './player/use-timeline-preview'
@@ -33,31 +34,8 @@ import { useResume } from './player/use-resume'
 import { PlayerHeader } from './player/player-header'
 import { PlaylistSidebar, PlaylistStrip } from './player/playlist-sidebar'
 import { MetaEditor } from './player/meta-editor'
-import type { VideoFile, ConvertSettings, PlaybackTracks } from '@/lib/types'
+import type { VideoFile, ConvertSettings } from '@/lib/types'
 import { needsTranscode } from '@/lib/types'
-
-// True when the server has no usable hardware encoder, so a live transcode runs
-// on libx264. Mirrors the fallback rule the settings page shows: an explicit
-// hardware pick that probed unavailable also ends up on software.
-function usesSoftwareEncoder(settings: ConvertSettings | null): boolean {
-  if (!settings) return false
-  if (settings.encoder === 'libx264') return true
-  const hardware = settings.encoders.filter(entry => entry.id !== 'libx264')
-  if (settings.encoder === 'auto') return hardware.every(entry => entry.available !== true)
-  const chosen = hardware.find(entry => entry.id === settings.encoder)
-  return chosen ? chosen.available === false : false
-}
-
-const SUBTITLE_STORAGE_PREFIX = 'videovault-subtitle:'
-// Mirrors the server's OpenSubtitles language list so the picker is usable
-// before the first search response arrives.
-const DEFAULT_ONLINE_LANGUAGES: OnlineSubtitleLanguageOption[] = [
-  { code: 'zh-cn', label: '简体中文' },
-  { code: 'zh-tw', label: '繁體中文' },
-  { code: 'en', label: 'English' },
-  { code: 'ja', label: '日本語' },
-  { code: 'ko', label: '한국어' },
-]
 
 /* ── Video Player Page ── */
 export function VideoPlayerPage() {
@@ -252,168 +230,28 @@ export function VideoPlayerPage() {
     for (const url of Object.values(offlineSubtitleUrls)) URL.revokeObjectURL(url)
   }, [offlineSubtitleUrls])
 
-  // Subtitle discovery: sidecar files next to the video plus text streams
-  // embedded in the container. The menu appears once the list resolves; a
-  // failed request only means no subtitle UI, never a blocked player.
-  const [playbackTracks, setPlaybackTracks] = useState<PlaybackTracks | null>(null)
-  const [subtitleId, setSubtitleId] = useState<string | null>(null)
-  // A manual pick — including turning subtitles off — must outlive the auto-pick
-  // effect below. localStorage records it, but private mode can refuse that write,
-  // and then the effect would silently reset the viewer's choice on the next
-  // render. null means "nobody picked yet", false means "manually switched off".
-  const manualSubtitleRef = useRef<string | false | null>(null)
-  useEffect(() => {
-    setPlaybackTracks(null)
-    if (!videoId) return
-    // Offline playback: the cached tracks list replaces the network fetch.
-    if (isOfflinePlayback) { setPlaybackTracks(offlineMeta?.tracks ?? null); return }
-    let cancelled = false
-    api.getPlaybackTracks(videoId)
-      .then(tracks => { if (!cancelled) setPlaybackTracks(tracks) })
-      .catch(() => { /* playback does not depend on the track list */ })
-    return () => { cancelled = true }
-  }, [videoId, isOfflinePlayback, offlineMeta])
-  // The chosen subtitle is remembered per video, so reopening an episode keeps
-  // the language the viewer picked last time.
-  useEffect(() => {
-    manualSubtitleRef.current = null
-    if (!videoId) { setSubtitleId(null); return }
-    try { setSubtitleId(localStorage.getItem(SUBTITLE_STORAGE_PREFIX + videoId)) } catch { setSubtitleId(null) }
-  }, [videoId])
-  const selectSubtitle = (trackId: string | null) => {
-    manualSubtitleRef.current = trackId ?? false
-    setSubtitleId(trackId)
-    if (!videoId) return
-    try {
-      if (trackId) localStorage.setItem(SUBTITLE_STORAGE_PREFIX + videoId, trackId)
-      else localStorage.removeItem(SUBTITLE_STORAGE_PREFIX + videoId)
-    } catch { /* private mode */ }
-  }
-  // A remembered id can point at a file that was deleted or a renamed stream.
-  useEffect(() => {
-    if (!playbackTracks || !subtitleId) return
-    if (playbackTracks.subtitles.some(track => track.id === subtitleId)) return
-    setSubtitleId(null)
-    if (videoId) { try { localStorage.removeItem(SUBTITLE_STORAGE_PREFIX + videoId) } catch { /* private mode */ } }
-  }, [playbackTracks, subtitleId, videoId])
-
   // Subtitle presentation preferences (offset / size / background / default
   // language), remembered globally like the playback speed.
   const subtitlePrefs = useSubtitleSettings()
-  const [uploadingSubtitle, setUploadingSubtitle] = useState(false)
-  const subtitleUploadRef = useRef<HTMLInputElement>(null)
-  const [onlineLanguage, setOnlineLanguage] = useState('zh-cn')
-  const [onlineResults, setOnlineResults] = useState<OnlineSubtitleCandidate[] | null>(null)
-  const [onlineSearching, setOnlineSearching] = useState(false)
-  const [onlineError, setOnlineError] = useState<string | null>(null)
-  const [onlineDownloading, setOnlineDownloading] = useState<number | null>(null)
+  // Subtitle capability: track discovery, the per-video remembered choice, the
+  // auto-pick chain, uploads and the opt-in OpenSubtitles search. Offline
+  // playback feeds the cached track list instead of the network fetch.
+  const subtitles = usePlayerSubtitles({
+    videoId,
+    isOfflinePlayback,
+    offlineTracks: offlineMeta?.tracks ?? null,
+    defaultLanguage: subtitlePrefs.defaultLanguage,
+  })
   const videoEl = videoRef.current
   useSubtitlePreferenceEffects(videoEl, subtitlePrefs.offset, subtitlePrefs.setSize, subtitlePrefs.backgroundOn)
-  // When the video has no remembered track choice, pick one by preference:
-  // the remembered default language, then Chinese, then English, then the
-  // first track. The per-video choice (set once the user picks manually)
-  // always wins over this chain.
-  useEffect(() => {
-    if (!playbackTracks) return
-    // A viewer's own pick wins for the session, whether or not it could be
-    // persisted; only a fresh page (or a new video) falls through to the chain.
-    if (manualSubtitleRef.current !== null) return
-    try { if (localStorage.getItem(SUBTITLE_STORAGE_PREFIX + videoId)) return } catch { return }
-    const autoId = pickDefaultTrack(playbackTracks.subtitles, subtitlePrefs.defaultLanguage)
-    if (autoId && autoId !== subtitleId) setSubtitleId(autoId)
-  }, [playbackTracks, videoId, subtitlePrefs.defaultLanguage, subtitleId])
-  const uploadSubtitle = async (file: File) => {
-    if (!videoId) return
-    setUploadingSubtitle(true)
-    try {
-      const contentBase64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader()
-        reader.onload = () => resolve(String(reader.result).slice(String(reader.result).indexOf(',') + 1))
-        reader.onerror = () => reject(new Error("Could not read the file"))
-        reader.readAsDataURL(file)
-      })
-      const result = await api.uploadSubtitle(videoId, { filename: file.name, contentBase64 })
-      toast(`Subtitle saved as ${result.filename}`)
-      api.getPlaybackTracks(videoId).then(tracks => setPlaybackTracks(tracks)).catch(() => {})
-    } catch (err) {
-      toast(err instanceof Error ? err.message : 'Subtitle upload failed', 'error')
-    } finally {
-      setUploadingSubtitle(false)
-    }
-  }
 
-  // Online search is opt-in on the server (VIDEOVAULT_OPENSUBTITLES_API_KEY);
-  // "not configured" is a normal answer, shown inside the menu rather than as
-  // a failure toast. A downloaded file becomes an ordinary sidecar, so the
-  // existing track list and persistence pick it up right away.
-  const searchOnlineSubtitles = async () => {
-    if (!videoId) return
-    setOnlineSearching(true)
-    setOnlineError(null)
-    setOnlineResults(null)
-    try {
-      const data = await api.searchOnlineSubtitles(videoId, onlineLanguage)
-      if (!data.configured) {
-        setOnlineError('Online subtitles are not configured. Set VIDEOVAULT_OPENSUBTITLES_API_KEY and restart the server.')
-        setOnlineResults([])
-        return
-      }
-      setOnlineResults(data.results)
-    } catch (err) {
-      setOnlineError(err instanceof Error ? err.message : 'Online subtitle search failed')
-    } finally {
-      setOnlineSearching(false)
-    }
-  }
-
-  const downloadOnlineSubtitle = async (candidate: OnlineSubtitleCandidate) => {
-    if (!videoId) return
-    setOnlineDownloading(candidate.fileId)
-    setOnlineError(null)
-    try {
-      const saved = await api.downloadOnlineSubtitle(videoId, candidate.fileId, onlineLanguage)
-      const tracks = await api.getPlaybackTracks(videoId)
-      setPlaybackTracks(tracks)
-      const target = tracks.subtitles.find(track =>
-        track.source === 'sidecar' && track.language?.toLowerCase() === saved.language.toLowerCase())
-      if (target) selectSubtitle(target.id)
-      toast(`Subtitle saved as ${saved.filename}`)
-      setOnlineResults(null)
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Subtitle download failed'
-      setOnlineError(message)
-      toast(message, 'error')
-    } finally {
-      setOnlineDownloading(null)
-    }
-  }
-
-  // The browser cannot decode every container/codec the library indexes (HEVC,
-  // AVI, WMV...); when the <video> element errors out, offer the OS player.
-  const [decodeFailed, setDecodeFailed] = useState(false)
-  // Only fetched once a transcode is actually running: the badge is about the
-  // encoder that a live transcode will use, not about the library in general.
-  const [convertSettings, setConvertSettings] = useState<ConvertSettings | null>(null)
-  // The state alone is not enough: the fallback panel also remounts the element
-  // (the key includes the mode), and that fresh element would error again and
-  // start a remux that is guaranteed to fail the same way. The ref is checked
-  // synchronously at the top of onError.
-  const decodeFailedRef = useRef(false)
-  const markDecodeFailed = useCallback(() => {
-    decodeFailedRef.current = true
-    setDecodeFailed(true)
-  }, [])
-  const clearDecodeFailed = useCallback(() => {
-    decodeFailedRef.current = false
-    setDecodeFailed(false)
-  }, [])
-  const [decodeRetry, setDecodeRetry] = useState(0)
-  // First error: one automatic retry through the server's lossless MP4 remux
-  // (FLV/MKV/AVI wrappers whose streams the browser actually understands).
-  // Only a remuxed stream that still fails raises the fallback panel.
-  const [useRemux, setUseRemux] = useState(false)
-  const [remuxing, setRemuxing] = useState(false)
-  const [remuxStatus, setRemuxStatus] = useState<{ percent: number; speed: number | null } | null>(null)
+  // The decode-failure capability: native element → one automatic lossless
+  // remux → the fallback panel (live transcode or the OS player). The ref
+  // beside the state is checked synchronously at the top of onError.
+  const {
+    decodeFailed, decodeFailedRef, decodeRetry, setDecodeRetry, useRemux, setUseRemux,
+    remuxing, setRemuxing, remuxStatus, markDecodeFailed, clearDecodeFailed,
+  } = useDecodeFallback({ videoId })
   // On-the-fly HLS transcoding lives in its own hook: mode flag, selected
   // quality tier, live status (whose polling keeps the server transcode alive)
   // and hls.js attachment. Every fatal path drops back to the decode-failure
@@ -471,14 +309,9 @@ export function VideoPlayerPage() {
     setHlsAudio(index, language)
     if (!hlsMode) startHls()
   }
-  useEffect(() => {
-    clearDecodeFailed()
-    setDecodeRetry(0)
-    setUseRemux(false)
-    setRemuxing(false)
-    setRemuxStatus(null)
-  }, [videoId, clearDecodeFailed])
-
+  // Only fetched once a transcode is actually running: the badge is about the
+  // encoder that a live transcode will use, not about the library in general.
+  const [convertSettings, setConvertSettings] = useState<ConvertSettings | null>(null)
   useEffect(() => {
     if (!hlsMode) return
     let cancelled = false
@@ -543,20 +376,6 @@ export function VideoPlayerPage() {
     return () => { cancelled = true }
   }, [id, videos, fetchRetry])
 
-  // Live feedback while the server converts the container. Subscribing to the
-  // shared progress multiplexer keeps this page on the same single timer and
-  // request stream as the converting cards; a page-local 1s poll would be a
-  // second implementation of the same protocol, free to drift from the first.
-  useEffect(() => {
-    if (!remuxing || !videoId) {
-      setRemuxStatus(null)
-      return
-    }
-    return subscribeRemuxProgress(videoId, progress => {
-      setRemuxStatus({ percent: progress.percent, speed: progress.speed })
-    })
-  }, [remuxing, videoId])
-
   const revealFolder = async () => {
     if (!video || !isLocalClient) return
     try {
@@ -583,14 +402,14 @@ export function VideoPlayerPage() {
     const apply = () => {
       for (const node of Array.from(el.querySelectorAll('track'))) {
         if (!(node instanceof HTMLTrackElement)) continue
-        node.track.mode = node.dataset.trackId === subtitleId ? 'showing' : 'disabled'
+        node.track.mode = node.dataset.trackId === subtitles.subtitleId ? 'showing' : 'disabled'
       }
     }
     apply()
     // Text tracks are populated asynchronously after the element mounts.
     el.addEventListener('loadedmetadata', apply)
     return () => el.removeEventListener('loadedmetadata', apply)
-  }, [subtitleId, videoId, decodeRetry, hlsMode, playbackTracks])
+  }, [subtitles.subtitleId, videoId, decodeRetry, hlsMode, subtitles.playbackTracks])
 
   const contextQuery = collectionId
     ? `?collection=${encodeURIComponent(collectionId)}`
@@ -707,46 +526,21 @@ export function VideoPlayerPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [casting])
 
-  // Periodically persist playback progress; keepalive covers tab close and route changes.
-  // The <video> element is remounted whenever its key changes — decode retry or
-  // quality-tier switch — so the deps must track that same identity: otherwise
-  // the interval, the pause listener and the keepalive handlers stay bound to
-  // the detached element and progress silently stops saving after the switch.
-  useEffect(() => {
-    const currentId = videoId
-    const el = videoRef.current
-    if (!el || !currentId) return
-    let lastSaved = 0
-    const save = (mode: 'throttled' | 'now' | 'keepalive') => {
-      // Never overwrite the stored position while the resume prompt is pending.
-      if (resumePendingRef.current) return
-      if (!el.duration || Number.isNaN(el.duration) || el.currentTime <= 0) return
-      if (mode === 'throttled' && Date.now() - lastSaved < 4500) return
-      lastSaved = Date.now()
-      const meta = { session: progressSessionRef.current, seq: ++progressSeqRef.current }
-      if (mode === 'keepalive') {
-        api.saveProgressKeepalive(currentId, el.currentTime, el.duration, meta)
-      } else {
-        saveProgress(currentId, el.currentTime, el.duration, meta).catch(() => {})
-      }
-    }
-    const timer = setInterval(() => {
-      if (!el.paused && !el.ended) save('throttled')
-    }, 5000)
-    const onPause = () => save('now')
-    const onHide = () => save('keepalive')
-    const onVisibility = () => { if (document.hidden) save('now') }
-    el.addEventListener('pause', onPause)
-    window.addEventListener('pagehide', onHide)
-    document.addEventListener('visibilitychange', onVisibility)
-    return () => {
-      clearInterval(timer)
-      el.removeEventListener('pause', onPause)
-      window.removeEventListener('pagehide', onHide)
-      document.removeEventListener('visibilitychange', onVisibility)
-      onHide()
-    }
-  }, [videoId, saveProgress, decodeRetry, hlsMode, resumePendingRef])
+  // Periodically persist playback progress; keepalive covers tab close and
+  // route changes. The clock lives in its own hook — it is the player's
+  // heartbeat and the one capability every other reporter (Cast, offline
+  // replay) must stay consistent with.
+  const nextProgressSeq = useCallback(() => ++progressSeqRef.current, [])
+  useProgressReporter({
+    videoRef,
+    videoId,
+    decodeRetry,
+    hlsMode,
+    resumePendingRef,
+    saveProgress,
+    sessionRef: progressSessionRef,
+    nextSeq: nextProgressSeq,
+  })
 
   // Video-site convention: single tap toggles playback, double tap seeks
   // ±10s on the left/right thirds and toggles fullscreen in the middle. The
@@ -1038,7 +832,7 @@ export function VideoPlayerPage() {
             {/* One <track> per discovered subtitle; the WebVTT URL converts
                 sidecar/embedded sources on demand. Works for native playback
                 and for hls.js-fed MSE streams alike. */}
-            {playbackTracks?.subtitles.map(track => (
+            {subtitles.playbackTracks?.subtitles.map(track => (
               <track
                 key={track.id}
                 kind="subtitles"
@@ -1153,9 +947,9 @@ export function VideoPlayerPage() {
             <OfflineSaveButton video={video} />
             {canManage() && <ShareButton video={video} />}
             <SubtitleMenu
-              tracks={playbackTracks?.subtitles ?? []}
-              value={subtitleId}
-              onPick={selectSubtitle}
+              tracks={subtitles.playbackTracks?.subtitles ?? []}
+              value={subtitles.subtitleId}
+              onPick={subtitles.selectSubtitle}
               offset={subtitlePrefs.offset}
               onNudgeOffset={subtitlePrefs.nudgeOffset}
               onResetOffset={() => subtitlePrefs.setOffset(0)}
@@ -1166,35 +960,35 @@ export function VideoPlayerPage() {
               defaultLanguage={subtitlePrefs.defaultLanguage}
               onRememberLanguage={subtitlePrefs.setDefaultLanguage}
               canUpload={canManage()}
-              onUpload={() => subtitleUploadRef.current?.click()}
-              uploading={uploadingSubtitle}
+              onUpload={() => subtitles.subtitleUploadRef.current?.click()}
+              uploading={subtitles.uploadingSubtitle}
               online={isOfflinePlayback ? undefined : {
                 languages: DEFAULT_ONLINE_LANGUAGES,
-                language: onlineLanguage,
-                onLanguage: setOnlineLanguage,
-                searching: onlineSearching,
-                results: onlineResults,
-                error: onlineError,
-                downloadingFileId: onlineDownloading,
+                language: subtitles.onlineLanguage,
+                onLanguage: subtitles.setOnlineLanguage,
+                searching: subtitles.onlineSearching,
+                results: subtitles.onlineResults,
+                error: subtitles.onlineError,
+                downloadingFileId: subtitles.onlineDownloading,
                 canDownload: canManage(),
-                onSearch: () => void searchOnlineSubtitles(),
-                onDownload: candidate => void downloadOnlineSubtitle(candidate),
+                onSearch: () => void subtitles.searchOnlineSubtitles(),
+                onDownload: candidate => void subtitles.downloadOnlineSubtitle(candidate),
               }}
             />
             <input
-              ref={subtitleUploadRef}
+              ref={subtitles.subtitleUploadRef}
               type="file"
               accept=".srt,.vtt,.ass,.ssa"
               className="hidden"
               onChange={event => {
                 const file = event.target.files?.[0]
                 event.target.value = ''
-                if (file) void uploadSubtitle(file)
+                if (file) void subtitles.uploadSubtitle(file)
               }}
             />
             {!isOfflinePlayback && (
               <AudioMenu
-                tracks={playbackTracks?.audio ?? []}
+                tracks={subtitles.playbackTracks?.audio ?? []}
                 value={hlsAudio}
                 onPick={handleAudioPick}
                 // Picking a track hands playback to the live ladder; hls.js
