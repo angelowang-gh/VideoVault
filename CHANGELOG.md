@@ -4,6 +4,17 @@
 
 ### Security
 
+- **A wrong PIN says so where it was typed.** The 403 fallback added in
+  `b80c27c` reopened an empty PIN prompt for every refusal, so a typo got no
+  feedback at all — while the shared limiter's 429 still showed a toast. The
+  switch route now answers a missing PIN and a wrong PIN differently
+  (`This profile is protected by a PIN` vs `Incorrect PIN`); both still count
+  toward the same login limiter and `hasPin` was already public to same-origin
+  clients, so the split gives an attacker nothing new. The prompt stays open
+  on a wrong PIN, shows `Incorrect PIN` under the field with the caret kept
+  there, and clears the message as soon as the user retypes. The stale-`hasPin`
+  fallback is unchanged: a missing PIN still opens the prompt. The E2E now
+  asserts retrying in the same prompt instead of expecting the old toast text.
 - **No known production advisories ship, and the release gate proves it.**
   `npm audit --omit=dev` reported seven advisories (one critical:
   `proxy-addr` 2.0.7, the `req.ip` trust boundary itself; plus body-parser's

@@ -51,17 +51,20 @@ test('a member with a PIN is switched into through the prompt and remembered aft
     await page.getByRole('button', { name: 'Save', exact: true }).click()
     await expect(page.getByText(`"${MEMBER}" is now PIN-protected`)).toBeVisible()
 
-    // A wrong PIN is refused and stays on the prompt's own error.
+    // A wrong PIN is refused where it was typed: the prompt stays open with
+    // an inline error, so the next attempt needs no reopening and no toast.
     await switchInto(page, MEMBER, '0000')
-    await expect(page.getByText('This profile is protected by a PIN')).toBeVisible()
-    await expect(page.getByLabel('Profile PIN', { exact: true })).toHaveCount(0)
+    await expect(page.getByText('Incorrect PIN')).toBeVisible()
+    await expect(page.getByLabel('Profile PIN', { exact: true })).toBeVisible()
+    await expect(page.getByText('This profile is protected by a PIN')).toHaveCount(0)
 
     // The right one switches in place: the store re-reads the rows for the new
     // member and nothing of the page is thrown away. The marker lives on the
     // window, so a reload would take it — the filter is read back from the URL.
     await page.evaluate(() => { (window as unknown as { beforeSwitch: boolean }).beforeSwitch = true })
     const reread = page.waitForResponse(r => r.url().includes('/api/videos') && r.request().method() === 'GET')
-    await switchInto(page, MEMBER, PIN)
+    await page.getByLabel('Profile PIN', { exact: true }).fill(PIN)
+    await page.getByRole('button', { name: 'Enter', exact: true }).click()
     await reread
     await expect(trigger(page)).toContainText(MEMBER)
     expect(await page.evaluate(() => (window as unknown as { beforeSwitch?: boolean }).beforeSwitch)).toBe(true)

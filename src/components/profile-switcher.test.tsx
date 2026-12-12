@@ -181,6 +181,56 @@ describe('profile switching', () => {
     expect(mocks.reload).not.toHaveBeenCalled()
   })
 
+  it('shows a wrong PIN inline, keeps the prompt and retries in place', async () => {
+    mocks.switchMember
+      .mockRejectedValueOnce(new Error('Incorrect PIN'))
+      .mockResolvedValueOnce(undefined)
+    render(<ProfileSwitcher />)
+    await openMenu()
+
+    await userEvent.click(screen.getByRole('menuitem', { name: /Bea/ }))
+    await userEvent.type(screen.getByLabelText('Profile PIN'), '9999')
+    await userEvent.click(screen.getByRole('button', { name: 'Enter' }))
+
+    // The regression b80c27c introduced: the box was cleared and reopened
+    // with no word at all about why. The prompt must stay mounted, say what
+    // happened next to the field, and keep the caret in the field.
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Incorrect PIN'))
+    expect(screen.getByText(/Enter the PIN for/)).toBeInTheDocument()
+    expect(screen.getByLabelText('Profile PIN')).toHaveValue('')
+    expect(document.activeElement).toBe(screen.getByLabelText('Profile PIN'))
+    expect(mocks.toast).not.toHaveBeenCalled()
+
+    // Typing clears the error; the second attempt goes through the same box.
+    await userEvent.type(screen.getByLabelText('Profile PIN'), '1234')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Enter' }))
+    await waitFor(() => expect(mocks.switchMember).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(screen.queryByText(/Enter the PIN for/)).not.toBeInTheDocument())
+    expect(mocks.toast).toHaveBeenCalledWith('Switched to "Bea" — progress, ratings and favorites are now kept for Bea')
+  })
+
+  it('opens the prompt for a stale hasPin without an inline error or toast', async () => {
+    // b80c27c's fallback: the list still says "no PIN", the server says
+    // otherwise. The refusal is a cue to ask, not a failure to announce.
+    mocks.getProfiles.mockResolvedValue({
+      profiles: [
+        { id: 'default', name: 'Alex', hasPin: false, position: 0 },
+        { id: 'p2', name: 'Bea', hasPin: false, position: 1 },
+      ],
+      current: 'default',
+    })
+    mocks.switchMember.mockRejectedValueOnce(new Error('This profile is protected by a PIN'))
+    render(<ProfileSwitcher />)
+    await openMenu()
+
+    await userEvent.click(screen.getByRole('menuitem', { name: /Bea/ }))
+    await waitFor(() => expect(screen.getByText(/Enter the PIN for/)).toHaveTextContent('Bea'))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(mocks.toast).not.toHaveBeenCalled()
+    expect(screen.getByLabelText('Profile PIN')).toHaveValue('')
+  })
+
   it('closes the PIN prompt on Cancel without switching', async () => {
     render(<ProfileSwitcher />)
     await openMenu()

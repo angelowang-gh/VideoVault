@@ -32,6 +32,10 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
   const [open, setOpen] = useState(false)
   const [pendingPin, setPendingPin] = useState<ProfileInfo | null>(null)
   const [pinInput, setPinInput] = useState('')
+  // A wrong PIN keeps the prompt open and says so next to the box. Closing it
+  // on every refusal used to swallow the only feedback the user got.
+  const [pinError, setPinError] = useState('')
+  const pinInputRef = useRef<HTMLInputElement>(null)
   // Setting a PIN reuses the same modal shape as entering one — window.prompt
   // cannot validate the 4-8 digit rule or block on it.
   const [pinSetup, setPinSetup] = useState<ProfileInfo | null>(null)
@@ -95,6 +99,7 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
       await switchMember(profile.id, pin)
       setPendingPin(null)
       setPinInput('')
+      setPinError('')
       // The store already holds the new member's rows; the trigger says so at
       // once instead of a round trip later.
       setState(prev => (prev ? { ...prev, current: profile.id } : prev))
@@ -111,13 +116,24 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
       if (/protected by a PIN/i.test(message)) {
         setPendingPin(profile)
         setPinInput('')
+        setPinError('')
         return
       }
-      // The switch itself was refused (wrong PIN, server unreachable): nothing
-      // has changed and the page stays on this member.
+      if (/incorrect pin/i.test(message)) {
+        // Keep the exact prompt the user typed into: no reopen, no focus loss,
+        // no toast that disappears before it is read. The field is ready for a
+        // second attempt and the limiter still counts the failed one.
+        setPinError('Incorrect PIN')
+        setPinInput('')
+        pinInputRef.current?.focus()
+        return
+      }
+      // Any other refusal (429 from the shared limiter, server unreachable):
+      // nothing changed and the page stays on this member.
       toast(message || 'Switching profiles failed', 'error')
       setPendingPin(null)
       setPinInput('')
+      setPinError('')
     }
   }
 
@@ -126,6 +142,7 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
     if (profile.hasPin) {
       setPendingPin(profile)
       setPinInput('')
+      setPinError('')
       return
     }
     void doSwitch(profile)
@@ -228,24 +245,26 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
       </Button>
 
       {(pendingPin || pinSetup) && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onMouseDown={() => { setPendingPin(null); setPinSetup(null) }}>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onMouseDown={() => { setPendingPin(null); setPinSetup(null); setPinError('') }}>
           <div className="w-72 rounded-lg border border-border bg-background p-4 shadow-lg" onMouseDown={event => event.stopPropagation()}>
             {pendingPin ? (
               <>
                 <p className="mb-2 text-sm font-medium">Enter the PIN for &ldquo;{pendingPin.name}&rdquo;</p>
                 <input
+                  ref={pinInputRef}
                   autoFocus
                   type="password"
                   inputMode="numeric"
                   value={pinInput}
-                  onChange={event => setPinInput(event.target.value.replace(/\D/g, ''))}
+                  onChange={event => { setPinInput(event.target.value.replace(/\D/g, '')); setPinError('') }}
                   onKeyDown={event => { if (event.key === 'Enter') void confirmPin() }}
                   className="w-full rounded-md border border-border bg-surface px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-primary"
                   placeholder="4-8 digits"
                   aria-label="Profile PIN"
                 />
+                {pinError && <p role="alert" className="mt-1.5 text-xs text-destructive">{pinError}</p>}
                 <div className="mt-3 flex justify-end gap-2">
-                  <Button variant="ghost" size="sm" onClick={() => setPendingPin(null)}>Cancel</Button>
+                  <Button variant="ghost" size="sm" onClick={() => { setPendingPin(null); setPinError('') }}>Cancel</Button>
                   <Button size="sm" onClick={() => void confirmPin()}>Enter</Button>
                 </div>
               </>

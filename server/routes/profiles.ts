@@ -81,9 +81,22 @@ app.post('/api/profiles/switch', (req, res) => {
     return
   }
   if (profile.pinHash !== null) {
-    if (typeof pin !== 'string' || !verifySecret(profile.pinHash, pin)) {
+    // "No PIN supplied" and "wrong PIN supplied" are distinct answers on
+    // purpose: the first is the stale-hasPin fallback's cue to open the PIN
+    // prompt, the second is feedback the prompt shows inline so a typo does
+    // not silently reopen a blank box. Both failures still consume one entry
+    // of the shared login limiter, so neither can be used to guess the PIN;
+    // and hasPin itself is already visible to same-origin clients through
+    // GET /api/profiles, so the split adds no new information about which
+    // members are protected.
+    if (typeof pin !== 'string') {
       noteLoginFailure(req)
       res.status(403).json({ success: false, error: 'This profile is protected by a PIN' })
+      return
+    }
+    if (!verifySecret(profile.pinHash, pin)) {
+      noteLoginFailure(req)
+      res.status(403).json({ success: false, error: 'Incorrect PIN' })
       return
     }
     noteLoginSuccess(req)

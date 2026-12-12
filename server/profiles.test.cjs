@@ -232,6 +232,7 @@ test('switching profiles is a trusted write and honors a profile PIN', async t =
     remoteAddress: LAN_CLIENT, headers: { Origin: originOf(f.server) },
   })
   assert.equal(wrongPin.status, 403, 'a wrong PIN must not open the profile')
+  assert.equal(wrongPin.body.error, 'Incorrect PIN', 'the prompt shows inline feedback for a typo')
 
   const ok = await f.server.request('POST', '/api/profiles/switch', {
     body: { id: kid.id, pin: '4321' },
@@ -267,6 +268,7 @@ test('PIN attempts are throttled like logins', async t => {
       remoteAddress: LAN_CLIENT, headers: sameOrigin,
     })
     assert.equal(wrong.status, 403, `attempt ${attempt + 1} must be a plain PIN refusal`)
+    assert.equal(wrong.body.error, 'Incorrect PIN')
   }
   const locked = await f.server.request('POST', '/api/profiles/switch', {
     body: { id: kid.id, pin: '9999' },
@@ -296,6 +298,39 @@ test('PIN attempts are throttled like logins', async t => {
     remoteAddress: LAN_CLIENT, headers: sameOrigin,
   })
   assert.equal(afterReset.status, 200, afterReset.text)
+})
+
+test('a missing PIN and a wrong PIN answer differently but both count as failures', async t => {
+  // The split exists for the switcher's two branches: "no PIN" opens the
+  // prompt (stale hasPin), "wrong PIN" is shown inline. Neither may soften the
+  // shared login limiter — a client must not get unlimited guesses by varying
+  // which of the two refusals it provokes.
+  const f = await fixture(t)
+  const kid = await createProfile(f.server, 'Kid')
+  await f.server.request('PUT', `/api/profiles/${kid.id}/pin`, { body: { pin: '4321' } })
+  const sameOrigin = { Origin: originOf(f.server) }
+  const attempt = (pin) => f.server.request('POST', '/api/profiles/switch', {
+    body: pin === undefined ? { id: kid.id } : { id: kid.id, pin },
+    remoteAddress: LAN_CLIENT, headers: sameOrigin,
+  })
+
+  const missing = await attempt()
+  assert.equal(missing.status, 403)
+  assert.equal(missing.body.error, 'This profile is protected by a PIN')
+  const wrong = await attempt('0000')
+  assert.equal(wrong.status, 403)
+  assert.equal(wrong.body.error, 'Incorrect PIN')
+
+  for (let remaining = 0; remaining < 6; remaining += 1) {
+    const refusal = await attempt(`111${remaining}`)
+    assert.equal(refusal.status, 403)
+    assert.equal(refusal.body.error, 'Incorrect PIN')
+  }
+  // Eight failures of either kind have been used; even the correct PIN is
+  // refused inside the window.
+  const locked = await attempt('4321')
+  assert.equal(locked.status, 429)
+  assert.match(locked.body.error, /Too many failed attempts/)
 })
 
 test('watch progress and ratings stay isolated per profile', async t => {
