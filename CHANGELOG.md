@@ -481,6 +481,18 @@
 
 ### Added
 
+- **The store is split into domains: library, catalog, view, selection, ui,
+  member.** One `useState<AppState>` meant every write — a filter keystroke, a
+  watch-state write-through, a tick of the batch-move poller — spread and
+  rewrote all 25 fields through one giant updater, churning identities across
+  domains that had nothing to do with each other. Each domain is now its own
+  atom with a narrow patch updater; `setFilter` touches the view atom, a
+  progress write touches the library atom, and the context value is a memo.
+  `useApp()` and `AppState` keep their exact shapes, so no consumer changed.
+  Five seam tests pin the boundaries: a filter update leaves row and catalog
+  identities alone, a watch write moves only the library atom, selection stays
+  inside selection, the settings flag stands alone, and a member switch
+  replaces the rows instead of keeping the previous member's window.
 - **The language setting covers the action surfaces, and a gate keeps the
   dictionary honest.** The first slice beyond navigation/settings brings the
   shared confirmation buttons, notification dismissal and the whole batch

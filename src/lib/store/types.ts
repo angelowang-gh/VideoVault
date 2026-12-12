@@ -30,7 +30,16 @@ export interface Filters {
   favorite: boolean | null
 }
 
-export interface AppState {
+// --- Store domains ---
+// The provider keeps one atom per domain instead of a single AppState, so a
+// filter keystroke never spreads (or invalidates) the video rows, a watch
+// write never touches the tag list, and so on. AppState is the merged read
+// shape the context hands out; every field below appears in it exactly once.
+
+// Rows and their paging/loading envelope. Written by the library refresh,
+// cursor paging, query windows, watch-state write-throughs and the meta-delta
+// patcher — all of which must keep row identity stable for untouched ids.
+export interface LibrarySlice {
   videos: VideoFile[]
   // False while cursor pages are still arriving: filters and non-default sorts
   // only see the loaded window until the library finishes streaming in. In
@@ -42,6 +51,15 @@ export interface AppState {
   // Server-side aggregates over the whole library. Present from the first
   // page on, so facet counts never describe the loaded window alone.
   libraryCounts?: LibraryCounts | null
+  loading: boolean
+  // Set when the last library fetch failed. Without it a failed request simply
+  // cleared `loading`, which reads as "this library is empty" when offline.
+  loadError: string | null
+}
+
+// The reference lists around the rows: everything a filter facet or a page
+// reads to render names and memberships.
+export interface CatalogSlice {
   tags: Tag[]
   collections: Collection[]
   trashItems: TrashItem[]
@@ -51,10 +69,13 @@ export interface AppState {
   persons: string[]
   faceClusters: FaceClusterInfo[]
   faceProcessedIds: string[]
-  loading: boolean
-  // Set when the last library fetch failed. Without it a failed request simply
-  // cleared `loading`, which reads as "this library is empty" when offline.
-  loadError: string | null
+  lastScanMigrations: VideoMigration[]
+  lastScanMigrationRejections: MigrationRejection[]
+}
+
+// What the user is looking at: the URL-backed filter set plus the ordering
+// and presentation preferences. Survives a member switch on purpose.
+export interface ViewSlice {
   filters: Filters
   sortField: SortField
   sortDirection: SortDirection
@@ -63,15 +84,26 @@ export interface AppState {
   // shuffle turn it off automatically (see VideoGrid).
   groupByMonth: boolean
   viewMode: 'grid' | 'list'
-  showSettings: boolean
+  shuffleSeed: number | null
+}
+
+// The batch-selection workspace: which cards are ticked and the live progress
+// of a background move job. Nothing here outlives leaving selection mode.
+export interface SelectionSlice {
   selectionMode: boolean
   selectedVideoIds: string[]
   // Live batch-move progress while a background move job runs (a cross-drive
   // copy takes minutes); null when no move is in flight.
   moveProgress: { movedCount: number; total: number; current: string | null } | null
-  lastScanMigrations: VideoMigration[]
-  lastScanMigrationRejections: MigrationRejection[]
-  shuffleSeed: number | null
+}
+
+// A partial update to one domain: plain fields, or a function of the domain's
+// current value (so a callback keeps a `[]` dependency list and still reads
+// fresh state).
+export type DomainPatch<S> = Partial<S> | ((current: S) => Partial<S>)
+
+export interface AppState extends LibrarySlice, CatalogSlice, ViewSlice, SelectionSlice {
+  showSettings: boolean
   // Bumped by a member switch, in the same update that replaces the rows with
   // the new member's. Anything that fetches member-scoped data of its own —
   // the history page, the player's recommendations and resume decision —

@@ -4,7 +4,7 @@ import { buildSeriesIndex } from '../series'
 import { toast, withSlowHint } from '../../components/ui/toast'
 import { t } from '../i18n'
 import type { Collection, VideoFile, VideoMeta, VideoClassification, VideoTagChanges, SortField, SortDirection, PersonNameConfirmation, WatchState } from '../types'
-import type { AppContextType, AppState, Filters } from './types'
+import type { AppContextType, AppState, DomainPatch, Filters, LibrarySlice, CatalogSlice, ViewSlice, SelectionSlice } from './types'
 import { defaultFilters } from './types'
 import { searchParamsToFilters, searchParamsToViewState, hasQueryCriteria, queryCriteriaToParams } from '../filters-query'
 import { enqueueOfflineProgress, flushOfflineProgress } from '../offline-progress'
@@ -93,11 +93,31 @@ function consumePendingMetaEdits(
   return [...overwritten]
 }
 
+// One atom per store domain. The update takes a patch (plain or functional),
+// so callers keep stable `[]` dependency lists while still reading fresh state.
+function useDomain<S>(initial: S | (() => S)): [S, (patch: DomainPatch<S>) => void] {
+  const [slice, setSlice] = useState(initial)
+  const update = useCallback((patch: DomainPatch<S>) => {
+    setSlice(prev => ({ ...prev, ...(typeof patch === 'function' ? patch(prev) : patch) }))
+  }, [])
+  return [slice, update]
+}
+
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = useState<AppState>({
+  // --- Domain atoms ---
+  // Writes go to the narrowest domain that owns the fields: a watch-state
+  // write-through touches `library` alone, a filter keystroke touches
+  // `viewPrefs` alone. The merged `state` below is what the provider body and
+  // the context read; recomposing it is a memo, not a new source of truth.
+  const [library, updateLibrary] = useDomain<LibrarySlice>(() => ({
     videos: [],
     videosFullyLoaded: true,
     queryTotal: null,
+    libraryCounts: null,
+    loading: true,
+    loadError: null,
+  }))
+  const [catalog, updateCatalog] = useDomain<CatalogSlice>(() => ({
     tags: [],
     collections: [],
     trashItems: [],
@@ -107,26 +127,42 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     persons: [],
     faceClusters: [],
     faceProcessedIds: [],
-    loading: true,
-    // Seed from the URL before anything renders: shared or refreshed links
-    // restore their filters on the very first frame. The refresh below then
-    // re-validates ids (e.g. selectedPath) against the loaded folders.
-    // Non-browser environments (the VM test harness) have no location.
-    filters: { ...defaultFilters, ...initialFiltersFromLocation() },
-    sortField: (initialViewFromLocation().sortField ?? 'default') as SortField,
-    sortDirection: (initialViewFromLocation().sortDirection ?? 'desc') as SortDirection,
-    groupByMonth: initialViewFromLocation().groupByMonth ?? true,
-    viewMode: (initialViewFromLocation().viewMode === 'list' ? 'list' : 'grid') as 'grid' | 'list',
-    showSettings: false,
+    lastScanMigrations: [],
+    lastScanMigrationRejections: [],
+  }))
+  // Seed from the URL before anything renders: shared or refreshed links
+  // restore their filters on the very first frame. The refresh below then
+  // re-validates ids (e.g. selectedPath) against the loaded folders.
+  // Non-browser environments (the VM test harness) have no location.
+  const [viewPrefs, updateView] = useDomain<ViewSlice>(() => {
+    const initial = initialViewFromLocation()
+    return {
+      filters: { ...defaultFilters, ...initialFiltersFromLocation() },
+      sortField: (initial.sortField ?? 'default') as SortField,
+      sortDirection: (initial.sortDirection ?? 'desc') as SortDirection,
+      groupByMonth: initial.groupByMonth ?? true,
+      viewMode: (initial.viewMode === 'list' ? 'list' : 'grid') as 'grid' | 'list',
+      shuffleSeed: initial.shuffleSeed ?? null,
+    }
+  })
+  const [selection, updateSelection] = useDomain<SelectionSlice>(() => ({
     selectionMode: false,
     selectedVideoIds: [],
     moveProgress: null,
-    lastScanMigrations: [],
-    lastScanMigrationRejections: [],
-    shuffleSeed: initialViewFromLocation().shuffleSeed ?? null,
-    loadError: null,
-    memberRevision: 0,
-  })
+  }))
+  const [showSettings, setShowSettingsState] = useState(false)
+  const [memberRevision, setMemberRevision] = useState(0)
+
+  const state = useMemo<AppState>(() => ({
+    ...library,
+    ...catalog,
+    ...viewPrefs,
+    selectionMode: selection.selectionMode,
+    selectedVideoIds: selection.selectedVideoIds,
+    moveProgress: selection.moveProgress,
+    showSettings,
+    memberRevision,
+  }), [library, catalog, viewPrefs, selection, showSettings, memberRevision])
 
   const { filters } = state
   // Search looks beyond the filename: tags, person, country and scene all come
@@ -246,19 +282,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       ])
       if (revision !== libraryRevision.current) return
       videosCursor.current = result.nextCursor ?? null
-      setState(s => ({
-        ...s,
+      updateLibrary({
         videos: result.videos,
         loadError: null,
         videosFullyLoaded: result.nextCursor == null,
         queryTotal: criteria ? result.total : null,
         libraryCounts: result.counts ?? null,
+      })
+      updateCatalog({
         scanPaths,
         faceClusters: faces.clusters,
         faceProcessedIds: faces.processedVideoIds,
         // Exposed so the UI can notify about moved/renamed files; set on every scan.
         lastScanMigrations: result.migrations ?? [],
         lastScanMigrationRejections: result.migrationRejections ?? [],
+      })
+      // Re-validate id filters against what this scan actually returned; a
+      // folder that vanished must not keep the grid filtered to nothing.
+      updateView(s => ({
         filters: {
           ...s.filters,
           selectedPath: scanPaths.includes(s.filters.selectedPath ?? '') ? s.filters.selectedPath : null,
@@ -272,7 +313,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // kept in state as well so an offline first load shows "could not reach
       // the server" instead of an empty library.
       const message = (err as Error).message
-      setState(s => ({ ...s, loadError: message }))
+      updateLibrary({ loadError: message })
       toast(`Library refresh failed: ${message}`, 'error')
     } finally {
       if (revision === libraryRevision.current) {
@@ -281,7 +322,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         duplicateQueue.current?.refresh()
       }
     }
-  }, [])
+  }, [updateLibrary, updateCatalog, updateView])
 
   const loadMoreVideos = useCallback(async () => {
     const inFlight = loadingMoreVideos.current
@@ -302,10 +343,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // instead of appending it to the new query and overwriting its cursor.
         if (revision !== libraryRevision.current || queryRevision !== queryRequestRevision.current) return
         videosCursor.current = result.nextCursor ?? null
-        setState(s => {
+        updateLibrary(s => {
           const seen = new Set(s.videos.map(v => v.id))
           return {
-            ...s,
             // Appends from the tail can race a head refresh that already
             // included some of the same rows (revision bumps abort most, but
             // a same-revision retry can slip through).
@@ -323,7 +363,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     })()
     loadingMoreVideos.current = task
     return task
-  }, [])
+  }, [updateLibrary])
 
   // Query-mode head fetch: replaces the grid with the query's first window.
   // Criteria changes are debounced 200ms upstream (search typing fires one
@@ -337,8 +377,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const result = await api.getVideos({ limit: VIDEO_PAGE_SIZE, query: criteria })
       if (revision !== libraryRevision.current || queryRevision !== queryRequestRevision.current) return
       videosCursor.current = result.nextCursor ?? null
-      setState(s => ({
-        ...s,
+      updateLibrary(s => ({
         videos: result.videos,
         videosFullyLoaded: result.nextCursor == null,
         queryTotal: result.total,
@@ -348,7 +387,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (queryRevision !== queryRequestRevision.current) return
       toast(`Search failed: ${(err as Error).message}`, 'error')
     }
-  }, [])
+  }, [updateLibrary])
 
   // Re-fetches the currently loaded query window after meta edits (probe
   // write-backs continuously bump metaVersion, so rows can drift across the
@@ -378,15 +417,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (!cursor || collected.length >= loadedCount) break
       }
       videosCursor.current = cursor
-      setState(s => ({
-        ...s,
+      updateLibrary({
         videos: collected,
         videosFullyLoaded: cursor == null,
         queryTotal: total,
-        libraryCounts: s.libraryCounts,
-      }))
+      })
     } catch { /* transient; the next meta-delta re-runs the convergence */ }
-  }, [])
+  }, [updateLibrary])
 
   // Re-reads exactly the window the grid holds, in either mode: the same pages
   // in the same order, so the row set — and with it the scroll position —
@@ -420,18 +457,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (!cursor || collected.length >= loadedCount) break
       }
       videosCursor.current = cursor
-      setState(s => ({
-        ...s,
+      updateLibrary({
         videos: collected,
         videosFullyLoaded: cursor == null,
         queryTotal: criteria ? total : null,
         libraryCounts: counts ?? null,
-      }))
+      })
       return 'replaced'
     } catch {
       return 'failed'
     }
-  }, [])
+  }, [updateLibrary])
 
   // A member switch keeps the page. The server starts answering as the new
   // member, so every row in the store is stale — but filters (they live in the
@@ -449,7 +485,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (typeof window !== 'undefined') window.location.reload()
       return
     }
-    setState(s => ({ ...s, memberRevision: s.memberRevision + 1 }))
+    setMemberRevision(revision => revision + 1)
   }, [refetchLoadedWindow])
 
   // Leaving query mode returns to plain library browsing: the grid still holds
@@ -478,44 +514,44 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const refreshTags = useCallback(async () => {
     try {
       const tags = await api.getTags()
-      setState(s => ({ ...s, tags }))
+      updateCatalog({ tags })
     } catch (err) {
       console.error('Failed to load tags:', err)
       toast(`Tag refresh failed: ${(err as Error).message}`, 'error')
     }
-  }, [])
+  }, [updateCatalog])
 
   const refreshCountries = useCallback(async () => {
-    try { const c = await api.getCountries(); setState(s => ({ ...s, countries: c })) }
+    try { const c = await api.getCountries(); updateCatalog({ countries: c }) }
     catch (err) {
       console.error('Failed to load countries:', err)
       toast(`Country list refresh failed: ${(err as Error).message}`, 'error')
     }
-  }, [])
+  }, [updateCatalog])
 
   const refreshScenes = useCallback(async () => {
-    try { const sc = await api.getScenes(); setState(s => ({ ...s, scenes: sc })) }
+    try { const sc = await api.getScenes(); updateCatalog({ scenes: sc }) }
     catch (err) {
       console.error('Failed to load scenes:', err)
       toast(`Scene list refresh failed: ${(err as Error).message}`, 'error')
     }
-  }, [])
+  }, [updateCatalog])
 
   const refreshPersons = useCallback(async () => {
-    try { const p = await api.getPersons(); setState(s => ({ ...s, persons: p })) }
+    try { const p = await api.getPersons(); updateCatalog({ persons: p }) }
     catch (err) {
       console.error('Failed to load persons:', err)
       toast(`Person list refresh failed: ${(err as Error).message}`, 'error')
     }
-  }, [])
+  }, [updateCatalog])
 
   const refreshCollections = useCallback(async () => {
-    try { const collections = await api.getCollections(); setState(s => ({ ...s, collections })) }
+    try { const collections = await api.getCollections(); updateCatalog({ collections }) }
     catch (err) {
       console.error('Failed to load collections:', err)
       toast(`Collection refresh failed: ${(err as Error).message}`, 'error')
     }
-  }, [])
+  }, [updateCatalog])
 
   // The trash list names the original absolute path of every deleted file and
   // is host-only on the server; a LAN client would only collect a 403 toast on
@@ -524,19 +560,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!isLocalClient) return
     try {
       const { items } = await api.getTrash()
-      setState(s => ({ ...s, trashItems: items }))
+      updateCatalog({ trashItems: items })
     } catch (err) {
       console.error('Failed to load trash:', err)
       toast(`Trash refresh failed: ${(err as Error).message}`, 'error')
     }
-  }, [])
+  }, [updateCatalog])
 
   const restoreFromTrash = useCallback(async (videoId: string) => {
     await withSlowHint(() => api.restoreFromTrash(videoId), t('toast.slowRecycle'))
-    setState(s => ({ ...s, trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
+    updateCatalog(s => ({ trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
     // The restored file may carry back its old id; reload the library.
     await refreshVideos()
-  }, [refreshVideos])
+  }, [refreshVideos, updateCatalog])
 
   // "Restore all" used to call the single-item restore in a loop, so every item
   // paid for a full library reload (and a failed one blanked the list without a
@@ -564,47 +600,44 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     )
     if (restored.length > 0) {
       const done = new Set(restored)
-      setState(s => ({ ...s, trashItems: s.trashItems.filter(item => !done.has(item.videoId)) }))
+      updateCatalog(s => ({ trashItems: s.trashItems.filter(item => !done.has(item.videoId)) }))
       await refreshVideos()
     }
     return { restored: restored.length, failed }
-  }, [refreshVideos])
+  }, [refreshVideos, updateCatalog])
 
   const discardTrashRecord = useCallback(async (videoId: string) => {
     await api.discardTrashRecord(videoId)
-    setState(s => ({ ...s, trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
-  }, [])
+    updateCatalog(s => ({ trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
+  }, [updateCatalog])
 
   const purgeTrashItem = useCallback(async (videoId: string, previewToken: string) => {
     const result = await withSlowHint(() => api.purgeTrashItem(videoId, previewToken), t('toast.slowRecycle'))
-    setState(s => ({ ...s, trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
+    updateCatalog(s => ({ trashItems: s.trashItems.filter(item => item.videoId !== videoId) }))
     return result
-  }, [])
+  }, [updateCatalog])
 
   const createCollection = useCallback(async (name: string) => {
     const collection = await api.createCollection(name)
-    setState(s => ({ ...s, collections: [...s.collections, collection] }))
+    updateCatalog(s => ({ collections: [...s.collections, collection] }))
     return collection
-  }, [])
+  }, [updateCatalog])
 
   const renameCollection = useCallback(async (id: string, name: string) => {
     const collection = await api.renameCollection(id, name)
-    setState(s => ({ ...s, collections: s.collections.map(c => c.id === id ? collection : c) }))
-  }, [])
+    updateCatalog(s => ({ collections: s.collections.map(c => c.id === id ? collection : c) }))
+  }, [updateCatalog])
 
   const deleteCollection = useCallback(async (id: string, previewToken: string) => {
     await api.deleteCollection(id, previewToken)
-    setState(s => ({
-      ...s,
-      collections: s.collections.filter(c => c.id !== id),
-      // A removed collection must not keep filtering the grid to nothing.
-      filters: s.filters.collectionId === id ? { ...s.filters, collectionId: null } : s.filters,
-    }))
-  }, [])
+    updateCatalog(s => ({ collections: s.collections.filter(c => c.id !== id) }))
+    // A removed collection must not keep filtering the grid to nothing.
+    updateView(s => s.filters.collectionId === id ? { filters: { ...s.filters, collectionId: null } } : s)
+  }, [updateCatalog, updateView])
 
   const replaceCollection = useCallback((collection: Collection) => {
-    setState(s => ({ ...s, collections: s.collections.map(c => c.id === collection.id ? collection : c) }))
-  }, [])
+    updateCatalog(s => ({ collections: s.collections.map(c => c.id === collection.id ? collection : c) }))
+  }, [updateCatalog])
 
   const addToCollection = useCallback(async (id: string, videoIds: string[]) => {
     replaceCollection(await api.addToCollection(id, videoIds))
@@ -625,10 +658,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     try {
       const result = await api.getFaces()
       if (library !== libraryRevision.current || revision !== faceRequestRevision.current) return
-      setState(s => ({
-        ...s,
+      updateCatalog({
         faceClusters: result.clusters,
         faceProcessedIds: result.processedVideoIds,
+      })
+      updateView(s => ({
         filters: {
           ...s.filters,
           faceClusterId: result.clusters.some(c => c.id === s.filters.faceClusterId) ? s.filters.faceClusterId : null,
@@ -638,13 +672,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       console.error('Failed to load faces:', err)
       toast(`Face data refresh failed: ${(err as Error).message}`, 'error')
     }
-  }, [])
+  }, [updateCatalog, updateView])
 
   useEffect(() => {
     async function init() {
-      setState(s => ({ ...s, loading: true }))
+      updateLibrary({ loading: true })
       await Promise.all([refreshVideos(), refreshTags(), refreshCollections(), refreshTrash(), refreshCountries(), refreshScenes(), refreshPersons()])
-      setState(s => ({ ...s, loading: false }))
+      updateLibrary({ loading: false })
       // Reports parked while offline replay now that the server answered.
       void flushOfflineProgress()
     }
@@ -656,7 +690,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       window.addEventListener('online', onOnline)
       return () => window.removeEventListener('online', onOnline)
     }
-  }, [refreshVideos, refreshTags, refreshCollections, refreshTrash, refreshCountries, refreshScenes, refreshPersons])
+  }, [refreshVideos, refreshTags, refreshCollections, refreshTrash, refreshCountries, refreshScenes, refreshPersons, updateLibrary])
 
   // Merges per-video changes (edits from another client, probe write-backs)
   // into the loaded pages without resetting pagination or the duplicate queue.
@@ -677,7 +711,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const patchVideosInPlace = useCallback((entries: Array<{ id: string; meta: VideoMeta; tagIds: string[] }>) => {
     if (entries.length === 0) return
     const overwritten = consumePendingMetaEdits(pendingMetaEdits.current, entries)
-    setState(s => {
+    updateLibrary(s => {
       const entryById = new Map(entries.map(entry => [entry.id, entry]))
       let touched = false
       const videos = s.videos.map(video => {
@@ -686,13 +720,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         touched = true
         return { ...video, meta: entry.meta, tagIds: entry.tagIds }
       })
-      return touched ? { ...s, videos } : s
+      return touched ? { videos } : s
     })
     if (overwritten.length > 0) {
       const labels = overwritten.map(field => MERGE_WATCHED_LABELS[field]).join(', ')
       toast(`Another device overwrote this device's edits (${labels})`, 'info')
     }
-  }, [])
+  }, [updateLibrary])
 
   // Follow server-side library changes (folder watching, deletes, moves): poll
   // a cheap version triple and react only to what moved. structureVersion pays
@@ -780,60 +814,60 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [refreshVideos, patchVideosInPlace, refetchQueryWindow, refreshCollections])
 
   const setFilter = useCallback(<K extends keyof Filters>(key: K, value: Filters[K]) => {
-    setState(s => ({ ...s, filters: { ...s.filters, [key]: value } }))
-  }, [])
+    updateView(s => ({ filters: { ...s.filters, [key]: value } }))
+  }, [updateView])
 
   // Bulk patch used by the URL sync (a full-field patch restores or clears in
   // one render, e.g. arriving from a shared link or a back navigation).
   const applyFilters = useCallback((patch: Partial<Filters>) => {
-    setState(s => ({ ...s, filters: { ...s.filters, ...patch } }))
-  }, [])
+    updateView(s => ({ filters: { ...s.filters, ...patch } }))
+  }, [updateView])
 
   const clearFilters = useCallback(() => {
-    setState(s => ({ ...s, filters: { ...defaultFilters } }))
-  }, [])
+    updateView({ filters: { ...defaultFilters } })
+  }, [updateView])
 
-  const setViewMode = useCallback((mode: 'grid' | 'list') => { setState(s => ({ ...s, viewMode: mode })) }, [])
+  const setViewMode = useCallback((mode: 'grid' | 'list') => { updateView({ viewMode: mode }) }, [updateView])
   // Sort and shuffle are mutually exclusive orderings: filters-query.ts drops
   // the sort params whenever a shuffle seed is present, so leaving both set
   // would highlight a sort the server never applies (and lose it on refresh).
-  const setSortField = useCallback((field: SortField) => { setState(s => ({ ...s, sortField: field, shuffleSeed: null })) }, [])
-  const setSortDirection = useCallback((dir: SortDirection) => { setState(s => ({ ...s, sortDirection: dir, shuffleSeed: null })) }, [])
-  const setGroupByMonth = useCallback((on: boolean) => { setState(s => ({ ...s, groupByMonth: on })) }, [])
-  const setShowSettings = useCallback((show: boolean) => { setState(s => ({ ...s, showSettings: show })) }, [])
+  const setSortField = useCallback((field: SortField) => { updateView({ sortField: field, shuffleSeed: null }) }, [updateView])
+  const setSortDirection = useCallback((dir: SortDirection) => { updateView({ sortDirection: dir, shuffleSeed: null }) }, [updateView])
+  const setGroupByMonth = useCallback((on: boolean) => { updateView({ groupByMonth: on }) }, [updateView])
+  const setShowSettings = useCallback((show: boolean) => { setShowSettingsState(show) }, [])
 
   const addTag = useCallback(async (name: string, color: string) => {
     const tag = await api.createTag(name, color)
-    setState(s => ({ ...s, tags: [...s.tags, tag] }))
+    updateCatalog(s => ({ tags: [...s.tags, tag] }))
     return tag
-  }, [])
+  }, [updateCatalog])
   const updateTag = useCallback(async (id: string, name: string, color: string) => {
     const tag = await api.updateTag(id, name, color)
-    setState(s => ({ ...s, tags: s.tags.map(t => t.id === id ? tag : t) }))
-  }, [])
+    updateCatalog(s => ({ tags: s.tags.map(t => t.id === id ? tag : t) }))
+  }, [updateCatalog])
   const deleteTag = useCallback(async (id: string, previewToken: string) => { await api.deleteTag(id, previewToken); await refreshTags(); await refreshVideos() }, [refreshTags, refreshVideos])
 
   const updateVideoTags = useCallback(async (videoId: string, tagIds: string[]) => {
     await api.updateVideoTags(videoId, tagIds)
-    setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, tagIds } : v) }))
-  }, [])
+    updateLibrary(s => ({ videos: s.videos.map(v => v.id === videoId ? { ...v, tagIds } : v) }))
+  }, [updateLibrary])
 
   const updateVideoClassification = useCallback(async (videoId: string, tagChanges: VideoTagChanges, meta: Partial<VideoClassification>) => {
     const updated = await api.updateVideoClassification(videoId, tagChanges, meta)
     rememberMetaEdit(videoId, meta)
-    setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, tagIds: updated.tagIds, meta: updated.meta } : v) }))
-  }, [rememberMetaEdit])
+    updateLibrary(s => ({ videos: s.videos.map(v => v.id === videoId ? { ...v, tagIds: updated.tagIds, meta: updated.meta } : v) }))
+  }, [rememberMetaEdit, updateLibrary])
 
   const updateVideoMeta = useCallback(async (videoId: string, meta: Partial<VideoMeta>) => {
     const updated = await api.updateVideoMeta(videoId, meta)
     rememberMetaEdit(videoId, meta)
-    setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, meta: updated } : v) }))
-  }, [rememberMetaEdit])
+    updateLibrary(s => ({ videos: s.videos.map(v => v.id === videoId ? { ...v, meta: updated } : v) }))
+  }, [rememberMetaEdit, updateLibrary])
 
   const setVideoCover = useCallback(async (videoId: string, shotIndex: number, shotVersion: number) => {
     const cover = await api.setVideoCover(videoId, shotIndex, shotVersion)
-    setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, meta: { ...v.meta, cover } } : v) }))
-  }, [])
+    updateLibrary(s => ({ videos: s.videos.map(v => v.id === videoId ? { ...v, meta: { ...v.meta, cover } } : v) }))
+  }, [updateLibrary])
 
   const confirmPersonName = useCallback(async (videoId: string, confirmation: PersonNameConfirmation) => {
     const revision = libraryRevision.current
@@ -841,32 +875,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (revision === libraryRevision.current) {
       rememberMetaEdit(videoId, { person: result.person })
       ++faceRequestRevision.current
-      setState(s => ({
-        ...s,
+      updateCatalog(s => ({
         persons: result.persons,
-        videos: s.videos.map(v => v.id === videoId ? { ...v, meta: { ...v.meta, person: result.person } } : v),
         faceClusters: s.faceClusters.map(c => c.id === result.cluster?.id ? { ...c, name: result.cluster.name } : c),
       }))
+      updateLibrary(s => ({ videos: s.videos.map(v => v.id === videoId ? { ...v, meta: { ...v.meta, person: result.person } } : v) }))
     }
     return result
-  }, [rememberMetaEdit])
+  }, [rememberMetaEdit, updateLibrary, updateCatalog])
 
   const batchUpdateMeta = useCallback(async (updates: Record<string, Partial<VideoMeta>>) => {
     await api.batchUpdateMeta(updates)
     for (const [videoId, patch] of Object.entries(updates)) rememberMetaEdit(videoId, patch)
-    setState(s => ({
-      ...s,
+    updateLibrary(s => ({
       videos: s.videos.map(v => { const u = updates[v.id]; return u ? { ...v, meta: { ...v.meta, ...u } } : v }),
     }))
-  }, [rememberMetaEdit])
+  }, [rememberMetaEdit, updateLibrary])
 
   const batchUpdateTags = useCallback(async (videoIds: string[], mode: 'add' | 'replace', tagIds: string[]) => {
     const result = await api.batchUpdateTags(videoIds, mode, tagIds)
-    setState(s => ({
-      ...s,
+    updateLibrary(s => ({
       videos: s.videos.map(v => { const t = result.updated[v.id]; return t ? { ...v, tagIds: t } : v }),
     }))
-  }, [])
+  }, [updateLibrary])
 
   // The server moves files into the recycle bin; whatever vanished is gone from
   // the library together with its metadata, faces and thumbnail caches.
@@ -877,32 +908,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       () => api.deleteVideos(videoIds, options), t('toast.slowRecycle'))
     if (deleted.length > 0) {
       const removed = new Set(deleted)
-      setState(s => ({ ...s, videos: s.videos.filter(v => !removed.has(v.id)) }))
+      updateLibrary(s => ({ videos: s.videos.filter(v => !removed.has(v.id)) }))
       await refreshFaces()
       await refreshTrash()
     }
     return { deleted, kept: kept ?? [], permanentDeleted: permanentDeleted ?? [] }
-  }, [refreshFaces, refreshTrash])
+  }, [refreshFaces, refreshTrash, updateLibrary])
 
   const moveVideos = useCallback(async (videoIds: string[], targetPath: string) => {
     // The move runs as a server-side job (cross-drive copies take minutes);
     // poll until the final state, mirroring live progress into the store for
     // the move dialog. A same-drive rename still answers on the first tick.
     const { batchId } = await api.startBatchMove(videoIds, targetPath)
-    setState(s => ({ ...s, moveProgress: { movedCount: 0, total: videoIds.length, current: null } }))
+    updateSelection({ moveProgress: { movedCount: 0, total: videoIds.length, current: null } })
     let final: Awaited<ReturnType<typeof api.pollBatchMoveProgress>>
     try {
       for (;;) {
         await new Promise(resolve => setTimeout(resolve, 1000))
         const progress = await api.pollBatchMoveProgress(batchId)
-        setState(s => ({ ...s, moveProgress: { movedCount: progress.movedCount, total: progress.total, current: progress.current } }))
+        updateSelection({ moveProgress: { movedCount: progress.movedCount, total: progress.total, current: progress.current } })
         if (progress.state === 'done' || progress.state === 'failed') {
           final = progress
           break
         }
       }
     } finally {
-      setState(s => ({ ...s, moveProgress: null }))
+      updateSelection({ moveProgress: null })
     }
     if (final.state === 'failed') {
       throw new Error(final.error ?? 'Batch move failed')
@@ -910,8 +941,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const { moved, failed } = final
     if (moved.length > 0) {
       const byOldId = new Map(moved.map(m => [m.oldId, m]))
-      setState(s => ({
-        ...s,
+      updateLibrary(s => ({
         videos: s.videos.flatMap(v => {
           const target = byOldId.get(v.id)
           return target ? [{ ...v, id: target.newId, path: target.path }] : [v]
@@ -920,19 +950,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       await refreshFaces()
     }
     return { moved, failed: failed ?? [] }
-  }, [refreshFaces])
+  }, [refreshFaces, updateLibrary, updateSelection])
 
   const setSelectionMode = useCallback((on: boolean) => {
-    setState(s => ({ ...s, selectionMode: on, selectedVideoIds: on ? s.selectedVideoIds : [] }))
-  }, [])
+    updateSelection(s => ({ selectionMode: on, selectedVideoIds: on ? s.selectedVideoIds : [] }))
+  }, [updateSelection])
 
   const setSelectedVideoIds = useCallback((ids: string[]) => {
-    setState(s => ({ ...s, selectedVideoIds: ids }))
-  }, [])
+    updateSelection({ selectedVideoIds: ids })
+  }, [updateSelection])
 
   const applyWatchState = useCallback((videoId: string, watch: WatchState | null) => {
-    setState(s => ({ ...s, videos: s.videos.map(v => v.id === videoId ? { ...v, watch } : v) }))
-  }, [])
+    updateLibrary(s => ({ videos: s.videos.map(v => v.id === videoId ? { ...v, watch } : v) }))
+  }, [updateLibrary])
 
   const saveProgress = useCallback(async (videoId: string, position: number, duration: number, meta?: ProgressMeta) => {
     // The response is the authoritative state; a dropped late report answers
@@ -956,29 +986,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const clearWatchHistory = useCallback(async () => {
     const { cleared } = await api.clearWatchHistory()
-    setState(s => ({ ...s, videos: s.videos.map(v => ({ ...v, watch: null })) }))
+    updateLibrary(s => ({ videos: s.videos.map(v => ({ ...v, watch: null })) }))
     return cleared
-  }, [])
+  }, [updateLibrary])
 
   const reloadFolders = useCallback(async (scanPaths: string[]) => {
-    setState(s => ({
-      ...s,
-      scanPaths,
-      videos: [],
-      faceClusters: [],
-      faceProcessedIds: [],
-      filters: { ...s.filters, selectedPath: null, faceClusterId: null },
-      loading: true,
-    }))
+    // Three domains, one user action: the folder list moves to catalog, the
+    // rows are dropped and re-streamed from library, and the two id filters
+    // that point at folders/faces are cleared. React batches the three writes
+    // into one render.
+    updateLibrary({ videos: [], loading: true })
+    updateCatalog({ scanPaths, faceClusters: [], faceProcessedIds: [] })
+    updateView(s => ({ filters: { ...s.filters, selectedPath: null, faceClusterId: null } }))
     await refreshVideos()
-    setState(s => ({ ...s, loading: false }))
-  }, [refreshVideos])
+    updateLibrary({ loading: false })
+  }, [refreshVideos, updateLibrary, updateCatalog, updateView])
 
   const addScanPath = useCallback(async (p: string) => { await reloadFolders(await api.addScanPath(p)) }, [reloadFolders])
   const removeScanPath = useCallback(async (p: string) => { await reloadFolders(await api.removeScanPath(p)) }, [reloadFolders])
-  const updateCountries = useCallback(async (list: string[]) => { await api.updateCountries(list); setState(s => ({ ...s, countries: list })) }, [])
-  const updateScenes = useCallback(async (list: string[]) => { await api.updateScenes(list); setState(s => ({ ...s, scenes: list })) }, [])
-  const updatePersons = useCallback(async (list: string[]) => { await api.updatePersons(list); setState(s => ({ ...s, persons: list })) }, [])
+  const updateCountries = useCallback(async (list: string[]) => { await api.updateCountries(list); updateCatalog({ countries: list }) }, [updateCatalog])
+  const updateScenes = useCallback(async (list: string[]) => { await api.updateScenes(list); updateCatalog({ scenes: list }) }, [updateCatalog])
+  const updatePersons = useCallback(async (list: string[]) => { await api.updatePersons(list); updateCatalog({ persons: list }) }, [updateCatalog])
 
   const renameFaceCluster = useCallback(async (id: string, name: string) => { await api.renameFaceCluster(id, name); await refreshFaces() }, [refreshFaces])
   const deleteFaceCluster = useCallback(async (id: string, previewToken: string) => { await api.deleteFaceCluster(id, previewToken); await refreshFaces() }, [refreshFaces])
@@ -998,36 +1026,58 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     seriesGroups: seriesIndex.groups.map(group => ({ key: group.key, name: group.name, count: group.episodes.length })),
   })
 
-  const setShuffleSeed = useCallback((seed: number | null) => setState(s => ({
-    ...s,
+  const setShuffleSeed = useCallback((seed: number | null) => updateView(() => ({
     shuffleSeed: seed,
     // Random order replaces the sort; clear the highlighted field too, or the
     // UI would claim a sort that the query no longer sends.
     ...(seed !== null ? { sortField: 'default' as SortField } : {}),
-  })), [])
-  const reshuffle = useCallback(() => setState(s => ({ ...s, shuffleSeed: Date.now(), sortField: 'default' as SortField })), [])
+  })), [updateView])
+  const reshuffle = useCallback(() => updateView({ shuffleSeed: Date.now(), sortField: 'default' as SortField }), [updateView])
+
+  // The context value is assembled once per store change, not once per
+  // render: the provider's only re-render cause is its own atoms, but the
+  // memo keeps that guarantee explicit and gives the object a stable identity
+  // between changes.
+  const contextValue = useMemo<AppContextType>(() => ({
+    ...state, duplicatesByVideoId, duplicateScan, duplicateError,
+    duplicateControlBusy, duplicatePrefixBusy, duplicateScopeBusy, duplicateControlError, setDuplicateScanPaused,
+    setDuplicatePrefixMb,
+    duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
+    registerVisibleDuplicateVideo, checkAllDuplicates, ...view,
+    setFilter, applyFilters, clearFilters, setViewMode, setSortField, setSortDirection, setGroupByMonth, setShowSettings,
+    refreshVideos, loadMoreVideos, refreshTags, addTag, updateTag, deleteTag,
+    refreshCollections, createCollection, renameCollection, deleteCollection,
+    addToCollection, removeFromCollection, setCollectionOrder,
+    updateVideoTags, updateVideoClassification, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,
+    batchUpdateTags, deleteVideos, moveVideos, setSelectionMode, setSelectedVideoIds,
+    saveProgress, setVideoWatched, clearWatchHistory, switchMember,
+    addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons,
+    refreshCountries, refreshScenes, refreshPersons,
+    refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
+    seriesGroups: seriesIndex.groups, seriesInfoByVideoId,
+    shuffleSeed: state.shuffleSeed, setShuffleSeed, reshuffle,
+    refreshTrash, restoreFromTrash, restoreAllFromTrash, discardTrashRecord, purgeTrashItem,
+  }), [
+    state, view, duplicatesByVideoId, duplicateScan, duplicateError,
+    duplicateControlBusy, duplicatePrefixBusy, duplicateScopeBusy, duplicateControlError,
+    duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
+    registerVisibleDuplicateVideo, checkAllDuplicates, setDuplicateScanPaused, setDuplicatePrefixMb,
+    setFilter, applyFilters, clearFilters, setViewMode, setSortField, setSortDirection, setGroupByMonth, setShowSettings,
+    refreshVideos, loadMoreVideos, refreshTags, addTag, updateTag, deleteTag,
+    refreshCollections, createCollection, renameCollection, deleteCollection,
+    addToCollection, removeFromCollection, setCollectionOrder,
+    updateVideoTags, updateVideoClassification, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,
+    batchUpdateTags, deleteVideos, moveVideos, setSelectionMode, setSelectedVideoIds,
+    saveProgress, setVideoWatched, clearWatchHistory, switchMember,
+    addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons,
+    refreshCountries, refreshScenes, refreshPersons,
+    refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
+    seriesInfoByVideoId, seriesIndex, setShuffleSeed, reshuffle,
+    refreshTrash, restoreFromTrash, restoreAllFromTrash, discardTrashRecord, purgeTrashItem,
+  ])
 
   return (
-    <AppContext.Provider value={{
-      ...state, duplicatesByVideoId, duplicateScan, duplicateError,
-      duplicateControlBusy, duplicatePrefixBusy, duplicateScopeBusy, duplicateControlError, setDuplicateScanPaused,
-      setDuplicatePrefixMb,
-      duplicateQueueError, duplicateCheckAllBusy, duplicateCheckAllError,
-      registerVisibleDuplicateVideo, checkAllDuplicates, ...view,
-      setFilter, applyFilters, clearFilters, setViewMode, setSortField, setSortDirection, setGroupByMonth, setShowSettings,
-      refreshVideos, loadMoreVideos, refreshTags, addTag, updateTag, deleteTag,
-      refreshCollections, createCollection, renameCollection, deleteCollection,
-      addToCollection, removeFromCollection, setCollectionOrder,
-      updateVideoTags, updateVideoClassification, updateVideoMeta, setVideoCover, confirmPersonName, batchUpdateMeta,
-      batchUpdateTags, deleteVideos, moveVideos, setSelectionMode, setSelectedVideoIds,
-      saveProgress, setVideoWatched, clearWatchHistory, switchMember,
-      addScanPath, removeScanPath, updateCountries, updateScenes, updatePersons,
-      refreshCountries, refreshScenes, refreshPersons,
-      refreshFaces, renameFaceCluster, deleteFaceCluster, mergeFaceClusters,
-      seriesGroups: seriesIndex.groups, seriesInfoByVideoId,
-      shuffleSeed: state.shuffleSeed, setShuffleSeed, reshuffle,
-      refreshTrash, restoreFromTrash, restoreAllFromTrash, discardTrashRecord, purgeTrashItem,
-    }}>
+    <AppContext.Provider value={contextValue}>
       {children}
     </AppContext.Provider>
   )
