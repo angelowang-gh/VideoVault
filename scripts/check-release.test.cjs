@@ -57,7 +57,35 @@ function installScriptCopy(root) {
 
 function runIn(root, ...flags) {
   const local = installScriptCopy(root)
-  const r = spawnSync(process.execPath, [local, ...flags], { cwd: root, encoding: 'utf8' })
+  // The audit check makes a network call; every case here is about another
+  // branch of the gate. The audit's own branches are covered below with a
+  // stand-in npm on PATH.
+  const r = spawnSync(process.execPath, [local, '--skip-audit', ...flags], { cwd: root, encoding: 'utf8' })
+  return { status: r.status, out: r.stdout + r.stderr }
+}
+
+// Put a stand-in `npm` ahead of the real one so the audit branch is exercised
+// without depending on the registry or the machine's actual dependency tree.
+function auditShim(t, report, exitCode = 0) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'vv-audit-shim-'))
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
+  const runner = path.join(bin, 'audit.mjs')
+  fs.writeFileSync(runner, `process.stdout.write(${JSON.stringify(JSON.stringify(report))})\nprocess.exit(${exitCode})\n`)
+  if (process.platform === 'win32') {
+    fs.writeFileSync(path.join(bin, 'npm.cmd'), `@echo off\r\nnode "${runner}" %*\r\n`)
+  } else {
+    fs.writeFileSync(path.join(bin, 'npm'), `#!/bin/sh\nexec node "${runner}" "$@"\n`)
+    fs.chmodSync(path.join(bin, 'npm'), 0o755)
+  }
+  return bin
+}
+
+function runAudit(root, bin, ...flags) {
+  const local = installScriptCopy(root)
+  const r = spawnSync(process.execPath, [local, ...flags], {
+    cwd: root, encoding: 'utf8',
+    env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` },
+  })
   return { status: r.status, out: r.stdout + r.stderr }
 }
 
@@ -374,4 +402,67 @@ test('a non-semver version fails', t => {
   const r = runIn(root, '--skip-package', '--allow-dirty')
   assert.equal(r.status, 1)
   assert.match(r.out, /is not a semver string/)
+})
+
+const cleanAudit = { metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 0 } }, vulnerabilities: {} }
+
+test('a clean production audit is reported and passes', t => {
+  const { root } = scaffold(t)
+  const bin = auditShim(t, cleanAudit)
+  const r = runAudit(root, bin, '--skip-package')
+  assert.equal(r.status, 0, r.out)
+  assert.match(r.out, /production dependencies have 0 known advisories/)
+})
+
+test('a critical production advisory fails the gate with its name', t => {
+  const { root } = scaffold(t)
+  const bin = auditShim(t, {
+    metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 3, critical: 1, total: 4 } },
+    vulnerabilities: { 'proxy-addr': { severity: 'critical' }, 'body-parser': { severity: 'high' } },
+  }, 1)
+  const r = runAudit(root, bin, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /npm audit --omit=dev reports 4 production advisories \(1 critical, 3 high, 0 moderate\)/)
+  assert.match(r.out, /proxy-addr, body-parser/)
+  assert.match(r.out, /run npm audit fix --omit=dev/)
+})
+
+test('a single advisory is spelled in the singular', t => {
+  const { root } = scaffold(t)
+  const bin = auditShim(t, {
+    metadata: { vulnerabilities: { total: 1, critical: 0, high: 0, moderate: 1 } },
+    vulnerabilities: { qs: { severity: 'moderate' } },
+  }, 1)
+  const r = runAudit(root, bin, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /reports 1 production advisory/)
+})
+
+test('an audit that cannot reach the registry fails closed', t => {
+  const { root } = scaffold(t)
+  const bin = auditShim(t, { error: { summary: 'audit endpoint returned an error' } }, 1)
+  const r = runAudit(root, bin, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /could not reach https:\/\/registry\.npmjs\.org \(audit endpoint returned an error\)/)
+})
+
+test('unparseable audit output fails closed', t => {
+  const { root } = scaffold(t)
+  const bin = auditShim(t, {})
+  // A stand-in that prints nothing at all: JSON.parse has nothing to read.
+  const runner = path.join(bin, 'audit.mjs')
+  fs.writeFileSync(runner, 'process.exit(0)\n')
+  const r = runAudit(root, bin, '--skip-package')
+  assert.equal(r.status, 1)
+  assert.match(r.out, /npm audit --omit=dev could not run/)
+})
+
+test('--skip-audit really skips the audit', t => {
+  const { root } = scaffold(t)
+  const bin = auditShim(t, {
+    metadata: { vulnerabilities: { total: 1, critical: 1, high: 0, moderate: 0 } },
+    vulnerabilities: { 'proxy-addr': { severity: 'critical' } },
+  }, 1)
+  const r = runAudit(root, bin, '--skip-package', '--skip-audit')
+  assert.equal(r.status, 0, r.out)
 })

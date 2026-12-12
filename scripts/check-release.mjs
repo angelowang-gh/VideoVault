@@ -31,8 +31,13 @@
 //      `docker compose up -d` reuses an image whose tag already exists
 //      locally, so a tag left behind keeps last version's code running after
 //      the checkout moves on — both files said 0.2.0 for three releases
+//   8. The production dependency tree has no known advisories. A release may
+//      not ship with a critical proxy-addr (the IP trust boundary itself) or
+//      a remotely reachable body-parser DoS. Dev-only advisories do not ship.
+//      --skip-audit is for offline runs and this gate's own unit tests, which
+//      use a tiny lockfile and must never make a network call.
 //
-// Usage: node scripts/check-release.mjs [--allow-dirty] [--skip-package] [--require-tag]
+// Usage: node scripts/check-release.mjs [--allow-dirty] [--skip-package] [--require-tag] [--skip-audit]
 // Exit code 0 = consistent, 1 = a mismatch was found.
 
 import fs from 'node:fs'
@@ -44,6 +49,12 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const allowDirty = process.argv.includes('--allow-dirty')
 const skipPackage = process.argv.includes('--skip-package')
 const requireTag = process.argv.includes('--require-tag')
+const skipAudit = process.argv.includes('--skip-audit')
+
+// npm's advisory database is only served by the public registry. Developer
+// machines may point npm at a mirror that proxies tarballs but does not
+// implement /-/npm/v1/security/*, so the audit asks npmjs.org explicitly.
+const AUDIT_REGISTRY = 'https://registry.npmjs.org'
 
 const failures = []
 const notes = []
@@ -270,6 +281,45 @@ for (const file of ['docker-compose.yml', 'deploy/compose.remote.yml']) {
     fail(`${file}: no "image: \${VIDEOVAULT_IMAGE:-videovault:${version}}" line — the image tag no longer carries the version`)
   } else if (tag !== version) {
     fail(`${file} tags the image videovault:${tag}, package.json is ${version} — bump the tag (docker compose reuses an image whose tag already exists)`)
+  }
+}
+
+// 8. No known advisories in what actually ships. The fix for a production
+// advisory is a lockfile change, so this belongs in the same gate as the
+// version/remote/tag checks: "we released with a critical CVE" used to be
+// something only `npm audit` noticed, after the zip was already uploaded.
+// Fail closed: an audit that cannot reach the registry is not a clean audit.
+if (!skipAudit) {
+  const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+  const audit = spawnSync(npm, ['audit', '--omit=dev', '--json', '--registry', AUDIT_REGISTRY], {
+    cwd: root, encoding: 'utf8', shell: process.platform === 'win32',
+  })
+  let report
+  try {
+    const output = audit.stdout ?? ''
+    // npm may put warnings on stdout ahead of the JSON document; only the
+    // outermost {...} block is the report.
+    const start = output.indexOf('{')
+    report = JSON.parse(start === -1 ? output : output.slice(start, output.lastIndexOf('}') + 1))
+  } catch {
+    const reason = audit.error?.message ?? String(audit.stderr ?? '').trim()
+    fail(`npm audit --omit=dev could not run (${reason || 'exit ' + audit.status})`)
+  }
+  if (report) {
+    if (report.error) {
+      fail(`npm audit --omit=dev could not reach ${AUDIT_REGISTRY} (${report.error.summary || report.error.detail || report.error.code || 'unknown error'})`)
+    } else {
+      const counts = report.metadata?.vulnerabilities ?? {}
+      const total = counts.total ?? 0
+      if (total > 0) {
+        const names = Object.keys(report.vulnerabilities ?? {}).join(', ')
+        fail(`npm audit --omit=dev reports ${total} production advisor${total === 1 ? 'y' : 'ies'}`
+          + ` (${counts.critical ?? 0} critical, ${counts.high ?? 0} high, ${counts.moderate ?? 0} moderate)`
+          + `${names ? `: ${names}` : ''} — run npm audit fix --omit=dev`)
+      } else {
+        notes.push('production dependencies have 0 known advisories')
+      }
+    }
   }
 }
 

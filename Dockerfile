@@ -3,7 +3,9 @@
 # Three stages keep the runtime image free of compilers and dev dependencies.
 # The three native prerequisites (better-sqlite3, onnxruntime-node,
 # ffmpeg-static) are installed here, so a NAS user never needs Node or a
-# toolchain on the host.
+# toolchain on the host. The production tree is then cut to the same server
+# whitelist the Windows package uses, instead of shipping every frontend
+# library and every platform's native binaries.
 
 # --- 1. production dependencies -------------------------------------------
 # Built against the same base image as the runtime so the native .node addons
@@ -15,6 +17,13 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
+# One whitelist for both distributions: scripts/prune-node-modules.mjs is the
+# same module scripts/package-windows.mjs uses. Without this, ~340 MB of
+# unused frontend packages and other platforms' native binaries ride along in
+# every image layer a NAS user pulls. This image is built for linux/amd64 only
+# (release.yml), hence linux + x64 + glibc.
+COPY scripts/prune-node-modules.mjs ./scripts/
+RUN node scripts/prune-node-modules.mjs ./node_modules linux x64
 
 # --- 2. frontend build + type check ---------------------------------------
 FROM node:22-bookworm-slim AS build
@@ -50,6 +59,16 @@ COPY server ./server
 # The API imports shared helpers (search parsing, series parsing, pinyin keys)
 # from src/lib; without them the route modules fail to load at startup.
 COPY src/lib ./src/lib
+
+# The Windows packager runs the same two load probes on its pruned copy. A
+# whitelist is only as good as the check that it did not cut something the
+# server loads: fail the image build here, not on the user's NAS at startup.
+# libgomp1 (installed above) is what the onnxruntime addon needs to load.
+RUN node --eval "require('better-sqlite3'); require('onnxruntime-node'); require('ffmpeg-static'); console.log('[docker] native modules load OK')" \
+ && mkdir -p /tmp/videovault-probe \
+ && VIDEOVAULT_DATA_DIR=/tmp/videovault-probe node --import tsx --eval \
+   "import('./server/app.ts').then(() => console.log('[docker] server modules load OK')).catch(err => { console.error(err); process.exit(1) })" \
+ && rm -rf /tmp/videovault-probe
 
 VOLUME ["/data", "/media"]
 EXPOSE 3001

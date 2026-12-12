@@ -4,6 +4,18 @@
 
 ### Security
 
+- **No known production advisories ship, and the release gate proves it.**
+  `npm audit --omit=dev` reported seven advisories (one critical:
+  `proxy-addr` 2.0.7, the `req.ip` trust boundary itself; plus body-parser's
+  compressed-body DoS, qs, react-router, source-map-js and
+  postcss-selector-parser). All are fixed in semver-compatible releases; the
+  one `npm audit fix --omit=dev` could not reach is `qs`, pinned by Express's
+  `~6.14.0` range, so a `qs` override closes it without a breaking Express
+  upgrade. Production audit is now 0. `scripts/check-release.mjs` runs the
+  audit itself (against the public registry, which is the only one serving
+  advisories) and fails the release on any production advisory — or when the
+  audit cannot be reached. Six unit cases cover the new gate, including
+  fail-closed on an unreachable registry.
 - **Four write endpoints join the same-origin gate.** `POST /api/videos/:id/hls-prewarm`,
   `POST /api/videos/:id/cast-token`, `POST /api/videos/:id/offline-prepare` and
   `DELETE /api/videos/:id/offline-file` had no `isTrustedWriteRequest` check.
@@ -50,6 +62,18 @@
 
 ### Changed
 
+- **The Docker image gets the same slimming as the Windows package.** The
+  runtime copied the whole tree left by `npm ci --omit=dev`, so every frontend
+  library and every other platform's native binaries (~340 MB) were pulled,
+  built and stored by NAS users for nothing. The dependency stage now prunes
+  with `scripts/prune-node-modules.mjs` — the same whitelist module the
+  Windows packager uses — for linux/x64/glibc, and the runtime runs the
+  packager's two load probes as `RUN` steps so a missing import fails the
+  image build instead of the user's first start. The pruner is parameterized
+  by platform/arch/libc (win32/x64 for the package, linux/x64 for the image,
+  linuxmusl for an alpine image) and has six unit cases. On this machine a
+  real 646.9 MB `node_modules` pruned to 161.7 MB, with native modules still
+  loading.
 - **The Windows package carries what the server loads, not everything npm
   installed.** The packager copied every dependency and let
   `npm prune --omit=dev` trim it — but one dependency list serves both the
