@@ -12,7 +12,9 @@ const STORAGE_KEY = 'videovault.language'
 
 interface Entry { en: string; zh: string }
 
-const STRINGS: Record<string, Entry> = {
+// Exported so scripts/check-i18n.mjs can prove every key an app calls exists
+// in both languages. It is the only dictionary in the app.
+export const MESSAGES: Record<string, Entry> = {
   'nav.videos': { en: 'Videos', zh: '视频' },
   'nav.people': { en: 'People', zh: '人物' },
   'nav.tags': { en: 'Tags', zh: '标签' },
@@ -52,10 +54,10 @@ const STRINGS: Record<string, Entry> = {
   // whole truth of it — tabs, the Settings panel, these two sections and the
   // Undo notice — so the label names that range instead of "Language", which
   // promised the entire interface.
-  'appearance.language': { en: 'Navigation & settings language (Beta)', zh: '导航与设置语言（测试版）' },
+  'appearance.language': { en: 'Navigation, settings & actions language (Beta)', zh: '导航、设置与操作语言（测试版）' },
   'appearance.languageNote': {
-    en: 'For now this covers the main tabs, the Settings panel (its section names and search box), the Appearance and About sections, and the Undo notice. The library, the player, the lists and every other message stay in English.',
-    zh: '目前覆盖范围：主标签页、设置面板（分区名称与搜索框）、「外观与语言」与「关于」两个分区，以及「撤销」提示。媒体库、播放器、各类列表及其余提示仍为英文。',
+    en: 'For now this covers the main tabs, the Settings panel, the Appearance and About sections, the Undo notice, the confirmation buttons, notification dismissals and the batch action bar. The library, the player, the lists and the longer descriptions stay in English.',
+    zh: '目前覆盖范围：主标签页、设置面板、「外观与语言」与「关于」两个分区、「撤销」提示、确认框按钮、通知关闭按钮以及批量操作栏。媒体库、播放器、各类列表和较长的说明文字仍为英文。',
   },
   'appearance.system': { en: 'Follow system', zh: '跟随系统' },
   'appearance.dark': { en: 'Dark', zh: '暗色' },
@@ -104,6 +106,68 @@ const STRINGS: Record<string, Entry> = {
     en: 'Still working — a large recycle bin can take a while to answer',
     zh: '仍在处理：回收站条目很多时，响应会比较慢',
   },
+  'toast.dismiss': { en: 'Dismiss notification', zh: '关闭通知' },
+  'toast.undoFailed': { en: "Couldn't undo", zh: '撤销失败' },
+  'toast.undoFailedDetail': { en: "Couldn't undo: {detail}", zh: '撤销失败：{detail}' },
+
+  // The shared confirmation box and the batch action bar: the two action
+  // surfaces a user meets immediately after switching language.
+  'confirm.action': { en: 'Confirm action', zh: '确认操作' },
+  'confirm.cancel': { en: 'Cancel', zh: '取消' },
+  'confirm.confirm': { en: 'Confirm', zh: '确认' },
+  'batch.selected': { en: 'Selected {count}', zh: '已选择 {count} 个' },
+  'batch.tags': { en: 'Tags…', zh: '标签…' },
+  'batch.collections': { en: 'Collections…', zh: '片单…' },
+  'batch.autoDetect': { en: 'Auto-detect', zh: '自动识别' },
+  'batch.autoDetectHint': {
+    en: 'Offline filename parsing for description and year; preview, edit, then batch-apply',
+    zh: '离线解析文件名中的简介与年份；可先预览、编辑，再批量应用',
+  },
+  'batch.convert': { en: 'Convert to web copy', zh: '转为网页版' },
+  'batch.convertHint': {
+    en: 'Convert {count} legacy-codec video(s) into browser-playable (web).mp4 copies next to their files',
+    zh: '将 {count} 个旧编码视频转换为文件旁的浏览器可播放 (web).mp4 副本',
+  },
+  'batch.clear': { en: 'Clear', zh: '清除' },
+  'batch.ratingHint': { en: 'Batch-set rating', zh: '批量设置评分' },
+  'batch.country': { en: 'Country', zh: '国家' },
+  'batch.scene': { en: 'Scene', zh: '场景' },
+  'batch.person': { en: 'Person', zh: '人物' },
+  'batch.move': { en: 'Move…', zh: '移动…' },
+  'batch.delete': { en: 'Delete', zh: '删除' },
+  'batch.exit': { en: 'Exit selection', zh: '退出选择' },
+  'batch.apply': { en: 'Applying…', zh: '正在应用…' },
+  'batch.failed': { en: 'Batch action failed', zh: '批量操作失败' },
+  'batch.collection.title': { en: 'Add to collection', zh: '添加到片单' },
+  'batch.collection.description': {
+    en: 'Applies to the {count} selected video(s); the collection order is the playback order.',
+    zh: '适用于已选择的 {count} 个视频；片单顺序即播放顺序。',
+  },
+  'batch.collection.empty': { en: 'No collections yet — type a name below to create one.', zh: '还没有片单——在下方输入名称即可创建。' },
+  'batch.collection.placeholder': { en: 'Or create a new collection', zh: '或创建新片单' },
+  'batch.collection.add': { en: 'Add', zh: '添加' },
+  'batch.collection.exists': {
+    en: 'A collection named "{name}" already exists — pick it from the list',
+    zh: '名为“{name}”的片单已存在——请从列表中选择',
+  },
+  'batch.move.title': { en: 'Move to folder', zh: '移动到文件夹' },
+  'batch.move.description': {
+    en: 'Applies to the {count} selected video(s); ratings, tags and watch history travel along.',
+    zh: '适用于已选择的 {count} 个视频；评分、标签和观看记录会一并迁移。',
+  },
+  'batch.move.progress': { en: 'Moving {moved}/{total} — {current}…', zh: '正在移动 {moved}/{total} — {current}…' },
+  'batch.move.progressNoCurrent': { en: 'Moving {moved}/{total}…', zh: '正在移动 {moved}/{total}…' },
+  'batch.move.empty': { en: 'No folders loaded.', zh: '尚未加载文件夹。' },
+  'batch.move.button': { en: 'Move', zh: '移动' },
+  'batch.move.moving': { en: 'Moving…', zh: '正在移动…' },
+  'batch.tags.title': { en: 'Batch-set tags', zh: '批量设置标签' },
+  'batch.tags.description': { en: 'Applies to the {count} selected video(s).', zh: '适用于已选择的 {count} 个视频。' },
+  'batch.tags.mode': { en: 'Mode', zh: '模式' },
+  'batch.tags.add': { en: 'Add selected tags', zh: '添加所选标签' },
+  'batch.tags.replace': { en: 'Replace all tags', zh: '替换全部标签' },
+  'batch.tags.empty': { en: 'No tags yet — create them in Settings first.', zh: '还没有标签——请先在设置中创建。' },
+  'batch.tags.apply': { en: 'Apply to selected', zh: '应用到所选' },
+  'batch.metaSelect.clear': { en: '(clear)', zh: '（清除）' },
 }
 
 const listeners = new Set<() => void>()
@@ -143,14 +207,48 @@ export function setLanguagePreference(next: LanguagePreference): void {
 }
 
 export function t(key: string, vars?: Record<string, string | number>): string {
-  const entry = STRINGS[key]
-  let text = entry ? entry[resolveLanguage()] : key
+  const entry = MESSAGES[key]
+  let text: string
+  if (!entry) {
+    // Visible, not silent: CI rejects the missing key before release, but a
+    // stray key must never look like a translated message.
+    console.error(`[i18n] no message for "${key}"`)
+    text = key
+  } else if (!entry.en.trim() || !entry.zh.trim()) {
+    console.error(`[i18n] "${key}" is missing en or zh; using the other language`)
+    text = entry.en || entry.zh
+  } else {
+    text = entry[resolveLanguage()]
+  }
   if (vars) {
     for (const [name, value] of Object.entries(vars)) {
       text = text.replace(new RegExp(`\\{${name}\\}`, 'g'), String(value))
     }
   }
   return text
+}
+
+// Sentence-shaped text belongs in the dictionary; numbers, dates and durations
+// are formatted here so no component has to stitch together half-English,
+// half-Chinese fragments with string concatenation.
+export function formatCount(value: number): string {
+  return new Intl.NumberFormat(resolveLanguage() === 'zh' ? 'zh-CN' : 'en-US').format(value)
+}
+
+export function formatDate(value: number | Date): string {
+  const date = value instanceof Date ? value : new Date(value)
+  return new Intl.DateTimeFormat(resolveLanguage() === 'zh' ? 'zh-CN' : 'en-US', {
+    year: 'numeric', month: 'short', day: 'numeric',
+  }).format(date)
+}
+
+export function formatDuration(totalSeconds: number): string {
+  const safe = Number.isFinite(totalSeconds) && totalSeconds > 0 ? Math.floor(totalSeconds) : 0
+  const hours = Math.floor(safe / 3600)
+  const minutes = Math.floor((safe % 3600) / 60)
+  const seconds = safe % 60
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return hours > 0 ? `${hours}:${pad(minutes)}:${pad(seconds)}` : `${minutes}:${pad(seconds)}`
 }
 
 function subscribe(listener: () => void): () => void {

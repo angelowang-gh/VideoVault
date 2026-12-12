@@ -481,6 +481,18 @@
 
 ### Added
 
+- **The language setting covers the action surfaces, and a gate keeps the
+  dictionary honest.** The first slice beyond navigation/settings brings the
+  shared confirmation buttons, notification dismissal and the whole batch
+  action bar (including its three dialogs) into both languages, with a
+  `formatCount` / `formatDate` / `formatDuration` trio so components stop
+  concatenating sentences. `scripts/check-i18n.mjs` (also `npm run
+  i18n:check`, wired into ci.yml and `test:all`) rejects a `t()` key without
+  an entry, an entry missing en or zh, and mismatched `{placeholders}`;
+  `t()` itself logs instead of silently falling back. The entry still says
+  Beta and names its exact range; the library, the player and the lists stay
+  English for now. Component tests read the bar and the confirmation box back
+  in Chinese.
 - **`check-release --require-tag`: a missing `v<version>` tag is a failure.**
   The gate treated it as a note, and the 0.3.2 package was built exactly that
   way — `package.json`, the lockfile, the CHANGELOG section and

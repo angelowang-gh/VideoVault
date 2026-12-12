@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { cn } from '@/lib/utils'
 import { X, CheckCircle, AlertCircle, Info, Undo2 } from 'lucide-react'
-import { t } from '@/lib/i18n'
+import { t, useI18n } from '@/lib/i18n'
 
 export type ToastType = 'success' | 'error' | 'info'
 
@@ -73,7 +73,9 @@ export function toastUndo(message: string, undo: () => void | Promise<void>) {
           await undo()
           toast(t('toast.undoDone'), 'success')
         } catch (err) {
-          toast(err instanceof Error ? `Couldn't undo: ${err.message}` : "Couldn't undo this", 'error')
+          toast(err instanceof Error
+            ? t('toast.undoFailedDetail', { detail: err.message })
+            : t('toast.undoFailed'), 'error')
         }
       },
     },
@@ -81,6 +83,9 @@ export function toastUndo(message: string, undo: () => void | Promise<void>) {
 }
 
 export function ToastContainer() {
+  // Subscribing keeps the notification's own chrome in the chosen language
+  // even if no other component on screen rerenders when the preference moves.
+  const { t } = useI18n()
   const [toasts, setToasts] = useState<Toast[]>([])
 
   useEffect(() => {
@@ -146,7 +151,7 @@ export function ToastContainer() {
             )}
             <button
               onClick={() => setToasts(prev => prev.filter(x => x.id !== toastItem.id))}
-              aria-label="Dismiss notification"
+              aria-label={t('toast.dismiss')}
               className="ml-2 text-muted-foreground hover:text-foreground transition-smooth"
             >
               <X className="h-3.5 w-3.5" />

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Button } from './button'
+import { useI18n } from '@/lib/i18n'
 
 // Confirmation modal shared by every destructive action in the app. It uses a
 // native <dialog> + showModal() — the same pattern as the tag and face-merge
@@ -17,6 +18,7 @@ export function ConfirmDialog({
   onConfirm: () => void
   onCancel: () => void
 }) {
+  const { t } = useI18n()
   const descriptionId = useId()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const cancelRef = useRef<HTMLButtonElement>(null)
@@ -50,7 +52,7 @@ export function ConfirmDialog({
     <dialog
       ref={dialogRef}
       aria-modal="true"
-      aria-label="Confirm action"
+      aria-label={t('confirm.action')}
       aria-describedby={descriptionId}
       onCancel={event => { event.preventDefault(); event.stopPropagation(); onCancel() }}
       onKeyDown={event => {
@@ -67,8 +69,8 @@ export function ConfirmDialog({
     >
       <p id={descriptionId} className="mb-6 whitespace-pre-line text-sm">{message}</p>
       <div className="flex justify-end gap-3">
-        <Button ref={cancelRef} variant="ghost" size="sm" onClick={onCancel}>Cancel</Button>
-        <Button size="sm" onClick={onConfirm}>Confirm</Button>
+        <Button ref={cancelRef} variant="ghost" size="sm" onClick={onCancel}>{t('confirm.cancel')}</Button>
+        <Button size="sm" onClick={onConfirm}>{t('confirm.confirm')}</Button>
       </div>
     </dialog>,
     document.body,

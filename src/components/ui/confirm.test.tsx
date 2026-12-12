@@ -1,7 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { render, screen, fireEvent } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ConfirmDialog, useConfirm } from './confirm'
+import { setLanguagePreference } from '@/lib/i18n'
 
 // jsdom implements <dialog> but not always its modal methods; the dialog
 // opens through showModal(), so the prototype is stubbed for the whole suite.
@@ -19,6 +20,8 @@ beforeEach(() => {
 })
 
 describe('ConfirmDialog', () => {
+  afterEach(() => setLanguagePreference('system'))
+
   it('renders nothing while it is closed', () => {
     render(<ConfirmDialog open={false} message="Delete?" onConfirm={() => {}} onCancel={() => {}} />)
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
@@ -77,6 +80,17 @@ describe('ConfirmDialog', () => {
 
     fireEvent.keyDown(screen.getByRole('dialog'), { key: 'a' })
     expect(onCancel).not.toHaveBeenCalled()
+  })
+
+  it('speaks the action names in the chosen language', async () => {
+    setLanguagePreference('zh')
+    render(<ConfirmDialog open message="Delete?" onConfirm={() => {}} onCancel={() => {}} />)
+
+    const dialog = screen.getByRole('dialog', { name: '确认操作' })
+    expect(dialog).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '取消' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '确认' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Confirm' })).not.toBeInTheDocument()
   })
 })
 

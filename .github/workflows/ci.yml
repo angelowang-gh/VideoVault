@@ -30,6 +30,9 @@ jobs:
       # ESLint is part of the gate: rules-of-hooks caught a conditional hook in
       # add-to-collection.tsx that typecheck and tests both pass over.
       - run: npm run lint
+      # Every t() key must exist with both languages and matching placeholders;
+      # the hand-written dictionary has no compiler to catch a missing zh entry.
+      - run: npm run i18n:check
       # Includes the Vitest component suite, which enforces the coverage floor
       # configured in vitest.config.ts.
       - run: npm test

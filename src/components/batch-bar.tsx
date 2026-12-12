@@ -8,10 +8,12 @@ import { useConfirm } from './ui/confirm'
 import { toast } from './ui/toast'
 import { MetaSuggestDialog } from './meta-suggest-dialog'
 import { useNativeModal } from '@/lib/use-modal-a11y'
+import { useI18n, formatCount } from '@/lib/i18n'
 import { isLegacyCodec } from '@/lib/types'
 import type { VideoFile, VideoClassification, VideoMeta } from '@/lib/types'
 
 export function BatchActionBar() {
+  const { t } = useI18n()
   const {
     selectionMode, selectedVideoIds, setSelectedVideoIds, setSelectionMode,
     batchUpdateMeta, batchUpdateTags, tags, countries, scenes, persons,
@@ -47,7 +49,7 @@ export function BatchActionBar() {
     } catch (err) {
       // The old try/finally stopped the spinner and said nothing, so a rejected
       // batch write looked exactly like a successful one.
-      toast(err instanceof Error ? err.message : 'Batch action failed', 'error')
+      toast(err instanceof Error ? err.message : t('batch.failed'), 'error')
     } finally {
       setBusy(false)
     }
@@ -135,40 +137,40 @@ export function BatchActionBar() {
         <div data-testid="batch-bar" className="flex max-w-[calc(100vw-2rem)] flex-nowrap items-center gap-2 overflow-x-auto rounded-xl border border-border bg-card/95 px-4 py-2.5 shadow-card-hover backdrop-blur-sm scrollbar-thin md:flex-wrap md:justify-center md:overflow-visible">
           <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-sm font-medium text-foreground">
             <CheckSquare className="h-4 w-4 text-primary" />
-            Selected {count}
+            {t('batch.selected', { count: formatCount(count) })}
           </span>
           <span className="mx-1 h-5 w-px bg-border" />
           <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={() => setShowTagDialog(true)}>
             <Tag className="h-3.5 w-3.5 mr-1" />
-            Tags…
+            {t('batch.tags')}
           </Button>
           <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={() => setShowCollectionDialog(true)}>
             <BookmarkPlus className="h-3.5 w-3.5 mr-1" />
-            Collections…
+            {t('batch.collections')}
           </Button>
           <Button
             variant="outline"
             size="sm"
             disabled={busy || count === 0}
-            title="Offline filename parsing for description and year; preview, edit, then batch-apply"
+            title={t('batch.autoDetectHint')}
             onClick={() => setShowSuggestDialog(true)}
           >
             <Sparkles className="h-3.5 w-3.5 mr-1" />
-            Auto-detect
+            {t('batch.autoDetect')}
           </Button>
           {isLocalClient && legacySelected.length > 0 && (
             <Button
               variant="outline"
               size="sm"
               disabled={busy || count === 0}
-              title={`Convert ${legacySelected.length} legacy-codec video(s) into browser-playable (web).mp4 copies next to their files`}
+              title={t('batch.convertHint', { count: formatCount(legacySelected.length) })}
               onClick={() => void batchConvertLegacy()}
             >
               <MonitorPlay className="h-3.5 w-3.5 mr-1" />
-              Convert to web copy
+              {t('batch.convert')}
             </Button>
           )}
-          <div className="flex items-center gap-0.5" title="Batch-set rating">
+          <div className="flex items-center gap-0.5" title={t('batch.ratingHint')}>
             <Star className="mr-1 h-3.5 w-3.5 text-muted-foreground" />
             {[1, 2, 3, 4, 5].map(i => (
               <button
@@ -183,24 +185,24 @@ export function BatchActionBar() {
             <button
               disabled={busy || count === 0}
               onClick={() => applyMeta('rating', 0, 'rating')}
-              title="Clear rating"
+              title={t('batch.clear')}
               className="ml-0.5 rounded px-1 text-[10px] text-muted-foreground hover:bg-surface-hover hover:text-foreground disabled:opacity-40"
             >
-              Clear
+              {t('batch.clear')}
             </button>
           </div>
-          <MetaSelect label="Country" options={countries} disabled={busy || count === 0} onPick={v => applyMeta('country', v, 'country')} />
-          <MetaSelect label="Scene" options={scenes} disabled={busy || count === 0} onPick={v => applyMeta('scene', v, 'scene')} />
-          <MetaSelect label="Person" options={persons} disabled={busy || count === 0} onPick={v => applyMeta('person', v, 'person')} />
+          <MetaSelect label={t('batch.country')} options={countries} disabled={busy || count === 0} onPick={v => applyMeta('country', v, 'country')} />
+          <MetaSelect label={t('batch.scene')} options={scenes} disabled={busy || count === 0} onPick={v => applyMeta('scene', v, 'scene')} />
+          <MetaSelect label={t('batch.person')} options={persons} disabled={busy || count === 0} onPick={v => applyMeta('person', v, 'person')} />
           {isLocalClient && (
             <>
               <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={() => setShowMoveDialog(true)}>
                 <FolderInput className="h-3.5 w-3.5 mr-1" />
-                Move…
+                {t('batch.move')}
               </Button>
               <Button variant="outline" size="sm" disabled={busy || count === 0} onClick={applyDelete} className="text-destructive hover:text-destructive">
                 <Trash2 className="h-3.5 w-3.5 mr-1" />
-                Delete
+                {t('batch.delete')}
               </Button>
             </>
           )}
@@ -208,7 +210,7 @@ export function BatchActionBar() {
           <span className="mx-1 h-5 w-px bg-border" />
           <button onClick={exit} className="flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs text-muted-foreground transition-smooth hover:bg-surface-hover hover:text-foreground">
             <X className="h-3.5 w-3.5" />
-            Exit selection
+            {t('batch.exit')}
           </button>
         </div>
       </div>
@@ -283,6 +285,7 @@ function BatchCollectionDialog({ count, videoIds, onClose, onDone }: {
   onDone: () => void
 }) {
   const { collections, addToCollection, createCollection } = useApp()
+  const { t } = useI18n()
   const { confirm, dialog } = useConfirm()
   const dialogRef = useNativeModal()
   const [selectedId, setSelectedId] = useState('')
@@ -295,7 +298,7 @@ function BatchCollectionDialog({ count, videoIds, onClose, onDone }: {
     let target = collections.find(c => c.id === selectedId)
     if (name) {
       if (collections.some(c => c.name === name)) {
-        toast(`A collection named "${name}" already exists — pick it from the list`, 'error')
+        toast(t('batch.collection.exists', { name }), 'error')
         return
       }
       const ok = await confirm(`Create collection "${name}" and add ${count} video(s)?`)
@@ -334,8 +337,8 @@ function BatchCollectionDialog({ count, videoIds, onClose, onDone }: {
       className="m-auto max-h-[85dvh] w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-xl border border-border bg-card p-0 text-foreground shadow-card-hover backdrop:bg-black/70"
     >
       <div className="p-5" onClick={e => e.stopPropagation()}>
-        <h3 id="batch-collection-title" className="text-base font-semibold">Add to collection</h3>
-        <p className="mt-1 text-xs text-muted-foreground">Applies to the {count} selected video(s); the collection order is the playback order.</p>
+        <h3 id="batch-collection-title" className="text-base font-semibold">{t('batch.collection.title')}</h3>
+        <p className="mt-1 text-xs text-muted-foreground">{t('batch.collection.description', { count: formatCount(count) })}</p>
         <div className="mt-4 max-h-64 space-y-1.5 overflow-y-auto scrollbar-thin">
           {collections.map(collection => (
             <label key={collection.id} className="flex cursor-pointer items-center gap-2 rounded-lg border border-border p-2.5 text-sm hover:border-primary">
@@ -351,7 +354,7 @@ function BatchCollectionDialog({ count, videoIds, onClose, onDone }: {
             </label>
           ))}
           {collections.length === 0 && (
-            <p className="rounded-lg border border-dashed border-border p-3 text-sm text-muted-foreground">No collections yet — type a name below to create one.</p>
+            <p className="rounded-lg border border-dashed border-border p-3 text-sm text-muted-foreground">{t('batch.collection.empty')}</p>
           )}
         </div>
         <div className="mt-3 flex items-center gap-2">
@@ -360,14 +363,14 @@ function BatchCollectionDialog({ count, videoIds, onClose, onDone }: {
             value={newName}
             onChange={e => { setNewName(e.target.value); if (e.target.value) setSelectedId('') }}
             onKeyDown={e => e.key === 'Enter' && submit()}
-            placeholder="Or create a new collection"
+            placeholder={t('batch.collection.placeholder')}
             className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
           />
         </div>
         <div className="mt-5 flex justify-end gap-2">
-          <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
+          <Button variant="outline" disabled={busy} onClick={onClose}>{t('confirm.cancel')}</Button>
           <Button disabled={busy || (!selectedId && !newName.trim())} onClick={submit}>
-            {busy ? 'Applying…' : 'Add'}
+            {busy ? t('batch.apply') : t('batch.collection.add')}
           </Button>
         </div>
       </div>
@@ -384,6 +387,7 @@ function BatchMoveDialog({ count, scanPaths, busy, onClose, onSubmit }: {
   onSubmit: (targetPath: string) => Promise<void>
 }) {
   const { confirm, dialog } = useConfirm()
+  const { t } = useI18n()
   const dialogRef = useNativeModal()
   const moveProgress = useApp().moveProgress
   const [target, setTarget] = useState('')
@@ -405,12 +409,13 @@ function BatchMoveDialog({ count, scanPaths, busy, onClose, onSubmit }: {
       className="m-auto max-h-[85dvh] w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-xl border border-border bg-card p-0 text-foreground shadow-card-hover backdrop:bg-black/70"
     >
       <div className="p-5" onClick={e => e.stopPropagation()}>
-        <h3 id="batch-move-title" className="text-base font-semibold">Move to folder</h3>
-        <p className="mt-1 text-xs text-muted-foreground">Applies to the {count} selected video(s); ratings, tags and watch history travel along.</p>
+        <h3 id="batch-move-title" className="text-base font-semibold">{t('batch.move.title')}</h3>
+        <p className="mt-1 text-xs text-muted-foreground">{t('batch.move.description', { count: formatCount(count) })}</p>
         {moveProgress && (
           <p className="mt-2 text-xs text-muted-foreground" role="status">
-            Moving {moveProgress.movedCount}/{moveProgress.total}
-            {moveProgress.current ? ` — ${moveProgress.current}` : ''}…
+            {moveProgress.current
+              ? t('batch.move.progress', { moved: formatCount(moveProgress.movedCount), total: formatCount(moveProgress.total), current: moveProgress.current })
+              : t('batch.move.progressNoCurrent', { moved: formatCount(moveProgress.movedCount), total: formatCount(moveProgress.total) })}
           </p>
         )}
         <div className="mt-4 max-h-64 space-y-1.5 overflow-y-auto scrollbar-thin">
@@ -430,12 +435,12 @@ function BatchMoveDialog({ count, scanPaths, busy, onClose, onSubmit }: {
             )
           })}
           {scanPaths.length === 0 && (
-            <p className="rounded-lg border border-dashed border-border p-3 text-sm text-muted-foreground">No folders loaded.</p>
+            <p className="rounded-lg border border-dashed border-border p-3 text-sm text-muted-foreground">{t('batch.move.empty')}</p>
           )}
         </div>
         <div className="mt-5 flex justify-end gap-2">
-          <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
-          <Button disabled={busy || !target} onClick={submit}>{busy ? 'Moving…' : 'Move'}</Button>
+          <Button variant="outline" disabled={busy} onClick={onClose}>{t('confirm.cancel')}</Button>
+          <Button disabled={busy || !target} onClick={submit}>{busy ? t('batch.move.moving') : t('batch.move.button')}</Button>
         </div>
       </div>
       {dialog}
@@ -449,6 +454,7 @@ function MetaSelect({ label, options, disabled, onPick }: {
   disabled: boolean
   onPick: (value: string) => void
 }) {
+  const { t } = useI18n()
   const [value, setValue] = useState('')
   return (
     <select
@@ -463,7 +469,7 @@ function MetaSelect({ label, options, disabled, onPick }: {
       className="h-8 max-w-28 rounded-lg border border-border bg-background px-2 text-xs text-foreground focus-visible:border-primary focus-visible:outline-none disabled:opacity-40"
     >
       <option value="">{label}…</option>
-      <option value="__clear__">(clear)</option>
+      <option value="__clear__">{t('batch.metaSelect.clear')}</option>
       {options.map(o => <option key={o} value={o}>{o}</option>)}
     </select>
   )
@@ -478,6 +484,7 @@ function BatchTagsDialog({ count, tags, selectedVideos, busy, onClose, onSubmit 
   onSubmit: (mode: 'add' | 'replace', tagIds: string[]) => Promise<void>
 }) {
   const { confirm, dialog } = useConfirm()
+  const { t } = useI18n()
   const dialogRef = useNativeModal()
   const [selected, setSelected] = useState<string[]>([])
   const [mode, setMode] = useState<'add' | 'replace'>('add')
@@ -529,17 +536,17 @@ function BatchTagsDialog({ count, tags, selectedVideos, busy, onClose, onSubmit 
       className="m-auto max-h-[85dvh] w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-xl border border-border bg-card p-0 text-foreground shadow-card-hover backdrop:bg-black/70"
     >
       <div className="p-5" onClick={e => e.stopPropagation()}>
-        <h3 id="batch-tags-title" className="text-base font-semibold">Batch-set tags</h3>
-        <p className="mt-1 text-xs text-muted-foreground">Applies to the {count} selected video(s).</p>
+        <h3 id="batch-tags-title" className="text-base font-semibold">{t('batch.tags.title')}</h3>
+        <p className="mt-1 text-xs text-muted-foreground">{t('batch.tags.description', { count: formatCount(count) })}</p>
         <fieldset disabled={busy} className="mt-4 flex gap-4">
-          <legend className="mb-2 text-xs text-muted-foreground">Mode</legend>
+          <legend className="mb-2 text-xs text-muted-foreground">{t('batch.tags.mode')}</legend>
           <label className="flex cursor-pointer items-center gap-1.5 text-sm">
             <input type="radio" checked={mode === 'add'} onChange={() => setMode('add')} className="accent-primary" />
-            Add selected tags
+            {t('batch.tags.add')}
           </label>
           <label className="flex cursor-pointer items-center gap-1.5 text-sm">
             <input type="radio" checked={mode === 'replace'} onChange={() => setMode('replace')} className="accent-primary" />
-            Replace all tags
+            {t('batch.tags.replace')}
           </label>
         </fieldset>
         {impact && (
@@ -562,12 +569,12 @@ function BatchTagsDialog({ count, tags, selectedVideos, busy, onClose, onSubmit 
             </label>
           ))}
           {tags.length === 0 && (
-            <p className="rounded-lg border border-dashed border-border p-3 text-sm text-muted-foreground">No tags yet — create them in Settings first.</p>
+            <p className="rounded-lg border border-dashed border-border p-3 text-sm text-muted-foreground">{t('batch.tags.empty')}</p>
           )}
         </div>
         <div className="mt-5 flex justify-end gap-2">
-          <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
-          <Button disabled={busy} onClick={submit}>{busy ? 'Applying…' : 'Apply to selected'}</Button>
+          <Button variant="outline" disabled={busy} onClick={onClose}>{t('confirm.cancel')}</Button>
+          <Button disabled={busy} onClick={submit}>{busy ? t('batch.apply') : t('batch.tags.apply')}</Button>
         </div>
       </div>
       {dialog}

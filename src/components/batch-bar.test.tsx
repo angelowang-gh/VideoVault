@@ -1,8 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { BatchActionBar } from './batch-bar'
 import { ApiError } from '@/lib/api'
+import { setLanguagePreference } from '@/lib/i18n'
 import { isLegacyCodec } from '@/lib/types'
 import type { VideoFile } from '@/lib/types'
 
@@ -110,6 +111,8 @@ beforeEach(() => {
 })
 
 describe('BatchActionBar visibility', () => {
+  afterEach(() => setLanguagePreference('system'))
+
   it('renders nothing outside selection mode', () => {
     seed({ selectionMode: false })
     const { container } = render(<BatchActionBar />)
@@ -853,5 +856,26 @@ describe('BatchActionBar remaining arms', () => {
 
     await userEvent.click(screen.getByRole('radio', { name: 'Add selected tags' }))
     expect(screen.queryByText(/Drops existing tags from/)).not.toBeInTheDocument()
+  })
+})
+
+// The action bar is in the first translation slice: a Chinese user must see
+// the whole surface switch, not just the title. The suite runs in English by
+// default; this flips the preference and reads the same controls back.
+describe('BatchActionBar language', () => {
+  afterEach(() => setLanguagePreference('system'))
+
+  it('renders the visible actions in Chinese when zh is chosen', async () => {
+    seed()
+    render(<BatchActionBar />)
+
+    await act(async () => { setLanguagePreference('zh') })
+    expect(screen.getByText('已选择 2 个')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '标签…' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '片单…' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '删除' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '移动…' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '退出选择' })).toBeInTheDocument()
+    expect(screen.queryByText('Selected 2')).not.toBeInTheDocument()
   })
 })
