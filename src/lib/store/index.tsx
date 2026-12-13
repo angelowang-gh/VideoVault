@@ -35,7 +35,10 @@ import { useDuplicatesEngine } from './use-duplicates'
 export type { WatchFilter, Filters } from './types'
 export { isInProgress } from './utils'
 
-const AppContext = createContext<AppContextType | null>(null)
+// Exported for the node:test sandbox (src/lib/store.test.cjs): its fixture
+// walks the provider tree and finds this context by object identity, so a
+// reorder of the nested domain providers cannot break the fixture again.
+export const AppContext = createContext<AppContextType | null>(null)
 
 // --- Domain contexts ---
 // The merged AppContext re-renders every consumer on any store change. These

@@ -13,7 +13,7 @@ const sourcePath = path.join(__dirname, 'store', 'index.tsx')
 const sourceOverride = process.env.VIDEO_VAULT_STORE_TEST_SOURCE
 assert.ok(sourceOverride === undefined || sourceOverride === 'HEAD', 'Only HEAD is supported as a source override')
 const source = sourceOverride === 'HEAD'
-  ? execFileSync('git', ['-C', path.resolve(__dirname, '../..'), 'show', 'HEAD:src/lib/store.tsx'], { encoding: 'utf8' })
+  ? execFileSync('git', ['-C', path.resolve(__dirname, '../..'), 'show', 'HEAD:src/lib/store/index.tsx'], { encoding: 'utf8' })
   : fs.readFileSync(sourcePath, 'utf8')
 // The provider now spans several modules (types/utils/derive-view/use-duplicates),
 // so the sandbox runs an esbuild bundle instead of one transpiled file. Bare
@@ -112,15 +112,30 @@ function createHooks() {
     cursor = 0
     effects = []
     const element = component({ children: null })
-    assert.ok(element.type.context, 'AppProvider must return its context provider')
-    contextValue = element.props.value
-    element.type.context.value = contextValue
+    // The provider nests the domain contexts (actions/library/catalog/view/
+    // selection/member/derived) inside the merged store context. Find the
+    // store's own Provider element by context identity — not by depth — so
+    // reordering or adding wrappers cannot hand this fixture the wrong value.
+    assert.ok(hooks.storeContext, 'the fixture must receive AppContext from the sandbox exports')
+    let storeProvider = element
+    let guard = 0
+    while (storeProvider && storeProvider.type?.context !== hooks.storeContext) {
+      const children = storeProvider.props?.children
+      storeProvider = Array.isArray(children) ? children.find(child => child?.props) : children
+      if (++guard > 16) { storeProvider = null; break }
+    }
+    assert.ok(storeProvider, 'AppProvider must render its store context provider (AppContext)')
+    contextValue = storeProvider.props.value
+    storeProvider.type.context.value = contextValue
     commits.push(contextValue)
     for (const { entry } of effects) entry.cleanup?.()
     for (const { entry, effect } of effects) entry.cleanup = effect()
   }
-  return {
+  const hooks = {
     react, stateUpdates, commits,
+    // Set by the fixture from the sandbox exports: the AppContext identity the
+    // traversal below matches against.
+    storeContext: null,
     get value() { return contextValue },
     mount(provider) { component = provider; render() },
     async flush() {
@@ -139,6 +154,7 @@ function createHooks() {
       for (const entry of slots) if (entry.kind === 'effect') entry.cleanup?.()
     },
   }
+  return hooks
 }
 
 function createClock(flush) {
@@ -344,6 +360,8 @@ async function fixture(t, { videos = [video('a'), video('b'), video('c')], tags 
   // esbuild's CJS output replaces module.exports wholesale; the fixture reads
   // the pre-created exports object, so copy the namespace onto it.
   Object.assign(exports, sandboxModule.exports)
+  assert.ok(sandboxModule.exports.AppContext, 'index.tsx must export AppContext for the fixture')
+  hooks.storeContext = sandboxModule.exports.AppContext
   t.after(async () => {
     hooks.unmount()
     for (const call of backend.calls) if (!call.settled) call.reject(new Error('Fixture disposed'))

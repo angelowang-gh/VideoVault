@@ -256,12 +256,22 @@ test('linked folders are indexed and a link cycle terminates', async t => {
   fs.mkdirSync(outside)
   fs.writeFileSync(path.join(dirA, 'local.mp4'), Buffer.alloc(32, 1))
   fs.writeFileSync(path.join(outside, 'linked.mp4'), Buffer.alloc(48, 2))
-  // Junctions need no elevation on Windows and symlinks work on POSIX.
+  // Junctions need no elevation on Windows and symlinks work on POSIX. Some
+  // machines still refuse them by policy (security-software drivers block
+  // link creation even for junctions); skipping beats a permanent local red.
+  // The CI runners allow link creation, so the coverage stays exercised.
   const linkType = process.platform === 'win32' ? 'junction' : 'dir'
-  fs.symlinkSync(outside, path.join(dirA, 'linked'), linkType)
-  // A link pointing back at an ancestor is the shape that used to recurse
-  // until the process died (directory links were skipped entirely before).
-  fs.symlinkSync(dirA, path.join(dirA, 'loop'), linkType)
+  try {
+    fs.symlinkSync(outside, path.join(dirA, 'linked'), linkType)
+    // A link pointing back at an ancestor is the shape that used to recurse
+    // until the process died (directory links were skipped entirely before).
+    fs.symlinkSync(dirA, path.join(dirA, 'loop'), linkType)
+  } catch (err) {
+    if (err.code !== 'EPERM' && err.code !== 'EACCES') throw err
+    t.skip(`this machine denies ${linkType} creation by policy (${err.code}); covered on CI runners`)
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    return
+  }
   const server = await startServer(root)
   t.after(async () => {
     try { await server.stop() } finally {

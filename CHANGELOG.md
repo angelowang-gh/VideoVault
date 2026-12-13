@@ -681,6 +681,17 @@
 
 ### Tests
 
+- **The store sandbox fixture finds the merged context by identity, not by
+  nesting depth.** The provider now nests the domain contexts inside the
+  merged store context, and the fixture assumed the outermost element was the
+  store's — it silently read the actions context instead, failing 42 tests
+  with "undefined" fields. The fixture walks the tree and matches the
+  exported `AppContext` by identity (index.tsx exports it as a test seam),
+  so the wrappers are free to reorder. The `VIDEO_VAULT_STORE_TEST_SOURCE=HEAD`
+  negative control compiles `src/lib/store/index.tsx` (the old `store.tsx`
+  path no longer exists), and the scan-layer link-cycle test skips with a
+  stated reason on machines whose policy denies junction creation — the CI
+  runners allow it, so the coverage stays exercised.
 - **people / collections / history now have browser-level smoke tests.**
   These were the three largest tab pages with zero E2E coverage. One case per
   tab drives the People review entry points, creates/fills/deletes a collection,
