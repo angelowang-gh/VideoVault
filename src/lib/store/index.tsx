@@ -3,7 +3,7 @@ import { api, isLocalClient, type ProgressMeta } from '../api'
 import { buildSeriesIndex } from '../series'
 import { toast, withSlowHint } from '../../components/ui/toast'
 import { t } from '../i18n'
-import type { Collection, VideoFile, VideoMeta, VideoClassification, VideoTagChanges, SortField, SortDirection, PersonNameConfirmation, WatchState } from '../types'
+import type { Collection, SeriesInfo, VideoFile, VideoMeta, VideoClassification, VideoTagChanges, SortField, SortDirection, PersonNameConfirmation, WatchState } from '../types'
 import type { AppContextType, AppState, DomainPatch, Filters, LibrarySlice, CatalogSlice, ViewSlice, SelectionSlice } from './types'
 import { defaultFilters } from './types'
 import { searchParamsToFilters, searchParamsToViewState, hasQueryCriteria, queryCriteriaToParams } from '../filters-query'
@@ -36,6 +36,41 @@ export type { WatchFilter, Filters } from './types'
 export { isInProgress } from './utils'
 
 const AppContext = createContext<AppContextType | null>(null)
+
+// --- Domain contexts ---
+// The merged AppContext re-renders every consumer on any store change. These
+// narrower contexts exist so per-card leaves — the hundreds of components that
+// need only the tag list or the series index — can subscribe to one domain
+// and sit through unrelated updates (a selection toggle, a member switch,
+// opening settings) without re-rendering at all. `useApp()` keeps its exact
+// behavior for everything else.
+const LibraryContext = createContext<{
+  videos: VideoFile[]
+  seriesInfoByVideoId: Map<string, SeriesInfo>
+} | null>(null)
+const CatalogContext = createContext<CatalogSlice | null>(null)
+const ActionsContext = createContext<StoreActions | null>(null)
+
+// Every action callback in the provider. The update functions and the
+// callbacks themselves are stable (the dependency audit keeps them so), which
+// makes this one memo a stable identity — consumers of ActionsContext never
+// re-render because the store changed.
+type StoreActions = {
+  setFilter: AppContextType['setFilter']
+  applyFilters: AppContextType['applyFilters']
+  clearFilters: AppContextType['clearFilters']
+  setViewMode: AppContextType['setViewMode']
+  setSortField: AppContextType['setSortField']
+  setSortDirection: AppContextType['setSortDirection']
+  setGroupByMonth: AppContextType['setGroupByMonth']
+  setShowSettings: AppContextType['setShowSettings']
+  refreshVideos: AppContextType['refreshVideos']
+  setSelectionMode: AppContextType['setSelectionMode']
+  setSelectedVideoIds: AppContextType['setSelectedVideoIds']
+  saveProgress: AppContextType['saveProgress']
+  setVideoWatched: AppContextType['setVideoWatched']
+  registerVisibleDuplicateVideo: AppContextType['registerVisibleDuplicateVideo']
+}
 
 // Watcher-driven structure refreshes (file add/remove/move) restart the paged
 // library load from page 1, which blanks filtered views until every page
@@ -175,6 +210,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // Series membership is parsed once per video name, not per filter keystroke.
   const seriesIndex = useMemo(() => buildSeriesIndex(state.videos), [state.videos])
   const seriesInfoByVideoId = seriesIndex.infoByVideoId
+  // The library domain's read shape: the rows plus the series map derived
+  // from them alone. Its identity only moves when the rows move.
+  const libraryValue = useMemo(() => ({
+    videos: state.videos,
+    seriesInfoByVideoId,
+  }), [state.videos, seriesInfoByVideoId])
   // Collection views need membership and the stored item order.
   const collectionIndexes = useMemo(() => {
     const membership = new Map<string, Map<string, number>>()
@@ -1038,6 +1079,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // render: the provider's only re-render cause is its own atoms, but the
   // memo keeps that guarantee explicit and gives the object a stable identity
   // between changes.
+  const actions = useMemo<StoreActions>(() => ({
+    setFilter, applyFilters, clearFilters, setViewMode, setSortField, setSortDirection, setGroupByMonth, setShowSettings,
+    refreshVideos, setSelectionMode, setSelectedVideoIds, saveProgress, setVideoWatched,
+    registerVisibleDuplicateVideo,
+  }), [
+    setFilter, applyFilters, clearFilters, setViewMode, setSortField, setSortDirection, setGroupByMonth, setShowSettings,
+    refreshVideos, setSelectionMode, setSelectedVideoIds, saveProgress, setVideoWatched,
+    registerVisibleDuplicateVideo,
+  ])
+
   const contextValue = useMemo<AppContextType>(() => ({
     ...state, duplicatesByVideoId, duplicateScan, duplicateError,
     duplicateControlBusy, duplicatePrefixBusy, duplicateScopeBusy, duplicateControlError, setDuplicateScanPaused,
@@ -1077,14 +1128,43 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   ])
 
   return (
-    <AppContext.Provider value={contextValue}>
-      {children}
-    </AppContext.Provider>
+    <ActionsContext.Provider value={actions}>
+      <LibraryContext.Provider value={libraryValue}>
+        <CatalogContext.Provider value={catalog}>
+          <AppContext.Provider value={contextValue}>
+            {children}
+          </AppContext.Provider>
+        </CatalogContext.Provider>
+      </LibraryContext.Provider>
+    </ActionsContext.Provider>
   )
 }
 
 export function useApp() {
   const ctx = useContext(AppContext)
   if (!ctx) throw new Error('useApp must be used within AppProvider')
+  return ctx
+}
+
+// --- Narrow subscriptions ---
+// For per-card leaves and other high-count consumers. Each returns only its
+// domain, so an update to any other domain — selection, settings, member —
+// does not re-render the component at all.
+
+export function useLibraryData() {
+  const ctx = useContext(LibraryContext)
+  if (!ctx) throw new Error('useLibraryData must be used within AppProvider')
+  return ctx
+}
+
+export function useCatalog() {
+  const ctx = useContext(CatalogContext)
+  if (!ctx) throw new Error('useCatalog must be used within AppProvider')
+  return ctx
+}
+
+export function useStoreActions() {
+  const ctx = useContext(ActionsContext)
+  if (!ctx) throw new Error('useStoreActions must be used within AppProvider')
   return ctx
 }

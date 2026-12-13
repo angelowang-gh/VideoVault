@@ -1,6 +1,6 @@
-import { useState, useEffect, useRef, useId } from 'react'
+import { useState, useEffect, useRef, useId, memo } from 'react'
 import { Link } from 'react-router-dom'
-import { useApp } from '@/lib/store'
+import { useApp, useCatalog, useLibraryData } from '@/lib/store'
 import { formatFileSize, cn } from '@/lib/utils'
 import {
   RESOLUTION_OPTIONS, ORIENTATION_OPTIONS, DURATION_OPTIONS, ORIENTATION_LABELS, DURATION_LABELS,
@@ -70,8 +70,12 @@ function RevealFolderButton({ videoId, videoName, variant }: { videoId: string; 
   )
 }
 
-export function VideoCard({ video, nonInteractive = false }: VideoCardProps) {
-  const { tags, seriesInfoByVideoId } = useApp()
+export const VideoCard = memo(function VideoCard({ video, nonInteractive = false }: VideoCardProps) {
+  // Narrow subscriptions: the card is rendered hundreds of times, so it reads
+  // only its two domains — a selection toggle or an opened settings panel
+  // must not re-render every card on the grid.
+  const { tags } = useCatalog()
+  const { seriesInfoByVideoId } = useLibraryData()
   const [showTagDialog, setShowTagDialog] = useState(false)
   const [showShots, setShowShots] = useState(false)
   const device = useVideoDevice(video)
@@ -258,10 +262,11 @@ export function VideoCard({ video, nonInteractive = false }: VideoCardProps) {
       {showShots && <ShotsModal video={video} onClose={() => setShowShots(false)} />}
     </div>
   )
-}
+})
 
 export function VideoListItem({ video, nonInteractive = false }: VideoCardProps) {
-  const { tags, seriesInfoByVideoId } = useApp()
+  const { tags } = useCatalog()
+  const { seriesInfoByVideoId } = useLibraryData()
   const [showTagDialog, setShowTagDialog] = useState(false)
   const [showShots, setShowShots] = useState(false)
   const device = useVideoDevice(video)

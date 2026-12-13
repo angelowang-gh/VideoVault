@@ -1,5 +1,5 @@
-import { useState, useEffect, useRef } from 'react'
-import { useApp } from '@/lib/store'
+import { useState, useEffect, useRef, memo } from 'react'
+import { useStoreActions } from '@/lib/store'
 import type { VideoShot } from '@/lib/types'
 import { FileVideo } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -83,8 +83,10 @@ function preloadShot(url: string): Promise<void> {
   })
 }
 
-export function Thumbnail({ videoId, coverVersion, className }: { videoId: string; coverVersion?: number; className?: string }) {
-  const { registerVisibleDuplicateVideo } = useApp()
+export const Thumbnail = memo(function Thumbnail({ videoId, coverVersion, className }: { videoId: string; coverVersion?: number; className?: string }) {
+  // An action-only subscription: thumbnails render by the dozen, and the
+  // stable actions context means a store data change never re-renders them.
+  const { registerVisibleDuplicateVideo } = useStoreActions()
   const thumbnailUrl = getThumbnailUrl(videoId, coverVersion)
   const [loaded, setLoaded] = useState(() => loadedThumbUrls.has(thumbnailUrl))
   const [failed, setFailed] = useState(() => failedThumbUrls.has(thumbnailUrl))
@@ -291,4 +293,4 @@ export function Thumbnail({ videoId, coverVersion, className }: { videoId: strin
       {!loaded && <div className="h-6 w-6 rounded-full border-2 border-muted-foreground/30 border-t-primary animate-spin" />}
     </div>
   )
-}
+})

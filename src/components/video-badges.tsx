@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
-import { useApp } from '@/lib/store'
+import { useApp, useLibraryData } from '@/lib/store'
 import type { VideoFile } from '@/lib/types'
 import { Star, Copy, FolderOpen, Loader2, Trash2, AlertTriangle } from 'lucide-react'
 import { useConfirm } from './ui/confirm'
@@ -12,7 +12,7 @@ import type { VideoCardProps } from './video-card'
 
 // "S1·E2" chip when the filename carries season/episode markers.
 export function SeriesChip({ video }: { video: VideoFile }) {
-  const { seriesInfoByVideoId } = useApp()
+  const { seriesInfoByVideoId } = useLibraryData()
   const info = seriesInfoByVideoId.get(video.id)
   if (!info) return null
   return (

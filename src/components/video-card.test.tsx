@@ -61,6 +61,10 @@ vi.mock('@/lib/store', () => ({
     videos: [],
     filteredVideos: [],
   }),
+  // The card's narrow subscriptions read their domains directly.
+  useCatalog: () => ({ tags: store.tags }),
+  useLibraryData: () => ({ seriesInfoByVideoId: store.seriesInfoByVideoId }),
+  useStoreActions: () => ({ registerVisibleDuplicateVideo: store.registerVisibleDuplicateVideo }),
 }))
 
 vi.mock('@/lib/api', () => ({

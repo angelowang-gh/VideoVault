@@ -53,7 +53,13 @@ vi.mock('@/lib/api', async importOriginal => {
   }
 })
 
-vi.mock('@/lib/store', () => ({ useApp: () => mocks.state }))
+vi.mock('@/lib/store', () => ({
+  useApp: () => mocks.state,
+  // The card's narrow subscriptions read their domains directly.
+  useCatalog: () => ({ tags: mocks.state.tags ?? [] }),
+  useLibraryData: () => ({ seriesInfoByVideoId: mocks.state.seriesInfoByVideoId ?? new Map() }),
+  useStoreActions: () => ({ registerVisibleDuplicateVideo: vi.fn() }),
+}))
 vi.mock('@/lib/device', () => ({ useVideoDevice: () => mocks.device }))
 vi.mock('@/lib/remux-progress', () => ({
   subscribeRemuxProgress: (id: string, cb: (progress: { percent: number; speed: number | null; running: boolean; error?: string | null }) => void) => {

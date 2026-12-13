@@ -481,6 +481,19 @@
 
 ### Added
 
+- **Cards read the store through domain contexts, and memo skips them when
+  nothing they read moved.** `VideoCard`, `VideoListItem`, `Thumbnail` and the
+  series chip were subscribed to the entire merged context, so a selection
+  toggle or an opened settings panel re-rendered every card on the grid. The
+  provider now also publishes the library, catalog and actions domains as
+  their own contexts (the actions value is stable by construction), with
+  `useLibraryData` / `useCatalog` / `useStoreActions` as the narrow
+  subscriptions; `useApp()` is unchanged for everything else. `VideoCard`,
+  `VideoListItem` and `Thumbnail` are `memo`'d and migrated. Four context
+  tests count real renders: a selection toggle or a watch write leaves the
+  catalog and actions subscribers untouched, opening settings leaves all
+  three untouched, and a parent rerender with identical props renders the
+  memo'd card zero times.
 - **The player page hands its three inline capabilities to dedicated hooks.**
   `video-player.tsx` (1310 lines) still carried subtitle discovery/remembering/
   upload/online-search, the decode-failure escalation ladder (native → lossless
