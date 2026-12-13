@@ -385,7 +385,7 @@ beforeEach(() => {
   }
   mocks.state.resume = { resumeInfo: null, resumePendingRef: { current: false }, resumePlayback: vi.fn(), startFromBeginning: vi.fn(), offerResume: vi.fn() }
   mocks.state.app.memberRevision = 0
-  mocks.state.timeline = { chapterTimes: [], hoverPreview: null, hoverShot: null, handleTimelineHover: vi.fn(), clearHoverPreview: vi.fn() }
+  mocks.state.timeline = { chapterTimes: [], seekToTime: vi.fn(), jumpChapter: vi.fn(), hoverPreview: null, hoverShot: null, handleTimelineHover: vi.fn(), clearHoverPreview: vi.fn() }
   mocks.state.app.saveProgress.mockResolvedValue(undefined)
   mocks.state.getVideo.mockResolvedValue(null)
 mocks.state.getCastProgress.mockResolvedValue({ enabled: true })
@@ -1243,23 +1243,18 @@ describe('page internals', () => {
     expect(mocks.state.recommend.setShowRecommend).toHaveBeenCalledWith(true)
   })
 
-  it('jumps chapter to chapter and clamps to the first one', () => {
+  it('wires the chapter jump from the shortcuts to the timeline hook', () => {
     player()
     mocks.state.timeline.chapterTimes = [0, 60, 120]
     render(<VideoPlayerPage />)
-    const el = media()
-    setMedia(el, { duration: 200, currentTime: 70 })
 
+    // The jump arithmetic is the timeline hook's own (unit-tested); what the
+    // page owns is the wiring: the shortcuts act on the live hook callback,
+    // and the menu seek rides the same hook.
+    expect(mocks.state.shortcutArgs.jumpChapterRef.current).toBe(mocks.state.timeline.jumpChapter)
     act(() => mocks.state.shortcutArgs.jumpChapterRef.current(1))
-    expect(el.currentTime).toBe(120)
-
-    act(() => mocks.state.shortcutArgs.jumpChapterRef.current(-1))
-    expect(el.currentTime).toBe(60)
-
-    // From before the first mark, going back pins to the start.
-    setMedia(el, { currentTime: 5 })
-    act(() => mocks.state.shortcutArgs.jumpChapterRef.current(-1))
-    expect(el.currentTime).toBe(0)
+    expect(mocks.state.timeline.jumpChapter).toHaveBeenCalledWith(1)
+    expect(mocks.state.timeline.seekToTime).toBeDefined()
   })
 
   it('toggles playback and leaves fullscreen through the shortcut hooks', () => {

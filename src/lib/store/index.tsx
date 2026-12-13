@@ -51,6 +51,7 @@ const LibraryContext = createContext<{
 const CatalogContext = createContext<CatalogSlice | null>(null)
 const ViewContext = createContext<ViewSlice | null>(null)
 const SelectionContext = createContext<SelectionSlice | null>(null)
+const MemberContext = createContext<number | null>(null)
 const ActionsContext = createContext<StoreActions | null>(null)
 
 // Every action callback in the provider. The update functions and the
@@ -72,6 +73,7 @@ type StoreActions = {
   setSelectedVideoIds: AppContextType['setSelectedVideoIds']
   saveProgress: AppContextType['saveProgress']
   setVideoWatched: AppContextType['setVideoWatched']
+  clearWatchHistory: AppContextType['clearWatchHistory']
   batchUpdateMeta: AppContextType['batchUpdateMeta']
   batchUpdateTags: AppContextType['batchUpdateTags']
   deleteVideos: AppContextType['deleteVideos']
@@ -1093,6 +1095,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const actions = useMemo<StoreActions>(() => ({
     setFilter, applyFilters, clearFilters, setViewMode, setSortField, setSortDirection, setGroupByMonth, setShowSettings,
     refreshVideos, loadMoreVideos, setSelectionMode, setSelectedVideoIds, saveProgress, setVideoWatched,
+    clearWatchHistory,
     batchUpdateMeta, batchUpdateTags, deleteVideos, moveVideos,
     createCollection, addToCollection,
     setShuffleSeed, reshuffle,
@@ -1100,6 +1103,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }), [
     setFilter, applyFilters, clearFilters, setViewMode, setSortField, setSortDirection, setGroupByMonth, setShowSettings,
     refreshVideos, loadMoreVideos, setSelectionMode, setSelectedVideoIds, saveProgress, setVideoWatched,
+    clearWatchHistory,
     batchUpdateMeta, batchUpdateTags, deleteVideos, moveVideos,
     createCollection, addToCollection,
     setShuffleSeed, reshuffle,
@@ -1150,9 +1154,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         <CatalogContext.Provider value={catalog}>
           <ViewContext.Provider value={viewPrefs}>
             <SelectionContext.Provider value={selection}>
-              <AppContext.Provider value={contextValue}>
-                {children}
-              </AppContext.Provider>
+              <MemberContext.Provider value={memberRevision}>
+                <AppContext.Provider value={contextValue}>
+                  {children}
+                </AppContext.Provider>
+              </MemberContext.Provider>
             </SelectionContext.Provider>
           </ViewContext.Provider>
         </CatalogContext.Provider>
@@ -1199,5 +1205,11 @@ export function useSelection() {
 export function useStoreActions() {
   const ctx = useContext(ActionsContext)
   if (!ctx) throw new Error('useStoreActions must be used within AppProvider')
+  return ctx
+}
+
+export function useMemberRevision() {
+  const ctx = useContext(MemberContext)
+  if (ctx === null) throw new Error('useMemberRevision must be used within AppProvider')
   return ctx
 }

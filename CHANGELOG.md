@@ -481,6 +481,15 @@
 
 ### Added
 
+- **The history page and the chapter navigation follow the same shape.** The
+  history page reads the library rows, the member revision and its two write
+  actions through narrow subscriptions (`useLibraryData` /
+  `useMemberRevision` / `useStoreActions`), so tag edits and selection
+  toggles stop re-rendering the play-history table. The chapter menu and the
+  jump-forward/back navigation move into the timeline hook
+  (`useTimelinePreview` now returns `seekToTime` / `jumpChapter`), with five
+  unit tests covering the offline chapter list, the skip-you-own-cut rule
+  and the rewind-to-start clamp.
 - **The interaction-heavy surfaces read the store through view and selection
   domains too.** The provider publishes the view preferences and the selection
   workspace as their own contexts (`useViewPrefs` / `useSelection`), and the

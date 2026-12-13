@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { RefObject, MouseEvent as ReactMouseEvent } from 'react'
 import { api } from '@/lib/api'
 import type { VideoShot } from '@/lib/types'
@@ -117,5 +117,27 @@ export function useTimelinePreview(
   }, [shots, offlineChapterTimes])
   const hoverShot = hoverPreview && shots ? nearestShot(shots, hoverPreview.time) : null
 
-  return { chapterTimes, hoverPreview, hoverShot, handleTimelineHover, clearHoverPreview }
+  const seekToTime = useCallback((time: number) => {
+    const el = videoRef.current
+    if (!el) return
+    try { el.currentTime = time } catch { /* metadata not ready */ }
+  }, [videoRef])
+
+  // Jump to the previous/next chapter cut. A "next" must be at least one
+  // second ahead (a jump landing exactly on a cut would find itself there);
+  // a "previous" before the first cut rewinds to the start.
+  const jumpChapter = useCallback((dir: 1 | -1) => {
+    const el = videoRef.current
+    if (!el || chapterTimes.length === 0) return
+    const current = el.currentTime
+    if (dir === 1) {
+      const next = chapterTimes.find(time => time > current + 1)
+      if (next !== undefined) seekToTime(next)
+    } else {
+      const prev = [...chapterTimes].reverse().find(time => time < current - 1)
+      seekToTime(prev ?? 0)
+    }
+  }, [chapterTimes, seekToTime, videoRef])
+
+  return { chapterTimes, seekToTime, jumpChapter, hoverPreview, hoverShot, handleTimelineHover, clearHoverPreview }
 }

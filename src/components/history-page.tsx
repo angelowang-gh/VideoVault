@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { useApp } from '@/lib/store'
+import { useLibraryData, useMemberRevision, useStoreActions } from '@/lib/store'
 import { api, isLocalClient } from '@/lib/api'
 import { formatFileSize, formatDuration } from '@/lib/utils'
 import type { VideoFile, PlayStats, WatchHistoryEntry } from '@/lib/types'
@@ -22,7 +22,11 @@ function formatTotalDuration(seconds: number): string {
 }
 
 export function HistoryPage() {
-  const { videos, clearWatchHistory, setVideoWatched, memberRevision } = useApp()
+  // Library rows, the member revision and two write actions — each its own
+  // subscription, so a tag edit or a selection toggle never re-renders this page.
+  const { videos } = useLibraryData()
+  const memberRevision = useMemberRevision()
+  const { clearWatchHistory, setVideoWatched } = useStoreActions()
   const { confirm, dialog } = useConfirm()
   const [busy, setBusy] = useState(false)
   const [statsBusy, setStatsBusy] = useState(false)

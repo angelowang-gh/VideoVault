@@ -442,25 +442,10 @@ export function VideoPlayerPage() {
     setUpNext(null)
   }, [id, setShowRecommend, setRecommendList, setUpNext])
 
-  const { chapterTimes, hoverPreview, hoverShot, handleTimelineHover, clearHoverPreview } = useTimelinePreview(videoId, videoRef, isOfflinePlayback ? (offlineMeta?.chapters ?? null) : undefined)
-
-  const seekToTime = (time: number) => {
-    const el = videoRef.current
-    if (!el) return
-    try { el.currentTime = time } catch { /* metadata not ready */ }
-  }
-  const jumpChapter = (dir: 1 | -1) => {
-    const el = videoRef.current
-    if (!el || chapterTimes.length === 0) return
-    const current = el.currentTime
-    if (dir === 1) {
-      const next = chapterTimes.find(time => time > current + 1)
-      if (next !== undefined) seekToTime(next)
-    } else {
-      const prev = [...chapterTimes].reverse().find(time => time < current - 1)
-      seekToTime(prev ?? 0)
-    }
-  }
+  // Chapters ride with the timeline hook: the scene-cut times drive both the
+  // chapter menu and the jump-forward/back navigation (shared with the
+  // keyboard shortcuts through the ref the shortcuts hook reads).
+  const { chapterTimes, seekToTime, jumpChapter, hoverPreview, hoverShot, handleTimelineHover, clearHoverPreview } = useTimelinePreview(videoId, videoRef, isOfflinePlayback ? (offlineMeta?.chapters ?? null) : undefined)
   const jumpChapterRef = useRef(jumpChapter)
   jumpChapterRef.current = jumpChapter
 

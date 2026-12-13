@@ -19,11 +19,19 @@ const mocks = vi.hoisted(() => ({
 
 const state = {
   videos: [] as VideoFile[],
+  memberRevision: 0,
   clearWatchHistory: mocks.clearWatchHistory,
   setVideoWatched: mocks.setVideoWatched,
 }
 
-vi.mock('@/lib/store', () => ({ useApp: () => state }))
+vi.mock('@/lib/store', () => ({
+  useApp: () => state,
+  // The history page reads the library rows, the member revision and two
+  // actions through narrow subscriptions.
+  useLibraryData: () => ({ videos: state.videos }),
+  useMemberRevision: () => state.memberRevision,
+  useStoreActions: () => ({ clearWatchHistory: state.clearWatchHistory, setVideoWatched: state.setVideoWatched }),
+}))
 vi.mock('@/lib/api', () => ({
   api: {
     getWatchStats: mocks.getWatchStats,
