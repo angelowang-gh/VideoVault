@@ -46,12 +46,18 @@ const AppContext = createContext<AppContextType | null>(null)
 // behavior for everything else.
 const LibraryContext = createContext<{
   videos: VideoFile[]
+  loading: boolean
+  videosFullyLoaded: boolean
   seriesInfoByVideoId: Map<string, SeriesInfo>
 } | null>(null)
 const CatalogContext = createContext<CatalogSlice | null>(null)
 const ViewContext = createContext<ViewSlice | null>(null)
 const SelectionContext = createContext<SelectionSlice | null>(null)
 const MemberContext = createContext<number | null>(null)
+// computeView's output: every counter the sidebar renders and the grid's
+// filtered list. Its input deliberately excludes selection, settings and the
+// member revision, so the identity holds across exactly those updates.
+const DerivedContext = createContext<ReturnType<typeof computeView> | null>(null)
 const ActionsContext = createContext<StoreActions | null>(null)
 
 // Every action callback in the provider. The update functions and the
@@ -78,6 +84,7 @@ type StoreActions = {
   batchUpdateTags: AppContextType['batchUpdateTags']
   deleteVideos: AppContextType['deleteVideos']
   moveVideos: AppContextType['moveVideos']
+  addScanPath: AppContextType['addScanPath']
   createCollection: AppContextType['createCollection']
   addToCollection: AppContextType['addToCollection']
   setShuffleSeed: AppContextType['setShuffleSeed']
@@ -223,12 +230,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // Series membership is parsed once per video name, not per filter keystroke.
   const seriesIndex = useMemo(() => buildSeriesIndex(state.videos), [state.videos])
   const seriesInfoByVideoId = seriesIndex.infoByVideoId
-  // The library domain's read shape: the rows plus the series map derived
-  // from them alone. Its identity only moves when the rows move.
+  // The library domain's read shape: the rows, their loading envelope, and
+  // the series map derived from the rows alone. Its identity only moves when
+  // the rows move.
   const libraryValue = useMemo(() => ({
     videos: state.videos,
+    loading: library.loading,
+    videosFullyLoaded: library.videosFullyLoaded,
     seriesInfoByVideoId,
-  }), [state.videos, seriesInfoByVideoId])
+  }), [state.videos, library.loading, library.videosFullyLoaded, seriesInfoByVideoId])
   // Collection views need membership and the stored item order.
   const collectionIndexes = useMemo(() => {
     const membership = new Map<string, Map<string, number>>()
@@ -1069,16 +1079,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await refreshFaces()
   }, [refreshFaces])
 
-  const view = computeView({
-    state,
+  const view = useMemo(() => computeView({
+    videos: library.videos,
+    videosFullyLoaded: library.videosFullyLoaded,
+    queryTotal: library.queryTotal,
+    libraryCounts: library.libraryCounts,
+    scanPaths: catalog.scanPaths,
+    collections: catalog.collections,
+    filters: viewPrefs.filters,
+    sortField: viewPrefs.sortField,
+    sortDirection: viewPrefs.sortDirection,
+    shuffleSeed: viewPrefs.shuffleSeed,
     filtered,
     duplicatesByVideoId,
     collectionIndexes,
     seriesInfoByVideoId,
     queryActive,
-    seriesLibraryCounts: state.libraryCounts?.seriesCounts ?? null,
+    seriesLibraryCounts: library.libraryCounts?.seriesCounts ?? null,
     seriesGroups: seriesIndex.groups.map(group => ({ key: group.key, name: group.name, count: group.episodes.length })),
-  })
+  }), [library, catalog, viewPrefs, filtered, duplicatesByVideoId, collectionIndexes, seriesInfoByVideoId, queryActive, seriesIndex])
 
   const setShuffleSeed = useCallback((seed: number | null) => updateView(() => ({
     shuffleSeed: seed,
@@ -1097,7 +1116,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     refreshVideos, loadMoreVideos, setSelectionMode, setSelectedVideoIds, saveProgress, setVideoWatched,
     clearWatchHistory,
     batchUpdateMeta, batchUpdateTags, deleteVideos, moveVideos,
-    createCollection, addToCollection,
+    createCollection, addToCollection, addScanPath,
     setShuffleSeed, reshuffle,
     registerVisibleDuplicateVideo,
   }), [
@@ -1105,7 +1124,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     refreshVideos, loadMoreVideos, setSelectionMode, setSelectedVideoIds, saveProgress, setVideoWatched,
     clearWatchHistory,
     batchUpdateMeta, batchUpdateTags, deleteVideos, moveVideos,
-    createCollection, addToCollection,
+    createCollection, addToCollection, addScanPath,
     setShuffleSeed, reshuffle,
     registerVisibleDuplicateVideo,
   ])
@@ -1155,9 +1174,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           <ViewContext.Provider value={viewPrefs}>
             <SelectionContext.Provider value={selection}>
               <MemberContext.Provider value={memberRevision}>
-                <AppContext.Provider value={contextValue}>
-                  {children}
-                </AppContext.Provider>
+                <DerivedContext.Provider value={view}>
+                  <AppContext.Provider value={contextValue}>
+                    {children}
+                  </AppContext.Provider>
+                </DerivedContext.Provider>
               </MemberContext.Provider>
             </SelectionContext.Provider>
           </ViewContext.Provider>
@@ -1211,5 +1232,11 @@ export function useStoreActions() {
 export function useMemberRevision() {
   const ctx = useContext(MemberContext)
   if (ctx === null) throw new Error('useMemberRevision must be used within AppProvider')
+  return ctx
+}
+
+export function useDerived() {
+  const ctx = useContext(DerivedContext)
+  if (!ctx) throw new Error('useDerived must be used within AppProvider')
   return ctx
 }

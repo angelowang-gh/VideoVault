@@ -48,6 +48,30 @@ vi.mock('@/lib/store', () => ({
     setViewMode: vi.fn(),
     refreshVideos: vi.fn().mockResolvedValue(undefined),
   }),
+  // The grid reads each domain through its own narrow subscription.
+  useViewPrefs: () => ({
+    filters: state.filters,
+    viewMode: state.viewMode,
+    sortField: state.sortField,
+    sortDirection: state.sortDirection,
+    groupByMonth: state.groupByMonth,
+    shuffleSeed: state.shuffleSeed,
+  }),
+  useCatalog: () => ({ tags: state.tags, scanPaths: state.scanPaths }),
+  useSelection: () => ({ selectionMode: state.selectionMode, selectedVideoIds: state.selectedVideoIds }),
+  useLibraryData: () => ({ loading: state.loading, videosFullyLoaded: state.videosFullyLoaded }),
+  useDerived: () => ({
+    filteredVideos: state.filteredVideos,
+    monthCounts: state.monthCounts,
+  }),
+  useStoreActions: () => ({
+    setSortField: state.setSortField,
+    setSortDirection: state.setSortDirection,
+    setGroupByMonth: state.setGroupByMonth,
+    setSelectedVideoIds: state.setSelectedVideoIds,
+    loadMoreVideos: state.loadMoreVideos,
+    addScanPath: state.addScanPath,
+  }),
 }))
 
 vi.mock('./video-card', () => ({

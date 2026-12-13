@@ -1,8 +1,8 @@
-import type { Filters, AppState } from './types'
+import type { Filters } from './types'
 import { yearOf, isInProgress } from './utils'
 import { getPinyinKeys } from '../pinyin'
 import { parseSearchQuery, ratingMatches } from '../search-query'
-import type { VideoFile } from '../types'
+import type { Collection, LibraryCounts, SortField, SortDirection, VideoFile } from '../types'
 
 // Mirrors the grid's month grouping and the server's aggregate key format, so
 // a month header can be labelled with a library-wide count.
@@ -15,7 +15,7 @@ function monthKeyOf(timestamp: number): string {
 interface FilterInput {
   videos: VideoFile[]
   filters: Filters
-  faceClusters: AppState['faceClusters']
+  faceClusters: import('../types').FaceClusterInfo[]
   /** Tag id → name, for searching beyond the filename. */
   tagNamesById: Record<string, string>
   seriesInfoByVideoId: Map<string, import('../types').SeriesInfo>
@@ -97,7 +97,21 @@ export function filterVideos({ videos, filters, faceClusters, tagNamesById, seri
 }
 
 export interface ViewInput {
-  state: AppState
+  // The narrow fields computeView actually reads — view preferences, the
+  // library envelope and two catalog lists. Selection, settings and the
+  // member revision are deliberately absent: the derived value's identity
+  // must not move when those change, or every derived consumer (the sidebar
+  // census, the grid) would re-render on a selection toggle.
+  videos: VideoFile[]
+  videosFullyLoaded: boolean
+  queryTotal: number | null
+  libraryCounts?: LibraryCounts | null
+  scanPaths: string[]
+  collections: Collection[]
+  filters: Filters
+  sortField: SortField
+  sortDirection: SortDirection
+  shuffleSeed: number | null
   filtered: VideoFile[]
   duplicatesByVideoId: Record<string, VideoFile[]>
   collectionIndexes: Map<string, Map<string, number>>
@@ -114,8 +128,7 @@ export interface ViewInput {
 // The result half of the view: watch/duplicate sub-filters, sorting, shuffle
 // and every counter the sidebar facets render. Runs per render on purpose —
 // the counters are cheap and the state they read changes often.
-export function computeView({ state, filtered, duplicatesByVideoId, collectionIndexes, seriesInfoByVideoId, queryActive, seriesLibraryCounts, seriesGroups }: ViewInput) {
-  const { filters } = state
+export function computeView({ videos, videosFullyLoaded, queryTotal, libraryCounts, scanPaths, collections, filters, sortField, sortDirection, shuffleSeed, filtered, duplicatesByVideoId, collectionIndexes, seriesInfoByVideoId, queryActive, seriesLibraryCounts, seriesGroups }: ViewInput) {
   const yearDuplicateCounts: Record<string, number> = {}
   for (const video of filtered) {
     if (!duplicatesByVideoId[video.id]) continue
@@ -130,13 +143,12 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
   const displayed = filters.watchFilter === null ? duplicateViewed : duplicateViewed
     .filter(video => filters.watchFilter === 'continue' ? isInProgress(video) : !!video.watch)
     .sort((a, b) => (b.watch?.lastPlayedAt ?? 0) - (a.watch?.lastPlayedAt ?? 0))
-  const { sortField, sortDirection } = state
   // The random order is produced by the server over the WHOLE filtered scope
   // (a hash of the seed against every matching id). The window the client
   // holds is already in that order, so it must not be re-sorted or shuffled
   // again — doing so would only reshuffle the loaded page, which is exactly
   // the bug the server-side shuffle replaces.
-  const shuffleActive = state.shuffleSeed !== null
+  const shuffleActive = shuffleSeed !== null
   let ordered = filters.watchFilter !== null || shuffleActive
     ? displayed
     : sortField === 'default' ? displayed : [...displayed].sort((a, b) => {
@@ -194,7 +206,7 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
   // aggregates describe the whole library; once it has, the local loop is both
   // exact and reactive to edits that do not trigger a refresh. In query mode
   // the window never becomes the library, so the server census always wins.
-  const counts = (state.videosFullyLoaded && !queryActive) ? null : state.libraryCounts
+  const counts = (videosFullyLoaded && !queryActive) ? null : libraryCounts
 
   if (counts) {
     Object.assign(resolutionCounts, counts.resolutionCounts)
@@ -211,7 +223,7 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
     Object.assign(codecCounts, counts.codecCounts)
     favoriteCount = counts.favoriteCount
   } else {
-    for (const v of state.videos) {
+    for (const v of videos) {
       const year = yearOf(v.lastModified)
       yearCounts[year] = (yearCounts[year] || 0) + 1
       const month = monthKeyOf(v.lastModified)
@@ -226,7 +238,7 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
       for (const tid of v.tagIds) tagCounts[tid] = (tagCounts[tid] || 0) + 1
       if (v.meta.codec) codecCounts[v.meta.codec] = (codecCounts[v.meta.codec] || 0) + 1
       if (v.meta.favorite) favoriteCount++
-      for (const sp of state.scanPaths) {
+      for (const sp of scanPaths) {
         if (v.path.startsWith(sp)) { pathCounts[sp] = (pathCounts[sp] || 0) + 1; break }
       }
     }
@@ -235,14 +247,14 @@ export function computeView({ state, filtered, duplicatesByVideoId, collectionIn
   // The grid header counts the FILTERED set: in query mode that is the
   // server's filtered total (the window is not the whole result), otherwise
   // the full-library census / local rows as before.
-  const totalCount = queryActive ? (state.queryTotal ?? 0) : counts ? counts.total : state.videos.length
-  const continueCount = counts ? counts.continueCount : state.videos.filter(isInProgress).length
-  const recentCount = counts ? counts.recentCount : state.videos.filter(v => v.watch !== null).length
+  const totalCount = queryActive ? (queryTotal ?? 0) : counts ? counts.total : videos.length
+  const continueCount = counts ? counts.continueCount : videos.filter(isInProgress).length
+  const recentCount = counts ? counts.recentCount : videos.filter(v => v.watch !== null).length
 
   // Playlist length is membership, not "how many of my loaded rows are in it",
   // so it reacts to add/remove immediately without a library refresh.
   const collectionCounts: Record<string, number> = {}
-  for (const collection of state.collections) {
+  for (const collection of collections) {
     collectionCounts[collection.id] = collection.items.length
   }
 

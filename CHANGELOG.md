@@ -481,6 +481,17 @@
 
 ### Added
 
+- **The derived view is its own context, and the grid and sidebar read it
+  instead of the whole store.** `computeView` now takes the narrow fields it
+  actually reads (view preferences, the library envelope, two catalog lists)
+  instead of the entire state, and the provider publishes its output as
+  `useDerived()`. The grid and the sidebar — the two components that render
+  from the census — migrate to it plus their other domains, so a selection
+  toggle, an opened settings panel and a member switch no longer re-render
+  the census facets or the grid shell. `addScanPath` joins the stable
+  actions. Render-count tests pin the isolation: a filter keystroke moves
+  only the view domain; a watch write moves library and derived but not
+  catalog, selection, actions or the member revision.
 - **The history page and the chapter navigation follow the same shape.** The
   history page reads the library rows, the member revision and its two write
   actions through narrow subscriptions (`useLibraryData` /

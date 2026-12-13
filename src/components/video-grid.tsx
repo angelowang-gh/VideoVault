@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent, UIEvent } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { useApp } from '@/lib/store'
+import { useCatalog, useDerived, useLibraryData, useSelection, useStoreActions, useViewPrefs } from '@/lib/store'
 import { defaultFilters } from '@/lib/store/types'
 import type { Filters } from '@/lib/store/types'
 import { hasQueryCriteria } from '@/lib/filters-query'
@@ -114,13 +114,17 @@ function estimateRowSize(row: GridRow, cols: number, listWidth: number): number 
 }
 
 export function VideoGrid() {
+  // Every domain the grid renders from, each its own subscription: a watch
+  // write moves the library atom (new row objects) but not the view; a
+  // selection toggle moves neither the rows nor the filters.
+  const { filteredVideos, monthCounts } = useDerived()
+  const { filters, viewMode, sortField, sortDirection, groupByMonth, shuffleSeed } = useViewPrefs()
+  const { tags, scanPaths } = useCatalog()
+  const { selectionMode, selectedVideoIds } = useSelection()
+  const { loading, videosFullyLoaded } = useLibraryData()
   const {
-    filteredVideos, viewMode, loading, filters, tags, scanPaths,
-    sortField, sortDirection, setSortField, setSortDirection,
-    groupByMonth, setGroupByMonth, shuffleSeed,
-    selectionMode, selectedVideoIds, setSelectedVideoIds,
-    addScanPath, videosFullyLoaded, loadMoreVideos, monthCounts,
-  } = useApp()
+    setSortField, setSortDirection, setGroupByMonth, setSelectedVideoIds, loadMoreVideos, addScanPath,
+  } = useStoreActions()
   const [collapsedMonths, setCollapsedMonths] = useState<Set<string>>(new Set())
   const [listWidth, setListWidth] = useState(0)
   const openSettings = useOpenSettings()

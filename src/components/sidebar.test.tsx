@@ -37,7 +37,42 @@ const store = vi.hoisted(() => ({
   setShowSettings: vi.fn(),
 }))
 
-vi.mock('@/lib/store', () => ({ useApp: () => store }))
+vi.mock('@/lib/store', () => ({
+  useApp: () => store,
+  // The sidebar reads the census, the reference lists, the filter set and the
+  // setters through narrow subscriptions.
+  useDerived: () => ({
+    tagCounts: store.tagCounts,
+    collectionCounts: store.collectionCounts,
+    seriesNavGroups: store.seriesNavGroups,
+    resolutionCounts: store.resolutionCounts,
+    orientationCounts: store.orientationCounts,
+    ratingCounts: store.ratingCounts,
+    durationCounts: store.durationCounts,
+    countryCounts: store.countryCounts,
+    sceneCounts: store.sceneCounts,
+    personCounts: store.personCounts,
+    yearCounts: store.yearCounts,
+    yearDuplicateCounts: store.yearDuplicateCounts,
+    codecCounts: store.codecCounts,
+    continueCount: store.continueCount,
+    recentCount: store.recentCount,
+    favoriteCount: store.favoriteCount,
+    totalCount: store.totalCount,
+  }),
+  useCatalog: () => ({
+    scanPaths: store.scanPaths,
+    faceClusters: store.faceClusters,
+    tags: store.tags,
+    collections: store.collections,
+  }),
+  useViewPrefs: () => ({ filters: store.filters }),
+  useStoreActions: () => ({
+    setFilter: store.setFilter,
+    clearFilters: store.clearFilters,
+    setShowSettings: store.setShowSettings,
+  }),
+}))
 vi.mock('./smart-filters', () => ({
   SmartFiltersSection: () => <div data-testid="smart-filters" />,
   SaveSmartFilterButton: () => <button>Save filter</button>,

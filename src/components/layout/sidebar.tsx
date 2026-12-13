@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
-import { useApp, type Filters } from '@/lib/store'
+import { useCatalog, useDerived, useStoreActions, useViewPrefs, type Filters } from '@/lib/store'
 import { RESOLUTION_OPTIONS, ORIENTATION_LABELS, DURATION_OPTIONS, DURATION_LABELS, type Orientation } from '@/lib/types'
 import { Film, FolderOpen, Settings, Monitor, Smartphone, Star, Globe, Clapperboard, Timer, Users,
   ChevronDown, X, Tag, Calendar, Copy, History, Clock, ScanFace, ListVideo, Tv, Heart, PanelLeftClose } from 'lucide-react'
@@ -68,14 +68,22 @@ function StarRating({ value, size = 14 }: { value: number; size?: number }) {
 
 // --- Sidebar ---
 export function Sidebar({ nav, onNavigateToVideos }: { nav?: SidebarNav; onNavigateToVideos?: () => void }) {
+  // The census (derived), the reference lists (catalog), the filter set (view)
+  // and the setters (stable actions) — each its own subscription. The sidebar
+  // re-renders when the data behind a facet moves, and not on selection or
+  // settings changes.
+  const viewPrefs = useViewPrefs()
+  const catalogData = useCatalog()
+  const derived = useDerived()
+  const { setFilter: setFilterOnly, clearFilters: clearFiltersOnly, setShowSettings } = useStoreActions()
+  const { filters } = viewPrefs
+  const { scanPaths, faceClusters, tags, collections } = catalogData
   const {
-    filters, setFilter: setFilterOnly, clearFilters: clearFiltersOnly,
-    setShowSettings, scanPaths, faceClusters, tags, tagCounts,
-    collections, collectionCounts, seriesNavGroups,
+    tagCounts, collectionCounts, seriesNavGroups,
     resolutionCounts, orientationCounts, ratingCounts,
     durationCounts, countryCounts, sceneCounts, personCounts, yearCounts, yearDuplicateCounts,
     continueCount, recentCount, codecCounts, favoriteCount, totalCount,
-  } = useApp()
+  } = derived
   const { mobileOpen, closeMobile } = nav ?? {}
 
   // Every sidebar filter narrows the VIDEO grid. On other tabs the old code
