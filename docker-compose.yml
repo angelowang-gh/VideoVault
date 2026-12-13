@@ -22,7 +22,7 @@ services:
     # compose up -d` reuses an image whose tag already exists locally, so an
     # unchanged tag keeps last version's code running after the checkout moved
     # on. (--build always rebuilds.)
-    image: ${VIDEOVAULT_IMAGE:-videovault:0.3.2}
+    image: ${VIDEOVAULT_IMAGE:-videovault:0.3.3}
     container_name: videovault
     restart: unless-stopped
     # Root by default, on purpose: a bind mount keeps its owner, so the right

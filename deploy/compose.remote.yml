@@ -24,7 +24,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: ${VIDEOVAULT_IMAGE:-videovault:0.3.2}
+    image: ${VIDEOVAULT_IMAGE:-videovault:0.3.3}
     container_name: videovault
     restart: unless-stopped
     user: "${VIDEOVAULT_RUN_AS:-0:0}"

@@ -112,7 +112,10 @@ async function sha256(file) {
 }
 
 const digest = await sha256(zipPath)
-fs.writeFileSync(`${zipPath}.sha256`, `${digest}  ${path.basename(zipPath)}\r\n`)
+// LF, not CRLF: `sha256sum -c` on Git Bash/WSL/Linux treats a CR as part of
+// the filename and fails the check ("no such file"). This sidecar is the one
+// checksum a user may run on any host, so the bytes must be identical there.
+fs.writeFileSync(`${zipPath}.sha256`, `${digest}  ${path.basename(zipPath)}\n`)
 
 // Release notes are the version's CHANGELOG section, read through the same
 // module the GitHub workflow publishes from. A missing section is a release
