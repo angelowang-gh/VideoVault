@@ -1168,23 +1168,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   ])
 
   return (
-    <ActionsContext.Provider value={actions}>
-      <LibraryContext.Provider value={libraryValue}>
-        <CatalogContext.Provider value={catalog}>
-          <ViewContext.Provider value={viewPrefs}>
-            <SelectionContext.Provider value={selection}>
-              <MemberContext.Provider value={memberRevision}>
-                <DerivedContext.Provider value={view}>
-                  <AppContext.Provider value={contextValue}>
+    // The merged context stays the OUTERMOST element: the node:test sandbox
+    // (src/lib/store.test.cjs) mounts the provider and reaches the merged
+    // value through element.type.context on this exact element.
+    <AppContext.Provider value={contextValue}>
+      <ActionsContext.Provider value={actions}>
+        <LibraryContext.Provider value={libraryValue}>
+          <CatalogContext.Provider value={catalog}>
+            <ViewContext.Provider value={viewPrefs}>
+              <SelectionContext.Provider value={selection}>
+                <MemberContext.Provider value={memberRevision}>
+                  <DerivedContext.Provider value={view}>
                     {children}
-                  </AppContext.Provider>
-                </DerivedContext.Provider>
-              </MemberContext.Provider>
-            </SelectionContext.Provider>
-          </ViewContext.Provider>
-        </CatalogContext.Provider>
-      </LibraryContext.Provider>
-    </ActionsContext.Provider>
+                  </DerivedContext.Provider>
+                </MemberContext.Provider>
+              </SelectionContext.Provider>
+            </ViewContext.Provider>
+          </CatalogContext.Provider>
+        </LibraryContext.Provider>
+      </ActionsContext.Provider>
+    </AppContext.Provider>
   )
 }
 

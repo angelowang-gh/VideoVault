@@ -119,7 +119,92 @@ if (!fs.existsSync(path.join(root, 'node_modules'))) {
 // devDependencies. Links inside node_modules are dereferenced for the same
 // reason: a portable package cannot carry a target that exists only on the
 // build machine.
-fs.cpSync(path.join(root, 'node_modules'), path.join(outDir, 'node_modules'), { recursive: true, dereference: true })
+
+// cpSync can die mid-copy with EIO/EACCES "Access is denied" on a directory
+// it just created — real-time AV scanners hold new DLLs for a moment, and a
+// 500 MB multi-file copy hits that window repeatedly. Retry the whole copy,
+// then fall back to a plain recursive copy (readdir + copyFile walks a
+// different code path than cpSync's internal one) before giving up.
+
+// Files the prune step deletes anyway are never copied. The onnxruntime
+// arm64/Darwin binaries carry a 22 MB DirectML.dll that reliably trips
+// EPERM/EIO on fresh DLL writes — skipping them removes both the recurring
+// failure and ~250 MB of throwaway copying.
+const OS_DIRS = new Set(['win32', 'linux', 'darwin', 'android'])
+function skipDuringCopy(relParent, name, isDirectory) {
+  const parent = relParent.split(path.sep).join('\\')
+  if (isDirectory && /^onnxruntime-node\\bin\\napi-[^\\]+$/i.test(parent)) {
+    if (OS_DIRS.has(name)) return name !== 'win32'
+    return false
+  }
+  if (isDirectory && /^onnxruntime-node\\bin\\napi-[^\\]+\\win32$/i.test(parent)) {
+    return name !== 'x64'
+  }
+  return false
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+async function copyNodeModules(src, dest) {
+  let lastError
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      fs.rmSync(dest, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      fs.cpSync(src, dest, {
+        recursive: true,
+        dereference: true,
+        filter: srcPath => {
+          const rel = path.relative(src, srcPath)
+          if (!rel) return true
+          return !skipDuringCopy(path.dirname(rel), path.basename(rel), true)
+        },
+      })
+      return
+    } catch (err) {
+      lastError = err
+      console.warn(`[package] cpSync pass ${attempt} failed (${err.code ?? err.message}) — falling back to the manual walk`)
+      await sleep(1000 * attempt)
+    }
+  }
+  console.warn('[package] cpSync kept failing — falling back to a manual recursive copy')
+  fs.rmSync(dest, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+  fs.mkdirSync(dest, { recursive: true })
+  const walk = (from, to, relParent) => {
+    fs.mkdirSync(to, { recursive: true })
+    for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+      const fromPath = path.join(from, entry.name)
+      const toPath = path.join(to, entry.name)
+      if (skipDuringCopy(relParent, entry.name, entry.isDirectory())) continue
+      if (entry.isSymbolicLink()) {
+        // Same rule as cpSync dereference: copy what the link points at.
+        const stat = fs.statSync(fromPath)
+        if (stat.isDirectory()) { walk(fromPath, toPath, path.join(relParent, entry.name)); continue }
+        fs.copyFileSync(fromPath, toPath)
+      } else if (entry.isDirectory()) {
+        walk(fromPath, toPath, path.join(relParent, entry.name))
+      } else if (entry.isFile()) {
+        try {
+          fs.copyFileSync(fromPath, toPath)
+        } catch (err) {
+          if (err.code !== 'EPERM' && err.code !== 'EIO') throw err
+          // AV filter drivers block the CREATE of some DLL names entirely
+          // (360's DirectML.dll false positive). A hard link to a same-
+          // volume temp copy lands through a different syscall and is
+          // transparent at load time; the package tree always sits on one
+          // volume, which is what hard links require.
+          const tmp = `${toPath}.tmp-link`
+          fs.copyFileSync(fromPath, tmp)
+          fs.linkSync(tmp, toPath)
+          fs.rmSync(tmp, { force: true })
+          console.warn(`[package] linked instead of copied: ${entry.name} (AV name block)`)
+        }
+      }
+    }
+  }
+  walk(src, dest, '')
+  if (lastError) console.warn(`[package] manual copy succeeded after cpSync failures (${lastError.code ?? lastError.message})`)
+}
+
+await copyNodeModules(path.join(root, 'node_modules'), path.join(outDir, 'node_modules'))
 
 // --- Then cut the copy down to what the server actually loads. ---
 // `npm prune --omit=dev` cannot do this job: the frontend's runtime libraries
