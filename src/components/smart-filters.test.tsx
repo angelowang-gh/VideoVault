@@ -36,7 +36,17 @@ vi.mock('@/lib/api', async importOriginal => {
     },
   }
 })
-vi.mock('@/lib/store', () => ({ useApp: () => mocks.state }))
+vi.mock('@/lib/store', () => ({
+  useApp: () => mocks.state,
+  // The filters UI reads the view domain and applies through stable actions.
+  useViewPrefs: () => ({
+    filters: mocks.state.filters,
+    sortField: mocks.state.sortField,
+    sortDirection: mocks.state.sortDirection,
+    shuffleSeed: mocks.state.shuffleSeed,
+  }),
+  useStoreActions: () => ({ applyFilters: mocks.applyFilters }),
+}))
 vi.mock('./ui/toast', () => ({ toast: mocks.toast, toastUndo: mocks.toastUndo }))
 
 function saved(over: Partial<SavedFilterInfo> = {}): SavedFilterInfo {

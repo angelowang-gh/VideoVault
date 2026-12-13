@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, render } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { applyClientContext } from '../api'
-import { AppProvider, useApp, useCatalog, useLibraryData, useStoreActions } from './index'
+import { AppProvider, useApp, useCatalog, useLibraryData, useSelection, useStoreActions, useViewPrefs } from './index'
 
 // The domain contexts exist for the highest-count consumers in the app — the
 // cards. A selection toggle or an opened settings panel must not re-render
@@ -85,6 +85,20 @@ function ActionsProbe() {
   return null
 }
 
+let viewRenders = 0
+function ViewProbe() {
+  useViewPrefs()
+  viewRenders += 1
+  return null
+}
+
+let selectionRenders = 0
+function SelectionProbe() {
+  useSelection()
+  selectionRenders += 1
+  return null
+}
+
 async function mount() {
   render(
     <MemoryRouter>
@@ -93,6 +107,8 @@ async function mount() {
         <CatalogProbe />
         <LibraryProbe />
         <ActionsProbe />
+        <ViewProbe />
+        <SelectionProbe />
       </AppProvider>
     </MemoryRouter>,
   )
@@ -129,6 +145,8 @@ describe('domain contexts', () => {
     catalogRenders = 0
     libraryRenders = 0
     actionsRenders = 0
+    viewRenders = 0
+    selectionRenders = 0
 
     await act(async () => {
       probe.current?.setSelectionMode(true)
@@ -136,12 +154,31 @@ describe('domain contexts', () => {
     })
 
     expect(probe.current?.selectedVideoIds).toEqual(['a'])
-    // Selection lives only in the merged context (no consumer reads it
-    // through a domain), so all three narrow subscribers sit still: no tag
-    // moved, no row moved, and the actions identity is stable.
+    // The selection domain's own subscriber re-renders (its domain moved);
+    // every other narrow subscriber sits still: no tag moved, no row moved,
+    // no filter moved, and the actions identity is stable.
+    expect(selectionRenders).toBeGreaterThan(0)
     expect(catalogRenders).toBe(0)
     expect(actionsRenders).toBe(0)
     expect(libraryRenders).toBe(0)
+    expect(viewRenders).toBe(0)
+  })
+
+  it('a filter keystroke re-renders only the view domain', async () => {
+    await mount()
+    catalogRenders = 0
+    libraryRenders = 0
+    actionsRenders = 0
+    viewRenders = 0
+    selectionRenders = 0
+
+    await act(async () => { probe.current?.setFilter('searchQuery', 'sun') })
+
+    expect(viewRenders).toBeGreaterThan(0)
+    expect(catalogRenders).toBe(0)
+    expect(libraryRenders).toBe(0)
+    expect(selectionRenders).toBe(0)
+    expect(actionsRenders).toBe(0)
   })
 
   it('opening settings re-renders neither library, catalog nor actions subscribers', async () => {
@@ -149,6 +186,8 @@ describe('domain contexts', () => {
     catalogRenders = 0
     libraryRenders = 0
     actionsRenders = 0
+    viewRenders = 0
+    selectionRenders = 0
 
     await act(async () => { probe.current?.setShowSettings(true) })
 
@@ -156,6 +195,8 @@ describe('domain contexts', () => {
     expect(catalogRenders).toBe(0)
     expect(libraryRenders).toBe(0)
     expect(actionsRenders).toBe(0)
+    expect(viewRenders).toBe(0)
+    expect(selectionRenders).toBe(0)
   })
 
   it('a watch write moves the library domain and leaves catalog and actions alone', async () => {

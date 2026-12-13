@@ -24,7 +24,29 @@ vi.mock('@/lib/api', async importOriginal => {
   }
 })
 
-vi.mock('@/lib/store', () => ({ useApp: () => mocks.state }))
+vi.mock('@/lib/store', () => ({
+  useApp: () => ({ videos: mocks.state.videos }),
+  // The selection workspace reads its own domain plus the reference lists.
+  useSelection: () => mocks.state,
+  useCatalog: () => ({
+    tags: mocks.state.tags,
+    countries: mocks.state.countries,
+    scenes: mocks.state.scenes,
+    persons: mocks.state.persons,
+    scanPaths: mocks.state.scanPaths,
+    collections: mocks.state.collections,
+  }),
+  useStoreActions: () => ({
+    setSelectionMode: mocks.state.setSelectionMode,
+    setSelectedVideoIds: mocks.state.setSelectedVideoIds,
+    batchUpdateMeta: mocks.state.batchUpdateMeta,
+    batchUpdateTags: mocks.state.batchUpdateTags,
+    deleteVideos: mocks.state.deleteVideos,
+    moveVideos: mocks.state.moveVideos,
+    createCollection: mocks.state.createCollection,
+    addToCollection: mocks.state.addToCollection,
+  }),
+}))
 vi.mock('./ui/confirm', () => ({ useConfirm: () => ({ confirm: mocks.confirm, dialog: null }) }))
 vi.mock('./ui/toast', () => ({ toast: mocks.toast }))
 vi.mock('./meta-suggest-dialog', () => ({

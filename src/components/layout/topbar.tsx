@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
 import { Search, Grid3X3, List, RefreshCw, Plus, HelpCircle, CheckSquare, Shuffle, X, Menu, PanelLeft } from 'lucide-react'
-import { useApp } from '@/lib/store'
+import { useSelection, useStoreActions, useViewPrefs } from '@/lib/store'
 import { Button } from '../ui/button'
 import { ShortcutsDialog } from '../shortcuts-dialog'
 import { ProfileSwitcher } from '../profile-switcher'
@@ -10,7 +10,15 @@ import type { SidebarNav } from './use-sidebar-nav'
 
 // --- TopBar ---
 export function TopBar({ nav }: { nav?: SidebarNav }) {
-  const { filters, setFilter, viewMode, setViewMode, refreshVideos, setShowSettings, selectionMode, setSelectionMode, setSelectedVideoIds, shuffleSeed, setShuffleSeed, reshuffle } = useApp()
+  // Interaction-heavy surface: it reads the view domain (what the user is
+  // looking at) and the selection domain, plus stable actions — a library
+  // write or a member switch must not re-render the search box.
+  const viewPrefs = useViewPrefs()
+  const selection = useSelection()
+  const actions = useStoreActions()
+  const { filters, viewMode, shuffleSeed } = viewPrefs
+  const { selectionMode } = selection
+  const { setFilter, setViewMode, refreshVideos, setSelectionMode, setSelectedVideoIds, setShuffleSeed, reshuffle, setShowSettings } = actions
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [showHelp, setShowHelp] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)

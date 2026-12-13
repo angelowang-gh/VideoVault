@@ -23,7 +23,22 @@ const mocks = vi.hoisted(() => ({
   reshuffle: vi.fn(),
 }))
 
-vi.mock('@/lib/store', () => ({ useApp: () => mocks }))
+vi.mock('@/lib/store', () => ({
+  useApp: () => ({ setShowSettings: mocks.setShowSettings }),
+  // The bar reads the view and selection domains through narrow hooks.
+  useViewPrefs: () => ({ filters: mocks.filters, viewMode: mocks.viewMode, shuffleSeed: mocks.shuffleSeed }),
+  useSelection: () => ({ selectionMode: mocks.selectionMode }),
+  useStoreActions: () => ({
+    refreshVideos: mocks.refreshVideos,
+    setFilter: mocks.setFilter,
+    setViewMode: mocks.setViewMode,
+    setShowSettings: mocks.setShowSettings,
+    setSelectionMode: mocks.setSelectionMode,
+    setSelectedVideoIds: mocks.setSelectedVideoIds,
+    setShuffleSeed: mocks.setShuffleSeed,
+    reshuffle: mocks.reshuffle,
+  }),
+}))
 vi.mock('@/lib/api', () => ({ get canManage() { return () => mocks.canManage } }))
 vi.mock('../shortcuts-dialog', () => ({
   ShortcutsDialog: ({ open, onClose }: { open: boolean; onClose: () => void }) =>

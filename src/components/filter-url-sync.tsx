@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { useApp } from '@/lib/store'
+import { useStoreActions, useViewPrefs } from '@/lib/store'
 import { filtersToSearchParams, searchParamsToFilters, searchParamsToViewState } from '@/lib/filters-query'
 
 // Two-way sync between the store's filter state and the URL query string:
@@ -13,10 +13,12 @@ import { filtersToSearchParams, searchParamsToFilters, searchParamsToViewState }
 // refresh silently fell back to the default order, so "shuffle" and "list view"
 // could not be shared or restored.
 export function FilterUrlSync() {
+  // Pure view-domain consumer: the URL mirrors what the user is looking at.
+  const viewPrefs = useViewPrefs()
   const {
-    filters, applyFilters, sortField, sortDirection, viewMode, groupByMonth, shuffleSeed,
-    setSortField, setSortDirection, setViewMode, setGroupByMonth, setShuffleSeed,
-  } = useApp()
+    applyFilters, setSortField, setSortDirection, setViewMode, setGroupByMonth, setShuffleSeed,
+  } = useStoreActions()
+  const { filters, sortField, sortDirection, viewMode, groupByMonth, shuffleSeed } = viewPrefs
   const [searchParams, setSearchParams] = useSearchParams()
   const lastWritten = useRef<string | null>(null)
 

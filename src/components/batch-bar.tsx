@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { useApp } from '@/lib/store'
+import { useApp, useCatalog, useSelection, useStoreActions } from '@/lib/store'
 import { ApiError } from '@/lib/api'
 import { api, isLocalClient } from '@/lib/api'
 import { CheckSquare, Tag, Star, X, Loader2, FolderInput, Trash2, BookmarkPlus, Sparkles, MonitorPlay } from 'lucide-react'
@@ -14,11 +14,18 @@ import type { VideoFile, VideoClassification, VideoMeta } from '@/lib/types'
 
 export function BatchActionBar() {
   const { t } = useI18n()
+  // The selection workspace reads its own domain plus the reference lists and
+  // stable actions. Only `videos` still comes from the merged context (the
+  // convert action filters it by codec).
+  const selection = useSelection()
+  const catalog = useCatalog()
   const {
-    selectionMode, selectedVideoIds, setSelectedVideoIds, setSelectionMode,
-    batchUpdateMeta, batchUpdateTags, tags, countries, scenes, persons,
-    scanPaths, deleteVideos, moveVideos, videos,
-  } = useApp()
+    setSelectionMode, setSelectedVideoIds, batchUpdateMeta, batchUpdateTags,
+    deleteVideos, moveVideos,
+  } = useStoreActions()
+  const { videos } = useApp()
+  const { selectionMode, selectedVideoIds } = selection
+  const { tags, countries, scenes, persons, scanPaths } = catalog
   const { confirm, dialog } = useConfirm()
   const [showTagDialog, setShowTagDialog] = useState(false)
   const [showMoveDialog, setShowMoveDialog] = useState(false)
@@ -284,7 +291,8 @@ function BatchCollectionDialog({ count, videoIds, onClose, onDone }: {
   onClose: () => void
   onDone: () => void
 }) {
-  const { collections, addToCollection, createCollection } = useApp()
+  const { collections } = useCatalog()
+  const { addToCollection, createCollection } = useStoreActions()
   const { t } = useI18n()
   const { confirm, dialog } = useConfirm()
   const dialogRef = useNativeModal()
@@ -389,7 +397,7 @@ function BatchMoveDialog({ count, scanPaths, busy, onClose, onSubmit }: {
   const { confirm, dialog } = useConfirm()
   const { t } = useI18n()
   const dialogRef = useNativeModal()
-  const moveProgress = useApp().moveProgress
+  const moveProgress = useSelection().moveProgress
   const [target, setTarget] = useState('')
 
   const submit = async () => {

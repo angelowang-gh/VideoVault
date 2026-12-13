@@ -4,7 +4,7 @@ import type { SavedFilterInfo } from '@/lib/types'
 import { searchParamsToFilters, hasQueryCriteria, queryCriteriaToParams } from '@/lib/filters-query'
 import type { Filters } from '@/lib/store/types'
 import type { SortField, SortDirection } from '@/lib/types'
-import { useApp } from '@/lib/store'
+import { useStoreActions, useViewPrefs } from '@/lib/store'
 import { toast, toastUndo } from './ui/toast'
 import { Bookmark, Plus, Trash2, Pencil } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -22,7 +22,7 @@ export function notifySavedFiltersChanged(): void {
 }
 
 export function SmartFiltersSection({ onApply }: { onApply?: () => void }) {
-  const { applyFilters } = useApp()
+  const { applyFilters } = useStoreActions()
   const [items, setItems] = useState<SavedFilterInfo[] | null>(null)
   const [counts, setCounts] = useState<Record<string, number | '…'>>({})
   const [renaming, setRenaming] = useState<SavedFilterInfo | null>(null)
@@ -173,7 +173,7 @@ export function SmartFiltersSection({ onApply }: { onApply?: () => void }) {
 // real query criteria. Saving stores exactly the parameters the grid is
 // querying with, so the smart collection reproduces this view verbatim.
 export function SaveSmartFilterButton() {
-  const { filters, sortField, sortDirection, shuffleSeed } = useApp()
+  const { filters, sortField, sortDirection, shuffleSeed } = useViewPrefs()
   const [naming, setNaming] = useState(false)
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)

@@ -53,6 +53,19 @@ vi.mock('@/lib/store', () => ({
     setCollectionId: store.setCollectionId,
     applyFilters: vi.fn(),
   }),
+  // The bar reads the view and selection domains through narrow hooks.
+  useViewPrefs: () => ({ filters: store.filters, viewMode: store.viewMode, shuffleSeed: store.shuffleSeed }),
+  useSelection: () => ({ selectionMode: store.selectionMode }),
+  useStoreActions: () => ({
+    setFilter: store.setFilter,
+    setViewMode: store.setViewMode,
+    refreshVideos: store.refreshVideos,
+    setSelectionMode: store.setSelectionMode,
+    setSelectedVideoIds: store.setSelectedVideoIds,
+    setShuffleSeed: store.setShuffleSeed,
+    reshuffle: store.reshuffle,
+    setShowSettings: store.setShowSettings,
+  }),
 }))
 vi.mock('@/lib/api', () => ({
   api: new Proxy({}, { get: () => vi.fn().mockResolvedValue({}) }),

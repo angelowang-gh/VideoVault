@@ -481,6 +481,16 @@
 
 ### Added
 
+- **The interaction-heavy surfaces read the store through view and selection
+  domains too.** The provider publishes the view preferences and the selection
+  workspace as their own contexts (`useViewPrefs` / `useSelection`), and the
+  stable-actions context widens to everything the batch bar and the top bar
+  need. The top bar, the batch action bar, the filter URL sync and the smart
+  filters migrate off the merged context: a library write, a watch update or
+  a member switch no longer re-renders the search box or the selection
+  toolbar. The render-count suite grows to cover it — a filter keystroke
+  re-renders only the view domain; a selection toggle only the selection
+  domain; opening settings re-renders none of them.
 - **Cards read the store through domain contexts, and memo skips them when
   nothing they read moved.** `VideoCard`, `VideoListItem`, `Thumbnail` and the
   series chip were subscribed to the entire merged context, so a selection

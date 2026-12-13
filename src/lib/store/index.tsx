@@ -49,6 +49,8 @@ const LibraryContext = createContext<{
   seriesInfoByVideoId: Map<string, SeriesInfo>
 } | null>(null)
 const CatalogContext = createContext<CatalogSlice | null>(null)
+const ViewContext = createContext<ViewSlice | null>(null)
+const SelectionContext = createContext<SelectionSlice | null>(null)
 const ActionsContext = createContext<StoreActions | null>(null)
 
 // Every action callback in the provider. The update functions and the
@@ -65,10 +67,19 @@ type StoreActions = {
   setGroupByMonth: AppContextType['setGroupByMonth']
   setShowSettings: AppContextType['setShowSettings']
   refreshVideos: AppContextType['refreshVideos']
+  loadMoreVideos: AppContextType['loadMoreVideos']
   setSelectionMode: AppContextType['setSelectionMode']
   setSelectedVideoIds: AppContextType['setSelectedVideoIds']
   saveProgress: AppContextType['saveProgress']
   setVideoWatched: AppContextType['setVideoWatched']
+  batchUpdateMeta: AppContextType['batchUpdateMeta']
+  batchUpdateTags: AppContextType['batchUpdateTags']
+  deleteVideos: AppContextType['deleteVideos']
+  moveVideos: AppContextType['moveVideos']
+  createCollection: AppContextType['createCollection']
+  addToCollection: AppContextType['addToCollection']
+  setShuffleSeed: AppContextType['setShuffleSeed']
+  reshuffle: AppContextType['reshuffle']
   registerVisibleDuplicateVideo: AppContextType['registerVisibleDuplicateVideo']
 }
 
@@ -1081,11 +1092,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // between changes.
   const actions = useMemo<StoreActions>(() => ({
     setFilter, applyFilters, clearFilters, setViewMode, setSortField, setSortDirection, setGroupByMonth, setShowSettings,
-    refreshVideos, setSelectionMode, setSelectedVideoIds, saveProgress, setVideoWatched,
+    refreshVideos, loadMoreVideos, setSelectionMode, setSelectedVideoIds, saveProgress, setVideoWatched,
+    batchUpdateMeta, batchUpdateTags, deleteVideos, moveVideos,
+    createCollection, addToCollection,
+    setShuffleSeed, reshuffle,
     registerVisibleDuplicateVideo,
   }), [
     setFilter, applyFilters, clearFilters, setViewMode, setSortField, setSortDirection, setGroupByMonth, setShowSettings,
-    refreshVideos, setSelectionMode, setSelectedVideoIds, saveProgress, setVideoWatched,
+    refreshVideos, loadMoreVideos, setSelectionMode, setSelectedVideoIds, saveProgress, setVideoWatched,
+    batchUpdateMeta, batchUpdateTags, deleteVideos, moveVideos,
+    createCollection, addToCollection,
+    setShuffleSeed, reshuffle,
     registerVisibleDuplicateVideo,
   ])
 
@@ -1131,9 +1148,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     <ActionsContext.Provider value={actions}>
       <LibraryContext.Provider value={libraryValue}>
         <CatalogContext.Provider value={catalog}>
-          <AppContext.Provider value={contextValue}>
-            {children}
-          </AppContext.Provider>
+          <ViewContext.Provider value={viewPrefs}>
+            <SelectionContext.Provider value={selection}>
+              <AppContext.Provider value={contextValue}>
+                {children}
+              </AppContext.Provider>
+            </SelectionContext.Provider>
+          </ViewContext.Provider>
         </CatalogContext.Provider>
       </LibraryContext.Provider>
     </ActionsContext.Provider>
@@ -1160,6 +1181,18 @@ export function useLibraryData() {
 export function useCatalog() {
   const ctx = useContext(CatalogContext)
   if (!ctx) throw new Error('useCatalog must be used within AppProvider')
+  return ctx
+}
+
+export function useViewPrefs() {
+  const ctx = useContext(ViewContext)
+  if (!ctx) throw new Error('useViewPrefs must be used within AppProvider')
+  return ctx
+}
+
+export function useSelection() {
+  const ctx = useContext(SelectionContext)
+  if (!ctx) throw new Error('useSelection must be used within AppProvider')
   return ctx
 }
 
