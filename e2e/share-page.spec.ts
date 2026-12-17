@@ -5,6 +5,7 @@ import { waitForLibrary } from './helpers'
 // title and a playable stream without the library chrome, and an unknown token
 // must not leak anything.
 test('a share page plays for a recipient and rejects unknown tokens', async ({ page, request }) => {
+  test.slow()
   const videos = await waitForLibrary(request)
   const sunrise = videos.find(video => video.name === 'e2e-sunrise.mp4')
   expect(sunrise, 'the seeded clip is missing').toBeTruthy()

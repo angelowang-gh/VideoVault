@@ -478,7 +478,11 @@ function diskState(root) {
 }
 
 async function fixture(t, files = {}, options = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-duplicates-'))
+  // Normalize to the REAL long path: GitHub windows runners expose TEMP with an
+  // 8.3 short segment (C:\Users\RUNNER~1\...), and the engine keys video ids,
+  // hashes and census rows by path strings — short/long forms must not diverge
+  // between this fixture process and the isolated server process.
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-duplicates-')))
   let server
   t.after(async () => {
     try { await server?.stop() } finally {

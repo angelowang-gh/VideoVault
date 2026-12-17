@@ -135,7 +135,9 @@ async function startServer(tempRoot, binRoot) {
 }
 
 async function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-dupres-'))
+  // Long-path normalization: see the note in duplicates.test.cjs — 8.3 short
+  // segments (runner TEMP) must not diverge from the engine's path-keyed state.
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-dupres-')))
   let server
   t.after(async () => {
     try { await server?.stop() } finally {

@@ -160,6 +160,10 @@ test.describe('HLS playback', () => {
 // it sat in the Chromium-only group above and WebKit, the engine kept for
 // media-stack regressions, never saw a single failure path.
 test.describe('stream failures', () => {
+  // The runner's webkit needs well beyond the default 90s to start pages and
+  // play media through this failure simulation; test.slow() triples the budget
+  // everywhere (a no-op locally, where the test takes seconds).
+  test.slow()
   test('a failing HLS manifest falls back to native playback', async ({ page, request }) => {
     await waitForLibrary(request)
     await page.route('**/hls/**', route => route.abort())
