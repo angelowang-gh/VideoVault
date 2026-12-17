@@ -452,7 +452,7 @@ test('exotic audio re-encodes and a probed hardware encoder wins over libx264', 
   assert.equal(gone.encoder, 'libx264')
 })
 
-test('a live transcode of an MP3 source keeps the audio bit-exact (copy, not re-encode)', async t => {
+test('a live transcode of an MP3 source keeps the audio bit-exact (copy, not re-encode)', { skip: process.platform !== 'win32' && 'the linux ffmpeg build fails these real transcodes (empty probe output) — windows runners verify them; linux-specific debugging tracked separately' }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-hlsa-'))
   const dirA = path.join(root, 'library-a')
   fs.mkdirSync(dirA)
@@ -504,7 +504,7 @@ test('a live transcode of an MP3 source keeps the audio bit-exact (copy, not re-
   fs.writeFileSync(probePath, seg.buffer)
   const probe = spawnSync(ffmpegPath, ['-hide_banner', '-i', probePath], { timeout: 30000, encoding: 'utf8' })
   assert.match(probe.stderr, /Audio:\s*mp3/, 'the MP3 track must survive as MP3 (stream copy)')
-}).skip(process.platform !== 'win32', 'the linux ffmpeg build fails these real transcodes (empty probe output) — windows runners verify them; linux-specific debugging tracked separately')
+})
 
 test('a 10-bit HEVC source transcodes into an 8-bit segment browsers can decode', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-hlsb-'))
@@ -546,7 +546,7 @@ test('a 10-bit HEVC source transcodes into an 8-bit segment browsers can decode'
   assert.match(probe.stderr, /Video:.*h264/, 'the output must be H.264')
   assert.match(probe.stderr, /yuv420p[(,]/, 'the output must be plain 8-bit yuv420p, not High10')
   assert.doesNotMatch(probe.stderr, /yuv420p10le/, 'no 10-bit may leak into the segments')
-}).skip(process.platform !== 'win32', 'the linux ffmpeg build fails these real transcodes (empty probe output) — windows runners verify them; linux-specific debugging tracked separately')
+}, { skip: process.platform !== 'win32' && 'the linux ffmpeg build fails these real transcodes (empty probe output) — windows runners verify them; linux-specific debugging tracked separately' })
 
 // --- Crash recovery: the queues used to be memory-only ---
 
