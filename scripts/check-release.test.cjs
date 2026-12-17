@@ -14,35 +14,56 @@ const projectRoot = path.resolve(__dirname, '..')
 const script = path.join(projectRoot, 'scripts', 'check-release.mjs')
 
 function git(cwd, args) {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8', shell: process.platform === 'win32' })
+  // shell: false — cmd.exe would double every spawn AND (per the comment in
+  // check-release.mjs) eat ^ characters in revisions. The runner's git.exe
+  // is on PATH, so a direct spawn is both faster and safer.
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', shell: false })
   if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`)
   return r.stdout.trim()
 }
 
-function scaffold(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-release-check-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
+// The scaffold builds this throwaway repository exactly once per process and
+// every test copies it, so 40 cases share one set of git subprocesses instead
+// of spawning ~240 (init/config/remote/add/commit per test, doubled by
+// shell: true) — the whole-file timeout came from that overhead alone.
+const templateDir = path.join(os.tmpdir(), `videovault-release-check-template-${process.pid}`)
+let templateReady = false
+function buildTemplateRepo() {
+  fs.rmSync(templateDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+  fs.mkdirSync(path.join(templateDir, 'server', 'core'), { recursive: true })
+  fs.mkdirSync(path.join(templateDir, 'deploy'), { recursive: true })
   const write = (rel, text) => {
-    fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true })
-    fs.writeFileSync(path.join(root, rel), text)
+    fs.writeFileSync(path.join(templateDir, rel), text)
   }
   const pkg = { name: 'video-manager', version: '0.3.2' }
   write('package.json', JSON.stringify(pkg))
   write('package-lock.json', JSON.stringify({ ...pkg, lockfileVersion: 3, packages: { '': pkg } }))
   write('CHANGELOG.md', '# Changelog\n\n## [Unreleased]\n\n## [0.3.2] - 2026-11-29\n\n### Fixed\n\n- Something.\n\n## [0.3.1] - 2026-11-26\n\n### Fixed\n\n- Older.\n')
   write('server/core/update-check.ts', "export const UPDATE_REPO = 'angelowang/VideoVault'\n")
-  // What the gate reads besides the version: the compose image tags and the
-  // systemd unit's repository link, at the scaffold's version and repository.
   for (const file of ['docker-compose.yml', 'deploy/compose.remote.yml']) {
     write(file, 'services:\n  videovault:\n    build:\n      context: .\n    image: ${VIDEOVAULT_IMAGE:-videovault:0.3.2}\n')
   }
   write('deploy/videovault.service', '[Unit]\nDescription=VideoVault local video library\nDocumentation=https://gitee.com/angelowang/VideoVault\n')
-  git(root, ['init', '-q'])
-  git(root, ['config', 'user.email', 't@t'])
-  git(root, ['config', 'user.name', 't'])
-  git(root, ['remote', 'add', 'origin', 'https://gitee.com/angelowang/VideoVault.git'])
-  git(root, ['add', '-A'])
-  git(root, ['commit', '-q', '-m', 'init'])
+  git(templateDir, ['init', '-q'])
+  git(templateDir, ['config', 'user.email', 't@t'])
+  git(templateDir, ['config', 'user.name', 't'])
+  git(templateDir, ['remote', 'add', 'origin', 'https://gitee.com/angelowang/VideoVault.git'])
+  git(templateDir, ['add', '-A'])
+  git(templateDir, ['commit', '-q', '-m', 'init'])
+}
+
+function scaffold(t) {
+  if (!templateReady) { buildTemplateRepo(); templateReady = true }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-release-check-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
+  // Copy the template repo (worktree + .git with identity and remote already
+  // configured and committed) — zero git subprocesses per test.
+  fs.cpSync(templateDir, root, { recursive: true })
+  const write = (rel, text) => {
+    fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true })
+    fs.writeFileSync(path.join(root, rel), text)
+  }
+  const pkg = { name: 'video-manager', version: '0.3.2' }
   return { root, write, pkg }
 }
 
