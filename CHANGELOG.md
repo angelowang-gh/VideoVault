@@ -247,6 +247,18 @@
 
 ### Fixed
 
+- **Duplicate detection silently found nothing when the library path reached
+  the engine through a path alias.** Windows alias forms — an 8.3 short name
+  (`C:\Users\RUNNER~1\...`), a subst drive, a junction — resolve through
+  `realpath` to a different string while naming the same directory, and the
+  snapshot walker and file validator compared those strings literally: every
+  directory was rejected as "Unsafe directory" and every file as "Unsafe video
+  path", so a scan on such a layout always ended with "No identical files
+  found." Containment is now judged between resolved paths on both sides — the
+  resolved file must live inside the resolved root — which still catches every
+  symlink escape while accepting alias forms of a real library. Found on
+  GitHub's windows runners, where TEMP itself is a short path.
+
 - **Clicking a member right after setting its PIN hit a 403 instead of the
   PIN prompt.** The toast announcing the new PIN appeared before the list
   refresh landed, so a click in that window went through the no-PIN branch:

@@ -46,9 +46,17 @@ export function scanPathsKey(scanPaths: string[]): string {
 }
 
 export async function validateDuplicateFile(file: DuplicateFile): Promise<void> {
+  // Containment is judged between RESOLVED paths on both sides. The registered
+  // root can reach the engine through an alias — an 8.3 short name (GitHub's
+  // windows runners expose TEMP as C:\Users\RUNNER~1\...), a subst drive, a
+  // junction — whose realpath differs from its literal form while naming the
+  // same directory. Comparing the literal strings here branded every real file
+  // "Unsafe video path" on such layouts, and the census then published no
+  // groups at all. A symlink escape stays caught: the resolved file must live
+  // inside the resolved root.
   const realPath = await fs.promises.realpath(file.path)
-  if (canonicalVideoPath(realPath) !== canonicalVideoPath(file.path)
-    || !isInsideVideoRoot(realPath, file.root)) throw new Error('Unsafe video path')
+  const realRoot = await fs.promises.realpath(file.root)
+  if (!isInsideVideoRoot(realPath, realRoot)) throw new Error('Unsafe video path')
   await fs.promises.access(file.path, fs.constants.R_OK)
   const stat = await fs.promises.lstat(file.path, { bigint: true })
   if (stat.isSymbolicLink() || !stat.isFile() || videoStatKey(file.path, stat) !== file.key
@@ -61,21 +69,25 @@ export async function scanDuplicateSnapshot(scanPaths: string[], isCurrent: () =
   const seen = new Set<string>()
   const visited = new Set<string>()
   const current = isCurrent
-  async function walk(directory: string, root: string): Promise<void> {
+  async function walk(directory: string, root: string, realRoot: string): Promise<void> {
     if (!current() || visited.has(directory)) return
     visited.add(directory)
     try {
       const stat = await fs.promises.lstat(directory)
       const realDirectory = await fs.promises.realpath(directory)
       if (!current()) return
+      // Containment on resolved paths (see validateDuplicateFile): an alias
+      // root must not turn its own whole tree into "Unsafe directory" rejects.
+      // The root itself is inside by definition, so equality passes too.
       if (stat.isSymbolicLink() || !stat.isDirectory()
-        || canonicalVideoPath(realDirectory) !== canonicalVideoPath(directory)) throw new Error('Unsafe directory')
+        || (canonicalVideoPath(realDirectory) !== canonicalVideoPath(realRoot)
+          && !isInsideVideoRoot(realDirectory, realRoot))) throw new Error('Unsafe directory')
       const entries = await fs.promises.readdir(directory, { withFileTypes: true })
       for (const entry of entries) {
         if (!current()) return
         const filePath = path.join(directory, entry.name)
         if (entry.isDirectory()) {
-          await walk(filePath, root)
+          await walk(filePath, root, realRoot)
         } else if (VIDEO_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
           const id = generateVideoId(filePath)
           if (seen.has(id)) continue
@@ -99,7 +111,18 @@ export async function scanDuplicateSnapshot(scanPaths: string[], isCurrent: () =
       rejected.add(directory)
     }
   }
-  for (const scanPath of scanPaths) await walk(scanPath, path.resolve(scanPath))
+  for (const scanPath of scanPaths) {
+    const root = path.resolve(scanPath)
+    let realRoot = root
+    try {
+      realRoot = await fs.promises.realpath(root)
+    } catch {
+      // Same outcome as the walk's own catch for a root that vanished.
+      rejected.add(scanPath)
+      continue
+    }
+    await walk(scanPath, root, realRoot)
+  }
   const sortedFiles = [...files.values()].sort((a, b) => compareStableIds(a.id, b.id))
   const sortedRejected = [...rejected].sort(compareStableIds)
   return {
