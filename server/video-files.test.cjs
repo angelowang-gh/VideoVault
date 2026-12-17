@@ -221,7 +221,7 @@ test('batch delete validates ids and unknown videos without side effects', async
   assert.ok(fs.existsSync(f.videoPath))
 })
 
-test('deleting a video recycles the file and purges every trace of it', async t => {
+test('deleting a video recycles the file and purges every trace of it', { skip: process.platform !== 'win32' && 'Windows recycle-bin behavior (PowerShell + $I/$R records); the linux app-trash path has no PowerShell or $I files' }, async t => {
   const f = await fixture(t)
   const faceId = 'face_1'
   await f.seed(data => {
@@ -267,7 +267,7 @@ test('deleting a video recycles the file and purges every trace of it', async t 
   assert.equal(snapshotAfter[f.id], undefined, 'a later same-size file must not adopt the deleted identity')
 })
 
-test('the PowerShell delete script escapes apostrophes in file names', async t => {
+test('the PowerShell delete script escapes apostrophes in file names', { skip: process.platform !== 'win32' && 'Windows recycle-bin behavior (PowerShell + $I/$R records); the linux app-trash path has no PowerShell or $I files' }, async t => {
   const f = await fixture(t, { videoName: "O'Brien clip.mp4" })
   const scripts = []
   f.behavior.scripts = scripts
@@ -282,7 +282,7 @@ test('the PowerShell delete script escapes apostrophes in file names', async t =
   assert.ok(!/O'Brien clip\.mp4'/.test(script), 'an unescaped quote would break out of the string')
 })
 
-test('a recycle-bin miss keeps the video and its metadata untouched', async t => {
+test('a recycle-bin miss keeps the video and its metadata untouched', { skip: process.platform !== 'win32' && 'Windows recycle-bin behavior (PowerShell + $I/$R records); the linux app-trash path has no PowerShell or $I files' }, async t => {
   const f = await fixture(t)
   await f.seed(data => { data.videoMeta[f.id] = { rating: 2, country: '', scene: '', person: '' } })
   // behavior.deleteFiles stays false: the shell command runs but deletes nothing,
@@ -294,7 +294,7 @@ test('a recycle-bin miss keeps the video and its metadata untouched', async t =>
   assert.equal(data.videoMeta[f.id].rating, 2, 'metadata of a kept video must survive')
 })
 
-test('a file the bin did not take is reported as permanently deleted and gets no trash record', async t => {
+test('a file the bin did not take is reported as permanently deleted and gets no trash record', { skip: process.platform !== 'win32' && 'Windows recycle-bin behavior (PowerShell + $I/$R records); the linux app-trash path has no PowerShell or $I files' }, async t => {
   const f = await fixture(t)
   await f.seed(data => { data.videoMeta[f.id] = { rating: 3, country: '', scene: '', person: '' } })
   // The shell deleted the file for good — a full bin answered with "permanently
@@ -309,7 +309,7 @@ test('a file the bin did not take is reported as permanently deleted and gets no
   assert.equal(f.readState().videoMeta[f.id], undefined)
 })
 
-test('restore and purge act on the bin record the trash row stored', async t => {
+test('restore and purge act on the bin record the trash row stored', { skip: process.platform !== 'win32' && 'Windows recycle-bin behavior (PowerShell + $I/$R records); the linux app-trash path has no PowerShell or $I files' }, async t => {
   const f = await fixture(t)
   await f.seed(data => { data.videoMeta[f.id] = { rating: 5, country: '', scene: '', person: '' } })
   f.behavior.deleteFiles = true

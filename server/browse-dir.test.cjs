@@ -90,7 +90,7 @@ async function startServer(tempRoot) {
   }
 }
 
-test('no path lists drive roots', async t => {
+test('no path lists drive roots', { skip: process.platform !== 'win32' && 'drive-root enumeration is a Windows concept (linux roots are mounts, already covered by the dir tree tests)' }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'videovault-browse-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
   const server = await startServer(root)

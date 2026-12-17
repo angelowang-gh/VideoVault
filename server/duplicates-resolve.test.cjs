@@ -175,7 +175,7 @@ async function login(server, password) {
 }
 
 
-test('resolve merges tags/rating/watch into the keeper and recycles the donors restorably', async t => {
+test('resolve merges tags/rating/watch into the keeper and recycles the donors restorably', { skip: process.platform !== 'win32' && 'Windows recycle-bin behavior (PowerShell + $I/$R records); the linux app-trash path has no PowerShell or $I files' }, async t => {
   const f = await fixture(t)
   // Same bytes as the fixture video: equal size is the detector's hard gate.
   const twinBytes = Buffer.alloc(2048, 7)
@@ -195,8 +195,10 @@ test('resolve merges tags/rating/watch into the keeper and recycles the donors r
   assert.equal(checked.status, 200, checked.text)
   // The SPA alternates refresh polls with the state read: only refresh
   // re-validates the run's confirmed groups into the published view.
+  // 300 x 100ms: the GitHub windows runner needs well over 5s for the
+  // full-file hashes to settle (first CI run failed at exactly this wait).
   let refreshed = await f.server.request("POST", "/api/video-duplicates/refresh", { body: {} })
-  for (let i = 0; i < 50 && !(refreshed.body?.data?.groups ?? []).some((ids) => ids.includes(f.id) && ids.includes(twinId)); i++) {
+  for (let i = 0; i < 300 && !(refreshed.body?.data?.groups ?? []).some((ids) => ids.includes(f.id) && ids.includes(twinId)); i++) {
     await new Promise(resolve => setTimeout(resolve, 100))
     refreshed = await f.server.request("POST", "/api/video-duplicates/refresh", { body: {} })
   }

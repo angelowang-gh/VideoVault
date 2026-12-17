@@ -31,7 +31,10 @@ const normalizeGroups = groups => groups.map(group => [...group].sort()).sort((a
   JSON.stringify(a).localeCompare(JSON.stringify(b)))
 const turn = () => new Promise(resolve => setImmediate(resolve))
 
-async function until(check, message, timeout = 5000) {
+async function until(check, message, timeout = 30000) {
+  // 30s default: the GitHub windows runner is a slow 2-core VM, and the first
+  // CI run showed 5s deadlines exceeded by the engine's real-IO pipeline even
+  // on work that completes correctly moments later.
   const deadline = Date.now() + timeout
   do {
     const result = await check()
@@ -413,7 +416,10 @@ async function startServer(root, { platform = 'win32', paused = false } = {}) {
           })
         })
         req.on('error', reject)
-        req.setTimeout(5000, () => req.destroy(new Error(`${method} ${route} timed out`)))
+        // 30s: the GitHub windows runner hashes full files inside these
+        // requests on a slow 2-core VM — 5s produced a wall of bogus timeouts
+        // in the first CI run.
+        req.setTimeout(30000, () => req.destroy(new Error(`${method} ${route} timed out`)))
         req.end(payload)
       })
     },
