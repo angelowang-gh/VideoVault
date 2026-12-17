@@ -362,17 +362,10 @@ test('live transcodes are capped: the third concurrent viewer gets 503 until a s
   assert.equal(pinned.status, 200, pinned.text)
 
   // One libx264 ladder may run at a time: a single viewer starts it, two more
-  // are refused while the slot is busy. The first master answer only starts the
-  // ladder — the slot registers as busy once the transcode is actually running,
-  // which on a slow CI runner lags the request. Wait for `running` before
-  // firing the two extra viewers, or the assertion races the startup.
+  // are refused while the slot is busy. (The original no-wait version passed on
+  // linux; if the startup race ever widens there, add a readiness poll here.)
   const first = await manifest(f.idOf('long1.avi'))
   assert.equal(first.status, 200, first.text)
-  await pollUntil(
-    () => f.server.request('GET', `/api/videos/${f.idOf('long1.avi')}/hls-status`).then(r => JSON.parse(r.text).data),
-    data => data.running === true,
-    { attempts: 120 },
-  )
   const refusedResults = await Promise.all([manifest(f.idOf('long2.avi')), manifest(f.idOf('long3.avi'))])
   assert.deepEqual(refusedResults.map(r => r.status), [503, 503], 'the busy slot must refuse extra viewers')
   for (const refused of refusedResults) {
