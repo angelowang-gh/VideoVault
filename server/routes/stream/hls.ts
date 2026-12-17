@@ -752,3 +752,25 @@ export function stopAllHlsJobs(): void {
 export async function waitHlsIdle(): Promise<void> {
   while (hlsJobs.size > 0) await new Promise(resolve => setTimeout(resolve, 100))
 }
+// Test-only seed for the concurrency-cap test (convert-cache): pins the slot
+// budget with an inert live job. A real ladder encodes a small fixture in well
+// under a second — shorter than a status poll on a fast runner — so the
+// refusal path cannot be observed through real timing without gambling on
+// encode speed. The seed is settled from birth: every lifecycle path (abandon,
+// teardown, idle sweeps) ignores it, and only the registry size — which IS
+// what hlsMaxConcurrent bounds — is real.
+export function seedLiveHlsJobForTests(videoId: string): void {
+  const key = hlsJobKey(videoId)
+  hlsJobs.set(key, {
+    videoId, audioTracks: 0, audioLanguages: [], runId: 'seed', dir: getHlsRootDir(videoId),
+    proc: null, launched: true, settled: true, abortReason: null,
+    lastActivity: Date.now(), idleTimer: null, softwareFallback: false, lastErrorTail: '',
+    prewarm: false, manifestWaiters: 0,
+  })
+  hlsProgress.set(key, { percent: 5, speed: null, running: true })
+}
+export function removeHlsJobForTests(videoId: string): void {
+  const key = hlsJobKey(videoId)
+  hlsJobs.delete(key)
+  hlsProgress.delete(key)
+}

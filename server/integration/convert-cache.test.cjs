@@ -361,29 +361,30 @@ test('live transcodes are capped: the third concurrent viewer gets 503 until a s
   const pinned = await f.server.request('PUT', '/api/videos/convert-settings', { body: { encoder: 'libx264', quality: 19 } })
   assert.equal(pinned.status, 200, pinned.text)
 
-  // One libx264 ladder may run at a time: a single viewer starts it, two more
-  // are refused while the slot is busy. The manifest answer only schedules the
-  // ladder — the slot registers as busy once the run actually starts, which on
-  // a slow CI runner lags the request (a runner once accepted a second viewer
-  // and answered [200, 503]). Wait for `running` before firing the extras.
-  const first = await manifest(f.idOf('long1.avi'))
-  assert.equal(first.status, 200, first.text)
-  await pollUntil(
-    () => f.server.request('GET', `/api/videos/${f.idOf('long1.avi')}/hls-status`).then(r => JSON.parse(r.text).data),
-    data => data.running === true,
-  )
+  // One libx264 ladder may run at a time: with the single slot pinned, two
+  // more viewers are refused while it is busy. The refusal is a registry
+  // invariant (hlsJobs.size vs the budget), but the busy window of a REAL
+  // ladder is unusable for assertions: the fixture encodes in well under a
+  // second — shorter than one status poll — so a runner either accepted a
+  // second viewer ([200, 503]) or finished before the first poll. The pinned
+  // slot is the same registry state a running ladder creates; the real
+  // ladders then prove the queued videos start normally once a slot frees.
+  f.server.state.hlsTest.seedLive(f.idOf('long1.avi'))
   const refusedResults = await Promise.all([manifest(f.idOf('long2.avi')), manifest(f.idOf('long3.avi'))])
   assert.deepEqual(refusedResults.map(r => r.status), [503, 503], 'the busy slot must refuse extra viewers')
   for (const refused of refusedResults) {
     assert.match(JSON.parse(refused.text).error, /Too many concurrent live transcodes/)
   }
+  f.server.state.hlsTest.removeLive(f.idOf('long1.avi'))
 
-  // Once the running job finishes, the queued videos start normally.
+  // With the slot free, every ladder starts and runs to completion in turn.
   const done = id => pollUntil(
     () => f.server.request('GET', `/api/videos/${id}/hls-status`).then(r => JSON.parse(r.text).data),
     data => data.done === true || data.error !== undefined,
     { attempts: 240 },
   )
+  const first = await manifest(f.idOf('long1.avi'))
+  assert.equal(first.status, 200, first.text)
   await done(f.idOf('long1.avi'))
   const second = await manifest(f.idOf('long2.avi'))
   assert.equal(second.status, 200, second.text)

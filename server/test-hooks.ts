@@ -18,7 +18,7 @@ import {
 import { verifyCopiedFile, getScanFreshnessStamp } from './core/scan'
 import {
   setHlsIdleMs, setHlsPrewarmIdleMs, stopAllHlsJobs, waitHlsIdle, waitMediaJobsIdle, restoreConvertQueue, remuxToMp4,
-  runTranscode
+  runTranscode, seedLiveHlsJobForTests, removeHlsJobForTests
 } from './routes/stream'
 import { flushHashWrites } from './routes/duplicates'
 import { planLiveTranscode, planLiveLadder, planLadderTiers } from './routes/stream'
@@ -164,6 +164,10 @@ export function collectServerTestHooks(): Record<string, unknown> {
     // while an ffmpeg child is alive).
     hlsStopAll: stopAllHlsJobs,
     hlsWaitIdle: waitHlsIdle,
+    // Pins one live-transcode slot with an inert seeded job for the
+    // concurrency-cap test: a real ladder finishes inside a single status
+    // poll on a fast runner, so the busy window is registry state, not time.
+    hlsTest: { seedLive: seedLiveHlsJobForTests, removeLive: removeHlsJobForTests },
     // Full media drain for fixture teardown: transcodes, shots, thumbnails
     // and the shared probe jobs, so closeDatabase and the directory removal
     // never race an in-flight verdict.

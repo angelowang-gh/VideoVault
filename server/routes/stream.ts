@@ -45,7 +45,8 @@ export { ensureThumbnail } from './stream/thumbnails'
 export { ensureShots } from './stream/shots'
 export { restoreConvertQueue, runTranscode, convertQueueDepth, type ConvertQueueItem } from './stream/convert'
 export { cleanupStaleHlsDirs, markShutdown, killAllHlsTranscodes, setHlsIdleMs, setHlsPrewarmIdleMs,
-  stopAllHlsJobs, waitHlsIdle, type HlsQuality, type HlsProgress, type HlsJob } from './stream/hls'
+  stopAllHlsJobs, waitHlsIdle, seedLiveHlsJobForTests, removeHlsJobForTests,
+  type HlsQuality, type HlsProgress, type HlsJob } from './stream/hls'
 export { prewarmHlsTranscode, type HlsPrewarmReason, type HlsPrewarmResult } from './stream/hls-playlist'
 
 // The signed-in browser asks for a token before handing a media URL to a TV.
