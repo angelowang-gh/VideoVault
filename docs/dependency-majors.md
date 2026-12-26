@@ -16,21 +16,29 @@ react-router-dom 7.18.8、typescript-eslint 8.77.0、vite 6.4.6、esbuild
 3.15.4、@testing-library/user-event 14.6.15、autoprefixer 10.7.1、
 concurrently 9.2.5、pinyin-pro 3.29.5、tailwind-merge 2.6.2。
 
+随后 A 批次构建链迁移（同日）：esbuild 0.28.2、vite 8.4.6、
+@vitejs/plugin-react 6.4.0、vitest 4.1.12、@vitest/coverage-v8 4.1.12。
+
 ## 大版本落后项（按迁移批次分组，批次内必须一起动）
 
-### 批次 A：构建链（Vite 8）——建议先做，其他批次都踩它
+### 批次 A：构建链（Vite 8）——✅ 已完成（2026-12-26）
 
-| 包 | 当前 | 最新 |
+| 包 | 迁移前 | 迁移后 |
 |---|---|---|
 | vite | 6.4.6 | 8.4.6 |
 | @vitejs/plugin-react | 4.7.0 | 6.4.0 |
 | esbuild | 0.27.7 | 0.28.2 |
 | vitest | 3.2.7 | 4.1.12 |
-| @vitest/coverage-v8 | 3.2.7 | 5.1.2 |
+| @vitest/coverage-v8 | 3.2.7 | 4.1.12（**不是 5.1.2**：那是 vitest 5 的 peer；vitest 4.1.12 明确要求 4.1.12） |
 
-Vitest 以 Vite 为 peer，两批合并为一个迁移序列：先 vite 6→7→8 +
-plugin-react，再 vitest 3→4。影响面：vite.config、vitest.config、
-coverage 阈值、开发服务器行为。测试资产 1333+819+74 条是回归网。
+落地要点：`vite.config.ts` 的 `output.manualChunks` 对象形式在 Rolldown 下
+报"not supported"，改为 `output.codeSplitting.groups`（`test` 正则捕获
+react/icons 分组）；esbuild 0.28 先单独验证 VM 夹具（18/18 过）；
+Vite/Vitest/plugin-react 因 peer 互相锁定必须一次性同装。
+Rolldown + oxc 转换改变了可执行语句/分支分母（108 个源文件一个不少、
+1333 条组件断言全过，v8 与 istanbul 两 provider 数值一致），覆盖率门槛
+据此诚实重标定为 statements 79 / branches 73 / functions 80（↑）/ lines 82，
+见 `vitest.config.ts` 注释。
 
 ### 批次 B：前端（React 19）
 

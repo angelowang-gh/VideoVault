@@ -36,13 +36,27 @@ export default defineConfig(() => {
     build: {
       rollupOptions: {
         output: {
-          // Framework and icon code changes far less often than app code; splitting
-          // it keeps a repeat visitor's browser cache valid across deploys instead
-          // of re-downloading one 700 KB entry chunk every build. pinyin-pro is
-          // not listed here: it is dynamic-imported and becomes its own chunk.
-          manualChunks: {
-            react: ['react', 'react-dom', 'react-router-dom'],
-            icons: ['lucide-react'],
+          // Vite 8 builds with Rolldown: the object form of manualChunks is
+          // gone, so the framework and icon cache-splitting groups are
+          // declared with codeSplitting.groups (test matches module ids).
+          // Framework and icon code changes far less often than app code;
+          // splitting it keeps a repeat visitor's browser cache valid across
+          // deploys instead of re-downloading one 700 KB entry chunk every
+          // build. pinyin-pro is not listed here: it is dynamic-imported and
+          // becomes its own chunk.
+          codeSplitting: {
+            groups: [
+              {
+                name: 'react',
+                test: /node_modules[\\/](?:react|react-dom|react-router|react-router-dom)[\\/]/,
+                includeDependenciesRecursively: true,
+              },
+              {
+                name: 'icons',
+                test: /node_modules[\\/]lucide-react[\\/]/,
+                includeDependenciesRecursively: true,
+              },
+            ],
           },
         },
       },
