@@ -58,17 +58,25 @@ Rolldown + oxc 转换改变了可执行语句/分支分母（108 个源文件一
 可空 RefObject，hook 本身已判断 `current`）。7 处 `forwardRef` 在 React 19
 仍受支持，316 处 `act(` 全过（RTL 16 已就位）。
 
-### 批次 C：服务端（Express 5）
+### 批次 C：服务端（Express 5）——✅ 已完成（2026-12-26）
 
-| 包 | 当前 | 最新 |
+| 包 | 迁移前 | 迁移后 |
 |---|---|---|
 | express | 4.22.3 | 5.3.0 |
 | @types/express | 4.17.25 | 5.0.6 |
 
-**风险最高的批次**：Express 5 自动转发被拒绝的 async handler——本仓
-路由大量使用 async handler 且多数依赖手写 try/catch，行为会静默改变
-（错误从"挂起请求"变成 500）。迁移必须逐路由审计错误路径，配合
-express 5 的破坏点清单（req.query getter 化、通配路由语法 `*`→`*splat`）。
+落地要点（前置先于升级）：
+
+1. 在 `server/index.ts` 末尾新增四参 JSON 错误中间件（记录真实错误到
+   服务端日志、向客户端返回通用 JSON 500），兜住 Express 5 自动转发的
+   28 个 async handler 中的任何漏网 throw——全仓此前 0 个四参错误中间件。
+   升级前先单独验证该前置对 644 条 server 测试行为零变化。
+2. SPA 通配 `app.get('*')` 改为方法过滤的 `app.use`（GET/HEAD 才回
+   index.html，其余 next()），不依赖 path-to-regexp v8 的通配语法，
+   同时覆盖 `/`。
+3. `server/observability.test.cjs` 的路由内省从 `app._router.stack`
+   兼容为 `(app.router ?? app._router).stack`（Express 5 换了属性名）。
+4. `req.query` 真实赋值 0 处，getter 只读化无影响；typecheck 零错误。
 
 ### 批次 D：样式（Tailwind 4）——✅ 已完成（2026-12-26）
 

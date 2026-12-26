@@ -123,7 +123,7 @@ async function startServer(tempRoot, env = {}, fsOverlay = null) {
     // the latency histogram file a request under (core/metrics.ts builds it
     // from the same value). A selector can then be checked against the routes
     // this server really has, not against a path written from memory.
-    routeTemplates: () => capturedApp._router.stack
+    routeTemplates: () => (capturedApp.router ?? capturedApp._router).stack
       .filter(layer => layer.route)
       .flatMap(layer => [].concat(layer.route.path))
       .filter(route => typeof route === 'string')

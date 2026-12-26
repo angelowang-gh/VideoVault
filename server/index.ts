@@ -96,11 +96,25 @@ if (servingDist) {
     res.status(404).json({ success: false, error: 'Not found' })
   })
   // SPA fallback: client-side routes like /video/:id all return index.html.
-  app.get('*', (_req, res) => {
+  // Expressed as a method-filtered app.use rather than `app.get('*')`, which
+  // path-to-regexp v8 (Express 5) rejects; this also covers '/' and avoids
+  // depending on wildcard syntax at all.
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') { next(); return }
     res.setHeader('Cache-Control', 'no-cache')
     res.sendFile(path.join(DIST_DIR, 'index.html'))
   })
 }
+
+// Express 5 automatically forwards rejected async handlers to error
+// middleware. Without a 4-arg handler here, any missed throw/reject would fall
+// through to Express's default HTML 500 and break the JSON contract used by
+// the UI and LAN API clients. Log the real cause server-side, answer generically.
+app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (res.headersSent) return
+  console.error('[api] unhandled error:', err instanceof Error ? err.stack ?? err.message : String(err))
+  res.status(500).json({ success: false, error: 'Internal server error' })
+})
 
 // --- Single-instance lock ---
 // Two servers sharing one database corrupt WAL state, fight over the same
