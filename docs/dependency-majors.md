@@ -1,0 +1,101 @@
+# 依赖大版本迁移台账
+
+> 2026-12-26 建档。发版门禁（check-release 的 npm audit）只对已入库的
+> advisory 反应——semver 的 moderate ReDoS（GHSA-rfgr-cjwv-66j6）就是在
+> advisory 入库当天才把 v0.3.3 的发版拦下来的，而"落后但没出 CVE"的漂移
+> 对门禁完全不可见。漂移由两件事管理：**每月 1 日的范围内 bump**
+> （automation `aut_2b193cf1c001AGwDoIW9tmZVdj`，npm update + 全门禁 +
+> 双远端提交）和本台账（大版本单独立项，绝不混入月度 bump）。
+
+## 当前状态（2026-12-26，范围内漂移已清零）
+
+范围内已全部到位（d1c681f）：@playwright/test 1.66.1、tsx 4.23.16、
+better-sqlite3 13.2.0、onnxruntime-node 1.31.1、postcss 8.5.35、
+react-router-dom 7.18.8、typescript-eslint 8.77.0、vite 6.4.6、esbuild
+0.27.7、hls.js 1.7.5、@types/node 26.6.12、@tanstack/react-virtual
+3.15.4、@testing-library/user-event 14.6.15、autoprefixer 10.7.1、
+concurrently 9.2.5、pinyin-pro 3.29.5、tailwind-merge 2.6.2。
+
+## 大版本落后项（按迁移批次分组，批次内必须一起动）
+
+### 批次 A：构建链（Vite 8）——建议先做，其他批次都踩它
+
+| 包 | 当前 | 最新 |
+|---|---|---|
+| vite | 6.4.6 | 8.4.6 |
+| @vitejs/plugin-react | 4.7.0 | 6.4.0 |
+| esbuild | 0.27.7 | 0.28.2 |
+| vitest | 3.2.7 | 4.1.12 |
+| @vitest/coverage-v8 | 3.2.7 | 5.1.2 |
+
+Vitest 以 Vite 为 peer，两批合并为一个迁移序列：先 vite 6→7→8 +
+plugin-react，再 vitest 3→4。影响面：vite.config、vitest.config、
+coverage 阈值、开发服务器行为。测试资产 1333+819+74 条是回归网。
+
+### 批次 B：前端（React 19）
+
+| 包 | 当前 | 最新 |
+|---|---|---|
+| react | 18.3.1 | 19.3.1 |
+| react-dom | 18.3.1 | 19.3.1 |
+| @types/react | 18.3.33 | 19.3.4 |
+| @types/react-dom | 18.3.7 | 19.3.0 |
+| eslint-plugin-react-hooks | 5.2.0 | 7.1.1 |
+| @testing-library/jest-dom | 6.10.0 | 8.0.0 |
+
+React 19 的破坏点：ref 作为 prop、forwardRef 移除、use context 替代
+context.Provider、act 语义。前端组件测试 1333 条 + e2e 是回归网。
+hooks lint 插件 5→7 有新规则，先迁插件再迁 React 可以提前暴露问题。
+
+### 批次 C：服务端（Express 5）
+
+| 包 | 当前 | 最新 |
+|---|---|---|
+| express | 4.22.3 | 5.3.0 |
+| @types/express | 4.17.25 | 5.0.6 |
+
+**风险最高的批次**：Express 5 自动转发被拒绝的 async handler——本仓
+路由大量使用 async handler 且多数依赖手写 try/catch，行为会静默改变
+（错误从"挂起请求"变成 500）。迁移必须逐路由审计错误路径，配合
+express 5 的破坏点清单（req.query getter 化、通配路由语法 `*`→`*splat`）。
+
+### 批次 D：样式（Tailwind 4）
+
+| 包 | 当前 | 最新 |
+|---|---|---|
+| tailwindcss | 3.4.19 | 4.3.5 |
+| tailwind-merge | 2.6.2 | 3.7.3 |
+
+CSS-first 配置迁移（tailwind.config → @theme），postcss 管线变化。
+视觉回归靠 e2e + 人工走查。
+
+### 批次 E：语言工具（TypeScript 7 / ESLint 10）
+
+| 包 | 当前 | 最新 |
+|---|---|---|
+| typescript | 5.6.3 | 7.1.2 |
+| eslint | 9.39.4 | 10.17.0 |
+| globals | 15.15.1 | 17.15.1 |
+
+TS 7 是原生编译器线，`tsc -b` 行为与增量协议都可能变化；建议等
+typescript-eslint 8.x 明确声明支持 TS 7 后再动（typescript-eslint
+8.77.0 已在范围内最新）。ESLint 10 单独评估 flat config 已就绪。
+
+### 批次 F：独立小件（各自单独 PR，互不耦合）
+
+| 包 | 当前 | 最新 | 备注 |
+|---|---|---|---|
+| uuid | 11.1.1 | 14.0.3 | 用点少，低风险 |
+| chokidar | 5.0.0 | 6.0.1 | 库文件监听，语义变化需测 watcher 失效用例 |
+| concurrently | 9.2.5 | 10.1.0 | 仅 dev 脚本 |
+| lucide-react | 0.468.0 | 1.96.0 | 图标名可能有增删，编译期可见 |
+
+## 流程规则
+
+1. **月度 bump**（已自动化，每月 1 日）：只动范围内版本。任何大版本
+   出现安全 advisory 时，若补丁只发了新大版本，**走单独立项**而非把
+   大版本混进月度 bump——必要时 pin 旧版 + 等待范围补丁。
+2. **大版本迁移**：一批次一个提交序列，迁移前先在本文件勾出该批次的
+   破坏点清单，迁移后更新本表并跑全门禁 + e2e。
+3. **顺序建议**：A（构建链）→ B（React）→ F（小件随时穿插）→
+   D（Tailwind）→ C（Express，风险最高）→ E（TS 7，等生态就绪）。
