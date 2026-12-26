@@ -70,15 +70,20 @@ Rolldown + oxc 转换改变了可执行语句/分支分母（108 个源文件一
 （错误从"挂起请求"变成 500）。迁移必须逐路由审计错误路径，配合
 express 5 的破坏点清单（req.query getter 化、通配路由语法 `*`→`*splat`）。
 
-### 批次 D：样式（Tailwind 4）
+### 批次 D：样式（Tailwind 4）——✅ 已完成（2026-12-26）
 
-| 包 | 当前 | 最新 |
+| 包 | 迁移前 | 迁移后 |
 |---|---|---|
 | tailwindcss | 3.4.19 | 4.3.5 |
+| @tailwindcss/postcss | — | 4.3.5（新） |
 | tailwind-merge | 2.6.2 | 3.7.3 |
+| tailwindcss-animate | 3.x | **移除**（全仓未使用任何 animate-in/fade-in-* 工具类） |
 
-CSS-first 配置迁移（tailwind.config → @theme），postcss 管线变化。
-视觉回归靠 e2e + 人工走查。
+落地要点：`postcss.config.js` 换成 `@tailwindcss/postcss`，删除
+`tailwind.config.ts`，`src/index.css` 改为 `@import "tailwindcss"` +
+`@custom-variant dark` + `@theme`（全部 22 个 HSL 变量色、3 档 radius、
+6 组 keyframes/animation）+ `@utility container`。构建产物 75 KB CSS 已核验
+含全部主题类与 `@keyframes`。
 
 ### 批次 E：语言工具（TypeScript 7 / ESLint 10）
 
