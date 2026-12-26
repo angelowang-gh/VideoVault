@@ -19,7 +19,7 @@ import { hasPassword } from './core/auth'
 import { BIND_LOOPBACK } from './core/server-config'
 import { shouldBindLoopback, exposureMode, registerLanBindingListener } from './core/exposure'
 import { verifyBuildFingerprint, describeBuild } from './core/build-info'
-import { startFacePipeline, stopFacePipeline, drainFacePipeline, resumeInterruptedFaceJob } from './core/face-pipeline'
+import { startFacePipeline, stopFacePipeline, drainFacePipeline, resumeInterruptedFaceJob, cleanupStaleFaceFrameDirs } from './core/face-pipeline'
 import { startMetaBackfill, stopMetaBackfill, drainMetaBackfill } from './core/meta-backfill'
 import { logError, logInfo, installLogFile } from './core/logger'
 import { warmRecycleBinUsage } from './core/recycle'
@@ -322,6 +322,9 @@ function releaseInstanceLock(): void {
 // The wiped stale directories are also the fingerprint of orphaned ffmpeg
 // writers, remembered for the post-listen sweep.
 const staleHlsDirs = cleanupStaleHlsDirs()
+// Same boot sweep for face-analysis frame directories: a killed extraction
+// skips the normal finally-block cleanup, and no analysis is running at boot.
+cleanupStaleFaceFrameDirs()
 // Bring the derived caches back under the configured capacity once the server
 // actually owns the port (see onListening). Running it at module load meant the
 // asynchronous walk could still be touching directories while a test (or a

@@ -65,7 +65,9 @@
 ## 六、P2 / P3 与文档漂移（本轮核对，状态未变）
 
 - `check-release` 仍是 1 红（标签落后 HEAD）；`test:all` 仍不含 `release:check`；`typecheck:e2e` 仍是没有任何 workflow 或脚本引用的孤儿（仅 `package.json:20` 定义）。
-- `.env.example` 仍缺 6 个 README 已列的变量：`VIDEOVAULT_BACKUP_KEEP / BACKUP_ENCRYPT / BACKUP_PASSPHRASE / BACKUP_HOOK / BACKUP_HOOK_TIMEOUT_MS / VIDEOVAULT_MODEL_URL`（与上轮一致）；`server/core/paths.ts:37` 仍定义残留的 `data/face-frames/`；根目录两个未跟踪的 `tmp-ci-watch*.ps1` 仍在（本轮靠它们确认了用户在盯 CI）。
+- `.env.example` 仍缺 6 个 README 已列的变量：`VIDEOVAULT_BACKUP_KEEP / BACKUP_ENCRYPT / BACKUP_PASSPHRASE / BACKUP_HOOK / BACKUP_HOOK_TIMEOUT_MS / VIDEOVAULT_MODEL_URL`（与上轮一致）；`server/core/paths.ts:37` 定义的 `data/face-frames/`（本轮更正：它是
+`face-pipeline.ts:251` 正在使用的每视频帧提取工作目录，不是残留常量；真正
+的问题是缺少启动清扫，已由 `cleanupStaleFaceFrameDirs()` 补上）；根目录两个未跟踪的 `tmp-ci-watch*.ps1` 仍在（本轮靠它们确认了用户在盯 CI）。
 - 文档与事实的三处新漂移：`README.md:176` 仍写「本仓库唯一的远端是 Gitee」，而 GitHub 镜像已有 7 次 workflow 运行和 release 工作流；`docs/release-checklist.md:168` 仍写「门禁最近一次真实运行：还没有。截至 2026-12-05 两份 workflow 自写下以来没有在任何宿主上执行过」，实际已有 7 次运行、`alerts` 作业六次真绿；`docs/release-checklist.md:46` 把「master 最近一次推送到 GitHub 的 CI 是绿的」当作发版前置条件，而至今没有一次绿，清单按字面无法执行。建议一次性把这三处改成当前事实，并把「CI 与镜像」小节变成运行记录表（日期、提交、结论、链接），每次发版后追加一行。
 - 上轮已记录、本轮零改动的其余项：people/collections/history 之外的移动端与锁屏真机验收；meta-delta 零测试与 8 个零覆盖端点；Windows 便携包的升级路径无文档；i18n 只覆盖 `t('字面量')` 的 86 个键，硬编码英文文案仍多（Beta 边界）；`store/index.tsx` 仍有 1248 行；5 条 lint 警告中 `store/index.tsx:392` 的三个「缺失依赖」实为稳定 setState / ref，`pinyinReady` 是刻意的触发依赖，属可解释噪声，但建议在代码里就地标注原因，免得每次 CI annotation 都被重新怀疑；Prometheus 真实触发、重映射 `blocked` 的 E2E、陈旧 Gitee 分支仍未收口。
 

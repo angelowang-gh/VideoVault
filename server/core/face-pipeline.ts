@@ -247,6 +247,26 @@ function saveThumb(faceId: string, dataUrl: string): void {
 
 // --- Frame extraction ---
 
+// Startup sweep for frame directories left behind by a killed process. The
+// normal paths remove a video's directory when extraction fails (342-361) and
+// in the analysis finally block (630), but SIGKILL / power loss skip both.
+// No analysis can be in flight at boot (single-instance lock), so every
+// per-video directory here is stale; mirrors cleanupStaleHlsDirs(). Only
+// video-id directories are touched — unrelated files or folders are left alone.
+export function cleanupStaleFaceFrameDirs(): number {
+  let wiped = 0
+  try {
+    for (const entry of fs.readdirSync(FACE_FRAMES_DIR, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !/^v_[a-z0-9]{1,16}$/.test(entry.name)) continue
+      try {
+        fs.rmSync(path.join(FACE_FRAMES_DIR, entry.name), { recursive: true, force: true })
+        wiped++
+      } catch { /* best effort: a locked directory can be swept on the next boot */ }
+    }
+  } catch { /* no face-frames directory yet */ }
+  return wiped
+}
+
 function getFaceFramesDir(videoId: string): string {
   return path.join(FACE_FRAMES_DIR, videoId)
 }
