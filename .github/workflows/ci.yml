@@ -5,6 +5,13 @@ on:
     branches: [master]
   pull_request:
 
+permissions:
+  # CI only reads the checkout and writes no repository state. Declaring the
+  # least privilege keeps GITHUB_TOKEN from inheriting a write-capable default
+  # if the repository's workflow permissions are ever changed (release.yml
+  # declares its own write scopes explicitly).
+  contents: read
+
 jobs:
   test:
     # The app is Windows-specific in places (Explorer reveal, the PowerShell
