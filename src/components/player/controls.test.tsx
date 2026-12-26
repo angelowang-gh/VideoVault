@@ -41,7 +41,7 @@ describe('RatioMenu', () => {
     await userEvent.click(screen.getByTitle('Aspect ratio / fit mode'))
     expect(screen.getByText('Aspect ratio')).toBeInTheDocument()
 
-    const backdrop = container.querySelector('[aria-hidden="true"]')
+    const backdrop = container.querySelector('div[aria-hidden="true"].fixed')
     expect(backdrop).not.toBeNull()
     await userEvent.click(backdrop as Element)
     expect(screen.queryByText('Aspect ratio')).not.toBeInTheDocument()
@@ -352,7 +352,7 @@ describe('AudioMenu', () => {
     expect(screen.queryByText('Audio')).not.toBeInTheDocument()
 
     await userEvent.click(screen.getByTitle('Audio track'))
-    await userEvent.click(container.querySelector('[aria-hidden="true"]') as Element)
+    await userEvent.click(container.querySelector('div[aria-hidden="true"].fixed') as Element)
     expect(screen.queryByText('Audio')).not.toBeInTheDocument()
   })
 })
@@ -381,7 +381,7 @@ describe('menu dismissal', () => {
     expect(screen.queryByRole('button', { name: 'Source (original)' })).not.toBeInTheDocument()
 
     await userEvent.click(screen.getByTitle(/Playback quality/))
-    await userEvent.click(container.querySelector('[aria-hidden="true"]') as Element)
+    await userEvent.click(container.querySelector('div[aria-hidden="true"].fixed') as Element)
     expect(screen.queryByRole('button', { name: 'Source (original)' })).not.toBeInTheDocument()
   })
 
@@ -405,7 +405,7 @@ describe('menu dismissal', () => {
     expect(screen.queryByText('Scene chapters (2)')).not.toBeInTheDocument()
 
     await userEvent.click(screen.getByRole('button', { name: 'Chapters, 2' }))
-    await userEvent.click(container.querySelector('[aria-hidden="true"]') as Element)
+    await userEvent.click(container.querySelector('div[aria-hidden="true"].fixed') as Element)
     expect(screen.queryByText('Scene chapters (2)')).not.toBeInTheDocument()
   })
 
@@ -422,7 +422,7 @@ describe('menu dismissal', () => {
     expect(screen.queryByText('Offset')).not.toBeInTheDocument()
 
     await userEvent.click(screen.getByTitle('Subtitles'))
-    await userEvent.click(container.querySelector('[aria-hidden="true"]') as Element)
+    await userEvent.click(container.querySelector('div[aria-hidden="true"].fixed') as Element)
     expect(screen.queryByText('Offset')).not.toBeInTheDocument()
   })
 })
@@ -506,7 +506,7 @@ describe('subtitle menu corners', () => {
     ]) {
       expect(popover).toContainElement(control)
     }
-    const catcher = container.querySelector('[aria-hidden="true"]') as HTMLElement
+    const catcher = container.querySelector('div[aria-hidden="true"].fixed') as HTMLElement
     expect(catcher.nextElementSibling).toBe(popover)
     expect(catcher.parentElement?.lastElementChild).toBe(popover)
 

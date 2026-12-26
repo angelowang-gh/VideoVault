@@ -688,6 +688,11 @@ describe('decode failure ladder', () => {
     render(<VideoPlayerPage />)
 
     await waitFor(() => expect(media().getAttribute('src')).toBe('blob:offline-2'))
+    // Cached subtitle text becomes its own blob URL asynchronously; wait for
+    // that attachment rather than sampling <track> on the same tick as src.
+    await waitFor(() => {
+      expect(media().querySelector('track')?.getAttribute('src') ?? '').toMatch(/^blob:/)
+    })
     const track = media().querySelector('track')!
     expect(track.getAttribute('src')?.startsWith('blob:')).toBe(true)
     // Cached chapter times replace the network lookup.

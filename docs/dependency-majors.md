@@ -92,14 +92,30 @@ TS 7 是原生编译器线，`tsc -b` 行为与增量协议都可能变化；建
 typescript-eslint 8.x 明确声明支持 TS 7 后再动（typescript-eslint
 8.77.0 已在范围内最新）。ESLint 10 单独评估 flat config 已就绪。
 
-### 批次 F：独立小件（各自单独 PR，互不耦合）
+### 批次 F：独立小件——✅ 已完成（2026-12-26）
 
-| 包 | 当前 | 最新 | 备注 |
-|---|---|---|---|
-| uuid | 11.1.1 | 14.0.3 | 用点少，低风险 |
-| chokidar | 5.0.0 | 6.0.1 | 库文件监听，语义变化需测 watcher 失效用例 |
-| concurrently | 9.2.5 | 10.1.0 | 仅 dev 脚本 |
-| lucide-react | 0.468.0 | 1.96.0 | 图标名可能有增删，编译期可见 |
+| 包 | 迁移前 | 迁移后 |
+|---|---|---|
+| uuid | 11.1.1 | 14.0.3 |
+| chokidar | 5.0.0 | 6.0.1 |
+| concurrently | 9.2.5 | 10.1.0 |
+| lucide-react | 0.468.0 | 1.96.0 |
+
+落地要点：
+
+- **uuid 14 是 ESM-only**（`type: module`，无 CJS 导出）。`server/server-bundle.cjs`
+  原本 `packages: 'external'` 让全部裸包保持 `require()`，9 处 `v4` 引用会在
+  VM 夹具加载时 `ERR_REQUIRE_ESM`。改为显式 external 列出 manifest 直接依赖
+  （仅排除 uuid，让 esbuild 内联），并在 bundle 前置 Node 的 Web Crypto 兜底
+  （uuid 14 用全局 `crypto`，VM 沙箱默认没有），保留 `'use strict'` 首指令。
+- **lucide-react 1 的 `<svg>` 带 `aria-hidden="true"`**：7 处测试用
+  `container.querySelector('[aria-hidden="true"]')` 找遮罩会抢先命中图标，
+  统一改为 `div[aria-hidden="true"].fixed` / `.absolute`。
+- chokidar 6 的监听侧适配已在 `server/core/scan/scan-watch.ts`：
+  `isIgnoredLibraryWatchPath` 过滤非视频 sidecar 避免 25k `.jpg` 耗尽
+  fs.watch 句柄，`persistent: true` 恢复句柄去重；与库的 watcher 失效用例一致。
+- 顺手消除 `video-player-flows.test.tsx` 离线字幕 blob track 的异步竞速
+  （原来只等 media src，现在等 `<track src^="blob:">`）。
 
 ## 流程规则
 

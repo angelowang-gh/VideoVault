@@ -1,7 +1,9 @@
 import path from 'path'
+import type { Stats } from 'node:fs'
 import chokidar, { type FSWatcher } from 'chokidar'
 import type { VideoInfo, VideoMeta, WatchState } from '../types'
 import { defaultMeta, loadData } from '../data'
+import { VIDEO_EXTENSIONS } from '../paths'
 // Cross-module wiring (symbols moved with their owning state).
 import { forceScanRevalidate, invalidateScanCache, scanCacheInvalidatedPaths, scanDirectoryRaw, scanRevalidateStartedAt, scheduleScanRevalidate } from '../scan'
 
@@ -114,6 +116,20 @@ export function isDownloadTempPath(p: string): boolean {
   return DOWNLOAD_TEMP_EXTENSIONS.some(ext => lower.endsWith(ext))
 }
 
+// The library only lists VIDEO_EXTENSIONS, yet camera folders routinely hold
+// tens of thousands of sidecar .jpg/.png/.thm files. Chokidar opens an fs.watch
+// handle for every non-ignored file (and in non-persistent mode skips handle
+// deduplication), so passing them through starves the event loop for minutes at
+// startup — a folder with ~25k .jpg files stalls HTTP indefinitely.
+// Directories always pass (stats omitted on the first stat-less probe also
+// passes so a dotted folder name is never mistaken for a file extension).
+// Sidecar subtitles are unaffected: scanSidecars() readdirSync's live.
+export function isIgnoredLibraryWatchPath(p: string, stats?: Stats): boolean {
+  if (isDownloadTempPath(p)) return true
+  if (!stats || !stats.isFile()) return false
+  return !VIDEO_EXTENSIONS.has(path.extname(p).toLowerCase())
+}
+
 export function syncLibraryWatchers(scanPaths: string[]): void {
   if (!productionListening) return
   const key = JSON.stringify(scanPaths)
@@ -126,11 +142,13 @@ export function syncLibraryWatchers(scanPaths: string[]): void {
   const watcher = chokidar.watch(scanPaths, {
     ignoreInitial: true,
     depth: 16,
-    // Express already holds the event loop, so the watcher does not need to
-    // keep it alive; persistent handles would otherwise pin test runners.
-    persistent: false,
+    // Persistent handles are what let chokidar share one native fs.watch per
+    // path and attach its error listener; tests never get here anyway because
+    // productionListening is only set in the real server, and shutdown calls
+    // closeLibraryWatchers().
+    persistent: true,
     awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 100 },
-    ignored: isDownloadTempPath,
+    ignored: isIgnoredLibraryWatchPath,
   })
   const relevant = new Set(['add', 'change', 'unlink', 'addDir', 'unlinkDir'])
   watcher.on('all', (event: string, changedPath: string) => {

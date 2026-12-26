@@ -34,7 +34,7 @@
     "@tanstack/react-virtual": "^3.14.13",
     "adm-zip": "^0.6.1",
     "better-sqlite3": "^13.0.3",
-    "chokidar": "^5.0.0",
+    "chokidar": "^6.0.1",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "compression": "^1.8.2",
@@ -42,7 +42,7 @@
     "ffmpeg-static": "^5.3.0",
     "hls.js": "^1.7.3",
     "jpeg-js": "^0.4.4",
-    "lucide-react": "^0.468.0",
+    "lucide-react": "^1.96.0",
     "onnxruntime-node": "^1.30.0",
     "pinyin-pro": "^3.29.4",
     "react": "^19.3.1",
@@ -51,7 +51,7 @@
     "tailwind-merge": "^2.6.0",
     "tailwindcss-animate": "^1.0.7",
     "tsx": "^4.19.0",
-    "uuid": "^11.0.3"
+    "uuid": "^14.0.3"
   },
   "overrides": {
     "qs": "^6.16.3"
@@ -72,7 +72,7 @@
     "@vitest/coverage-v8": "^4.1.12",
     "7zip-bin": "^5.2.0",
     "autoprefixer": "^10.4.20",
-    "concurrently": "^9.1.0",
+    "concurrently": "^10.1.0",
     "esbuild": "^0.28.2",
     "eslint": "^9.39.4",
     "eslint-plugin-react-hooks": "^7.1.1",

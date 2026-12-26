@@ -232,7 +232,7 @@ describe('SettingsNav section sheet (phones)', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
 
     await userEvent.click(trigger())
-    await userEvent.click(container.querySelector('[aria-hidden="true"]')!)
+    await userEvent.click(container.querySelector('div[aria-hidden="true"].absolute')!)
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     expect(onJump).not.toHaveBeenCalled()
   })
