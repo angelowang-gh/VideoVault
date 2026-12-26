@@ -15,7 +15,7 @@ import {
   resetBackupCheckGate, seedState, listDatabaseBackupsDetailed, restoreDatabaseBackup, DB_FILE, DATA_DIR,
   collectCacheStats, resetCacheStatsMemo, peekCacheStats, waitForPendingAutoBackup
 } from './core/data'
-import { verifyCopiedFile, getScanFreshnessStamp } from './core/scan'
+import { verifyCopiedFile, getScanFreshnessStamp, videoRawIndexBuildsForTests } from './core/scan'
 import {
   setHlsIdleMs, setHlsPrewarmIdleMs, stopAllHlsJobs, waitHlsIdle, waitMediaJobsIdle, restoreConvertQueue, remuxToMp4,
   runTranscode, seedLiveHlsJobForTests, removeHlsJobForTests
@@ -81,6 +81,10 @@ export function collectServerTestHooks(): Record<string, unknown> {
     // Signature/freshness probe: lets a test assert that an unreadable nested
     // folder does not thrash the scan cache between requests.
     getScanFreshnessStamp,
+    // Raw-index build count: the lookup negative-cache test counts actual
+    // index builds across repeated unknown-id lookups — one per scan-cache
+    // generation, not one per miss.
+    videoRawIndexBuildsForTests,
     reload: reloadData,
     // Simulates time passing so a persist re-evaluates the daily backup gate,
     // then waits for the asynchronous snapshot it launches.

@@ -808,15 +808,30 @@ export async function moveVideoFile(from: string, to: string): Promise<void> {
 // exactly one fresh scan, keeping the freshness of a per-request scan for
 // moves, renames, new files and removed scan paths.
 let videoRawIndex: Map<string, RawVideoEntry> | null = null
+// The scan-cache generation the live index was built from. Every committed
+// scan change bumps the generation (and also nulls the index beside it), so
+// the pair is the freshness authority for the whole index.
+let videoRawIndexGeneration = -1
+// Test observability for the raw-index negative cache: how many times the
+// index was actually built. The cache test counts builds across repeated
+// unknown-id lookups — the fix means one build per generation, not one per
+// miss.
+let videoRawIndexBuilds = 0
+export function videoRawIndexBuildsForTests(): number {
+  return videoRawIndexBuilds
+}
 
 function getVideoRawIndex(): Map<string, RawVideoEntry> {
-  if (!videoRawIndex) {
-    videoRawIndex = new Map()
+  if (!videoRawIndex || videoRawIndexGeneration !== scanCacheGeneration) {
+    const index = new Map()
     for (const scanPath of loadData(true).scanPaths) {
       if (fs.existsSync(scanPath)) {
-        for (const entry of scanDirectoryRaw(scanPath)) videoRawIndex.set(entry.id, entry)
+        for (const entry of scanDirectoryRaw(scanPath)) index.set(entry.id, entry)
       }
     }
+    videoRawIndex = index
+    videoRawIndexGeneration = scanCacheGeneration
+    videoRawIndexBuilds++
   }
   return videoRawIndex
 }
@@ -832,8 +847,21 @@ function lookupVideoRaw(videoId: string): RawVideoEntry | null {
       return null
     }
   }
+  // A generation bump enforces the invalidation here too, so no commit site
+  // can forget its own videoRawIndex = null without the index serving stale
+  // entries.
+  if (videoRawIndex && videoRawIndexGeneration !== scanCacheGeneration) videoRawIndex = null
   const hit = statEntry(videoRawIndex?.get(videoId))
   if (hit) return hit
+  // Production: the rebuild walks scanDirectoryRaw, which serves the same
+  // committed cache this index was built from — it can only repeat the miss,
+  // so within one generation a miss is authoritative and stays cached. A
+  // random-id flood on a LAN-open install used to force one O(library) index
+  // rebuild per request at the attacker's rate. Dev and tests revalidate
+  // synchronously inside that walk, so they keep the per-request freshness
+  // the original fallback provided (a file dropped into a library folder is
+  // found by the very next lookup without any invalidation step).
+  if (videoRawIndex && videoRawIndexGeneration === scanCacheGeneration && productionListening) return null
   videoRawIndex = null
   return statEntry(getVideoRawIndex().get(videoId))
 }
