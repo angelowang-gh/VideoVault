@@ -243,7 +243,7 @@ const BACKUP_ARTIFACT_SWEEPS: Array<[RegExp, number]> = [
 // database, looking exactly like total data loss. This runs BEFORE the artifact
 // sweep so a fresh aside is never mistaken for old clutter.
 export function recoverInterruptedDatabaseRestore(): string | null {
-  let entries: fs.Dirent[] = []
+  let entries: fs.Dirent[]
   try {
     entries = fs.readdirSync(DATA_DIR, { withFileTypes: true })
   } catch {

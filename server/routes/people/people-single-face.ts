@@ -96,7 +96,7 @@ app.post('/api/faces/move', (req, res) => {
   const engine = [...engines][0]
 
   const sourceClusterIds = new Set<string>()
-  let target: FaceCluster | null = null
+  let target: FaceCluster | null
   if (typeof clusterId === 'string' && clusterId.trim()) {
     target = data.faceClusters[clusterId] ?? null
     if (!target || faceClusterEngine(data, target) !== engine) {

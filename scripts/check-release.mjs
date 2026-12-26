@@ -269,7 +269,7 @@ if (!skipPackage) {
 // docker compose builds and reuses, and it has to move with the version.
 const COMPOSE_IMAGE_LINE = /^[ \t]*image:[ \t]*\$\{VIDEOVAULT_IMAGE:-videovault:([^}]+)\}[ \t]*\r?$/m
 for (const file of ['docker-compose.yml', 'deploy/compose.remote.yml']) {
-  let compose = ''
+  let compose
   try {
     compose = fs.readFileSync(path.join(root, file), 'utf8')
   } catch (err) {

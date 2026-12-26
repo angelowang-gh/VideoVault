@@ -160,7 +160,7 @@ async function fetchPosterBytes(url: string): Promise<Buffer> {
     if (buffer.length > POSTER_MAX_BYTES) throw new Error('Poster was too large')
     return buffer
   } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') throw new Error('Poster download timed out')
+    if (err instanceof Error && err.name === 'AbortError') throw new Error('Poster download timed out', { cause: err })
     throw err
   } finally {
     if (timer) clearTimeout(timer)

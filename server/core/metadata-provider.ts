@@ -247,7 +247,7 @@ export function createTmdbProvider(options: TmdbOptions): MetadataProvider {
         : err instanceof Error ? err.message : String(err)
       failures.set(cacheKey, { at: Date.now(), message })
       logWarn('[metadata-online] request failed:', path, message)
-      throw new Error(message)
+      throw new Error(message, { cause: err })
     } finally {
       if (timer) clearTimeout(timer)
     }

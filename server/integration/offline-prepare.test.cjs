@@ -98,7 +98,7 @@ async function startServer(tempRoot) {
           res.on('data', chunk => chunks.push(chunk))
           res.on('end', () => {
             const text = Buffer.concat(chunks).toString('utf8')
-            let body = null
+            let body
             try { body = JSON.parse(text) } catch { body = { raw: text } }
             resolve({ status: res.statusCode, text, body, headers: res.headers })
           })

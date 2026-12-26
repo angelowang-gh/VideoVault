@@ -584,7 +584,7 @@ function listEncryptedBackups(): EncryptedBackupEntry[] {
   const dirs = configured === DATA_DIR ? [DATA_DIR] : [configured, DATA_DIR]
   const byName = new Map<string, EncryptedBackupEntry>()
   for (const dir of dirs) {
-    let entries: string[] = []
+    let entries: string[]
     try { entries = fs.readdirSync(dir) } catch { continue }
     for (const name of entries) {
       if (!ENCRYPTED_BACKUP_NAME_RE.test(name) || byName.has(name)) continue
@@ -730,7 +730,7 @@ app.post('/api/library/db-backups/drill', (req, res) => {
   }
 
   const encrypted = typeof body.name === 'string' && body.name.endsWith(ENCRYPTED_SUFFIX)
-  let target: string | null = null
+  let target: string | null
   if (typeof body.name === 'string') {
     if (encrypted) {
       if (!ENCRYPTED_BACKUP_NAME_RE.test(body.name)) {

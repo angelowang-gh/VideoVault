@@ -530,7 +530,7 @@ export function initializePersistence(): void {
     // generic recovery below would rename it aside and replace it with an older
     // backup, which turns a downgrade into data loss. Refuse to start instead.
     if (firstErr instanceof SchemaVersionError) {
-      throw new Error(`${firstErr.message} — update the server, or move the database aside manually to start empty`)
+      throw new Error(`${firstErr.message} — update the server, or move the database aside manually to start empty`, { cause: firstErr })
     }
     // A database that fails to open, fails its integrity check or cannot be
     // loaded must not brick the server: set the unusable files aside, fall

@@ -219,7 +219,7 @@ export function restoreDatabaseBackupSync(name?: string): DatabaseRestoreResult 
     // the real outcome — the helper only deletes files it actually archived
     // and never seeds an empty database on the way back.
     const note = rollbackDatabaseSwap(movedAside, [installingPath, `${installingPath}-wal`, `${installingPath}-shm`, stagedPath])
-    throw new Error(`restore from ${target} failed: ${(err as Error).message} — ${note}`)
+    throw new Error(`restore from ${target} failed: ${(err as Error).message} — ${note}`, { cause: err })
   }
   console.error(`[data] database restored from backup ${target}${safetyBackup ? ` (previous state saved as ${path.basename(safetyBackup)})` : ''}`)
 

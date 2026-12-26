@@ -113,7 +113,7 @@ export async function scanDuplicateSnapshot(scanPaths: string[], isCurrent: () =
   }
   for (const scanPath of scanPaths) {
     const root = path.resolve(scanPath)
-    let realRoot = root
+    let realRoot: string
     try {
       realRoot = await fs.promises.realpath(root)
     } catch {

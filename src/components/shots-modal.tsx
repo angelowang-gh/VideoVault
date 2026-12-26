@@ -248,7 +248,7 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
   const handleDelete = async () => {
     if (deleting) return
     setConfirmingDelete(true)
-    let ok = false
+    let ok: boolean
     try {
       ok = await confirm(
         `Delete this video file?\nIt moves to the recycle bin:\n${video.path}\nIts thumbnails, screenshots and face data are cleaned up too.`

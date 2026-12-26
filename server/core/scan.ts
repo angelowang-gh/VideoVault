@@ -301,9 +301,9 @@ async function countDirectoriesAsync(dirPath: string): Promise<number> {
       let stat: fs.Stats
       try { stat = await fsp.stat(full) } catch { continue }
       if (!stat.isDirectory()) continue
-      let real: string | null = null
-      try { real = await fsp.realpath(full) } catch { real = null }
-      if (real === null || visitedLinks.has(real)) continue
+      let real: string
+      try { real = await fsp.realpath(full) } catch { continue }
+      if (visitedLinks.has(real)) continue
       visitedLinks.add(real)
       await visit(full)
     }
@@ -351,9 +351,9 @@ async function scanDirectoryRawAsync(dirPath: string, options: ScanWalkOptions =
           stat = await fsp.stat(fullPath)
         } catch { continue /* vanished mid-walk or a broken link */ }
         if (stat.isDirectory()) {
-          let real: string | null = null
-          try { real = await fsp.realpath(fullPath) } catch { real = null }
-          if (real === null || visitedLinks.has(real)) continue
+          let real: string
+          try { real = await fsp.realpath(fullPath) } catch { continue }
+          if (visitedLinks.has(real)) continue
           visitedLinks.add(real)
           await walk(fullPath)
           continue
@@ -611,9 +611,9 @@ export function scanDirectoryRaw(dirPath: string): RawVideoEntry[] {
           continue
         }
         if (stat.isDirectory()) {
-          let real: string | null = null
-          try { real = fs.realpathSync(fullPath) } catch { real = null }
-          if (real === null || visitedLinks.has(real)) continue
+          let real: string
+          try { real = fs.realpathSync(fullPath) } catch { continue }
+          if (visitedLinks.has(real)) continue
           visitedLinks.add(real)
           walk(fullPath)
           continue

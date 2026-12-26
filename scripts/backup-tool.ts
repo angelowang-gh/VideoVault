@@ -52,7 +52,7 @@ async function resolveInput(value: string): Promise<string | null> {
 }
 
 async function runDrill(input: string | undefined): Promise<void> {
-  let file: string | null = null
+  let file: string | null
   if (input) {
     file = await resolveInput(input)
     if (file && file.endsWith('.enc')) {

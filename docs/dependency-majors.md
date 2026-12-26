@@ -93,17 +93,25 @@ Rolldown + oxc 转换改变了可执行语句/分支分母（108 个源文件一
 6 组 keyframes/animation）+ `@utility container`。构建产物 75 KB CSS 已核验
 含全部主题类与 `@keyframes`。
 
-### 批次 E：语言工具（TypeScript 7 / ESLint 10）
+### 批次 E：语言工具（TypeScript 7 / ESLint 10）——ESLint 10 ✅ 已完成，TS 7 ⏸ 等上游
 
-| 包 | 当前 | 最新 |
-|---|---|---|
-| typescript | 5.6.3 | 7.1.2 |
-| eslint | 9.39.4 | 10.17.0 |
-| globals | 15.15.1 | 17.15.1 |
+| 包 | 当前 | 最新 | 状态 |
+|---|---|---|---|
+| eslint | 10.17.0 | 10.17.0 | ✅ 已迁移 |
+| globals | 17.15.1 | 17.15.1 | ✅ 已迁移 |
+| @eslint/js | 10.0.1 | 10.0.1 | ✅ 显式化（ESLint 10 不再传递安装） |
+| typescript | 5.6.3 | 7.1.2 | ⏸ 阻塞 |
 
-TS 7 是原生编译器线，`tsc -b` 行为与增量协议都可能变化；建议等
-typescript-eslint 8.x 明确声明支持 TS 7 后再动（typescript-eslint
-8.77.0 已在范围内最新）。ESLint 10 单独评估 flat config 已就绪。
+**TS 7 阻塞实证**：`typescript-eslint@8.77.0`（当前最新）peer 为
+`typescript >=4.8.4 <6.1.0`，**明确排除 TS 7.1.2**；其内部的
+`@typescript-eslint/typescript-estree` 虽有 `tsrs`/`@typescript/native`
+可选 peer，但稳定版 `typescript-eslint` 尚未声明支持 TS 7。按既定计划
+等待上游兼容后再立项，不降级 lint 门禁、不 `--legacy-peer-deps` 强装。
+
+**ESLint 10 落地要点**：`@eslint/js` 与 `globals` 显式进 devDependencies
+（eslint 10 不再传递 `@eslint/js`）；17 条新规则错误全部正规修复而非关规则
+——13 处 `no-useless-assignment` 去掉永不被读取的初值，4 处
+`preserve-caught-error` 为重抛错误补 `{ cause }`（保留原始异常链）。
 
 ### 批次 F：独立小件——✅ 已完成（2026-12-26）
 

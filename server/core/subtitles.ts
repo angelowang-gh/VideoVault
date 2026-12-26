@@ -295,7 +295,7 @@ export function listPlaybackTracks(videoId: string, videoPath: string): Promise<
   if (pending) return pending
   const job = (async () => {
     const sidecars = listSidecarSubtitles(videoPath)
-    let info: ProbeInfo = {}
+    let info: ProbeInfo
     try {
       info = await probeVideoInfoCached(videoId, videoPath)
     } catch (err) {
