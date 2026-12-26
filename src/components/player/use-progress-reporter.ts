@@ -10,7 +10,9 @@ import { api } from '@/lib/api'
 // listener and the keepalive handlers stay bound to the detached element and
 // progress silently stops saving after the switch.
 export interface ProgressReporterOptions {
-  videoRef: RefObject<HTMLVideoElement>
+  // React 19's useRef<T>(null) is RefObject<T | null>; the hook already
+  // checks videoRef.current before touching the element.
+  videoRef: RefObject<HTMLVideoElement | null>
   videoId: string | undefined
   decodeRetry: number
   hlsMode: boolean

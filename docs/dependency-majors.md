@@ -40,20 +40,23 @@ Rolldown + oxc 转换改变了可执行语句/分支分母（108 个源文件一
 据此诚实重标定为 statements 79 / branches 73 / functions 80（↑）/ lines 82，
 见 `vitest.config.ts` 注释。
 
-### 批次 B：前端（React 19）
+### 批次 B：前端（React 19）——✅ 已完成（2026-12-26）
 
-| 包 | 当前 | 最新 |
+| 包 | 迁移前 | 迁移后 |
 |---|---|---|
 | react | 18.3.1 | 19.3.1 |
 | react-dom | 18.3.1 | 19.3.1 |
 | @types/react | 18.3.33 | 19.3.4 |
 | @types/react-dom | 18.3.7 | 19.3.0 |
 | eslint-plugin-react-hooks | 5.2.0 | 7.1.1 |
-| @testing-library/jest-dom | 6.10.0 | 8.0.0 |
+| @testing-library/jest-dom | 6.10.0 | **留在 6.10.0**：8.0.0 的 peerOptional 要求 `vitest >=5 <6`，与 A 批次 Vitest 4 冲突；它只扩 DOM matcher，与 React 19 无关 |
 
-React 19 的破坏点：ref 作为 prop、forwardRef 移除、use context 替代
-context.Provider、act 语义。前端组件测试 1333 条 + e2e 是回归网。
-hooks lint 插件 5→7 有新规则，先迁插件再迁 React 可以提前暴露问题。
+落地要点：仅 3 处类型适配——`error-boundary.test.tsx` 的全局
+`JSX.Element` 改为从 `react` 导入 `JSX`（React 19 移除全局命名空间），
+`use-progress-reporter.ts` 的 `RefObject<HTMLVideoElement>` 放宽为
+`RefObject<HTMLVideoElement | null>`（React 19 的 `useRef<T>(null)` 返回
+可空 RefObject，hook 本身已判断 `current`）。7 处 `forwardRef` 在 React 19
+仍受支持，316 处 `act(` 全过（RTL 16 已就位）。
 
 ### 批次 C：服务端（Express 5）
 
