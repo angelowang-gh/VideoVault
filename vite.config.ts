@@ -23,7 +23,10 @@ export default defineConfig(() => {
     plugins: [react()],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, './src'),
+        // import.meta.dirname, not __dirname: Vite flags __dirname as
+        // unsupported under the native config loader it plans to make the
+        // default, and the engines field already requires Node 22.
+        '@': path.resolve(import.meta.dirname, './src'),
       },
     },
     server: {
