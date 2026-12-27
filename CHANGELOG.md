@@ -1,5 +1,167 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+
+- **CI runs on a read-only token.** `ci.yml` declares `permissions:
+  contents: read` on every job, so `GITHUB_TOKEN` no longer inherits whatever
+  write scopes the repository's default hands out (`c06e1d0`).
+
+### Fixed
+
+- **A library with tens of thousands of sidecar photos no longer stalls the
+  server at startup.** With chokidar 5 the library watcher opened a native
+  `fs.watch` for every file it was not told to ignore, and the ignore list
+  only knew download temporaries — so the ~25k `.jpg` files of a GoPro or
+  phone folder were each given a handle in turn, for minutes, while
+  `/api/health` and every page request starved. 0.3.3 ships exactly that code.
+  The watcher now ignores every file that is not a video
+  (`isIgnoredLibraryWatchPath`): directories always pass, and a path whose type
+  is not known yet is never judged by its name. That filter is what stops the
+  storm on chokidar 5 and 6 alike; `persistent: true` is back to chokidar's
+  default for same-path handle sharing and the error listener (`bb08332`).
+  Sidecar subtitles are unaffected — they are read from disk on request.
+  `server/core/scan-watch.test.cjs` pins the filter, the options handed to
+  chokidar, and a real watcher over 600 photos (`2957ed4`).
+- **Orphaned face-frame directories are swept at boot.** `data/face-frames/`
+  holds a live working directory per video while faces are extracted; a
+  SIGKILL or a power loss skips both removal paths and left the directory
+  behind forever. No analysis can be in flight at boot, so any such directory
+  is stale: startup now removes the ones shaped like a video id and leaves
+  everything else alone (`c050c57`).
+- **Switching episodes no longer carries the previous video's online-subtitle
+  search along.** The player page is not keyed by video, so one subtitle hook
+  keeps running when the viewer moves to the next episode. Its track list was
+  reset on the switch, but the online search's results, spinner, error and
+  in-flight download were not, and neither the search nor the download asked
+  whether its video was still open. The previous episode's candidates stayed
+  clickable under the new one, and clicking one sent the new episode's id to
+  the download endpoint — writing the previous episode's subtitle into the new
+  episode's sidecar file. A late download answer was worse: it replaced the
+  new episode's track list and selection with the old episode's. A per-video
+  generation counter now drops every state write from a request whose video
+  has moved on (the toasts stay: each request names the video it was started
+  for, so the file lands in the right place), and a per-search sequence keeps
+  a superseded search from overwriting results, switching off a newer
+  spinner or surfacing its error. A download only dismisses the results it was
+  picked from. Uploads are deliberately unchanged: `uploadSubtitle` has the
+  same late-answer gap (`b28e18d`).
+- **Switching members no longer lets the previous member's slow answer
+  overwrite the current one's statistics and history.** `refreshStats` and
+  `refreshHistory` wrote state straight from `.then`, so whichever answer
+  landed last won: the previous member's slow response replaced the current
+  member's numbers and entries, and its slow failure dropped the current
+  member's loaded history back to the loaded-window fallback. Within one
+  member the same overlap let a slow first answer bring back a history the
+  viewer had just cleared. Each refresh now counts itself in and only the
+  latest may write, in both `.then` and `.catch`. The page still shows the
+  previous member's data until the new answers arrive — unchanged on purpose
+  (`d97411f`).
+- **Installing the face models stages, verifies and swaps instead of writing
+  over the live weights.** The archive's entries used to be extracted straight
+  onto the live files and measured only afterwards, with the write's own
+  result ignored: a package whose entries were present but too small replaced
+  a good detector before being rejected, and on Windows — where
+  onnxruntime-node maps the model file natively — overwriting a file a loaded
+  session still held failed silently, leaving the old weights under a "ready"
+  state. The extraction also ran synchronously with the whole 263 MiB archive
+  in memory, and replacing the weights never dropped the sessions built on the
+  old files. Now the two entries are streamed through zlib from the archive's
+  central directory and must match their directory record in byte count and
+  CRC32; they are extracted into `data/models.staging` and checked there; the
+  sessions built on the old files are released — after a running detection has
+  drained — before the staged pair is moved in, with the live files parked as
+  `.previous` and put back if a rename fails half-way. `importModelPackage` is
+  async, so the import endpoint waits for it, and both install endpoints answer
+  409 while another install is in flight. A download that cannot activate its
+  staged pair is not retried (`2f285a2`).
+- **Looking up a video id that does not exist no longer rebuilds the whole
+  library index.** A miss wiped the index and rebuilt it over every scan
+  path's committed cache — library-sized work, repeatable at request rate with
+  random ids on a LAN-open install, on a lookup shared by `/video-stream`,
+  share links, subtitles and shots. Within one scan-cache generation a miss is
+  now authoritative and cached; every committed change bumps the generation
+  beside the index reset, so a new file is found after one rebuild (`985bd5b`).
+
+### Changed
+
+- **Dependencies moved to their next majors as scoped batches.** The ledger,
+  with each breaking point and how it was handled, is
+  `docs/dependency-majors.md`.
+  - *Build chain* (`d961cb2`): esbuild 0.28, Vite 8.4, @vitejs/plugin-react 6,
+    Vitest 4.1 — verified first against the esbuild-inlined CJS VM harness.
+    Rolldown replaces `output.manualChunks` with `output.codeSplitting.groups`.
+  - *React 19.3* (`4dde702`): three type adaptations; the seven `forwardRef`
+    sites stay as they are. `@testing-library/jest-dom` remains on 6.x because
+    8.0.0 needs Vitest 5.
+  - *Tailwind 4, CSS-first* (`89a6270`): `@import "tailwindcss"`, a `@theme`
+    block and `@custom-variant dark` replace `tailwind.config.ts`;
+    `tailwindcss-animate` is gone (no `animate-in` utilities were ever used).
+    The built stylesheet grew from 47.9 KB to 75.5 KB under the new engine —
+    12.9 KB gzipped. Where the growth comes from has not been audited yet.
+  - *ESLint 10* (`3529519`): the 17 errors from its new default rules were
+    fixed rather than disabled. TypeScript 7 is held back until
+    typescript-eslint's peer range admits it.
+  - *Express 5.3* (`0bd961e`): a 4-argument JSON error middleware came first —
+    28 async handlers had none, so any missed throw would have become
+    Express's HTML 500 — and the SPA fallback is now a GET/HEAD-filtered
+    `app.use`.
+  - *uuid 14, chokidar 6, concurrently 10, lucide-react 1* (`bb08332`): uuid
+    is ESM-only, so the server's CJS test bundle inlines it.
+  - The monthly in-range bump moved everything else to the newest version its
+    range allows (`d1c681f`).
+- **Icons carry `aria-hidden="true"`.** lucide-react 1 marks every `<svg>` it
+  renders. Custom CSS or userscripts that select on an icon's internal markup
+  or attributes no longer match; seven of this repository's own test selectors
+  had to change.
+- **The import endpoint waits for the install and both install endpoints
+  answer 409 while one is in flight.** See the face-model entry under Fixed.
+
+### Documentation
+
+- **A ledger for major-version migrations** (`docs/dependency-majors.md`),
+  preceded by its code-grounded evaluation
+  (`docs/dependency-majors-evaluation.md`): the current versions, each batch
+  with its breaking points, the process rules, and the CI record of the
+  batches that went red before their follow-up (`98a04a9`, `7e6712d`).
+- **A registry for relaxed CI test budgets** (`docs/ci-budgets.md`): every
+  timeout, retry, skip and widened assertion that exists for slow runners, with
+  the commit that introduced it, what it would take to tighten again, and a
+  mark separating skips that are by design from the four that hide a
+  runner-only failure. `scripts/ci-budgets.test.cjs` fails `npm run test:unit`
+  when a suite gains a relaxation the registry does not name.
+- **`.env.example` lists every variable the READMEs document.** Nine names were
+  missing: the six backup knobs, the model mirror URL, and the two
+  Compose-only variables. `scripts/env-example.test.cjs` holds the READMEs and
+  the example to each other from now on.
+
+### Tests
+
+- **`check-release`'s own test removes its template repository on every exit
+  path.** It built one per run at module load and never removed it — the
+  per-test checkouts were cleaned up, the template they were copied from was
+  not — so 25 had piled up under `%TEMP%`. It is now removed on every exit
+  path, and a startup sweep clears the ones whose process is gone or which are
+  over an hour old.
+- **The coverage thresholds were recalibrated once, for a new ruler.** Vitest
+  4 with Rolldown and oxc changed the instrumentable statement, branch and
+  line denominator, so the same 108 client modules measure differently:
+  thresholds moved from 88 / 87 / 78 / 88 to 79 / 73 / 80 / 82 (statements,
+  branches, functions, lines — functions ratcheted up). v8 and istanbul agree
+  at ~83% lines on the new toolchain. It is a new baseline, not lost coverage,
+  and this entry is the record `vitest.config.ts` promises for every change to
+  the ratchet (`d961cb2`).
+- **CI tolerates slow runners, within recorded limits.** The duplicates
+  engine, the HLS and share pages, the convert-cache fixtures and the
+  hour-scale scan estimate each got a wider budget, a platform-honest skip, or
+  an assertion that no longer reads encode timing; `docs/ci-budgets.md` lists
+  them (`954e0e9`, `dacbc6e`, `f9c60f7`, `e6da4c4`, `dd9485f`).
+- **New or extended suites for the fixes above**: the library watcher
+  (`server/core/scan-watch.test.cjs`), model installation
+  (`server/core/face-engine.download.test.cjs`), the player's subtitle hook
+  and the history page.
+
 ## [0.3.3] - 2026-12-13
 
 ### Security

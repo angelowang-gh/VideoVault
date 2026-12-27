@@ -1,5 +1,9 @@
 {
   "files": [],
+  // `tsc -b` (npm run typecheck) builds every referenced project, the e2e
+  // specs included: a type error under e2e/ fails `npm run typecheck`. The
+  // standalone `npm run typecheck:e2e` only runs that one project on its own —
+  // a convenience, not a gate that still needs wiring in.
   "references": [
     { "path": "./tsconfig.app.json" },
     { "path": "./tsconfig.server.json" },
