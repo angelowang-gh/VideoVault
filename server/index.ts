@@ -110,8 +110,15 @@ if (servingDist) {
 // middleware. Without a 4-arg handler here, any missed throw/reject would fall
 // through to Express's default HTML 500 and break the JSON contract used by
 // the UI and LAN API clients. Log the real cause server-side, answer generically.
-app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  if (res.headersSent) return
+app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) {
+    // A response already on the wire cannot be turned into a JSON 500.
+    // Returning here used to leave the request open until the client gave
+    // up; handed on instead, Express's default handler destroys the socket
+    // and the client sees a cut-off response.
+    next(err)
+    return
+  }
   console.error('[api] unhandled error:', err instanceof Error ? err.stack ?? err.message : String(err))
   res.status(500).json({ success: false, error: 'Internal server error' })
 })
