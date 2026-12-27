@@ -264,7 +264,7 @@ export const VideoCard = memo(function VideoCard({ video, nonInteractive = false
   )
 })
 
-export function VideoListItem({ video, nonInteractive = false }: VideoCardProps) {
+export const VideoListItem = memo(function VideoListItem({ video, nonInteractive = false }: VideoCardProps) {
   const { tags } = useCatalog()
   const { seriesInfoByVideoId } = useLibraryData()
   const [showTagDialog, setShowTagDialog] = useState(false)
@@ -396,7 +396,7 @@ export function VideoListItem({ video, nonInteractive = false }: VideoCardProps)
       {showShots && <ShotsModal video={video} onClose={() => setShowShots(false)} />}
     </div>
   )
-}
+})
 
 function VideoTagsDialog({ video, onClose }: { video: VideoFile; onClose: () => void }) {
   const { tags, countries, scenes, persons, faceClusters, duplicatesByVideoId, addTag, updateTag, updateVideoClassification, updateVideoMeta, batchUpdateMeta, batchUpdateTags } = useApp()

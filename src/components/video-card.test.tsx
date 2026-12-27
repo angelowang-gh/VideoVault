@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import type { VideoFile } from '@/lib/types'
+import * as device from '@/lib/device'
 import { VideoCard, VideoListItem } from './video-card'
 
 // The card is the library's workhorse: it renders every visible video and is
@@ -199,6 +200,29 @@ describe('VideoListItem', () => {
 
     expect(screen.getByRole('link', { name: /Sunrise\.mp4/ })).toHaveAttribute('href', '/video/v1')
     expect(screen.getByText('5 MB')).toBeInTheDocument()
+  })
+
+  it('does not render again when its parent re-renders with the same props', () => {
+    // The grid re-renders its rows on every selection change and scroll; like
+    // the card, the list row skips a render that would change nothing.
+    // useVideoDevice is called once per render, so it counts them.
+    const row = video()
+    const renders = vi.spyOn(device, 'useVideoDevice')
+    try {
+      const { rerender } = renderCard(<VideoListItem video={row} />)
+      const afterMount = renders.mock.calls.length
+
+      rerender(<MemoryRouter><VideoListItem video={row} /></MemoryRouter>)
+      rerender(<MemoryRouter><VideoListItem video={row} /></MemoryRouter>)
+
+      expect(renders).toHaveBeenCalledTimes(afterMount)
+
+      // A prop that does change still gets there.
+      rerender(<MemoryRouter><VideoListItem video={row} nonInteractive /></MemoryRouter>)
+      expect(renders).toHaveBeenCalledTimes(afterMount + 1)
+    } finally {
+      renders.mockRestore()
+    }
   })
 })
 
