@@ -130,9 +130,11 @@ module.exports = { InferenceSession, Tensor, __state: state }
 // VIDEOVAULT_MODEL_URL is the one every case drives.
 function transportFor(respond) {
   const urls = []
-  const transport = (target, _options, callback) => {
+  const headers = []
+  const transport = (target, options, callback) => {
     const url = String(target)
     urls.push(url)
+    headers.push(options?.headers)
     const req = new EventEmitter()
     req.setTimeout = () => req
     req.destroy = err => { if (err) req.emit('error', err) }
@@ -156,13 +158,18 @@ function transportFor(respond) {
     }
     return req
   }
-  return { transport, urls }
+  return { transport, urls, headers }
 }
 
 function fixture(t, respond, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vv-model-download-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
-  const { transport, urls } = transportFor(respond)
+  // The sandbox's working directory is this root, so a version to report is
+  // a package.json placed here before the engine reads it.
+  if (options.packageVersion) {
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'fixture', version: options.packageVersion }))
+  }
+  const { transport, urls, headers } = transportFor(respond)
   const bundled = esbuild.buildSync({
     entryPoints: [path.join(__dirname, 'face-engine.ts')],
     bundle: true, platform: 'node', format: 'cjs', target: 'es2022',
@@ -225,7 +232,7 @@ function fixture(t, respond, options = {}) {
     const bytes = fs.readFileSync(target)
     return { head: bytes[0], size: bytes.length, sha: crypto.createHash('sha256').update(bytes).digest('hex') }
   })
-  return { api, urls, modelsDir, stagingDir, root, leftovers, ort, installed }
+  return { api, urls, headers, modelsDir, stagingDir, root, leftovers, ort, installed }
 }
 
 // Polls from the outer realm, whose timers are always real.
@@ -276,6 +283,70 @@ test('a non-retryable refusal stops after one attempt', async t => {
   assert.equal(urls.filter(url => url.startsWith('http://')).length, 1)
   assert.deepEqual(leftovers(), [])
   assert.equal(api.getFaceModelStatus().state, 'error')
+})
+
+// --- What a second download cannot fix ---
+// The transport did its job for these bodies: the byte count matches what was
+// advertised and the size floor is cleared. What is wrong is what the source
+// serves, and fetching it again brings back the same bytes — 263 MiB of them
+// for the real package, three times over.
+
+test('a body that is not the model package is fetched once, not three times', async t => {
+  // An error page large enough to pass every transport check.
+  const page = Buffer.alloc(2 * 1024 * 1024, 0x3c)
+  const { api, urls, leftovers } = fixture(t, () => ({ body: page }))
+  await assert.rejects(api.ensureFaceModels(), /not a zip archive/)
+  assert.equal(urls.filter(url => url.startsWith('http://')).length, 1)
+  assert.deepEqual(leftovers(), [])
+  assert.match(api.getFaceModelStatus().error, /not a zip archive/)
+})
+
+test('a zip that is not the model package is fetched once as well', async t => {
+  const other = craftZip([{ name: 'readme.txt', data: crypto.randomBytes(2 * 1024 * 1024) }])
+  const { api, urls, leftovers } = fixture(t, () => ({ body: other }))
+  await assert.rejects(api.ensureFaceModels(), /package is missing det_10g\.onnx/)
+  assert.equal(urls.filter(url => url.startsWith('http://')).length, 1)
+  assert.deepEqual(leftovers(), [])
+  assert.match(api.getFaceModelStatus().error, /package is missing det_10g\.onnx/)
+})
+
+test('a zip cut short with no Content-Length advertised is still retried', async t => {
+  // The control for the two above. Nothing in the transport can tell this
+  // body is short — the length is not advertised, and half of a stored,
+  // incompressible package clears the size floor — so the missing end
+  // record is the only evidence, and a second download may well complete.
+  const whole = craftZip([
+    { name: 'det_10g.onnx', method: 0, data: crypto.randomBytes(3 * 1024 * 1024) },
+    { name: 'buffalo_l/w600k_r50.onnx', method: 0, data: crypto.randomBytes(3 * 1024 * 1024) },
+  ])
+  const { api, urls } = fixture(t, () => ({ headers: {}, body: whole.subarray(0, whole.length / 2) }))
+  await assert.rejects(api.ensureFaceModels(), /not a zip archive/)
+  assert.equal(urls.filter(url => url.startsWith('http://')).length, 3)
+  assert.match(api.getFaceModelStatus().error, /not a zip archive/)
+})
+
+test('a package whose compressed data is damaged is fetched once too', async t => {
+  // The directory stays honest; only the deflate stream is spoiled, and from
+  // its first byte, so zlib itself rejects it before any record check runs.
+  const data = crypto.randomBytes(2 * 1024 * 1024)
+  const whole = craftZip([{ name: 'det_10g.onnx', data }])
+  const dataStart = 30 + Buffer.byteLength('det_10g.onnx')
+  // Layout after the data: the directory record with its name, then the end
+  // record. Everything between is the deflate stream.
+  const compressed = whole.length - dataStart - 46 - Buffer.byteLength('det_10g.onnx') - 22
+  assert.ok(compressed > 1024 * 1024, `the entry should compress poorly, got ${compressed} bytes`)
+  Buffer.alloc(compressed, 0xff).copy(whole, dataStart)
+  const { api, urls } = fixture(t, () => ({ body: whole }))
+  await assert.rejects(api.ensureFaceModels(), /corrupt zip archive: det_10g\.onnx could not be inflated/)
+  assert.equal(urls.filter(url => url.startsWith('http://')).length, 1)
+})
+
+test('the download names the running version, not a literal left at 0.1', async t => {
+  const zip = modelArchive()
+  const { api, headers } = fixture(t, () => ({ body: zip }), { packageVersion: '9.9.9' })
+  await api.ensureFaceModels()
+  const agents = [...new Set(headers.map(sent => sent?.['user-agent']))]
+  assert.deepEqual(agents, ['VideoVault/9.9.9 (+insightface buffalo_l download)'])
 })
 
 test('two concurrent callers join one download instead of writing the same .part', async t => {

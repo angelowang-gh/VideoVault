@@ -12,6 +12,7 @@ import type { Socket } from 'net'
 import { URL } from 'url'
 import type { InferenceSession, Tensor } from 'onnxruntime-node'
 import { MODELS_DIR, ensureDataDir } from './paths'
+import { readPackageVersion } from './build-info'
 
 // --- Server-side face engine (insightface buffalo family) ---
 // Detection (SCRFD-10GF) and recognition (ArcFace r50) run fully on the server
@@ -118,12 +119,26 @@ const MODEL_DOWNLOAD_MAX_REDIRECTS = 5
 const MIN_ARCHIVE_BYTES = 1 * 1024 * 1024
 const MIN_MODEL_BYTES = 1 * 1024 * 1024
 const MODEL_DOWNLOAD_HEADERS: http.OutgoingHttpHeaders = {
-  'user-agent': 'VideoVault/0.1 (+insightface buffalo_l download)',
+  // The version a mirror or a release host sees in its logs is the one this
+  // install reports everywhere else. It used to be a literal left at 0.1.
+  'user-agent': `VideoVault/${readPackageVersion()} (+insightface buffalo_l download)`,
   accept: 'application/octet-stream',
 }
 
 class DownloadError extends Error {
   constructor(message: string, readonly retryable: boolean = true) {
+    super(message)
+  }
+}
+
+// Why an archive could not be staged. `retryable` says whether fetching the
+// bytes again could end differently. Only a zip cut short can: with no length
+// advertised, a body missing its tail passes every transport check, and the
+// absent end record is the sole evidence. Everything else is what the source
+// serves — not a zip, a zip without the models, an entry that fails its
+// record — and a second download brings back the same package.
+class ArchiveError extends Error {
+  constructor(message: string, readonly retryable: boolean) {
     super(message)
   }
 }
@@ -387,7 +402,7 @@ async function readArchiveEntries(zipPath: string): Promise<ArchiveEntry[]> {
   try {
     const { size } = await handle.stat()
     const tailLength = Math.min(size, END_MAX_BYTES)
-    if (tailLength < 22) throw new Error('not a zip archive: no end-of-central-directory record')
+    if (tailLength < 22) throw new ArchiveError('not a zip archive: no end-of-central-directory record', false)
     const tail = Buffer.alloc(tailLength)
     await handle.read(tail, 0, tailLength, size - tailLength)
     // Scan backwards for the end record. An archive comment may itself
@@ -398,19 +413,25 @@ async function readArchiveEntries(zipPath: string): Promise<ArchiveEntry[]> {
       if (tail.readUInt32LE(offset) !== END_SIGNATURE) continue
       if (offset + 22 + tail.readUInt16LE(offset + 20) === tailLength) { end = offset; break }
     }
-    if (end < 0) throw new Error('not a zip archive: no end-of-central-directory record')
+    if (end < 0) {
+      // What the file begins with tells a zip cut short from something that
+      // was never a zip: a local header is the first thing a zip writes.
+      const start = Buffer.alloc(4)
+      await handle.read(start, 0, 4, 0)
+      throw new ArchiveError('not a zip archive: no end-of-central-directory record', start.readUInt32LE(0) === LOCAL_SIGNATURE)
+    }
     const totalEntries = tail.readUInt16LE(end + 10)
     const directorySize = tail.readUInt32LE(end + 12)
     const directoryOffset = tail.readUInt32LE(end + 16)
     if (totalEntries === 0xffff || directorySize === 0xffffffff || directoryOffset === 0xffffffff) {
-      throw new Error('zip64 archives are not supported')
+      throw new ArchiveError('zip64 archives are not supported', false)
     }
     // Offsets count from the start of the archive. A package appended to
     // another file carries a prefix that shifts them all by the same amount;
     // the directory ends right before the end record, which fixes the shift.
     const prefix = size - tailLength + end - directorySize - directoryOffset
     if (prefix < 0 || prefix + directoryOffset + directorySize > size) {
-      throw new Error('corrupt zip archive: the central directory lies outside the file')
+      throw new ArchiveError('corrupt zip archive: the central directory lies outside the file', false)
     }
     const directory = Buffer.alloc(directorySize)
     await handle.read(directory, 0, directorySize, prefix + directoryOffset)
@@ -418,11 +439,11 @@ async function readArchiveEntries(zipPath: string): Promise<ArchiveEntry[]> {
     let position = 0
     for (let index = 0; index < totalEntries; index += 1) {
       if (position + 46 > directory.length || directory.readUInt32LE(position) !== CENTRAL_SIGNATURE) {
-        throw new Error('corrupt zip archive: the central directory is truncated')
+        throw new ArchiveError('corrupt zip archive: the central directory is truncated', false)
       }
       const nameLength = directory.readUInt16LE(position + 28)
       const next = position + 46 + nameLength + directory.readUInt16LE(position + 30) + directory.readUInt16LE(position + 32)
-      if (next > directory.length) throw new Error('corrupt zip archive: the central directory is truncated')
+      if (next > directory.length) throw new ArchiveError('corrupt zip archive: the central directory is truncated', false)
       entries.push({
         name: directory.toString('utf8', position + 46, position + 46 + nameLength),
         flags: directory.readUInt16LE(position + 8),
@@ -444,10 +465,10 @@ async function readArchiveEntries(zipPath: string): Promise<ArchiveEntry[]> {
 // result against its directory record: byte count and CRC32 both have to
 // agree.
 async function extractArchiveEntry(zipPath: string, entry: ArchiveEntry, targetPath: string): Promise<void> {
-  if (entry.flags & 0x1) throw new Error(`${entry.name} is encrypted`)
-  if (entry.method !== 8 && entry.method !== 0) throw new Error(`${entry.name} uses an unsupported compression method`)
-  if (entry.uncompressedSize > MAX_MODEL_BYTES) throw new Error(`${entry.name} is implausibly large (${entry.uncompressedSize} bytes)`)
-  if (entry.compressedSize === 0) throw new Error(`${entry.name} looks truncated (0 of ${entry.uncompressedSize} bytes)`)
+  if (entry.flags & 0x1) throw new ArchiveError(`${entry.name} is encrypted`, false)
+  if (entry.method !== 8 && entry.method !== 0) throw new ArchiveError(`${entry.name} uses an unsupported compression method`, false)
+  if (entry.uncompressedSize > MAX_MODEL_BYTES) throw new ArchiveError(`${entry.name} is implausibly large (${entry.uncompressedSize} bytes)`, false)
+  if (entry.compressedSize === 0) throw new ArchiveError(`${entry.name} looks truncated (0 of ${entry.uncompressedSize} bytes)`, false)
   const handle = await fs.promises.open(zipPath, 'r')
   let source: fs.ReadStream | undefined
   try {
@@ -455,31 +476,43 @@ async function extractArchiveEntry(zipPath: string, entry: ArchiveEntry, targetP
     // lengths than the central record; the data starts after whatever is here.
     const header = Buffer.alloc(30)
     const { bytesRead } = await handle.read(header, 0, 30, entry.localOffset)
-    if (bytesRead < 30 || header.readUInt32LE(0) !== LOCAL_SIGNATURE) throw new Error(`corrupt zip archive: no local header for ${entry.name}`)
+    if (bytesRead < 30 || header.readUInt32LE(0) !== LOCAL_SIGNATURE) throw new ArchiveError(`corrupt zip archive: no local header for ${entry.name}`, false)
     const dataOffset = entry.localOffset + 30 + header.readUInt16LE(26) + header.readUInt16LE(28)
     const { size } = await handle.stat()
-    if (dataOffset + entry.compressedSize > size) throw new Error(`corrupt zip archive: ${entry.name} lies outside the file`)
+    if (dataOffset + entry.compressedSize > size) throw new ArchiveError(`corrupt zip archive: ${entry.name} lies outside the file`, false)
     let written = 0
     let checksum = 0
     const meter = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
         written += chunk.length
-        if (written > entry.uncompressedSize) { callback(new Error(`${entry.name} is larger than its directory entry claims`)); return }
+        if (written > entry.uncompressedSize) { callback(new ArchiveError(`${entry.name} is larger than its directory entry claims`, false)); return }
         checksum = crc32(checksum, chunk)
         callback(null, chunk)
       },
     })
     source = handle.createReadStream({ start: dataOffset, end: dataOffset + entry.compressedSize - 1 })
     const sink = fs.createWriteStream(targetPath, { flags: 'wx' })
-    if (entry.method === 8) await pipeline(source, zlib.createInflateRaw(), meter, sink)
-    else await pipeline(source, meter, sink)
-    if (written !== entry.uncompressedSize) throw new Error(`${entry.name} looks truncated (${written} of ${entry.uncompressedSize} bytes)`)
-    if (checksum !== entry.crc) throw new Error(`${entry.name} fails its CRC32 check (${checksum.toString(16)} instead of ${entry.crc.toString(16)})`)
+    try {
+      if (entry.method === 8) await pipeline(source, zlib.createInflateRaw(), meter, sink)
+      else await pipeline(source, meter, sink)
+    } catch (err) {
+      // zlib reports a damaged stream under one of its own codes; anything
+      // else that fails here is the disk's doing, not the package's.
+      if (isZlibError(err)) throw new ArchiveError(`corrupt zip archive: ${entry.name} could not be inflated — ${describeError(err)}`, false)
+      throw err
+    }
+    if (written !== entry.uncompressedSize) throw new ArchiveError(`${entry.name} looks truncated (${written} of ${entry.uncompressedSize} bytes)`, false)
+    if (checksum !== entry.crc) throw new ArchiveError(`${entry.name} fails its CRC32 check (${checksum.toString(16)} instead of ${entry.crc.toString(16)})`, false)
   } finally {
     source?.destroy()
     await handle.close()
   }
 }
+
+// Structural on purpose: under the VM test harness zlib comes from the host
+// realm, and its errors are not `instanceof Error` inside the sandbox.
+const isZlibError = (err: unknown): boolean =>
+  typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string' && err.code.startsWith('Z_')
 
 // --- Staging and activation ---
 // Extraction and its checks happen in a staging directory beside the models
@@ -512,11 +545,11 @@ async function stageModels(zipPath: string): Promise<string[]> {
   const staged: string[] = []
   for (const file of MODEL_FILES) {
     const entry = entries.find(candidate => matchesModelEntry(candidate.name, file))
-    if (!entry) throw new Error(`package is missing ${file}`)
+    if (!entry) throw new ArchiveError(`package is missing ${file}`, false)
     const target = path.join(STAGING_DIR, file)
     await extractArchiveEntry(zipPath, entry, target)
     const size = fs.statSync(target).size
-    if (size < MIN_MODEL_BYTES) throw new Error(`${file} looks truncated (${size} bytes)`)
+    if (size < MIN_MODEL_BYTES) throw new ArchiveError(`${file} looks truncated (${size} bytes)`, false)
     staged.push(target)
   }
   return staged
@@ -596,7 +629,10 @@ async function downloadModels(): Promise<void> {
       fs.rmSync(STAGING_DIR, { recursive: true, force: true })
       fs.rmSync(zipPath, { force: true })
       fs.rmSync(`${zipPath}.part`, { force: true })
-      const retryable = err instanceof DownloadError ? err.retryable : true
+      // A transport failure or a zip cut short may end differently next time;
+      // a package whose contents are wrong will not. Anything unclassified is
+      // given the benefit of the doubt.
+      const retryable = err instanceof DownloadError || err instanceof ArchiveError ? err.retryable : true
       if (attempt < MODEL_DOWNLOAD_ATTEMPTS && retryable) {
         console.error(`[face-engine] model download attempt ${attempt} failed — retrying:`, lastError.message)
         await new Promise(resolve => setTimeout(resolve, MODEL_DOWNLOAD_RETRY_DELAY_MS))
