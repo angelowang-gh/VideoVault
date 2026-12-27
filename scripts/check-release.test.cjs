@@ -8,7 +8,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
-const { test } = require('node:test')
+const { after, test } = require('node:test')
 
 const projectRoot = path.resolve(__dirname, '..')
 const script = path.join(projectRoot, 'scripts', 'check-release.mjs')
@@ -26,8 +26,76 @@ function git(cwd, args) {
 // every test copies it, so 40 cases share one set of git subprocesses instead
 // of spawning ~240 (init/config/remote/add/commit per test, doubled by
 // shell: true) — the whole-file timeout came from that overhead alone.
-const templateDir = path.join(os.tmpdir(), `videovault-release-check-template-${process.pid}`)
+//
+// It is also the one directory no single test owns, so it gets its own
+// cleanup, in three layers: `after` for the normal run, an exit hook for the
+// paths that never reach it (a failure before the first hook, process.exit,
+// Ctrl-C), and a sweep at startup for what nothing can clean up after — a
+// killed or crashed runner leaves its template behind for good, and 25 of them
+// had piled up in %TEMP% before this existed.
+const TEMPLATE_PREFIX = 'videovault-release-check-template-'
+const templateDir = path.join(os.tmpdir(), `${TEMPLATE_PREFIX}${process.pid}`)
 let templateReady = false
+
+function removeTemplate(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+  } catch {
+    // Best effort: a locked file in a throwaway directory must not fail a run
+    // over it. The startup sweep gets it next time.
+  }
+}
+
+// A pid answers `kill(pid, 0)` as long as its process exists, but the answer
+// is only conclusive one way: ESRCH means it is gone. Anything else may be a
+// live process or not — on Windows a process that has already exited still
+// answers EPERM while some parent holds a handle to it — so the age limit
+// below is what settles those.
+function pidAlive(pid) {
+  if (!(pid > 0)) return true
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err?.code !== 'ESRCH'
+  }
+}
+
+// A template older than this is abandoned whatever its pid says: a run that is
+// still going has had its template for seconds, while an inconclusive pid (a
+// referenced dead process, or a number since reused by something unrelated)
+// can stay inconclusive indefinitely.
+const MAX_TEMPLATE_AGE_MS = 60 * 60 * 1000
+
+function sweepAbandonedTemplates({ isAlive = pidAlive, keep = process.pid, tmp = os.tmpdir(), now = Date.now() } = {}) {
+  const swept = []
+  for (const name of fs.readdirSync(tmp)) {
+    if (!name.startsWith(TEMPLATE_PREFIX)) continue
+    const pid = Number(name.slice(TEMPLATE_PREFIX.length))
+    if (!Number.isInteger(pid) || pid === keep) continue
+    const dir = path.join(tmp, name)
+    let ageMs
+    try {
+      ageMs = now - fs.statSync(dir).mtimeMs
+    } catch {
+      continue // gone by the time we looked
+    }
+    if (ageMs <= MAX_TEMPLATE_AGE_MS && isAlive(pid)) continue
+    removeTemplate(dir)
+    swept.push(name)
+  }
+  return swept
+}
+sweepAbandonedTemplates()
+
+after(() => removeTemplate(templateDir))
+process.on('exit', () => removeTemplate(templateDir))
+// Installing a listener replaces the signal's default action, so the handler
+// cleans up and exits with the conventional code instead of relying on the
+// default (which process.kill cannot re-raise portably on Windows).
+for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+  process.once(signal, () => { removeTemplate(templateDir); process.exit(code) })
+}
 function buildTemplateRepo() {
   fs.rmSync(templateDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
   fs.mkdirSync(path.join(templateDir, 'server', 'core'), { recursive: true })
@@ -486,4 +554,30 @@ test('--skip-audit really skips the audit', t => {
   }, 1)
   const r = runAudit(root, bin, '--skip-package', '--skip-audit')
   assert.equal(r.status, 0, r.out)
+})
+
+test('the startup sweep removes templates whose process is gone, and nothing else', t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vv-template-sweep-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
+  const now = Date.now()
+  const make = (name, ageMs = 0) => {
+    fs.mkdirSync(path.join(tmp, name))
+    fs.writeFileSync(path.join(tmp, name, 'marker'), '')
+    const stamp = new Date(now - ageMs)
+    fs.utimesSync(path.join(tmp, name), stamp, stamp)
+  }
+  make(`${TEMPLATE_PREFIX}424242`) // abandoned: its pid is gone
+  make(`${TEMPLATE_PREFIX}7`) // a run still in flight
+  make(`${TEMPLATE_PREFIX}999`) // the caller itself, as `keep` sees it
+  make(`${TEMPLATE_PREFIX}555`, 2 * MAX_TEMPLATE_AGE_MS) // old, but its pid number is in use again
+  make(`${TEMPLATE_PREFIX}556`, MAX_TEMPLATE_AGE_MS / 2) // young, and its pid number is in use again
+  make('videovault-release-check-abcdef') // a per-test scaffold, not a template
+  make(`${TEMPLATE_PREFIX}notapid`) // the prefix without a pid
+
+  const swept = sweepAbandonedTemplates({ tmp, now, isAlive: pid => pid !== 424242, keep: 999 })
+
+  assert.deepEqual(swept.sort(), [`${TEMPLATE_PREFIX}424242`, `${TEMPLATE_PREFIX}555`])
+  for (const kept of [`${TEMPLATE_PREFIX}7`, `${TEMPLATE_PREFIX}999`, `${TEMPLATE_PREFIX}556`, 'videovault-release-check-abcdef', `${TEMPLATE_PREFIX}notapid`]) {
+    assert.equal(fs.existsSync(path.join(tmp, kept)), true, `${kept} must stay`)
+  }
 })
