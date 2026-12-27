@@ -117,10 +117,13 @@ export function isDownloadTempPath(p: string): boolean {
 }
 
 // The library only lists VIDEO_EXTENSIONS, yet camera folders routinely hold
-// tens of thousands of sidecar .jpg/.png/.thm files. Chokidar opens an fs.watch
-// handle for every non-ignored file (and in non-persistent mode skips handle
-// deduplication), so passing them through starves the event loop for minutes at
-// startup — a folder with ~25k .jpg files stalls HTTP indefinitely.
+// tens of thousands of sidecar .jpg/.png/.thm files. chokidar 5 opened a
+// native fs.watch for every non-ignored file at startup, so passing them
+// through kept the event loop busy for minutes — a folder with ~25k .jpg
+// files stalled HTTP indefinitely (v0.3.3 ships that). chokidar 6 watches
+// directories instead, but still stats every non-ignored entry and reports
+// each one that arrives later, so this filter is what keeps the photos out on
+// both versions.
 // Directories always pass (stats omitted on the first stat-less probe also
 // passes so a dotted folder name is never mistaken for a file extension).
 // Sidecar subtitles are unaffected: scanSidecars() readdirSync's live.
@@ -142,10 +145,12 @@ export function syncLibraryWatchers(scanPaths: string[]): void {
   const watcher = chokidar.watch(scanPaths, {
     ignoreInitial: true,
     depth: 16,
-    // Persistent handles are what let chokidar share one native fs.watch per
-    // path and attach its error listener; tests never get here anyway because
-    // productionListening is only set in the real server, and shutdown calls
-    // closeLibraryWatchers().
+    // Chokidar's default, kept on purpose. In chokidar 6 non-persistent only
+    // unrefs the handles and timers; in 5 it also gave up same-path handle
+    // sharing and the error listener. Neither is what stops the startup
+    // storm — the filter above is — but there is no reason to opt out. Tests
+    // never get here: productionListening is only set in the real server,
+    // and shutdown calls closeLibraryWatchers().
     persistent: true,
     awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 100 },
     ignored: isIgnoredLibraryWatchPath,
