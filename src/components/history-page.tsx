@@ -30,38 +30,46 @@ export function HistoryPage() {
   const { confirm, dialog } = useConfirm()
   const [busy, setBusy] = useState(false)
   const [statsBusy, setStatsBusy] = useState(false)
-  const [stats, setStats] = useState<PlayStats | null>(null)
   // Each refresh counts itself in and only the latest answer may write. The
   // requests are refired on a member switch and after every mutation, so
   // answers can land out of order: the previous member's slow answer must not
   // overwrite the current one's, and a refresh after a mutation must not be
   // undone by the request it superseded.
   const statsRequest = useRef(0)
+  // An answer is kept with the member it was asked for. The store has already
+  // replaced its rows by the time the revision changes, so these two answers
+  // are the only thing left on the page that belongs to the previous member:
+  // they stay off screen until the current member's own answer lands.
+  const [statsAnswer, setStatsAnswer] = useState<{ revision: number; stats: PlayStats } | null>(null)
   const refreshStats = useCallback(() => {
     // Stats live in the server's play-event log; they change whenever a
     // history entry is removed, so refetch after every mutation too.
     const request = ++statsRequest.current
+    const revision = memberRevision
     api.getWatchStats(30)
-      .then(next => { if (request === statsRequest.current) setStats(next) })
+      .then(next => { if (request === statsRequest.current) setStatsAnswer({ revision, stats: next }) })
       .catch(() => {})
-  }, [])
+  }, [memberRevision])
+  const stats = statsAnswer?.revision === memberRevision ? statsAnswer.stats : null
   // History itself must cover the whole library: the store only holds the
   // grid's paginated window, so deriving entries from it silently drops every
   // record beyond the first loaded page. null until the first fetch answers —
   // the window slice below is the fallback while loading or when it fails.
-  const [remoteEntries, setRemoteEntries] = useState<WatchHistoryEntry[] | null>(null)
+  const [historyAnswer, setHistoryAnswer] = useState<{ revision: number; entries: WatchHistoryEntry[] } | null>(null)
   // Same rule as the stats: the latest answer wins.
   const historyRequest = useRef(0)
   const refreshHistory = useCallback(() => {
     const request = ++historyRequest.current
+    const revision = memberRevision
     api.getWatchHistory()
-      .then(result => { if (request === historyRequest.current) setRemoteEntries(result.entries) })
+      .then(result => { if (request === historyRequest.current) setHistoryAnswer({ revision, entries: result.entries }) })
       // A superseded request failing says nothing about the member on screen.
-      .catch(() => { if (request === historyRequest.current) setRemoteEntries(null) })
-  }, [])
-  // Both answer for the current member, so a member switch re-reads them.
-  useEffect(() => { refreshStats() }, [refreshStats, memberRevision])
-  useEffect(() => { refreshHistory() }, [refreshHistory, memberRevision])
+      .catch(() => { if (request === historyRequest.current) setHistoryAnswer(null) })
+  }, [memberRevision])
+  const remoteEntries = historyAnswer?.revision === memberRevision ? historyAnswer.entries : null
+  // Both answer for the current member, and both change with it.
+  useEffect(() => { refreshStats() }, [refreshStats])
+  useEffect(() => { refreshHistory() }, [refreshHistory])
 
   const loadedById = useMemo(() => new Map(videos.map(v => [v.id, v])), [videos])
   const entries = useMemo<WatchHistoryEntry[]>(() => {
