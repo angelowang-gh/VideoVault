@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { VideoFile } from '@/lib/types'
 import { HistoryPage } from './history-page'
@@ -359,6 +359,106 @@ describe('HistoryPage', () => {
     expect(screen.getByText('11/25')).toBeInTheDocument()
     // A zero-second session is below the one-second floor, so only one row is left.
     expect(await screen.findByText('Top 1 by watch time')).toBeInTheDocument()
+  })
+
+  // Both requests are refired on a member switch and after every mutation.
+  // Whichever answer lands last must be the one for the member on screen and
+  // the latest state of the data. These hold an earlier answer back until a
+  // later one has already landed.
+  describe('when an answer arrives out of order', () => {
+    type History = { entries: ReturnType<typeof entry>[] }
+    interface Held<T> { promise: Promise<T>; resolve: (value: T) => void; reject: (reason: unknown) => void }
+    function deferred<T>(): Held<T> {
+      let resolve!: (value: T) => void
+      let reject!: (reason: unknown) => void
+      const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+      return { promise, resolve, reject }
+    }
+    // Resolving inside act and then awaiting the same promise guarantees the
+    // page's own .then has run before the assertion, so a "still absent"
+    // check cannot pass merely because the answer was never delivered.
+    async function answer<T>(held: Held<T>, value: T) {
+      await act(async () => { held.resolve(value); await held.promise })
+    }
+    async function fail<T>(held: Held<T>) {
+      await act(async () => { held.reject(new Error('502')); await held.promise.catch(() => {}) })
+    }
+    // The page falls back to the library's loaded rows while the history
+    // answer is missing; this row makes that fallback visible by name.
+    const gridName = 'Grid window only.mp4'
+    function withGridWindow() {
+      state.videos = [{ id: 'grid', name: gridName, size: 1, meta: {}, watch: { lastPlayedAt: 1, position: 1, duration: 2, watched: false } }] as unknown as VideoFile[]
+    }
+
+    it('keeps the new member\'s history when the previous member\'s answer lands last', async () => {
+      const old = deferred<History>()
+      const fresh = deferred<History>()
+      mocks.getWatchHistory.mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise)
+      const { rerender } = renderPage()
+      state.memberRevision += 1
+      rerender(<HistoryPage />)
+
+      await answer(fresh, { entries: [entry('new', 'Fresh member.mp4', { watched: true, position: 1, duration: 1 })] })
+      expect(await screen.findByText('Fresh member.mp4')).toBeInTheDocument()
+
+      await answer(old, { entries: [entry('old', 'Previous member.mp4', { watched: true, position: 1, duration: 1 })] })
+
+      expect(screen.queryByText('Previous member.mp4')).not.toBeInTheDocument()
+      expect(screen.getByText('Fresh member.mp4')).toBeInTheDocument()
+    })
+
+    it('keeps the new member\'s statistics when the previous member\'s answer lands last', async () => {
+      const old = deferred<ReturnType<typeof stats>>()
+      const fresh = deferred<ReturnType<typeof stats>>()
+      mocks.getWatchStats.mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise)
+      const { rerender } = renderPage()
+      state.memberRevision += 1
+      rerender(<HistoryPage />)
+
+      await answer(fresh, stats({ totals: { week: 10, month: 20, all: 30, plays: 28 } }))
+      expect(await screen.findByText('28')).toBeInTheDocument()
+
+      await answer(old, stats({ totals: { week: 10, month: 20, all: 30, plays: 71 } }))
+
+      expect(screen.queryByText('71')).not.toBeInTheDocument()
+      expect(screen.getByText('28')).toBeInTheDocument()
+    })
+
+    it('a late failure for the previous member does not drop the new member\'s history to the grid window', async () => {
+      withGridWindow()
+      const old = deferred<History>()
+      const fresh = deferred<History>()
+      mocks.getWatchHistory.mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise)
+      const { rerender } = renderPage()
+      state.memberRevision += 1
+      rerender(<HistoryPage />)
+
+      await answer(fresh, { entries: [entry('new', 'Fresh member.mp4', { watched: true, position: 1, duration: 1 })] })
+      expect(await screen.findByText('Fresh member.mp4')).toBeInTheDocument()
+      expect(screen.queryByText(gridName)).not.toBeInTheDocument()
+
+      await fail(old)
+
+      expect(screen.getByText('Fresh member.mp4')).toBeInTheDocument()
+      expect(screen.queryByText(gridName)).not.toBeInTheDocument()
+    })
+
+    it('a cleared history is not brought back by the slow answer that was already running', async () => {
+      // No member switch: the first history request is still in flight when
+      // the viewer clears, and the refresh after the mutation answers first.
+      withGridWindow()
+      const slow = deferred<History>()
+      mocks.getWatchHistory.mockReturnValueOnce(slow.promise).mockResolvedValue({ entries: [] })
+      renderPage()
+      await userEvent.click(await screen.findByRole('button', { name: 'Clear history' }))
+      await waitFor(() => expect(mocks.clearWatchHistory).toHaveBeenCalled())
+      expect(await screen.findByText('No play history yet')).toBeInTheDocument()
+
+      await answer(slow, { entries: [entry('old', 'Already cleared.mp4', { watched: true, position: 1, duration: 1 })] })
+
+      expect(screen.queryByText('Already cleared.mp4')).not.toBeInTheDocument()
+      expect(screen.getByText('No play history yet')).toBeInTheDocument()
+    })
   })
 })
 

@@ -31,19 +31,33 @@ export function HistoryPage() {
   const [busy, setBusy] = useState(false)
   const [statsBusy, setStatsBusy] = useState(false)
   const [stats, setStats] = useState<PlayStats | null>(null)
-
+  // Each refresh counts itself in and only the latest answer may write. The
+  // requests are refired on a member switch and after every mutation, so
+  // answers can land out of order: the previous member's slow answer must not
+  // overwrite the current one's, and a refresh after a mutation must not be
+  // undone by the request it superseded.
+  const statsRequest = useRef(0)
   const refreshStats = useCallback(() => {
     // Stats live in the server's play-event log; they change whenever a
     // history entry is removed, so refetch after every mutation too.
-    api.getWatchStats(30).then(setStats).catch(() => {})
+    const request = ++statsRequest.current
+    api.getWatchStats(30)
+      .then(next => { if (request === statsRequest.current) setStats(next) })
+      .catch(() => {})
   }, [])
   // History itself must cover the whole library: the store only holds the
   // grid's paginated window, so deriving entries from it silently drops every
   // record beyond the first loaded page. null until the first fetch answers —
   // the window slice below is the fallback while loading or when it fails.
   const [remoteEntries, setRemoteEntries] = useState<WatchHistoryEntry[] | null>(null)
+  // Same rule as the stats: the latest answer wins.
+  const historyRequest = useRef(0)
   const refreshHistory = useCallback(() => {
-    api.getWatchHistory().then(result => setRemoteEntries(result.entries)).catch(() => setRemoteEntries(null))
+    const request = ++historyRequest.current
+    api.getWatchHistory()
+      .then(result => { if (request === historyRequest.current) setRemoteEntries(result.entries) })
+      // A superseded request failing says nothing about the member on screen.
+      .catch(() => { if (request === historyRequest.current) setRemoteEntries(null) })
   }, [])
   // Both answer for the current member, so a member switch re-reads them.
   useEffect(() => { refreshStats() }, [refreshStats, memberRevision])
