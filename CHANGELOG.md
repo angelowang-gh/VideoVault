@@ -10,6 +10,29 @@
 
 ### Fixed
 
+- **A model download that brings back the wrong package is no longer repeated
+  three times.** Only a transport failure knew how to say "do not retry". When
+  the bytes arrived whole but were not the model package — a mirror's error
+  page, some other zip, an archive without the two models or with an entry
+  that fails its record — the error came from reading the archive, and that
+  was retried like any unknown failure: 263 MiB fetched three times over, the
+  same bytes each time. Every archive error now carries the verdict. What a
+  source serves is fetched once. A zip cut short with no Content-Length
+  advertised is the one case still retried: the missing end record is the
+  only sign of it, and a second download may complete. The download's
+  User-Agent also names the running version; it had said `VideoVault/0.1`
+  since the download was written, when that was the package's version
+  (`8b90874`).
+- **A failure after the response has started no longer leaves the request
+  open.** The JSON error middleware at the end of the stack returned silently
+  once headers were on the wire, so nothing ended the response and the client
+  waited until it gave up on its own. It hands the error to Express's default
+  handler instead, which destroys the socket: the client sees a cut-off
+  response (`957f83f`).
+- **The list view no longer re-renders every visible row on each selection
+  change and scroll.** `VideoCard` was memoized; `VideoListItem`, the row the
+  list view renders instead, was not, so a parent render that changed nothing
+  for a row still ran it. It is memoized the same way (`5452d3b`).
 - **A library with tens of thousands of sidecar photos no longer stalls the
   server at startup.** With chokidar 5 the library watcher opened a native
   `fs.watch` for every file it was not told to ignore, and the ignore list
@@ -55,9 +78,11 @@
   member's loaded history back to the loaded-window fallback. Within one
   member the same overlap let a slow first answer bring back a history the
   viewer had just cleared. Each refresh now counts itself in and only the
-  latest may write, in both `.then` and `.catch`. The page still shows the
-  previous member's data until the new answers arrive — unchanged on purpose
-  (`d97411f`).
+  latest may write, in both `.then` and `.catch`. The page also drops the
+  previous member's statistics and entries the moment the member changes:
+  each answer is kept with the member it was asked for, and the loaded window
+  stands in until the current member's own answer lands (`d97411f`,
+  `b46359a`).
 - **Installing the face models stages, verifies and swaps instead of writing
   over the live weights.** The archive's entries used to be extracted straight
   onto the live files and measured only afterwards, with the write's own
@@ -117,6 +142,11 @@
   had to change.
 - **The import endpoint waits for the install and both install endpoints
   answer 409 while one is in flight.** See the face-model entry under Fixed.
+- **`vite.config.ts` locates itself with `import.meta.dirname`.** Vite warned
+  on every `npm run dev` and `npm run build` that `__dirname` is unsupported
+  under the native config loader it plans to make the default; the engines
+  field already requires Node 22, where `import.meta.dirname` exists
+  (`1743e8b`).
 
 ### Documentation
 
@@ -159,8 +189,10 @@
   them (`954e0e9`, `dacbc6e`, `f9c60f7`, `e6da4c4`, `dd9485f`).
 - **New or extended suites for the fixes above**: the library watcher
   (`server/core/scan-watch.test.cjs`), model installation
-  (`server/core/face-engine.download.test.cjs`), the player's subtitle hook
-  and the history page.
+  (`server/core/face-engine.download.test.cjs`), the JSON error middleware
+  (`server/error-middleware.test.cjs`, which also pins the generic JSON 500
+  that no test had reached), the player's subtitle hook, the history page and
+  the list row.
 
 ## [0.3.3] - 2026-12-13
 
