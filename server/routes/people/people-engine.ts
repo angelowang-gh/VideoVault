@@ -3,7 +3,7 @@ import { getFacePipelineStatus, configureFacePipeline, reanalyzeFaces, getReanal
 import {
   FACE_THRESHOLD_MIN, FACE_THRESHOLD_MAX, FACE_THREADS_MIN, FACE_THREADS_MAX,
 } from '../../core/face-settings'
-import { ensureFaceModels, getFaceModelStatus, importModelPackage, planModelDownload } from '../../core/face-engine'
+import { ensureFaceModels, getFaceModelStatus, importModelPackage, isModelInstallInFlight, planModelDownload } from '../../core/face-engine'
 import { isReclusterInFlight, runRecluster } from '../../core/face-recluster'
 // Cross-module wiring (symbols moved with their owning state).
 import { guardEngine } from '../people'
@@ -22,6 +22,12 @@ app.get('/api/faces/engine/status', (_req, res) => {
 app.post('/api/faces/engine/model-download', (req, res) => {
   if (!guardEngine(req, res)) return
   const force = req.body?.force === true
+  // An import holds the models directory for a few seconds too, without
+  // showing as "downloading", so the writer lock is asked directly.
+  if (isModelInstallInFlight()) {
+    res.status(409).json({ success: false, error: 'A model download or import is in flight — wait for it to finish before starting another' })
+    return
+  }
   const decision = planModelDownload(getFaceModelStatus().state, force)
   if (decision === 'conflict') {
     res.status(409).json({ success: false, error: 'A model download is in flight — wait for it to finish before starting another' })
@@ -34,10 +40,13 @@ app.post('/api/faces/engine/model-download', (req, res) => {
 // Import weights from an archive already on disk — the download needs a
 // route to GitHub that not every network this app is aimed at has, so the
 // operator can hand over a buffalo_l.zip fetched elsewhere (a mirror, or
-// another machine). Same checks as the download path (strict entry list,
-// per-file minimum size); refused while a download is in flight so the two
-// writers never touch the models directory at once.
-app.post('/api/faces/engine/model-import', (req, res) => {
+// another machine). Same checks and the same staged activation as the
+// download path (strict entry list, per-file minimum size, then a swap that
+// leaves the installed pair alone if it fails). The extraction runs off the
+// event loop, so the request waits for it; a second install of either kind
+// is refused while one is in flight so the two never touch the models
+// directory at once.
+app.post('/api/faces/engine/model-import', async (req, res) => {
   if (!guardEngine(req, res)) return
   if (!req.is('application/json')) {
     res.status(415).json({ success: false, error: 'A JSON request is required' })
@@ -48,12 +57,12 @@ app.post('/api/faces/engine/model-import', (req, res) => {
     res.status(400).json({ success: false, error: 'A `path` pointing at buffalo_l.zip is required' })
     return
   }
-  if (getFaceModelStatus().state === 'downloading') {
-    res.status(409).json({ success: false, error: 'A model download is in flight — let it finish or fail first' })
+  if (isModelInstallInFlight()) {
+    res.status(409).json({ success: false, error: 'A model download or import is in flight — let it finish or fail first' })
     return
   }
   try {
-    importModelPackage(zipPath)
+    await importModelPackage(zipPath)
   } catch (err) {
     res.status(400).json({ success: false, error: err instanceof Error ? err.message : String(err) })
     return

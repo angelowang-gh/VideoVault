@@ -4,6 +4,7 @@ import https from 'https'
 import os from 'os'
 import path from 'path'
 import tls from 'tls'
+import zlib from 'zlib'
 import { pipeline } from 'stream/promises'
 import { Transform } from 'stream'
 import { createRequire } from 'node:module'
@@ -127,7 +128,14 @@ class DownloadError extends Error {
   }
 }
 
-let download: Promise<void> | null = null
+// The one writer that may touch the models directory — a download or an
+// import — for the whole install, extraction and swap included. The HTTP
+// layer asks isModelInstallInFlight() to refuse a second one.
+let writer: Promise<void> | null = null
+
+export function isModelInstallInFlight(): boolean {
+  return writer !== null
+}
 const modelStatus: FaceModelStatus = { state: hasModels() ? 'ready' : 'missing', receivedBytes: 0, totalBytes: 0 }
 
 function setModelState(state: FaceModelState, patch: Partial<FaceModelStatus> = {}): void {
@@ -322,32 +330,243 @@ async function downloadArchive(zipPath: string): Promise<number> {
   throw new DownloadError(`all model sources failed — ${failures.join('; ')}`, retryable)
 }
 
-function extractModels(zipPath: string): void {
-  const AdmZip = lazyRequire()('adm-zip') as new (data: string) => {
-    getEntries: () => Array<{ entryName: string }>
-    extractEntryTo: (entryName: string, targetPath: string, maintainEntryPath: boolean, overwrite: boolean) => boolean
+// --- Reading the archive ---
+// The package is ≈263 MiB. adm-zip would read all of it into memory and
+// inflate synchronously, freezing every HTTP request on the event loop for
+// the duration. Instead the two entries are located through the archive's
+// central directory — the only part held in memory — and streamed through
+// zlib, which inflates on the thread pool. Each entry has to come out exactly
+// as its directory record says, byte count and CRC32 both, so a damaged or
+// forged package fails here instead of loading a broken ONNX session.
+
+const END_SIGNATURE = 0x06054b50
+const CENTRAL_SIGNATURE = 0x02014b50
+const LOCAL_SIGNATURE = 0x04034b50
+// The end record is 22 bytes; the archive comment after it may be 65535.
+const END_MAX_BYTES = 22 + 0xffff
+// Nothing legitimate comes near this (the recognizer is ≈166 MiB). It bounds
+// what a forged directory record can make the extraction write before the
+// size check catches the lie.
+const MAX_MODEL_BYTES = 1024 * 1024 * 1024
+const MODEL_FILES = [DETECTOR_FILE, RECOGNIZER_FILE] as const
+
+interface ArchiveEntry {
+  name: string
+  flags: number
+  method: number
+  crc: number
+  compressedSize: number
+  uncompressedSize: number
+  localOffset: number
+}
+
+// zlib.crc32 is native but only exists from Node 22.2, and the engines field
+// admits 22.0; the table-driven original stands in below that.
+const CRC_TABLE = (() => {
+  const table = new Int32Array(256)
+  for (let n = 0; n < 256; n += 1) {
+    let value = n
+    for (let bit = 0; bit < 8; bit += 1) value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1
+    table[n] = value
   }
-  // adm-zip inflates through zlib, which rejects corrupted deflate streams, so
-  // a damaged archive fails here instead of loading a broken ONNX session.
-  const zip = new AdmZip(zipPath)
-  const names = zip.getEntries().map(entry => entry.entryName)
+  return table
+})()
+
+function crc32(seed: number, bytes: Buffer): number {
+  if (typeof zlib.crc32 === 'function') return zlib.crc32(bytes, seed)
+  let value = (seed ^ 0xffffffff) >>> 0
+  for (let index = 0; index < bytes.length; index += 1) {
+    value = (CRC_TABLE[(value ^ bytes[index]) & 0xff] ^ (value >>> 8)) >>> 0
+  }
+  return (value ^ 0xffffffff) >>> 0
+}
+
+// Every entry, from the central directory at the end of the archive.
+async function readArchiveEntries(zipPath: string): Promise<ArchiveEntry[]> {
+  const handle = await fs.promises.open(zipPath, 'r')
+  try {
+    const { size } = await handle.stat()
+    const tailLength = Math.min(size, END_MAX_BYTES)
+    if (tailLength < 22) throw new Error('not a zip archive: no end-of-central-directory record')
+    const tail = Buffer.alloc(tailLength)
+    await handle.read(tail, 0, tailLength, size - tailLength)
+    // Scan backwards for the end record. An archive comment may itself
+    // contain the signature bytes, so the comment length must also reach
+    // exactly to the end of the file.
+    let end = -1
+    for (let offset = tailLength - 22; offset >= 0; offset -= 1) {
+      if (tail.readUInt32LE(offset) !== END_SIGNATURE) continue
+      if (offset + 22 + tail.readUInt16LE(offset + 20) === tailLength) { end = offset; break }
+    }
+    if (end < 0) throw new Error('not a zip archive: no end-of-central-directory record')
+    const totalEntries = tail.readUInt16LE(end + 10)
+    const directorySize = tail.readUInt32LE(end + 12)
+    const directoryOffset = tail.readUInt32LE(end + 16)
+    if (totalEntries === 0xffff || directorySize === 0xffffffff || directoryOffset === 0xffffffff) {
+      throw new Error('zip64 archives are not supported')
+    }
+    // Offsets count from the start of the archive. A package appended to
+    // another file carries a prefix that shifts them all by the same amount;
+    // the directory ends right before the end record, which fixes the shift.
+    const prefix = size - tailLength + end - directorySize - directoryOffset
+    if (prefix < 0 || prefix + directoryOffset + directorySize > size) {
+      throw new Error('corrupt zip archive: the central directory lies outside the file')
+    }
+    const directory = Buffer.alloc(directorySize)
+    await handle.read(directory, 0, directorySize, prefix + directoryOffset)
+    const entries: ArchiveEntry[] = []
+    let position = 0
+    for (let index = 0; index < totalEntries; index += 1) {
+      if (position + 46 > directory.length || directory.readUInt32LE(position) !== CENTRAL_SIGNATURE) {
+        throw new Error('corrupt zip archive: the central directory is truncated')
+      }
+      const nameLength = directory.readUInt16LE(position + 28)
+      const next = position + 46 + nameLength + directory.readUInt16LE(position + 30) + directory.readUInt16LE(position + 32)
+      if (next > directory.length) throw new Error('corrupt zip archive: the central directory is truncated')
+      entries.push({
+        name: directory.toString('utf8', position + 46, position + 46 + nameLength),
+        flags: directory.readUInt16LE(position + 8),
+        method: directory.readUInt16LE(position + 10),
+        crc: directory.readUInt32LE(position + 16),
+        compressedSize: directory.readUInt32LE(position + 20),
+        uncompressedSize: directory.readUInt32LE(position + 24),
+        localOffset: prefix + directory.readUInt32LE(position + 42),
+      })
+      position = next
+    }
+    return entries
+  } finally {
+    await handle.close()
+  }
+}
+
+// Streams one entry to `targetPath`, which must not exist yet, and holds the
+// result against its directory record: byte count and CRC32 both have to
+// agree.
+async function extractArchiveEntry(zipPath: string, entry: ArchiveEntry, targetPath: string): Promise<void> {
+  if (entry.flags & 0x1) throw new Error(`${entry.name} is encrypted`)
+  if (entry.method !== 8 && entry.method !== 0) throw new Error(`${entry.name} uses an unsupported compression method`)
+  if (entry.uncompressedSize > MAX_MODEL_BYTES) throw new Error(`${entry.name} is implausibly large (${entry.uncompressedSize} bytes)`)
+  if (entry.compressedSize === 0) throw new Error(`${entry.name} looks truncated (0 of ${entry.uncompressedSize} bytes)`)
+  const handle = await fs.promises.open(zipPath, 'r')
+  let source: fs.ReadStream | undefined
+  try {
+    // The local header repeats the name and extra field, possibly with other
+    // lengths than the central record; the data starts after whatever is here.
+    const header = Buffer.alloc(30)
+    const { bytesRead } = await handle.read(header, 0, 30, entry.localOffset)
+    if (bytesRead < 30 || header.readUInt32LE(0) !== LOCAL_SIGNATURE) throw new Error(`corrupt zip archive: no local header for ${entry.name}`)
+    const dataOffset = entry.localOffset + 30 + header.readUInt16LE(26) + header.readUInt16LE(28)
+    const { size } = await handle.stat()
+    if (dataOffset + entry.compressedSize > size) throw new Error(`corrupt zip archive: ${entry.name} lies outside the file`)
+    let written = 0
+    let checksum = 0
+    const meter = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        written += chunk.length
+        if (written > entry.uncompressedSize) { callback(new Error(`${entry.name} is larger than its directory entry claims`)); return }
+        checksum = crc32(checksum, chunk)
+        callback(null, chunk)
+      },
+    })
+    source = handle.createReadStream({ start: dataOffset, end: dataOffset + entry.compressedSize - 1 })
+    const sink = fs.createWriteStream(targetPath, { flags: 'wx' })
+    if (entry.method === 8) await pipeline(source, zlib.createInflateRaw(), meter, sink)
+    else await pipeline(source, meter, sink)
+    if (written !== entry.uncompressedSize) throw new Error(`${entry.name} looks truncated (${written} of ${entry.uncompressedSize} bytes)`)
+    if (checksum !== entry.crc) throw new Error(`${entry.name} fails its CRC32 check (${checksum.toString(16)} instead of ${entry.crc.toString(16)})`)
+  } finally {
+    source?.destroy()
+    await handle.close()
+  }
+}
+
+// --- Staging and activation ---
+// Extraction and its checks happen in a staging directory beside the models
+// directory — the same volume, so moving a file in is a rename and not a
+// copy, and nothing else walks it. The live weights are only ever replaced
+// by a pair that passed.
+
+const STAGING_DIR = `${MODELS_DIR}.staging`
+const PREVIOUS_SUFFIX = '.previous'
+// How long a running detection may keep the old sessions before the swap
+// releases them anyway.
+const SWAP_DRAIN_MS = 30_000
+
+// Extracts both models into the staging directory and checks them there.
+// Returns the staged paths in the order of MODEL_FILES; the caller owns the
+// staging directory's cleanup.
+async function stageModels(zipPath: string): Promise<string[]> {
+  fs.rmSync(STAGING_DIR, { recursive: true, force: true })
+  fs.mkdirSync(STAGING_DIR, { recursive: true })
+  const entries = await readArchiveEntries(zipPath)
   // Strict whitelist instead of a suffix match: the entry is either the bare
-  // file name or `<package-dir>/<file>` where the directory has no `..` and no
-  // further separators, so the accepted name can only resolve inside the
-  // models directory no matter what adm-zip does with entry paths.
+  // file name or `<package-dir>/<file>` where the directory has no `..` and
+  // no further separators. The staged name is always this module's own, so
+  // no entry name can choose where a file lands.
   const matchesModelEntry = (entryName: string, file: string): boolean => {
     if (entryName === file) return true
     const parts = entryName.split('/')
     return parts.length === 2 && parts[0] !== '..' && parts[1] === file
   }
-  for (const file of [DETECTOR_FILE, RECOGNIZER_FILE]) {
-    const entryName = names.find(name => matchesModelEntry(name, file))
-    if (!entryName) throw new Error(`package is missing ${file}`)
-    zip.extractEntryTo(entryName, MODELS_DIR, false, true)
-  }
-  for (const file of [DETECTOR_FILE, RECOGNIZER_FILE]) {
-    const size = fs.statSync(modelPath(file)).size
+  const staged: string[] = []
+  for (const file of MODEL_FILES) {
+    const entry = entries.find(candidate => matchesModelEntry(candidate.name, file))
+    if (!entry) throw new Error(`package is missing ${file}`)
+    const target = path.join(STAGING_DIR, file)
+    await extractArchiveEntry(zipPath, entry, target)
+    const size = fs.statSync(target).size
     if (size < MIN_MODEL_BYTES) throw new Error(`${file} looks truncated (${size} bytes)`)
+    staged.push(target)
+  }
+  return staged
+}
+
+const describeError = (err: unknown): string => (err instanceof Error ? err.message : String(err))
+
+// Moves the staged pair over the live one. The sessions still mapping the
+// old files are released first — on Windows a mapped model cannot be
+// replaced at all — and every live file is parked as `.previous` until both
+// renames have succeeded, so a failure half-way puts the installed pair back
+// exactly as it was.
+async function activateModels(staged: string[]): Promise<void> {
+  let finishSwap!: () => void
+  weightsSwapping = new Promise<void>(resolve => { finishSwap = resolve })
+  try {
+    await retireSessions()
+    const live = MODEL_FILES.map(file => modelPath(file))
+    const parked: number[] = []
+    const movedIn: number[] = []
+    try {
+      for (let index = 0; index < live.length; index += 1) {
+        // A parked file left behind by a crash in an earlier swap.
+        fs.rmSync(live[index] + PREVIOUS_SUFFIX, { force: true })
+        if (fs.existsSync(live[index])) {
+          fs.renameSync(live[index], live[index] + PREVIOUS_SUFFIX)
+          parked.push(index)
+        }
+      }
+      for (let index = 0; index < staged.length; index += 1) {
+        fs.renameSync(staged[index], live[index])
+        movedIn.push(index)
+      }
+    } catch (err) {
+      const failures: string[] = []
+      for (const index of movedIn) {
+        try { fs.rmSync(live[index], { force: true }) } catch (restoreErr) { failures.push(describeError(restoreErr)) }
+      }
+      for (const index of parked) {
+        try { fs.renameSync(live[index] + PREVIOUS_SUFFIX, live[index]) } catch (restoreErr) { failures.push(describeError(restoreErr)) }
+      }
+      if (failures.length > 0) {
+        throw new Error(`replacing the weights failed (${describeError(err)}) and putting the old pair back failed too: ${failures.join('; ')}`, { cause: err })
+      }
+      throw err
+    }
+    for (const index of parked) fs.rmSync(live[index] + PREVIOUS_SUFFIX, { force: true })
+  } finally {
+    finishSwap()
+    weightsSwapping = null
   }
 }
 
@@ -360,12 +579,21 @@ async function downloadModels(): Promise<void> {
   for (let attempt = 1; attempt <= MODEL_DOWNLOAD_ATTEMPTS; attempt++) {
     try {
       const received = await downloadArchive(zipPath)
-      extractModels(zipPath)
+      // The archive has done its job once both entries are staged.
+      const staged = await stageModels(zipPath)
       fs.rmSync(zipPath, { force: true })
+      try {
+        await activateModels(staged)
+      } catch (err) {
+        // Another download would end at the same renames.
+        throw new DownloadError(`the new weights could not be activated — ${describeError(err)}`, false)
+      }
+      fs.rmSync(STAGING_DIR, { recursive: true, force: true })
       setModelState('ready', { receivedBytes: received, totalBytes: received })
       return
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err))
+      fs.rmSync(STAGING_DIR, { recursive: true, force: true })
       fs.rmSync(zipPath, { force: true })
       fs.rmSync(`${zipPath}.part`, { force: true })
       const retryable = err instanceof DownloadError ? err.retryable : true
@@ -389,10 +617,13 @@ async function downloadModels(): Promise<void> {
 
 // Import from an archive the operator already has — downloaded on a machine
 // with better connectivity, or handed over by an admin. The same strict
-// entry checks as the download path apply. The archive file itself is kept:
-// it is the operator's file, not this function's temporary one. Concurrent
-// with a running download this must not be called (the route refuses).
-export function importModelPackage(zipPath: string): void {
+// entry checks and the same activation as the download path: the pair is
+// staged and checked before it replaces the live one, and the sessions built
+// on the old files are released. The archive file itself is kept: it is the
+// operator's file, not this function's temporary one. Resolves when the
+// weights are in place; a package that fails its checks leaves the installed
+// pair, and the model state, as they were.
+export async function importModelPackage(zipPath: string): Promise<void> {
   ensureDataDir()
   fs.mkdirSync(MODELS_DIR, { recursive: true })
   let stat: fs.Stats
@@ -402,9 +633,29 @@ export function importModelPackage(zipPath: string): void {
     throw new Error(`no such file: ${zipPath}`)
   }
   if (!stat.isFile()) throw new Error(`not a file: ${zipPath}`)
-  extractModels(zipPath)
-  const [detectorBytes, recognizerBytes] = [DETECTOR_FILE, RECOGNIZER_FILE]
-    .map(file => fs.statSync(modelPath(file)).size)
+  if (writer) throw new Error('a model download or import is already in flight')
+  const completeBefore = hasModels()
+  writer = (async () => {
+    try {
+      await activateModels(await stageModels(zipPath))
+    } finally {
+      fs.rmSync(STAGING_DIR, { recursive: true, force: true })
+    }
+  })().finally(() => { writer = null })
+  try {
+    await writer
+  } catch (err) {
+    // Only a swap that could not be undone changes what is on disk.
+    if (completeBefore && !hasModels()) {
+      setModelState('error', {
+        error: `replacing the weights left the installed pair incomplete — ${describeError(err)}`,
+        receivedBytes: 0,
+        totalBytes: 0,
+      })
+    }
+    throw err
+  }
+  const [detectorBytes, recognizerBytes] = MODEL_FILES.map(file => fs.statSync(modelPath(file)).size)
   setModelState('ready', {
     receivedBytes: detectorBytes + recognizerBytes,
     totalBytes: detectorBytes + recognizerBytes,
@@ -427,13 +678,13 @@ export function planModelDownload(state: FaceModelState, force: boolean): 'start
 // are on disk. Concurrent callers still join the one in-flight writer.
 export function ensureFaceModels(options: { force?: boolean } = {}): Promise<void> {
   if (!options.force && hasModels()) return Promise.resolve()
-  // Never start a second writer on the same `.part` file: two concurrent
-  // downloads interleave into one stream and extract a corrupt archive. A
-  // force retry only matters after the previous attempt settled (the finally
-  // clears `download`), so an active job is always joined instead.
-  if (download) return download
-  download = downloadModels().finally(() => { download = null })
-  return download
+  // Never start a second writer on the same staging area and `.part` file:
+  // two installs interleave and leave a half-replaced pair. A force retry
+  // only matters after the previous attempt settled (the finally clears
+  // `writer`), so an active job is always joined instead.
+  if (writer) return writer
+  writer = downloadModels().finally(() => { writer = null })
+  return writer
 }
 
 // --- Raw model sessions ---
@@ -450,13 +701,29 @@ export interface AlignedFace {
   size: number
 }
 
+interface Session {
+  run: InferenceSession['run']
+  inputNames: readonly string[]
+  // Lets the native side drop the model file it has mapped. Without this the
+  // file stays pinned until the session is collected, and on Windows a
+  // mapped model cannot be replaced at all.
+  release: InferenceSession['release']
+}
+
 interface Sessions {
-  detect: { run: InferenceSession['run']; inputNames: readonly string[] }
-  recognize: { run: InferenceSession['run']; inputNames: readonly string[] }
+  detect: Session
+  recognize: Session
 }
 
 let sessions: Sessions | null = null
 let sessionsPromise: Promise<Sessions> | null = null
+// Set while the live weights are being replaced. getSessions() waits on it
+// rather than building a session that would pin the old files or straddle
+// the rename.
+let weightsSwapping: Promise<void> | null = null
+// detect() calls that have taken the current sessions and not finished their
+// last run.
+let inferenceInFlight = 0
 
 // Settings-driven override of the inference thread cap (null = auto). The face
 // pipeline applies the persisted value at startup. The sessions capture
@@ -496,31 +763,57 @@ async function loadSessions(): Promise<Sessions> {
     ort.InferenceSession.create(modelPath(DETECTOR_FILE), sessionOptions),
     ort.InferenceSession.create(modelPath(RECOGNIZER_FILE), sessionOptions),
   ])
-  return {
-    detect: { run: detect.run.bind(detect), inputNames: detect.inputNames },
-    recognize: { run: recognize.run.bind(recognize), inputNames: recognize.inputNames },
+  const session = (native: InferenceSession): Session => ({
+    run: native.run.bind(native),
+    inputNames: native.inputNames,
+    release: native.release.bind(native),
+  })
+  return { detect: session(detect), recognize: session(recognize) }
+}
+
+// Ends the current sessions so their files can be replaced. A load still in
+// progress is waited for first — its result would pin the old files with
+// nobody left to release it — and a running detection is given time to
+// finish: released under it, that frame's detection throws, and the pipeline
+// skips a frame whose detection throws.
+async function retireSessions(): Promise<void> {
+  if (sessionsPromise) {
+    try { await sessionsPromise } catch { /* the load failed; nothing to release */ }
   }
+  const retired = sessions
+  sessions = null
+  sessionsPromise = null
+  const deadline = Date.now() + SWAP_DRAIN_MS
+  while (inferenceInFlight > 0 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20))
+  if (inferenceInFlight > 0) console.warn(`[face-engine] a detection is still running after ${SWAP_DRAIN_MS / 1000}s; replacing the weights anyway`)
+  if (!retired) return
+  await Promise.all([retired.detect.release(), retired.recognize.release()])
 }
 
 async function getSessions(): Promise<Sessions | null> {
-  if (!sessions) {
-    if (!sessionsPromise) {
-      sessionsPromise = loadSessions().then(result => {
-        sessions = result
-        setModelState('ready')
-        return result
-      }, err => {
-        sessionsPromise = null
-        throw err
-      })
+  for (;;) {
+    if (weightsSwapping) await weightsSwapping
+    if (!sessions) {
+      if (!sessionsPromise) {
+        sessionsPromise = loadSessions().then(result => {
+          sessions = result
+          setModelState('ready')
+          return result
+        }, err => {
+          sessionsPromise = null
+          throw err
+        })
+      }
+      try {
+        await sessionsPromise
+      } catch {
+        return null
+      }
     }
-    try {
-      await sessionsPromise
-    } catch {
-      return null
-    }
+    if (sessions) return sessions
+    // The sessions just awaited were retired while loading — the weights were
+    // replaced underneath. Go around for the new pair.
   }
-  return sessions
 }
 
 // --- SCRFD-10GF decoding ---
@@ -828,64 +1121,75 @@ export function getFaceEngine(): FaceEngine | null {
     async detect(rgba, width, height) {
       const loaded = await getSessions()
       if (!loaded) throw new Error('face models are not available')
-      const ort = lazyRequire()('onnxruntime-node')
-      const { paddedWidth, paddedHeight, scale } = letterbox(width, height)
-      const input = new Float32Array(3 * paddedHeight * paddedWidth)
-      // Letterbox into NCHW (channels first — the onnx blob layout): RGB,
-      // mean 127.5 / std 127.5 normalization, padded with zeros (= mid-gray
-      // after normalization) at the bottom/right.
-      const plane = paddedHeight * paddedWidth
-      for (let y = 0; y < height; y++) {
-        const sourceRow = y * width * 4
-        const scaledY = Math.round(y * scale)
-        const destRow = scaledY * paddedWidth
-        for (let x = 0; x < width; x++) {
-          const source = sourceRow + x * 4
-          const dest = destRow + Math.round(x * scale)
-          input[dest] = (rgba[source] - 127.5) / 127.5
-          input[plane + dest] = (rgba[source + 1] - 127.5) / 127.5
-          input[2 * plane + dest] = (rgba[source + 2] - 127.5) / 127.5
-        }
+      // Counted from here until the last run settles: replacing the weights
+      // waits for this to drain before it releases the sessions.
+      inferenceInFlight += 1
+      try {
+        return await runDetection(loaded, rgba, width, height)
+      } finally {
+        inferenceInFlight -= 1
       }
-      const feeds: Record<string, Tensor> = { [loaded.detect.inputNames[0]]: new ort.Tensor('float32', input, [1, 3, paddedHeight, paddedWidth]) }
-      const outputs = await loaded.detect.run(feeds) as Record<string, { dims: readonly number[]; data: Float32Array }>
-      const faces = decodeScrfdOutputs(outputs, paddedWidth, paddedHeight, scale)
-      const results: EngineDetection[] = []
-      for (const face of faces) {
-        const faceSize = Math.max(face.bbox[2] - face.bbox[0], face.bbox[3] - face.bbox[1])
-        if (faceSize < MIN_FACE_PIXELS) continue
-        const aligned = alignFace(rgba, width, height, face.kps)
-        if (!aligned) continue
-        const pixels = new Float32Array(3 * aligned.size * aligned.size)
-        const facePlane = aligned.size * aligned.size
-        for (let i = 0; i < facePlane; i++) {
-          pixels[i] = (aligned.rgba[i * 4] - 127.5) / 127.5
-          pixels[facePlane + i] = (aligned.rgba[i * 4 + 1] - 127.5) / 127.5
-          pixels[2 * facePlane + i] = (aligned.rgba[i * 4 + 2] - 127.5) / 127.5
-        }
-        const embedFeeds: Record<string, Tensor> = { [loaded.recognize.inputNames[0]]: new ort.Tensor('float32', pixels, [1, 3, aligned.size, aligned.size]) }
-        const embedOutputs = await loaded.recognize.run(embedFeeds) as Record<string, { dims: readonly number[]; data: Float32Array }>
-        const embedding = embedOutputs[loaded.recognize.inputNames[1] ?? 'fc1']?.data ?? Object.values(embedOutputs)[0]?.data
-        if (!embedding || embedding.length !== FACE_DESCRIPTOR_LENGTH) continue
-        let norm = 0
-        for (let i = 0; i < embedding.length; i++) norm += embedding[i] * embedding[i]
-        norm = Math.sqrt(norm) || 1
-        const descriptor = new Array<number>(embedding.length)
-        for (let i = 0; i < embedding.length; i++) descriptor[i] = embedding[i] / norm
-        results.push({
-          descriptor,
-          score: face.score,
-          bbox: face.bbox,
-          thumbRgba: cropFaceThumb(rgba, width, height, face.bbox).rgba,
-          quality: {
-            ...facePoseMetrics(face.kps),
-            sharpness: alignedSharpness(aligned.rgba, aligned.size),
-          },
-        })
-      }
-      return results
     },
   }
+}
+
+async function runDetection(loaded: Sessions, rgba: Uint8Array, width: number, height: number): Promise<EngineDetection[]> {
+  const ort = lazyRequire()('onnxruntime-node')
+  const { paddedWidth, paddedHeight, scale } = letterbox(width, height)
+  const input = new Float32Array(3 * paddedHeight * paddedWidth)
+  // Letterbox into NCHW (channels first — the onnx blob layout): RGB,
+  // mean 127.5 / std 127.5 normalization, padded with zeros (= mid-gray
+  // after normalization) at the bottom/right.
+  const plane = paddedHeight * paddedWidth
+  for (let y = 0; y < height; y++) {
+    const sourceRow = y * width * 4
+    const scaledY = Math.round(y * scale)
+    const destRow = scaledY * paddedWidth
+    for (let x = 0; x < width; x++) {
+      const source = sourceRow + x * 4
+      const dest = destRow + Math.round(x * scale)
+      input[dest] = (rgba[source] - 127.5) / 127.5
+      input[plane + dest] = (rgba[source + 1] - 127.5) / 127.5
+      input[2 * plane + dest] = (rgba[source + 2] - 127.5) / 127.5
+    }
+  }
+  const feeds: Record<string, Tensor> = { [loaded.detect.inputNames[0]]: new ort.Tensor('float32', input, [1, 3, paddedHeight, paddedWidth]) }
+  const outputs = await loaded.detect.run(feeds) as Record<string, { dims: readonly number[]; data: Float32Array }>
+  const faces = decodeScrfdOutputs(outputs, paddedWidth, paddedHeight, scale)
+  const results: EngineDetection[] = []
+  for (const face of faces) {
+    const faceSize = Math.max(face.bbox[2] - face.bbox[0], face.bbox[3] - face.bbox[1])
+    if (faceSize < MIN_FACE_PIXELS) continue
+    const aligned = alignFace(rgba, width, height, face.kps)
+    if (!aligned) continue
+    const pixels = new Float32Array(3 * aligned.size * aligned.size)
+    const facePlane = aligned.size * aligned.size
+    for (let i = 0; i < facePlane; i++) {
+      pixels[i] = (aligned.rgba[i * 4] - 127.5) / 127.5
+      pixels[facePlane + i] = (aligned.rgba[i * 4 + 1] - 127.5) / 127.5
+      pixels[2 * facePlane + i] = (aligned.rgba[i * 4 + 2] - 127.5) / 127.5
+    }
+    const embedFeeds: Record<string, Tensor> = { [loaded.recognize.inputNames[0]]: new ort.Tensor('float32', pixels, [1, 3, aligned.size, aligned.size]) }
+    const embedOutputs = await loaded.recognize.run(embedFeeds) as Record<string, { dims: readonly number[]; data: Float32Array }>
+    const embedding = embedOutputs[loaded.recognize.inputNames[1] ?? 'fc1']?.data ?? Object.values(embedOutputs)[0]?.data
+    if (!embedding || embedding.length !== FACE_DESCRIPTOR_LENGTH) continue
+    let norm = 0
+    for (let i = 0; i < embedding.length; i++) norm += embedding[i] * embedding[i]
+    norm = Math.sqrt(norm) || 1
+    const descriptor = new Array<number>(embedding.length)
+    for (let i = 0; i < embedding.length; i++) descriptor[i] = embedding[i] / norm
+    results.push({
+      descriptor,
+      score: face.score,
+      bbox: face.bbox,
+      thumbRgba: cropFaceThumb(rgba, width, height, face.bbox).rgba,
+      quality: {
+        ...facePoseMetrics(face.kps),
+        sharpness: alignedSharpness(aligned.rgba, aligned.size),
+      },
+    })
+  }
+  return results
 }
 
 // --- Descriptor helpers shared with the route layer ---
