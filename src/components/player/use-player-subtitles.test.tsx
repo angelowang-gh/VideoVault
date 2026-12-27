@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, render, waitFor } from '@testing-library/react'
+import { toast } from '../ui/toast'
 import { usePlayerSubtitles } from './use-player-subtitles'
-import type { PlaybackTracks } from '@/lib/types'
+import type { OnlineSubtitleCandidate, OnlineSubtitleSearch, PlaybackTracks } from '@/lib/types'
 
 // The subtitle capability is the player's most stateful side quest: discovery,
 // a per-video remembered pick, an auto-pick chain, uploads and the online
@@ -107,5 +108,222 @@ describe('usePlayerSubtitles', () => {
     expect(probe.current?.onlineError).toContain('VIDEOVAULT_OPENSUBTITLES_API_KEY')
     expect(probe.current?.onlineResults).toEqual([])
     expect(probe.current?.onlineSearching).toBe(false)
+  })
+
+  // The player page is not keyed by video: one hook instance keeps running
+  // while the viewer moves on to the next episode. The online search and its
+  // downloads are sent for the video that was open when they started, so
+  // these tests hold the answers back until the viewer has switched.
+  describe('across a video switch', () => {
+    function deferred<T>() {
+      let resolve!: (value: T) => void
+      let reject!: (reason: unknown) => void
+      const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+      return { promise, resolve, reject }
+    }
+
+    const candidate: OnlineSubtitleCandidate = { fileId: 7, language: 'en', release: 'Sunrise', downloads: 100, hearingImpaired: false }
+    const found: OnlineSubtitleSearch = { configured: true, results: [candidate], languages: [] }
+    // Each video answers with a track named after itself, so a list that
+    // belongs to the wrong video is visible in the assertion.
+    const tracksOf = (videoId: string): PlaybackTracks => ({ subtitles: [track(`${videoId}-en`, 'en')], audio: [] })
+    const onlyTrack = (videoId: string) => [expect.objectContaining({ id: `${videoId}-en` })]
+
+    it('drops the previous video\'s candidates and error on the switch', async () => {
+      api.searchOnlineSubtitles.mockResolvedValue(found)
+      api.downloadOnlineSubtitle.mockRejectedValue(new Error('disk full'))
+      const { rerender } = render(<Harness videoId="a" />)
+      await act(async () => { await probe.current?.searchOnlineSubtitles() })
+      await act(async () => { await probe.current?.downloadOnlineSubtitle(candidate) })
+      expect(probe.current?.onlineResults).toEqual([candidate])
+      expect(probe.current?.onlineError).toBe('disk full')
+
+      rerender(<Harness videoId="b" />)
+
+      expect(probe.current?.onlineResults).toBeNull()
+      expect(probe.current?.onlineError).toBeNull()
+    })
+
+    it('a search that answers after the switch does not refill the menu', async () => {
+      const late = deferred<OnlineSubtitleSearch>()
+      api.searchOnlineSubtitles.mockReturnValue(late.promise)
+      const { rerender } = render(<Harness videoId="a" />)
+      let pending: Promise<void> | undefined
+      act(() => { pending = probe.current?.searchOnlineSubtitles() })
+      expect(probe.current?.onlineSearching).toBe(true)
+
+      rerender(<Harness videoId="b" />)
+      expect(probe.current?.onlineSearching).toBe(false)
+
+      await act(async () => { late.resolve(found); await pending })
+
+      expect(probe.current?.onlineResults).toBeNull()
+      expect(probe.current?.onlineSearching).toBe(false)
+    })
+
+    it('a search that fails after the switch does not surface its error', async () => {
+      const late = deferred<OnlineSubtitleSearch>()
+      api.searchOnlineSubtitles.mockReturnValue(late.promise)
+      const { rerender } = render(<Harness videoId="a" />)
+      let pending: Promise<void> | undefined
+      act(() => { pending = probe.current?.searchOnlineSubtitles() })
+
+      rerender(<Harness videoId="b" />)
+
+      await act(async () => { late.reject(new Error('opensubtitles down')); await pending })
+
+      expect(probe.current?.onlineError).toBeNull()
+      expect(probe.current?.onlineSearching).toBe(false)
+    })
+
+    it('the old search answering late does not switch off a new one\'s spinner', async () => {
+      const late = deferred<OnlineSubtitleSearch>()
+      const fresh = deferred<OnlineSubtitleSearch>()
+      api.searchOnlineSubtitles.mockImplementation((videoId: string) => (videoId === 'a' ? late.promise : fresh.promise))
+      const { rerender } = render(<Harness videoId="a" />)
+      let old: Promise<void> | undefined
+      act(() => { old = probe.current?.searchOnlineSubtitles() })
+
+      rerender(<Harness videoId="b" />)
+      let current: Promise<void> | undefined
+      act(() => { current = probe.current?.searchOnlineSubtitles() })
+      expect(probe.current?.onlineSearching).toBe(true)
+
+      await act(async () => { late.resolve(found); await old })
+
+      expect(probe.current?.onlineSearching).toBe(true)
+      expect(probe.current?.onlineResults).toBeNull()
+
+      await act(async () => { fresh.resolve({ ...found, results: [{ ...candidate, fileId: 9 }] }); await current })
+      expect(probe.current?.onlineSearching).toBe(false)
+      expect(probe.current?.onlineResults).toEqual([expect.objectContaining({ fileId: 9 })])
+    })
+
+    it('a download that finishes after the switch leaves the new video\'s tracks and pick alone', async () => {
+      const late = deferred<{ filename: string; language: string }>()
+      api.searchOnlineSubtitles.mockResolvedValue(found)
+      api.downloadOnlineSubtitle.mockReturnValue(late.promise)
+      api.getPlaybackTracks.mockImplementation((videoId: string) => Promise.resolve(tracksOf(videoId)))
+      const { rerender } = render(<Harness videoId="a" />)
+      await act(async () => { await probe.current?.searchOnlineSubtitles() })
+      let pending: Promise<void> | undefined
+      act(() => { pending = probe.current?.downloadOnlineSubtitle(candidate) })
+      expect(probe.current?.onlineDownloading).toBe(7)
+
+      rerender(<Harness videoId="b" />)
+      await waitFor(() => expect(probe.current?.playbackTracks?.subtitles).toEqual(onlyTrack('b')))
+      await waitFor(() => expect(probe.current?.subtitleId).toBe('b-en'))
+      expect(probe.current?.onlineDownloading).toBeNull()
+
+      await act(async () => { late.resolve({ filename: 'a.en.srt', language: 'en' }); await pending })
+
+      // The request named a, so the file did land next to a and the toast is
+      // still true. The track list and the pick describe b, which never asked.
+      expect(toast).toHaveBeenCalledWith('Subtitle saved as a.en.srt')
+      expect(probe.current?.playbackTracks?.subtitles).toEqual(onlyTrack('b'))
+      expect(probe.current?.subtitleId).toBe('b-en')
+      expect(probe.current?.onlineResults).toBeNull()
+      expect(probe.current?.onlineDownloading).toBeNull()
+      expect(api.getPlaybackTracks.mock.calls.filter(([videoId]) => videoId === 'a')).toHaveLength(1)
+      expect(localStorage.getItem('videovault-subtitle:b')).toBeNull()
+    })
+  })
+
+  // The menu disables Search while one is running; these hold the hook to the
+  // same contract on its own, without the button.
+  describe('overlapping searches for one video', () => {
+    function deferred<T>() {
+      let resolve!: (value: T) => void
+      let reject!: (reason: unknown) => void
+      const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+      return { promise, resolve, reject }
+    }
+
+    const candidate: OnlineSubtitleCandidate = { fileId: 7, language: 'en', release: 'Sunrise', downloads: 100, hearingImpaired: false }
+    const older: OnlineSubtitleSearch = { configured: true, results: [candidate], languages: [] }
+    const newer: OnlineSubtitleSearch = { ...older, results: [{ ...candidate, fileId: 9 }] }
+    const newerResults = [expect.objectContaining({ fileId: 9 })]
+
+    // Two searches back to back, each with its own held-back answer.
+    function overlap() {
+      const first = deferred<OnlineSubtitleSearch>()
+      const second = deferred<OnlineSubtitleSearch>()
+      api.searchOnlineSubtitles
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(second.promise)
+      render(<Harness videoId="v1" />)
+      let firstRun: Promise<void> | undefined
+      let secondRun: Promise<void> | undefined
+      act(() => { firstRun = probe.current?.searchOnlineSubtitles() })
+      act(() => { secondRun = probe.current?.searchOnlineSubtitles() })
+      return { first, second, firstRun, secondRun }
+    }
+
+    it('a superseded search that answers last does not overwrite the newer results', async () => {
+      const { first, second, firstRun, secondRun } = overlap()
+
+      await act(async () => { second.resolve(newer); await secondRun })
+      expect(probe.current?.onlineResults).toEqual(newerResults)
+
+      await act(async () => { first.resolve(older); await firstRun })
+
+      expect(probe.current?.onlineResults).toEqual(newerResults)
+      expect(probe.current?.onlineSearching).toBe(false)
+    })
+
+    it('a superseded search that answers mid-flight does not switch off the newer spinner', async () => {
+      const { first, second, firstRun, secondRun } = overlap()
+
+      await act(async () => { first.resolve(older); await firstRun })
+
+      expect(probe.current?.onlineSearching).toBe(true)
+      expect(probe.current?.onlineResults).toBeNull()
+
+      await act(async () => { second.resolve(newer); await secondRun })
+      expect(probe.current?.onlineResults).toEqual(newerResults)
+      expect(probe.current?.onlineSearching).toBe(false)
+    })
+
+    it('a superseded search that fails mid-flight does not surface its error', async () => {
+      const { first, second, firstRun, secondRun } = overlap()
+
+      await act(async () => { first.reject(new Error('opensubtitles down')); await firstRun })
+
+      expect(probe.current?.onlineError).toBeNull()
+      expect(probe.current?.onlineSearching).toBe(true)
+
+      await act(async () => { second.resolve(newer); await secondRun })
+      expect(probe.current?.onlineResults).toEqual(newerResults)
+    })
+
+    it('a download only dismisses the results it was picked from', async () => {
+      const late = deferred<{ filename: string; language: string }>()
+      const rerun = deferred<OnlineSubtitleSearch>()
+      api.searchOnlineSubtitles
+        .mockResolvedValueOnce(older)
+        .mockReturnValueOnce(rerun.promise)
+      api.downloadOnlineSubtitle.mockReturnValue(late.promise)
+      api.getPlaybackTracks
+        .mockResolvedValueOnce({ subtitles: [], audio: [] })
+        .mockResolvedValueOnce({ subtitles: [track('dl-en', 'en')], audio: [] })
+      render(<Harness videoId="v1" />)
+      await waitFor(() => expect(probe.current?.playbackTracks?.subtitles).toEqual([]))
+      await act(async () => { await probe.current?.searchOnlineSubtitles() })
+      let pending: Promise<void> | undefined
+      act(() => { pending = probe.current?.downloadOnlineSubtitle(candidate) })
+      // The viewer searches again while the download is still running.
+      await act(async () => { rerun.resolve(newer); await probe.current?.searchOnlineSubtitles() })
+      expect(probe.current?.onlineResults).toEqual(newerResults)
+
+      await act(async () => { late.resolve({ filename: 'v1.en.srt', language: 'en' }); await pending })
+
+      // The download still lands: the track list refreshes and picks the new
+      // sidecar. The newer results stay — they are not the panel the
+      // candidate came from.
+      expect(toast).toHaveBeenCalledWith('Subtitle saved as v1.en.srt')
+      expect(probe.current?.playbackTracks?.subtitles).toEqual([expect.objectContaining({ id: 'dl-en' })])
+      expect(probe.current?.subtitleId).toBe('dl-en')
+      expect(probe.current?.onlineResults).toEqual(newerResults)
+    })
   })
 })

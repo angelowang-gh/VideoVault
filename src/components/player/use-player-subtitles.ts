@@ -124,13 +124,42 @@ export function usePlayerSubtitles({ videoId, offlineTracks, isOfflinePlayback, 
   const [onlineError, setOnlineError] = useState<string | null>(null)
   const [onlineDownloading, setOnlineDownloading] = useState<number | null>(null)
 
+  // The player page outlives the video it shows: moving to the next episode
+  // rerenders this hook instead of remounting it. Each online request is sent
+  // for the video that was open when it started, so it remembers this counter
+  // and drops its own answer once the video has moved on — a late response for
+  // the previous video must neither refill the menu nor overwrite the new
+  // video's track list. The effect below ticks it.
+  const generationRef = useRef(0)
+  // Searches for one video can overlap — the menu disables the button while
+  // one runs, but the hook does not lean on that. Only the latest search may
+  // write the results panel, and each start ticks this counter. Downloads do
+  // not tick it: Search stays clickable while one runs, and the download must
+  // still refresh the track list when it finishes.
+  const searchSeqRef = useRef(0)
+
+  // A new video starts with a clean slate. The busy flags reset here rather
+  // than in the operations' finally blocks alone, because those skip the reset
+  // once their operation has gone stale.
+  useEffect(() => {
+    generationRef.current += 1
+    setOnlineResults(null)
+    setOnlineSearching(false)
+    setOnlineError(null)
+    setOnlineDownloading(null)
+  }, [videoId])
+
   const searchOnlineSubtitles = async () => {
     if (!videoId) return
+    const generation = generationRef.current
+    const search = ++searchSeqRef.current
+    const isCurrent = () => generation === generationRef.current && search === searchSeqRef.current
     setOnlineSearching(true)
     setOnlineError(null)
     setOnlineResults(null)
     try {
       const data = await api.searchOnlineSubtitles(videoId, onlineLanguage)
+      if (!isCurrent()) return
       if (!data.configured) {
         setOnlineError('Online subtitles are not configured. Set VIDEOVAULT_OPENSUBTITLES_API_KEY and restart the server.')
         setOnlineResults([])
@@ -138,31 +167,46 @@ export function usePlayerSubtitles({ videoId, offlineTracks, isOfflinePlayback, 
       }
       setOnlineResults(data.results)
     } catch (err) {
+      if (!isCurrent()) return
       setOnlineError(err instanceof Error ? err.message : 'Online subtitle search failed')
     } finally {
-      setOnlineSearching(false)
+      // A search started for the new video owns the spinner now.
+      if (isCurrent()) setOnlineSearching(false)
     }
   }
 
   const downloadOnlineSubtitle = async (candidate: OnlineSubtitleCandidate) => {
     if (!videoId) return
+    const generation = generationRef.current
+    // The panel this candidate was picked from. A search started since owns
+    // the panel now, and its results are not this download's to dismiss.
+    const panel = searchSeqRef.current
+    const isCurrent = () => generation === generationRef.current
     setOnlineDownloading(candidate.fileId)
     setOnlineError(null)
     try {
       const saved = await api.downloadOnlineSubtitle(videoId, candidate.fileId, onlineLanguage)
-      const tracks = await api.getPlaybackTracks(videoId)
-      setPlaybackTracks(tracks)
-      const target = tracks.subtitles.find(track =>
-        track.source === 'sidecar' && track.language?.toLowerCase() === saved.language.toLowerCase())
-      if (target) selectSubtitle(target.id)
+      // The request named the video it was started for, so the file landed
+      // next to that video whatever is on screen by now and the toast below
+      // stays true. The track list and the pick describe the current video, so
+      // a download that outlived its video only reports, nothing more.
+      if (isCurrent()) {
+        const tracks = await api.getPlaybackTracks(videoId)
+        if (isCurrent()) {
+          setPlaybackTracks(tracks)
+          const target = tracks.subtitles.find(track =>
+            track.source === 'sidecar' && track.language?.toLowerCase() === saved.language.toLowerCase())
+          if (target) selectSubtitle(target.id)
+          if (panel === searchSeqRef.current) setOnlineResults(null)
+        }
+      }
       toast(`Subtitle saved as ${saved.filename}`)
-      setOnlineResults(null)
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Subtitle download failed'
-      setOnlineError(message)
+      if (isCurrent()) setOnlineError(message)
       toast(message, 'error')
     } finally {
-      setOnlineDownloading(null)
+      if (isCurrent()) setOnlineDownloading(null)
     }
   }
 
