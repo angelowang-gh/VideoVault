@@ -93,6 +93,8 @@ Rolldown + oxc 转换改变了可执行语句/分支分母（108 个源文件一
 6 组 keyframes/animation）+ `@utility container`。构建产物 75 KB CSS 已核验
 含全部主题类与 `@keyframes`。
 
+CI：批次提交 `89a6270` 的 ci run #19 **windows 矩阵红**（见下方「CI 记录」）。
+
 ### 批次 E：语言工具（TypeScript 7 / ESLint 10）——ESLint 10 ✅ 已完成，TS 7 ⏸ 等上游
 
 | 包 | 当前 | 最新 | 状态 |
@@ -133,10 +135,28 @@ Rolldown + oxc 转换改变了可执行语句/分支分母（108 个源文件一
   `container.querySelector('[aria-hidden="true"]')` 找遮罩会抢先命中图标，
   统一改为 `div[aria-hidden="true"].fixed` / `.absolute`。
 - chokidar 6 的监听侧适配已在 `server/core/scan/scan-watch.ts`：
-  `isIgnoredLibraryWatchPath` 过滤非视频 sidecar 避免 25k `.jpg` 耗尽
-  fs.watch 句柄，`persistent: true` 恢复句柄去重；与库的 watcher 失效用例一致。
+  `isIgnoredLibraryWatchPath` 过滤非视频 sidecar，避免 25k `.jpg` 把启动
+  拖死——chokidar 5 对每个非忽略文件各开一个 `fs.watch`（`_handleFile`，
+  不论 persistent 与否），**止住风暴的是这个过滤器**；`persistent: true`
+  恢复的是同路径句柄共享与错误监听，是 chokidar 的默认值。回归测试在
+  `server/core/scan-watch.test.cjs`（`2957ed4`）。
 - 顺手消除 `video-player-flows.test.tsx` 离线字幕 blob track 的异步竞速
   （原来只等 media src，现在等 `<track src^="blob:">`）。
+
+CI：批次提交 `bb08332` 的 ci run #18 **windows 矩阵红**（见下方「CI 记录」）。
+
+## CI 记录（2026-12-26 迁移期间）
+
+| run | 提交 | 红的作业 | 根因 | 修补 |
+|---|---|---|---|---|
+| #14 | `7e6712d`（纯文档） | windows `Run npm test` | 同 #18/#19：时间漂移断言 | `dd9485f` |
+| #18 | `bb08332`（批次 F） | windows `Run npm test` | `scan-paths-section.test.tsx:335` 断言 `about 1h (7|8)m left` 两个精确分钟数，慢 runner 上真实时间在渲染前漂移越界 | `dd9485f` 改为 6–15 分钟窗口 |
+| #19 | `89a6270`（批次 D） | windows `Run npm test` | 同上 | 同上 |
+
+#18 / #19 的 ubuntu / e2e / alerts 作业均为绿；#24（`c050c57`）四作业全绿。
+**#14 是纯文档提交也红**——红的是当时树里那条断言，不是哪一个批次引入的；
+两批迁移提交说明里的 "Full local gates green" 只覆盖本机，2 核 windows
+runner 两度证伪了它。
 
 ## 流程规则
 
@@ -147,3 +167,8 @@ Rolldown + oxc 转换改变了可执行语句/分支分母（108 个源文件一
    破坏点清单，迁移后更新本表并跑全门禁 + e2e。
 3. **顺序建议**：A（构建链）→ B（React）→ F（小件随时穿插）→
    D（Tailwind）→ C（Express，风险最高）→ E（TS 7，等生态就绪）。
+4. **批次之间等一轮 CI**：一个大版本批次推送后，等云端全绿再推下一批。
+   本地全绿只说明本机——2026-12-26 五小时内 10 个提交连推，两批的
+   "Full local gates green" 在 2 核 windows runner 上被证伪，master 历史留下
+   三个红提交（bisect 会踩）。做不到逐批等时，后续修补提交必须在说明里
+   点名「是对哪一批的修补」，并回写上方的「CI 记录」。
