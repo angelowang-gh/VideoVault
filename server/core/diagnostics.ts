@@ -2,6 +2,12 @@
 // rules can be unit-tested: a support bundle must never carry a path from the
 // user's home drive, a media folder name, or anything that looks like a
 // credential.
+//
+// This is the SECOND redaction boundary. The first sits in core/logger.ts
+// (redactSensitiveQuery), which scrubs credential-bearing query parameters
+// before a line reaches stdout/stderr or server.log. Log files written before
+// that rule existed may still carry raw values, so this bundle-level pass must
+// stay independent — it re-redacts on export rather than trusting the source.
 export interface PathReplacement {
   value: string
   placeholder: string

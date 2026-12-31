@@ -37,7 +37,23 @@ function stringify(value: unknown): string {
 
 function line(level: string, message: string, rest: unknown[]): string {
   const suffix = rest.length ? ` ${rest.map(stringify).join(' ')}` : ''
-  return `${new Date().toISOString()} [${level}] ${message}${suffix}`
+  // Redaction sits here — the single choke point every writer goes through —
+  // so a credential that travelled in a URL can never reach stdout, stderr or
+  // the log file, whichever of the three sinks the line ends up in. The
+  // diagnostics bundle applies its own redaction afterwards; the two are
+  // independent boundaries (see core/diagnostics.ts).
+  return redactSensitiveQuery(`${new Date().toISOString()} [${level}] ${message}${suffix}`)
+}
+
+// HLS and cast playback append `?token=...` to media URLs (see
+// routes/stream/hls-playlist.ts appendHlsToken), and request/audit/error logs
+// embed req.originalUrl verbatim. Values of credential-bearing query
+// parameters are replaced with a placeholder; the parameter names and the rest
+// of the URL stay, so the line remains diagnosable.
+const SENSITIVE_QUERY_RE = /([?&#](?:token|access[_-]?token|auth|authorization|key|api[_-]?key|apikey|secret|password|passwd|passphrase|passcode)=)[^&\s"']*/gi
+
+export function redactSensitiveQuery(text: string): string {
+  return text.replace(SENSITIVE_QUERY_RE, '$1<redacted>')
 }
 
 function ensureSink(): boolean {
