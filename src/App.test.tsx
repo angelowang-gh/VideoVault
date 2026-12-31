@@ -10,8 +10,10 @@ import App from './App'
 // parallel with coverage collection: the assertions below fail with
 // "Unable to find…" while the page is still painting, not because the UI is
 // wrong (a serial run passes). Give the async utils room and keep the
-// assertions themselves untouched.
-configure({ asyncUtilTimeout: 3000 })
+// assertions themselves untouched. 3s covered most runs; on the fullest
+// parallel coverage passes even that tripped occasionally (4 of 16 in one
+// run, zero in the next), so the budget now sits at 6s.
+configure({ asyncUtilTimeout: 6000 })
 
 // The shell test drives the real store and layout against a fetch stub, so a
 // rendering regression in App/Sidebar/TopBar/VideoGrid fails here without
