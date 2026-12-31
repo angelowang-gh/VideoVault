@@ -4,9 +4,32 @@
 
 ### Security
 
+- **The post-login redirect can no longer leave the app.** The link that
+  leads to the login page carries a `next` target, and the rule for it was
+  "starts with `/`, does not start with `//`". A browser reads `\` as `/` in
+  an http URL, so `/\evil.example` passed the rule and carried a signed-in
+  browser to another host — from the server's redirect for a visitor who is
+  already signed in, and from the login page's own script, which reads the
+  link directly and is the only check on where a successful sign-in goes.
+  Both now parse the value and require the result to stay on this app — the
+  path that comes back out of the parser included, because `/..//evil.example`
+  parses, on this origin, to the path `//evil.example`. A `next` that is not
+  a string (a repeated query parameter arrives as an array) falls back to `/`
+  instead of failing the request with a 500; on the login endpoint that 500
+  already carried the new session cookie.
 - **CI runs on a read-only token.** `ci.yml` declares `permissions:
   contents: read` on every job, so `GITHUB_TOKEN` no longer inherits whatever
   write scopes the repository's default hands out (`c06e1d0`).
+- **Playback tokens no longer reach the logs.** HLS and cast links carry their
+  playback token in the URL query, and the request log, the audit line and the
+  error log printed `req.originalUrl` verbatim — a real token could land in
+  stdout, stderr and `data/logs/server.log`. The redaction now runs where
+  every log line is built: values of credential-bearing query parameters
+  (`token`, `key`, `password`, `passphrase`, `authorization` and friends)
+  become `<redacted>` while the rest of the line — method, path, status,
+  duration, error cause — stays diagnosable, on all three sinks. The
+  diagnostics bundle keeps its own, independent pass, so log files written
+  before this change are scrubbed again on export (`07ff2a2`).
 
 ### Fixed
 
