@@ -20,7 +20,7 @@
 // still-pending compensation record.
 
 import { randomUUID } from 'crypto'
-import { clearJob, journalJob, readJobs } from '../core/job-journal'
+import { clearJob, journalJob, readJob, readJobs } from '../core/job-journal'
 
 export interface BatchDeleteItem {
   videoId: string
@@ -35,6 +35,14 @@ export interface BatchMoveItem {
   to: string
   name: string
   size: number
+  // Set once the destination was found free and the move of this item began.
+  // From then on a file at `to` is this move's own verified copy — a cross-
+  // device copy only ever reaches `to` by renaming a file it has checked —
+  // and the recovery may finish the move by removing the source. Without it,
+  // `to` may just as well be a same-named file the batch refused to touch,
+  // and is left alone. The stages after it are read off the disk itself; the
+  // rename that publishes the copy is atomic, so no second write is needed.
+  phase?: 'moving'
 }
 
 const BATCH_DELETE_KIND = 'batch-delete'
@@ -61,6 +69,21 @@ export function journalBatchMove(items: BatchMoveItem[]): string {
 
 export function clearBatchMove(batchId: string): void {
   clearJob(BATCH_MOVE_KIND, batchId)
+}
+
+// Journaled at the one boundary that matters to the recovery: after the
+// destination was checked and before the first byte is copied. `undefined`
+// takes the mark back — a move that failed before its copy was renamed into
+// place is where it started, and a file at the destination is then not its
+// own, whatever turns up there.
+export function setBatchMovePhase(batchId: string, from: string, phase: BatchMoveItem['phase']): void {
+  const entry = readJob<BatchJournal<BatchMoveItem>>(BATCH_MOVE_KIND, batchId)
+  if (!entry) return
+  const item = entry.data.items.find(item => item.from === from)
+  if (!item || item.phase === phase) return
+  if (phase) item.phase = phase
+  else delete item.phase
+  journalJob(BATCH_MOVE_KIND, entry.data, batchId)
 }
 
 // readJobs returns the raw journal entries; the batch payload is what each

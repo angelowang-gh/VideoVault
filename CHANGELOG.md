@@ -33,6 +33,27 @@
 
 ### Fixed
 
+- **A cross-drive move that is interrupted no longer leaves a half-written
+  video behind, and the next start finishes what can be finished.** Such a
+  move copied straight onto the destination and removed the source only after
+  a byte-for-byte check. A process that died during the copy left the source
+  and a truncated file of the same name side by side; the startup recovery
+  looked for "destination present, source gone", found neither shape, and
+  cleared the journal — the truncated file stayed in the folder and scanned
+  as a video of its own. A copy that failed outright (disk full, read error)
+  left the same truncated file with no cleanup at all. The copy is now
+  written to a `.part` file beside the destination, checked, flushed and
+  then renamed into place in one step, so the destination only ever exists
+  whole; whatever goes wrong before that removes the `.part` and leaves the
+  source alone. The journal marks each item once its move begins, and the
+  recovery reads the disk for what became of it: a leftover `.part` is
+  removed (the way back from a failed batch is covered too), a source that
+  is still beside its verified copy is removed and the move completed, and a
+  file of the same name that the batch had refused to touch is left alone —
+  which is what the mark is for, since both look identical on disk. Sizes
+  are checked against the journal before anything is removed, and a file
+  that will not go keeps the journal for the next start. A file that turns
+  up at the destination while the copy runs is no longer overwritten.
 - **A model download that brings back the wrong package is no longer repeated
   three times.** Only a transport failure knew how to say "do not retry". When
   the bytes arrived whole but were not the model package — a mirror's error

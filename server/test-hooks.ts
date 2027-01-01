@@ -15,7 +15,7 @@ import {
   resetBackupCheckGate, seedState, listDatabaseBackupsDetailed, restoreDatabaseBackup, DB_FILE, DATA_DIR,
   collectCacheStats, resetCacheStatsMemo, peekCacheStats, waitForPendingAutoBackup
 } from './core/data'
-import { verifyCopiedFile, getScanFreshnessStamp, videoRawIndexBuildsForTests } from './core/scan'
+import { verifyCopiedFile, getScanFreshnessStamp, videoRawIndexBuildsForTests, partialCopyPath } from './core/scan'
 import {
   setHlsIdleMs, setHlsPrewarmIdleMs, stopAllHlsJobs, waitHlsIdle, waitMediaJobsIdle, restoreConvertQueue, remuxToMp4,
   runTranscode, seedLiveHlsJobForTests, removeHlsJobForTests
@@ -51,7 +51,7 @@ import { facePoseMetrics, alignedSharpness } from './core/face-engine'
 import { isUserNamedCluster, planClusterMerges, nextPersonName } from './core/face-recluster'
 import { completeInterruptedBatchOps } from './routes/library'
 import { __countsComputationsForTests, restoreInterruptedCacheRebuild } from './routes/library'
-import { journalBatchDelete, journalBatchMove } from './routes/batch-ops'
+import { journalBatchDelete, journalBatchMove, readBatchMoveJournals } from './routes/batch-ops'
 import { __mergeSuggestionsTest } from './routes/people'
 import { shareGrantCount } from './routes/share'
 import { expectedHlsFingerprint, hlsSourceSample, HLS_SAMPLE_BYTES } from './routes/stream/hls'
@@ -67,8 +67,13 @@ export function collectServerTestHooks(): Record<string, unknown> {
     // out (the probe-timeout path is a 5-minute cache, not a day-long badge).
     recordDecodeFailure, isDecodeFailureCached, decodeFailureTtlMs,
     // Batch-op journal hooks: plant the interrupted states the startup
-    // recovery finishes, without hand-writing the journal file format.
+    // recovery finishes, without hand-writing the journal file format, and
+    // read the move journals back to see whether the recovery kept one.
     journalBatchDelete, journalBatchMove,
+    moveJournals: readBatchMoveJournals,
+    // Where a cross-device copy stages its file, derived the same way the
+    // recovery derives it.
+    partialCopyPath,
     completeBatchOps: completeInterruptedBatchOps,
     getSnapshot: () => readLibrarySnapshotRows(),
     // Raw escape hatch for test fixtures that must plant values JSON cannot

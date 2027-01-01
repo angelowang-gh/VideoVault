@@ -14,10 +14,10 @@ import {
   parseWatchKey,
   hasProfileRowsForVideo,
 } from '../../core/data'
-import { purgeVideoData, hlsHook, restoreScanSnapshots, generateVideoId } from '../../core/scan'
+import { purgeVideoData, hlsHook, restoreScanSnapshots, generateVideoId, partialCopyPath } from '../../core/scan'
 import type { RawVideoEntry } from '../../core/scan'
 import { THUMB_DIR, SHOTS_DIR, HLS_DIR, getRemuxPath, getAllHlsDirs, getSubtitleDir } from '../../core/paths'
-import { clearBatchDelete, clearBatchMove, readBatchDeleteJournals, readBatchMoveJournals } from '../batch-ops'
+import { clearBatchDelete, clearBatchMove, readBatchDeleteJournals, readBatchMoveJournals, type BatchJournal, type BatchMoveItem } from '../batch-ops'
 // Cross-module wiring (symbols moved with their owning state).
 import { MigrationRejectionReport, VideoMigrationReport } from './library-query'
 
@@ -50,6 +50,71 @@ export function hasResidualVideoData(data: AppData, videoId: string): boolean {
     || Object.keys(data.faceSuppressed ?? {}).some(id => data.faceSuppressed[id]?.videoId === videoId)
     || Object.values(data.faces).some(face => face?.videoId === videoId)
     || (data.collections ?? []).some(collection => collection.items.some(item => item.videoId === videoId))
+}
+
+function fileSize(file: string): number {
+  try { return fs.statSync(file).size } catch { return -1 }
+}
+
+// The file side of one interrupted batch move. Every item is in exactly one
+// shape on disk, and the shape says what became of the move:
+//
+//   source, no destination     never got far, or its copy failed
+//   source, partial file       interrupted while copying
+//   source, destination        the verified copy was renamed into place and
+//                              the source not removed yet
+//   destination, no source     the move finished, the database did not
+//
+// A partial file goes whatever it holds: a copy that was not renamed into
+// place was never published, and the next attempt simply copies again. The
+// source is removed only once the destination is known to be this move's own
+// copy — the item's phase says so, and only a renamed, byte-verified copy
+// ever gets there — and to hold what the journal says it must.
+function settleInterruptedMove(moveJournal: BatchJournal<BatchMoveItem>): { finished: BatchMoveItem[]; stuck: boolean } {
+  const finished: BatchMoveItem[] = []
+  let stuck = false
+  for (const item of moveJournal.items) {
+    // The partial file sits beside whichever end was being written: the
+    // destination, or the source while a move was being taken back.
+    for (const base of [item.to, item.from]) {
+      const part = partialCopyPath(base, moveJournal.batchId)
+      if (!fs.existsSync(part)) continue
+      try {
+        fs.rmSync(part, { force: true })
+      } catch (err) {
+        console.error(`[batch-ops] could not remove the interrupted copy of ${item.name} (${part}):`, err instanceof Error ? err.message : err)
+        stuck = true
+      }
+    }
+    const hasSource = fs.existsSync(item.from)
+    const hasDestination = fs.existsSync(item.to)
+    if (!hasDestination) continue
+    if (!hasSource) {
+      const destinationSize = fileSize(item.to)
+      if (destinationSize !== item.size) {
+        console.warn(`[batch-ops] the destination of an interrupted move of ${item.name} is ${destinationSize} bytes; the journal says ${item.size}`)
+      }
+      finished.push(item)
+      continue
+    }
+    // Both present. An item whose move never began is left exactly as it is:
+    // the batch either did not get to it, or refused it because a file of
+    // that name was already in the target folder — that file is not ours.
+    if (item.phase !== 'moving') continue
+    if (fileSize(item.from) !== item.size || fileSize(item.to) !== item.size) {
+      console.warn(`[batch-ops] left both files of an interrupted move of ${item.name} in place: their sizes do not match the journal`)
+      continue
+    }
+    try {
+      fs.rmSync(item.from)
+    } catch (err) {
+      console.error(`[batch-ops] could not remove the source of a finished copy of ${item.name} (${item.from}):`, err instanceof Error ? err.message : err)
+      stuck = true
+      continue
+    }
+    finished.push(item)
+  }
+  return { finished, stuck }
 }
 
 export function completeInterruptedBatchOps(): void {
@@ -89,7 +154,7 @@ export function completeInterruptedBatchOps(): void {
       if (moveJournal?.batchId) clearBatchMove(moveJournal.batchId)
       continue
     }
-    const moved = moveJournal.items.filter(item => fs.existsSync(item.to) && !fs.existsSync(item.from))
+    const { finished: moved, stuck } = settleInterruptedMove(moveJournal)
     if (moved.length > 0) {
       const snapshot = loadLibrarySnapshot()
       let snapshotChanged = false
@@ -115,6 +180,9 @@ export function completeInterruptedBatchOps(): void {
       }
       console.log(`[batch-ops] finished the interrupted batch move: ${moved.length} video(s)`)
     }
+    // A file that would not go leaves the journal for the next start, which
+    // runs the same pass again — every step above is safe to repeat.
+    if (stuck) continue
     clearBatchMove(moveJournal.batchId)
   }
 }

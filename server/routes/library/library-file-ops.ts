@@ -4,9 +4,9 @@ import type { VideoInfo } from '../../core/types'
 import express from 'express'
 import { app } from '../../app'
 import { loadData, stashDeletedVideo, saveLibrarySnapshot, withDbTransaction, reloadData } from '../../core/data'
-import { invalidateScanCache, purgeVideoData, moveVideoFile, findVideo, generateVideoId } from '../../core/scan'
+import { invalidateScanCache, purgeVideoData, moveVideoFile, partialCopyPath, findVideo, generateVideoId, SourceLeftBehindError } from '../../core/scan'
 import { isLocalControlRequest } from '../../core/access'
-import { journalBatchDelete, clearBatchDelete, journalBatchMove, clearBatchMove } from '../batch-ops'
+import { journalBatchDelete, clearBatchDelete, journalBatchMove, clearBatchMove, setBatchMovePhase } from '../batch-ops'
 import { restoreFromRecycleBin } from '../trash'
 import { deleteToRecycleBin, getRecycleBinQuotas, logRecycleTiming, snapshotRecycleBin, verifyRecycleBinRecords, type RecycleBinProof, type RecycleBinQuota } from '../../core/recycle'
 import { isInsideVideoRoot } from '../duplicates'
@@ -333,8 +333,14 @@ export function pumpBatchMove(job: BatchMoveJob): void {
         try {
           if (source === destination) throw new Error('already in the target folder')
           if (fs.existsSync(destination)) throw new Error('a file with the same name exists in the target folder')
-          await moveVideoFile(source, destination)
+          // From this line on, a file at the destination is this move's own.
+          setBatchMovePhase(job.batchId, source, 'moving')
+          await moveVideoFile(source, destination, partialCopyPath(destination, job.batchId))
         } catch (err) {
+          // Unless the move failed anywhere short of its copy being in place:
+          // a file that shows up at the destination afterwards is then not
+          // this move's, and the recovery must not take it for the copy.
+          if (!(err instanceof SourceLeftBehindError)) setBatchMovePhase(job.batchId, source, undefined)
           job.failed.push({ id: video.id, error: err instanceof Error ? err.message : 'move failed' })
           continue
         }
@@ -370,11 +376,13 @@ export function pumpBatchMove(job: BatchMoveJob): void {
         reloadData()
         // Move the files back so both sides agree the move did not happen.
         // Whatever cannot move back stays journaled for the startup recovery,
-        // which re-runs the migration for exactly those files.
+        // which re-runs the migration for exactly those files. The way back
+        // is a cross-device move too, so it gets its own partial file beside
+        // the source, where the recovery looks for it.
         let allRestored = true
         for (const movedFile of movedFiles) {
           try {
-            await moveVideoFile(movedFile.path, movedFile.from)
+            await moveVideoFile(movedFile.path, movedFile.from, partialCopyPath(movedFile.from, job.batchId))
           } catch {
             allRestored = false
           }

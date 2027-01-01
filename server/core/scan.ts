@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto'
 import fs from 'fs'
 import fsp from 'fs/promises'
 import path from 'path'
@@ -782,19 +783,79 @@ export async function verifyCopiedFile(from: string, to: string): Promise<void> 
   }
 }
 
-export async function moveVideoFile(from: string, to: string): Promise<void> {
+// A cross-device copy is written here first — beside the destination, named
+// after the batch that owns it — and only an atomic rename puts the real file
+// in place. Copying straight onto the destination used to leave a half-written
+// video there when the process died mid-copy: it scanned as a file of its own
+// and, with the source still present, the startup recovery had no way to tell
+// a broken copy from a completed move. The path is derived rather than
+// journaled, so the recovery can find what is left of it from the batch id
+// alone. The scanner reads the extension, so ".part" is never a video.
+export function partialCopyPath(target: string, batchId: string): string {
+  return `${target}.videovault-${batchId}.part`
+}
+
+// Everything the copy wrote sits in the OS cache until this runs; a power loss
+// right after the source is deleted would otherwise take the only good copy
+// with it. Best effort: a read-only copy cannot be opened for writing (and
+// Windows refuses to flush a read-only handle at all), and the byte comparison
+// it just passed already holds for it.
+async function flushCopyToDisk(file: string): Promise<void> {
+  let handle: fs.promises.FileHandle
+  try {
+    handle = await fsp.open(file, 'r+')
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code === 'EACCES' || code === 'EPERM') return
+    console.warn('[move] could not open the copy to flush it to disk:', err instanceof Error ? err.message : err)
+    return
+  }
+  try {
+    await handle.sync()
+  } catch (err) {
+    console.warn('[move] could not flush the copy to disk:', err instanceof Error ? err.message : err)
+  } finally {
+    await handle.close()
+  }
+}
+
+// The move failed, but only at the last step: the verified copy is in place
+// and the source would not go. The caller tells the two ends apart by it —
+// the destination is this move's own, and the journal must keep saying so.
+export class SourceLeftBehindError extends Error {}
+
+async function copyAcrossDevices(from: string, to: string, part: string): Promise<void> {
+  try {
+    await fsp.copyFile(from, part)
+    await verifyCopiedFile(from, part)
+    await flushCopyToDisk(part)
+    // The copy took its time; the destination was free when it began and may
+    // not be any more. rename would replace whatever sits there, and a file
+    // that arrived in the meantime is not this move's to overwrite.
+    if (fs.existsSync(to)) throw new Error('a file with the same name exists in the target folder')
+    await fsp.rename(part, to)
+  } catch (err) {
+    // A copy that failed, verified wrong or could not be renamed leaves
+    // nothing behind: the partial file goes and the source stays.
+    try { await fsp.rm(part, { force: true }) } catch { /* best effort */ }
+    throw err
+  }
+  // From here on the destination is the verified copy. If the source will not
+  // go (held open by a player or the indexer on Windows), the caller is told
+  // so by name: the move failed, but the copy is in place and nothing is lost.
+  try {
+    await fsp.rm(from, { force: true })
+  } catch (err) {
+    throw new SourceLeftBehindError(`the copy was verified but the source could not be removed (${err instanceof Error ? err.message : 'move failed'})`)
+  }
+}
+
+export async function moveVideoFile(from: string, to: string, part?: string): Promise<void> {
   try {
     await fsp.rename(from, to)
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err
-    await fsp.copyFile(from, to)
-    try {
-      await verifyCopiedFile(from, to)
-    } catch (err) {
-      try { await fsp.rm(to, { force: true }) } catch { /* best effort */ }
-      throw err
-    }
-    await fsp.rm(from, { force: true })
+    await copyAcrossDevices(from, to, part ?? partialCopyPath(to, randomUUID()))
   }
 }
 // --- Raw video lookup index ---
