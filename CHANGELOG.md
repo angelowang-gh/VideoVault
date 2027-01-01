@@ -61,6 +61,20 @@
   still-running pass. The player forgets a load that produced nothing, so
   reopening the video asks again, and hands the list it gets to the hover
   preview.
+- **A video's screenshots now reach scene chapters on their own, and a video
+  is probed for its duration once.** Opening a video writes a fast random set
+  and queues it for an upgrade to scene chapters. The background worker looked
+  once, three seconds later, and dropped the video for good whenever that set
+  was still being captured — which, at 8–10 s a set on a real file, was every
+  set; scene chapters therefore only ever came from a manual regenerate. The
+  worker now waits the capture out and then keeps its grace period, and its
+  own pass is on the job map like every other generation, so an open or a
+  regenerate that arrives while it runs joins it or waits for it, and the
+  read route says `202` instead of `404`. The duration probe that begins a
+  first capture used to be thrown away: every later pass — the upgrade that
+  follows each open, each regeneration — spawned a probe of its own, half a
+  second of blocked server each time. It is now recorded with the other
+  probed facts, so a video is probed once.
 - **A cross-drive move that is interrupted no longer leaves a half-written
   video behind, and the next start finishes what can be finished.** Such a
   move copied straight onto the destination and removed the source only after
@@ -265,6 +279,17 @@
 
 ### Tests
 
+- **The scene upgrader has its own integration suite
+  (`server/integration/scene-upgrade.test.cjs`), with the upgrader on.** A
+  capture is held past the worker's turn: no scene pass may run on top of it.
+  Once released, the set lands, keeps its three seconds of grace and is then
+  upgraded — one detection, one capture and no second probe — while the read
+  route reports the pass as pending and a second open adds no process. An
+  undecodable source is never upgraded and spawns nothing after its one
+  probe. Five mutations, one per change, each red; "ignore the busy job" is a
+  race and fails on any of three assertions, one of them the upgrade's
+  `rmSync` hitting the files of the process that just exited (EPERM, which
+  the worker swallows).
 - **Two integration tests pin the screenshot contract.** One holds the
   capture's completion and requires `shots/ensure` to answer `202` while
   FFmpeg is still running, the read route to say `202` meanwhile and a second

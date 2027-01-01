@@ -10,7 +10,7 @@ import {
   streamFile,
   runFfmpeg,
   runFfmpegCollect,
-  probeVideoInfoCached,
+  captureProbeMeta,
   isDecodeFailureCached,
   recordDecodeFailure,
   clearDecodeFailure,
@@ -178,8 +178,12 @@ export async function generateShots(video: VideoInfo, options: { scene: boolean 
   try {
     let duration = video.meta.duration
     if (!duration || !isFinite(duration) || duration <= 0) {
-      const info = await probeVideoInfoCached(video.id, video.path, priority)
-      duration = info.duration
+      // One probe per video: captureProbeMeta records what it reads, so the
+      // scene pass that follows this set — and any later regeneration — reads
+      // the duration instead of spawning a probe of its own. A launch costs
+      // this server half a second.
+      await captureProbeMeta(video.id, video.path, priority)
+      duration = loadData().videoMeta[video.id]?.duration
     }
     if (!duration || !isFinite(duration) || duration <= 0) {
       recordDecodeFailure(video.id)
@@ -303,6 +307,18 @@ export function runSceneUpgrades(): void {
     }
     sceneUpgradeQueued.delete(videoId)
     try {
+      // The fast set this video was queued behind may still be generating — a
+      // real file takes 8–10 s to capture, longer than the grace period. The
+      // worker used to look once, find the job busy and drop the video for
+      // good, so a set only ever grew scene chapters when its capture was
+      // quick or the user clicked regenerate. Wait the job out (a few rounds
+      // at most: a manual regenerate can start another one meanwhile), then
+      // keep the grace period the browse path was promised.
+      for (let waits = 0; waits < 3; waits++) {
+        const pending = shotJobs.get(videoId)
+        if (!pending) break
+        await pending.catch(() => {})
+      }
       await new Promise(resolve => setTimeout(resolve, 3000))
       const data = loadData(true)
       const video = findVideo(data, videoId)
@@ -314,7 +330,14 @@ export function runSceneUpgrades(): void {
           ? JSON.parse(fs.readFileSync(metaPath, 'utf-8'))
           : null
         if (!current || current.mode !== 'scene') {
-          await generateShots(video, { scene: true }, 'background')
+          // On the job map like every other generation: an ensure or a
+          // regenerate that arrives while the pass runs joins it or waits for
+          // it, and the read route says "pending", instead of a second
+          // process writing the same directory.
+          const job = generateShots(video, { scene: true }, 'background')
+          shotJobs.set(videoId, job)
+          void job.finally(() => shotJobs.delete(videoId)).catch(() => {})
+          await job
         }
       }
     } catch { /* skip this video; the cache stays as-is */ }

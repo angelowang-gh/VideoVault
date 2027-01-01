@@ -384,6 +384,10 @@ function assertOneBatch(f, start, count) {
   assert.equal(captures[0].filter(arg => arg === '-map').length, count, 'every screenshot is an output of that process')
 }
 
+// The duration probe is a bare `-i` run: neither a capture nor the scene
+// detection (which carries the select filter).
+const isProbe = args => args.includes('-i') && !args.includes('-frames:v') && !args.some(arg => arg.includes('select='))
+
 // ensure answers before the pass runs. The read route says 202 until the job
 // is over, then `status` (200 for a set that landed, 404 for a source that
 // produced nothing).
@@ -526,6 +530,12 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 90
       assertOneBatch(f, start, result.shots.length)
       assert.ok(f.spawnCalls[start].after.includes(`${landscape.route}/ensure`),
         'FFmpeg starts only after the 202 has left the server: its launch blocks the event loop')
+      // The pass began with one duration probe (nothing had timed the video
+      // yet); what it read is recorded, for every pass after it.
+      assert.deepEqual(f.spawnCalls.slice(start).map(args => (isProbe(args) ? 'probe' : 'capture')), ['probe', 'capture'])
+      const catalog = await f.api('GET', '/api/videos')
+      assert.equal(catalog.videos.find(item => item.id === landscape.id).meta.duration, duration,
+        'the probe that timed the video is recorded once')
     } finally {
       // Leave the next subtests a video without a cache.
       fs.rmSync(landscape.dir, { recursive: true, force: true })
@@ -534,15 +544,14 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 90
 
   await t.test('one generation starts FFmpeg exactly once for the whole set', async () => {
     // The state ensure rebuilds on a first open: a cache the reader refuses.
+    // The video was timed by the opening above, so nothing probes again.
     seedCache(landscape, 20, 1280)
     const start = f.spawnCalls.length
     await f.api('POST', `${landscape.route}/ensure`, undefined, 202)
     const result = await awaitShots(f, landscape)
     assert.equal(result.mode, 'random')
     assert.equal(result.shots.length, 36, 'the random set is complete')
-    // Plus at most the duration probe of a video nothing has timed yet.
-    assert.ok(f.spawnCalls.length <= start + 2,
-      `one capture for 36 frames, not 36 captures (${f.spawnCalls.length - start} processes)`)
+    assert.equal(f.spawnCalls.length, start + 1, 'the whole set costs one FFmpeg process')
     assertOneBatch(f, start, 36)
   })
 
@@ -590,6 +599,10 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 90
     const result = await f.api('POST', landscape.route)
     await assertGenerated(f, landscape, result, before.version)
     assertOneBatch(f, start, result.shots.length)
+    // The scene pass reads the duration the first open recorded: one
+    // detection and one capture, and no probe.
+    assert.deepEqual(f.spawnCalls.slice(start).map(args => (isProbe(args) ? 'probe' : args.includes('-frames:v') ? 'capture' : 'detection')),
+      ['detection', 'capture'])
     const afterGeneration = f.spawnCalls.length
     assert.deepEqual(await f.api('GET', landscape.route), result, 'GET returns the new cached generation')
     assert.equal(f.spawnCalls.length, afterGeneration)
@@ -688,7 +701,10 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 90
   await t.test('a manual selection wins a race with an in-flight automatic thumbnail', async () => {
     assert.equal(fs.existsSync(portrait.coverPath), false)
     assert.equal(fs.existsSync(portrait.thumbPath), false)
-    const hold = f.holdNextSpawn(args => args.includes('-frames:v') && !args.includes('-ss'))
+    // The automatic thumbnail's extraction — it seeks, now that the first
+    // open timed the video. A screenshot capture maps several inputs and
+    // never matches.
+    const hold = f.holdNextSpawn(args => args.includes('-frames:v') && !args.includes('-map'))
     const thumbnail = f.request('POST', `${portrait.thumbRoute}/generate`)
     let cover
     let generated
@@ -743,12 +759,16 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 90
     const bytes = fs.readFileSync(portrait.coverPath)
     const before = fileTree(f.tempRoot, [portrait.dir])
     const start = f.spawnCalls.length
+    // The scene detection: the first process of the pass, since the duration
+    // the first open recorded spares it a probe.
     const hold = f.holdNextSpawn(args => args.includes('-i') && !args.includes('-frames:v'))
     const regeneration = f.api('POST', portrait.route)
     let result
     try {
       await hold.reached
-      assert.equal(shotVersion(portrait), version, 'probe is held before replacing the current generation')
+      const during = await f.request('GET', portrait.route)
+      assert.equal(during.status, 202, 'the read route reports the running regeneration as pending')
+      assert.equal(during.body.data.pending, true)
       await rejectCover(f, portrait, { shotIndex: 2, shotVersion: version }, 409)
     } finally {
       hold.release()
