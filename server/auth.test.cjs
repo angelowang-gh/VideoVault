@@ -289,6 +289,13 @@ test('document navigations bounce to the login page, /auth itself stays open', a
   assert.equal(deep.status, 302)
   assert.equal(deep.headers.location, `/auth?next=${encodeURIComponent('/video/some-id?x=1')}`)
 
+  // A path that parses to "//host" must not ride along as the next target:
+  // sent raw (a browser would shorten it before sending), it is still the
+  // address of another host once the login page reads it back.
+  const slashed = await f.server.request('GET', '/..//evil.example/x', { remoteAddress: LAN_CLIENT })
+  assert.equal(slashed.status, 302)
+  assert.equal(slashed.headers.location, '/auth?next=%2F', 'a path that shortens to //host must not become the next target')
+
   const page = await f.server.request('GET', '/auth', { remoteAddress: LAN_CLIENT })
   assert.equal(page.status, 200)
   assert.match(page.text, /<form id="form">/)
@@ -359,6 +366,110 @@ test('signing in with the right password grants a working session cookie', async
     headers: { Cookie: ok.cookie },
   })
   assert.equal(afterLogout.status, 401, 'logout must kill the session server-side')
+})
+
+// The post-login target is the one place a stranger gets to choose where a
+// signed-in browser goes next: the link that leads to the login page carries
+// it. Every form it can arrive in is held to one rule — a path on this app,
+// or "/". A browser reads "\" as "/" in an http URL, so "/\evil.example" is a
+// protocol-relative URL to another host although it starts with a single
+// slash; "no //" alone let it through.
+const OFF_APP_TARGETS = [
+  ['a protocol-relative path', `next=${encodeURIComponent('//evil.example')}`],
+  ['a backslash, which a browser reads as a second slash', `next=${encodeURIComponent('/\\evil.example')}`],
+  ['the same backslash, percent-encoded in the link', 'next=/%5Cevil.example'],
+  // Parsing keeps these on this origin but shortens them to a path that
+  // itself begins with two slashes — which names another host again as soon
+  // as a browser reads the result back.
+  ['a double-dot segment before an empty segment', 'next=/..//evil.example'],
+  ['a single-dot segment before an empty segment', 'next=/.//evil.example'],
+  ['the same dot, percent-encoded in the link', 'next=/%2e//evil.example'],
+  ['a real segment undone before an empty segment', 'next=/video/..//evil.example/p?q=1'],
+  ['an absolute URL elsewhere', `next=${encodeURIComponent('https://evil.example')}`],
+  ['a script URL', `next=${encodeURIComponent('javascript:alert(1)')}`],
+  ['a repeated parameter, the first value being the hostile one', 'next=//evil.example&next=/video'],
+  ['a number', 'next=123'],
+  ['an empty value', 'next='],
+]
+const ON_APP_TARGETS = [
+  ['the root', 'next=%2F', '/'],
+  ['a deep link with a query', `next=${encodeURIComponent('/video/v_1?x=1')}`, '/video/v_1?x=1'],
+]
+
+test('an authenticated /auth visit follows only a target on this app, and never fails on an odd one', async t => {
+  const f = await fixture(t)
+  await enablePassword(f.server, 'hunter2')
+  const { cookie } = await login(f.server, 'hunter2', LAN_CLIENT)
+  assert.ok(cookie)
+
+  for (const [what, query] of OFF_APP_TARGETS) {
+    const bounce = await f.server.request('GET', `/auth?${query}`, { remoteAddress: LAN_CLIENT, headers: { Cookie: cookie } })
+    assert.equal(bounce.status, 302, `${what}: status ${bounce.status}`)
+    assert.equal(bounce.headers.location, '/', `${what}: the target must fall back to /`)
+  }
+  for (const [what, query, expected] of ON_APP_TARGETS) {
+    const bounce = await f.server.request('GET', `/auth?${query}`, { remoteAddress: LAN_CLIENT, headers: { Cookie: cookie } })
+    assert.equal(bounce.status, 302, `${what}: status`)
+    assert.equal(bounce.headers.location, expected, `${what}: the target must be kept`)
+  }
+  // A control character is not part of a path, whatever the parser would
+  // make of it (it would drop it and return a different, valid-looking path).
+  const control = await f.server.request('GET', '/auth?next=/video%0A', { remoteAddress: LAN_CLIENT, headers: { Cookie: cookie } })
+  assert.equal(control.headers.location, '/', 'a control character in the target must not be quietly dropped')
+})
+
+test('the login answer names only a target on this app, whatever type it arrived as', async t => {
+  const f = await fixture(t)
+  await enablePassword(f.server, 'hunter2')
+
+  const offApp = ['//evil.example', '/\\evil.example', '/..//evil.example', 'https://evil.example', 'javascript:alert(1)', '/video\n', ['/video', '//evil.example'], 123, null]
+  for (const next of offApp) {
+    const attempt = await f.server.request('POST', '/auth/login', { body: { password: 'hunter2', next }, remoteAddress: LAN_CLIENT })
+    assert.equal(attempt.status, 200, `next ${JSON.stringify(next)}: status ${attempt.status} ${attempt.text}`)
+    assert.equal(attempt.body.data.next, '/', `next ${JSON.stringify(next)}: the target must fall back to /`)
+  }
+
+  const kept = await f.server.request('POST', '/auth/login', {
+    body: { password: 'hunter2', next: '/video/v_1?x=1' }, remoteAddress: LAN_CLIENT,
+  })
+  assert.equal(kept.body.data.next, '/video/v_1?x=1')
+})
+
+// The page is a static document: its own script reads the link's next value
+// and is the only check on where a successful sign-in goes. Run that script.
+async function landingFor(pageHtml, search) {
+  const script = /<script>([\s\S]*?)<\/script>/.exec(pageHtml)?.[1]
+  assert.ok(script, 'the login page carries an inline script')
+  const landed = []
+  const handlers = {}
+  const element = () => ({ value: 'hunter2', disabled: false, textContent: '', select() {}, addEventListener(type, fn) { handlers[type] = fn } })
+  vm.runInNewContext(script, {
+    URL, URLSearchParams, JSON,
+    location: { search, origin: 'http://vault.test:3001', replace: target => landed.push(target) },
+    document: { getElementById: element },
+    fetch: () => Promise.resolve({ ok: true }),
+  }, { filename: 'login-page-inline' })
+  assert.equal(typeof handlers.submit, 'function', 'the script wires the form')
+  handlers.submit({ preventDefault() {} })
+  // fetch() resolves on a microtask; the redirect happens in its .then.
+  await new Promise(resolve => setImmediate(resolve))
+  return landed
+}
+
+test('the login page sends a signed-in browser only to a target on this app', async t => {
+  const f = await fixture(t)
+  await enablePassword(f.server, 'hunter2')
+  const page = await f.server.request('GET', '/auth', { remoteAddress: LAN_CLIENT })
+  assert.equal(page.status, 200)
+
+  for (const [what, query] of OFF_APP_TARGETS) {
+    assert.deepEqual(await landingFor(page.text, `?${query}`), ['/'], `${what}: the page must land on /`)
+  }
+  for (const [what, query, expected] of ON_APP_TARGETS) {
+    assert.deepEqual(await landingFor(page.text, `?${query}`), [expected], `${what}: the page must keep the target`)
+  }
+  // The page reads the first value only, so a second one can never matter.
+  assert.deepEqual(await landingFor(page.text, '?next=/video&next=//evil.example'), ['/video'])
 })
 
 test('password changes and removal behave like the settings panel expects', async t => {

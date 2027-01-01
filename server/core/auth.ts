@@ -1,6 +1,7 @@
 import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
+import { URL } from 'url'
 import express from 'express'
 import { clientKey, isLocalControlRequest } from './access'
 import { DATA_DIR } from './paths'
@@ -341,10 +342,42 @@ function authGate(req: express.Request, res: express.Response, next: express.Nex
   res.redirect(302, `/auth?next=${encodeURIComponent(sanitizeNext(req.originalUrl) ?? '/')}`)
 }
 
-// Only same-app paths may be used as a post-login target (no //, no schemes).
-function sanitizeNext(url: string | undefined): string | null {
-  if (!url || !url.startsWith('/') || url.startsWith('//')) return null
-  return url
+// Only same-app paths may be used as a post-login target. It has to be a
+// string that starts with a single "/", and it still has to point at this app
+// once a browser has parsed it. A browser reads "\" as "/" in an http URL, so
+// "/\evil.example" is a protocol-relative URL to another host although it
+// starts with one slash — the earlier "no //" rule let it through, and the
+// login page then sent a freshly signed-in browser to that host. Parsing the
+// value is what settles it: the result has to stay on the origin it was
+// resolved against, and only its path, query and fragment are handed out —
+// and that path is checked too, because parsing can produce one: "/..//host"
+// stays on the origin but shortens to the path "//host", which names the
+// other host again the moment a browser reads it back.
+// A value that is not a string — a repeated query parameter arrives as an
+// array — is not a target, rather than a 500 from the login it interrupted.
+// C0 controls and DEL have no place in a link's target. A code-point scan
+// rather than a pattern: the range would have to be written with control
+// character escapes, which is exactly what no-control-regex objects to.
+function hasControlCharacter(text: string): boolean {
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+function sanitizeNext(url: unknown): string | null {
+  if (typeof url !== 'string' || !url.startsWith('/') || url.startsWith('//')) return null
+  if (url.includes('\\') || hasControlCharacter(url)) return null
+  try {
+    const resolved = new URL(url, 'http://videovault.invalid')
+    if (resolved.origin !== 'http://videovault.invalid') return null
+    const target = `${resolved.pathname}${resolved.search}${resolved.hash}`
+    if (target.startsWith('//')) return null
+    return target
+  } catch {
+    return null
+  }
 }
 
 // Bucket by the same clientKey every other limiter uses. Behind a reverse

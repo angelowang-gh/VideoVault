@@ -58,8 +58,19 @@ const LOGIN_PAGE = `<!doctype html>
 </div>
 <script>
   var params = new URLSearchParams(location.search)
-  var next = params.get('next') || '/'
-  if (next.charAt(0) !== '/' || next.indexOf('//') === 0) next = '/'
+  var asked = params.get('next') || '/'
+  var next = '/'
+  // The same rule the server applies to its own redirects: the target starts
+  // with a single slash and, once parsed, still points at this origin — and
+  // so does the path that comes back out of the parser. A browser treats a
+  // backslash as a slash in an http URL, so looking at the first characters
+  // alone let another host through; and "/..//host" parses to the path
+  // "//host", which names that host again.
+  try {
+    var target = new URL(asked, location.origin)
+    if (asked.charAt(0) === '/' && target.origin === location.origin) next = target.pathname + target.search + target.hash
+    if (next.indexOf('//') === 0) next = '/'
+  } catch (error) {}
   var busy = false
   document.getElementById('form').addEventListener('submit', function (event) {
     event.preventDefault()
@@ -94,7 +105,7 @@ const LOGIN_PAGE = `<!doctype html>
 
 app.get('/auth', (req, res) => {
   if (hasPassword() && requestAuthenticated(req)) {
-    res.redirect(302, sanitizeNext(req.query.next as string) ?? '/')
+    res.redirect(302, sanitizeNext(req.query.next) ?? '/')
     return
   }
   res.type('html').send(LOGIN_PAGE)
