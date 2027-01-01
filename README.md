@@ -51,8 +51,8 @@ VideoVault 是一个基于 Web 的本地视频库管理应用。它扫描你指�
 ```
 ┌──────────────┐   HTTP（开发模式经 Vite 代理）   ┌──────────────┐
 │    前端 SPA   │ ─────────────────────────────> │   后端 API    │
-│  React 18    │   /api          /video-stream   │  Express 4   │
-│  Vite 6      │                                 │  端口 3001    │
+│  React 19    │   /api          /video-stream   │  Express 5   │
+│  Vite 8      │                                 │  端口 3001    │
 │ Tailwind CSS │                                 └──────┬───────┘
 └──────────────┘                                        │ 读写
                                                 ┌──────▼─────────┐
@@ -71,17 +71,17 @@ VideoVault 是一个基于 Web 的本地视频库管理应用。它扫描你指�
 
 | 分类 | 技术 |
 | --- | --- |
-| 前端框架 | React 18 + TypeScript |
+| 前端框架 | React 19 + TypeScript |
 | 路由 | React Router 7（`/` 视频库、`/video/:id` 播放页） |
-| 构建工具 | Vite 6 |
-| 样式 | Tailwind CSS 3 |
+| 构建工具 | Vite 8 |
+| 样式 | Tailwind CSS 4 |
 | 图标 | lucide-react |
-| 后端 | Express 4（同源部署，刻意不启用 CORS） |
+| 后端 | Express 5（同源部署，刻意不启用 CORS） |
 | 视频处理 | FFmpeg（`ffmpeg-static` 提供可执行文件） |
 | 人脸检测 | insightface buffalo_l（SCRFD-10GF 检测 + ArcFace r50 识别），服务端 `onnxruntime-node` 推理 |
 | 内容查重 | Node.js 文件读取与 SHA-256 |
 | 数据存储 | SQLite（`better-sqlite3`，WAL 模式）+ 本地图片缓存 |
-| 自动测试 | Node.js 内置测试运行器（`node --test`） |
+| 自动测试 | `node --test`（单测与真 FFmpeg 集成）、Vitest + Testing Library（组件）、Playwright（浏览器 E2E） |
 
 **目录结构**
 
@@ -125,7 +125,7 @@ VideoVault 是一个基于 Web 的本地视频库管理应用。它扫描你指�
 
 #### 安装教程
 
-1.  环境要求：建议使用 Node.js 22 或 24 的 LTS 版本。当前 React Router 7 依赖要求 Node.js 20 及以上，不再支持 Node.js 18；文件定位功能面向 Windows 资源管理器。
+1.  环境要求：Node.js 22 或 24 的 LTS 版本。下限是 22——`better-sqlite3` 13 与 `package.json` 的 `engines` 都要求它，20 和 18 不再支持；文件定位功能面向 Windows 资源管理器。
 2.  在项目根目录（包含 `package.json` 的目录）安装依赖
 
     ```bash
@@ -173,7 +173,7 @@ FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里
 5.  healthcheck 请求容器内 `/api/health`，`docker compose ps` 显示 healthy 后再打开 <http://NAS-IP:3001>。宿主机端口用 `VIDEOVAULT_HOST_PORT` 覆盖。
 6.  **不要**在容器里设 `VIDEOVAULT_BIND=loopback`：容器内绑定 127.0.0.1 后，映射出去的端口不会有任何响应。群晖/威联通在「项目」里导入本仓库或先 `docker compose build` 均可；首次启动会下载人脸模型（约 263MB，github.com 不可达的网络可用 `VIDEOVAULT_MODEL_URL` 指镜像或在设置页导入），不需要人脸功能可忽略。
 7.  NAS 上 `/media` 与 `/data` 通常不是同一个文件系统：应用内删除要先把文件复制进 `/data/trash`（跨设备无法原子重命名），所以删除大文件前确认数据卷剩余空间不小于该文件；条目仍可在「回收站」页还原或彻底删除。容器默认以 root 运行（镜像刻意不写死用户——挂载进来的目录保留宿主机的属主，合适的 uid 取决于谁拥有媒体文件），新增的字幕/回收站文件会归 root；需要与媒体目录所有者一致时，设 `VIDEOVAULT_RUN_AS=1000:1000`（改成实际 uid:gid，compose 文件会把它作为服务的 `user` 传入），并确保 `/data` 对该用户可写。
-8.  镜像标签随版本走：两份 compose 文件把构建出的镜像标记为 `videovault:<版本>`（可用 `VIDEOVAULT_IMAGE` 覆盖），发版门禁会拒绝落后于 `package.json` 的标签——`docker compose up -d` 会直接复用本地已存在的同名镜像，标签不变的话升级了代码也还在跑旧版；带 `--build` 则总是重建。镜像需要在宿主机上构建：随标签发布镜像的 `release.yml` 只在 GitHub 上运行，而本仓库唯一的远端是 Gitee；该工作流也只构建 `linux/amd64` 一个平台。
+8.  镜像标签随版本走：两份 compose 文件把构建出的镜像标记为 `videovault:<版本>`（可用 `VIDEOVAULT_IMAGE` 覆盖），发版门禁会拒绝落后于 `package.json` 的标签——`docker compose up -d` 会直接复用本地已存在的同名镜像，标签不变的话升级了代码也还在跑旧版；带 `--build` 则总是重建。compose 文件构建的镜像只存在于宿主机；随标签发布镜像的是 `release.yml`，它只在 GitHub 镜像（`angelowang-gh/VideoVault`）上运行，把镜像推到 `ghcr.io/angelowang-gh/videovault`，并且只构建 `linux/amd64` 一个平台——Gitee 这边不跑任何工作流，其他平台要在宿主机上自己构建。
 9.  部署后可运行 `npm run smoke` 做一次端到端自检：用内置 FFmpeg 生成 2 秒样片，临时实例依次验证 `/api/health`、扫描、缩略图与首个 Range 播放请求，并打印本机「下载→首次播放」耗时。它验证的是同一套服务端代码，容器与便携包也可用同样顺序手工核对。
 
 **Linux 服务（systemd）**
@@ -334,10 +334,10 @@ npm run test:components
 # 只跑真 FFmpeg 集成测试（server/integration/，串行执行，单用例 5 分钟显式超时）
 npm run test:integration
 
-# 发版前的完整门禁 = typecheck + lint + npm test + 构建 + 浏览器 E2E + 首播冒烟
+# 发版前的完整门禁 = typecheck + lint + i18n 检查 + npm test + 构建 + 浏览器 E2E + 首播冒烟
 npm run test:all
 
-# 浏览器端到端测试（Playwright，Chromium）：先构建，再驱动真实服务端
+# 浏览器端到端测试（Playwright，Chromium 与 WebKit）：先构建，再驱动真实服务端
 npm run build
 npx playwright install chromium webkit
 npm run test:e2e

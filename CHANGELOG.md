@@ -209,6 +209,31 @@
   missing: the six backup knobs, the model mirror URL, and the two
   Compose-only variables. `scripts/env-example.test.cjs` holds the READMEs and
   the example to each other from now on.
+- **The READMEs describe the stack that `package.json` installs, and a test
+  keeps them there.** Both READMEs still introduced the app as React 18, Vite
+  6, Tailwind 3 and Express 4 — in the architecture diagram, the stack table
+  and a closing summary — after the 2026-12-26 migration batches had moved all
+  four. They now say 19, 8, 4 and 5. The Node.js floor is attributed to what
+  sets it (`better-sqlite3` 13 and the package's `engines`, not React Router's
+  lower requirement), the `test:all` line names the `i18n:check` step it has
+  always run, the E2E line names WebKit, the test row names Vitest and
+  Playwright beside `node --test`, and the Docker note no longer calls Gitee
+  the only remote: the tag workflow publishes `ghcr.io/angelowang-gh/videovault`
+  from the GitHub mirror. `scripts/readme-stack.test.cjs` holds every
+  "React N"-style mention, every Node.js floor and every `npm run …` in the
+  READMEs to `package.json`; run against the committed READMEs, it fails on
+  React 18.
+- **`docs/release-checklist.md` records the CI runs that have actually
+  happened.** Its verdict was still "no workflow has ever run", dated
+  2026-12-05; by 2027-01-01 the GitHub mirror had run `ci` 27 times and
+  `release` 3 times. The checklist now carries a dated table of the runs worth
+  knowing — the latest green `ci` (#27, `21cb4f9`), the red-then-green pair of
+  2026-12-31, and the three `release` attempts behind v0.3.3 — with job-level
+  verdicts and links, the three things to read off it (only commits pushed to
+  GitHub have a cloud record; a red `verify` means no package; how to refresh
+  the table from the API), and the `alerts` job described as what it now is:
+  run on `ubuntu-latest` and green, rather than rehearsed on a developer
+  machine. The `test` job's description also names its `i18n:check` step.
 
 ### Tests
 

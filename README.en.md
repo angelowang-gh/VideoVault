@@ -15,7 +15,7 @@ VideoVault is a local-first video library manager that runs in the browser. Poin
 A single-node application: the React SPA talks to an Express API on the same origin (in development Vite proxies `/api` and `/video-stream` to `:3001`), and all state lives in one SQLite database.
 
 ```text
-React 18 + Vite 6 (dist/)  ──HTTP──▶  Express 4 (:3001)
+React 19 + Vite 8 (dist/)  ──HTTP──▶  Express 5 (:3001)
                                           │
                                         data/
                                           videovault.db  SQLite WAL: metadata, tags, watch state…
@@ -28,8 +28,8 @@ React 18 + Vite 6 (dist/)  ──HTTP──▶  Express 4 (:3001)
 
 | Layer | Choice |
 | --- | --- |
-| Frontend | React 18, React Router 7, Vite 6, Tailwind CSS 3 |
-| Backend | Express 4 (same origin, no CORS) |
+| Frontend | React 19, React Router 7, Vite 8, Tailwind CSS 4 |
+| Backend | Express 5 (same origin, no CORS) |
 | Media | FFmpeg (`ffmpeg-static`), hardware encoders probed at runtime |
 | Faces | insightface buffalo_l through `onnxruntime-node` |
 | Storage | SQLite (`better-sqlite3`, WAL) + local image caches |
@@ -161,7 +161,7 @@ The multi-stage `Dockerfile` compiles the native dependencies inside the image, 
 
 On a NAS `/media` and `/data` are usually separate filesystems: deleting a video first copies it into `/data/trash` (a cross-device rename is impossible), so leave at least one file's worth of free space on the data volume. Entries stay restorable/permanently deletable from the Trash page. The container runs as root by default — the image deliberately fixes no user, because a bind mount keeps its owner and the right uid is whoever owns the media — so new subtitle/trash files are root-owned. To run as someone else, set `VIDEOVAULT_RUN_AS=1000:1000` (your actual uid:gid; the compose files pass it to the service as `user`) and make `/data` writable for it.
 
-The compose files tag the image they build `videovault:<version>` (override with `VIDEOVAULT_IMAGE`), and the release gate refuses a tag that lags behind `package.json`. The tag moves with every release on purpose: `docker compose up -d` reuses an image whose tag already exists locally, so with an unchanged tag an upgraded checkout would keep running the previous version's code; `--build` always rebuilds. Images are built on the host: the tag workflow that publishes one to GHCR runs on GitHub only, and this repository's sole remote is Gitee. That workflow also builds a single platform, `linux/amd64`.
+The compose files tag the image they build `videovault:<version>` (override with `VIDEOVAULT_IMAGE`), and the release gate refuses a tag that lags behind `package.json`. The tag moves with every release on purpose: `docker compose up -d` reuses an image whose tag already exists locally, so with an unchanged tag an upgraded checkout would keep running the previous version's code; `--build` always rebuilds. The compose files build their image on the host. The tag workflow that publishes one (`ghcr.io/angelowang-gh/videovault`) runs on the GitHub mirror only — Gitee runs no workflows — and builds a single platform, `linux/amd64`; any other platform is built on the host.
 
 `npm run smoke` is the end-to-end check: it generates a 2-second clip with the bundled FFmpeg, boots a throwaway instance and verifies `/api/health`, the first scan, the thumbnail and the first ranged playback request, printing the local download-to-first-playback time. It exercises the same server code a container or portable package runs.
 
@@ -254,9 +254,10 @@ npm run test:components   # Vitest + Testing Library, with coverage
 npm run test:integration
 npm run build
 npm run test:e2e          # Playwright; build first, runs Chromium + WebKit + four Pixel 7 tests
+npm run test:all          # the release gate: typecheck, lint, i18n:check, npm test, build, E2E, smoke
 ```
 
-Frontend: React 18, React Router 7, Vite 6, Tailwind CSS 3. Backend: Express 4, better-sqlite3, FFmpeg, onnxruntime-node.
+Frontend: React 19, React Router 7, Vite 8, Tailwind CSS 4. Backend: Express 5, better-sqlite3, FFmpeg, onnxruntime-node.
 
 ## Notes
 

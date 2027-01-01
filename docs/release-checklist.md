@@ -160,11 +160,28 @@ curl.exe -s https://gitee.com/api/v5/repos/angelowang/VideoVault/releases/latest
 
 ## CI 与镜像
 
-- `ci.yml`：`master` 每次推送到 GitHub 时运行。`test` 作业在 Ubuntu 与 Windows 上跑 typecheck、lint、全部单元/组件/集成测试（含覆盖率门槛）和前端构建；`alerts` 作业下载固定了校验和的 promtool（v3.16.0），解析两份模板，再把 7 条告警规则放进 Prometheus 自己的规则引擎里跑一遍（`deploy/alerts.test.yml`）；`e2e` 作业在 Windows 上装 Chromium 与 WebKit，跑浏览器套件和首播冒烟。
+- `ci.yml`：`master` 每次推送到 GitHub 时运行。`test` 作业在 Ubuntu 与 Windows 上跑 typecheck、lint、i18n 检查（`npm run i18n:check`）、全部单元/组件/集成测试（含覆盖率门槛）和前端构建；`alerts` 作业下载固定了校验和的 promtool（v3.16.0），解析两份模板，再把 7 条告警规则放进 Prometheus 自己的规则引擎里跑一遍（`deploy/alerts.test.yml`）；`e2e` 作业在 Windows 上装 Chromium 与 WebKit，跑浏览器套件和首播冒烟。
 - `release.yml`：`v*` 标签推送到 GitHub 时运行，见第 2 步。
-- 运行记录：`https://github.com/angelowang-gh/VideoVault/actions`。
+- 实时运行列表：`https://github.com/angelowang-gh/VideoVault/actions`。下面「门禁运行记录」是从中抄录的几次，带日期；要回答「上次在哪跑的」以那边为准，以这里为据。
 - 新克隆要补上镜像远端：`git remote add github https://github.com/angelowang-gh/VideoVault.git`（连同步推通道：`~/.ssh/config` 的 443 重定向和 `url.insteadOf` 重写见「一次性准备」）。
 
-**门禁最近一次真实运行**：还没有。截至 2026-12-05，两份 workflow 自写下以来没有在任何宿主上执行过；上面的流程按文件内容写就。镜像建立、首跑有结果后，在这里记下日期、提交、结论和链接——说不出来「上次在哪跑的」，就当这道门禁不存在。（`alerts` 作业是唯一有本地预演的：2026-12-06 在开发机上用同一版本的 promtool——Windows 构建，官方校验和一致——跑过它那三条命令；Linux 二进制、从 GitHub 下载和解包这几步没有。）
+**门禁运行记录**（截至 2027-01-01，取自 GitHub API；`ci` 共 27 次，`release` 共 3 次。只列值得知道的几次，作业级结论取自 `actions/runs/<运行 ID>/jobs`）：
+
+| 工作流 | 运行 | 时间（UTC） | 提交 | 结论 |
+|---|---|---|---|---|
+| `ci` | [#27](https://github.com/angelowang-gh/VideoVault/actions/runs/53083788186) | 2027-01-01 03:42 | `21cb4f9` | **绿**：`test (ubuntu-latest)`、`test (windows-latest)`、`alerts`、`e2e` 四个作业全过。最近一次运行；`21cb4f9` 也是最近一个经云端验证的提交 |
+| `ci` | [#25](https://github.com/angelowang-gh/VideoVault/actions/runs/52977583543) → [#26](https://github.com/angelowang-gh/VideoVault/actions/runs/52977865936) | 2026-12-31 13:59 / 14:01 | `2494b76` → `1b498b8` | **红**：`e2e` 作业失败，其余三个过；两分钟后的 #26 绿 |
+| `release` | [#3](https://github.com/angelowang-gh/VideoVault/actions/runs/50095192097) | 2026-12-17 15:58 | `9738dc6`（`v0.3.3`） | **绿**：`verify`、`windows-package`、`docker` 全过——v0.3.3 的 zip 与 `ghcr.io` 镜像出自这一次 |
+| `release` | [#2](https://github.com/angelowang-gh/VideoVault/actions/runs/50094771400) | 2026-12-17 15:56 | `e6da4c4`（`v0.3.3`） | **红**：`verify` 失败，`windows-package` 与 `docker` 跳过 |
+| `release` | [#1](https://github.com/angelowang-gh/VideoVault/actions/runs/49100325426) | 2026-12-13 10:49 | `201dff8`（`v0.3.3`） | **红**：`verify` 失败，后两个作业跳过——`release.yml` 的首次真实运行 |
+| `ci` | [#1](https://github.com/angelowang-gh/VideoVault/actions/runs/49092438889) | 2026-12-13 09:24 | `f273701` | **红**——`ci.yml` 的首次真实运行 |
+
+读这张表要知道的三件事：
+
+- **只有推到 GitHub 的提交才有云端记录。** `git push origin` 只到 Gitee，不触发任何工作流；标签同理，`release.yml` 只在 `git push github v<版本>` 之后才会跑。「标签指向的提交被验证过」这句话，依据是这张表里有没有那一行，不是开发者的记忆。
+- **`verify` 红了就没有包。** `windows-package` 与 `docker` 都依赖它。`v0.3.3` 的前两次 `release` 都停在 `verify`；同一个标签先后指向过三个提交，每次重推都重新触发了一遍。
+- **这张表会过期，刷新的办法是现成的。** `curl https://api.github.com/repos/angelowang-gh/VideoVault/actions/runs?per_page=30` 返回 `run_number`、`head_sha`、`created_at`、`conclusion` 与 `html_url`，作业级结论在 `actions/runs/<运行 ID>/jobs`。改这张表之前先取一次，不要凭记忆写。
+
+`alerts` 作业在上表两次 `ci`（#25、#27）里都在 `ubuntu-latest` 上真实跑过并通过——Linux 二进制、从 GitHub 下载、解包这几步都已走通。2026-12-06 在开发机上用同版本 promtool（Windows 构建）做的那次预演，不再是它唯一的验证。
 
 Gitee Go 流水线（仓库根目录的 `.workflow/`）没有写，也不打算写：两份 workflow 已经齐备，把它们移植到另一套语法等于重写一遍门禁，而 Windows runner 与 Playwright 在 Gitee Go 上的可用性还要另验。
