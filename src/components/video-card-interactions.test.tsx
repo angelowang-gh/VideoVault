@@ -25,6 +25,7 @@ const mocks = vi.hoisted(() => ({
   convertVideo: vi.fn(),
   resetRemuxProgress: vi.fn(),
   getVideoShots: vi.fn(),
+  peekVideoShots: vi.fn(),
   generateThumbnail: vi.fn(),
   remuxSubs: {} as Record<string, (progress: { percent: number; speed: number | null; running: boolean; error?: string | null }) => void>,
   local: true,
@@ -41,6 +42,7 @@ vi.mock('@/lib/api', async importOriginal => {
     getRemuxProgress: mocks.getRemuxProgress,
     convertVideo: mocks.convertVideo,
     getVideoShots: mocks.getVideoShots,
+    peekVideoShots: mocks.peekVideoShots,
     generateThumbnail: mocks.generateThumbnail,
   }
   return {
@@ -142,6 +144,7 @@ beforeEach(() => {
   mocks.getRemuxProgress.mockResolvedValue({ running: false })
   mocks.convertVideo.mockResolvedValue(undefined)
   mocks.getVideoShots.mockResolvedValue({ shots: [] })
+  mocks.peekVideoShots.mockResolvedValue({ shots: [] })
   mocks.generateThumbnail.mockResolvedValue(undefined)
   for (const key of Object.keys(mocks.remuxSubs)) delete mocks.remuxSubs[key]
 })
@@ -751,7 +754,7 @@ describe('thumbnail pipeline', () => {
       get src() { return this._src }
     }
     vi.stubGlobal('Image', InstantImage)
-    mocks.getVideoShots.mockResolvedValue({ shots: [{ url: '/api/shots/a.jpg' }, { url: '/api/shots/b.jpg' }] })
+    mocks.peekVideoShots.mockResolvedValue({ shots: [{ url: '/api/shots/a.jpg' }, { url: '/api/shots/b.jpg' }] })
 
     const { container } = renderCard(<VideoCard video={freshVideo()} />)
     const img = firstImg(container)
@@ -776,7 +779,9 @@ describe('thumbnail pipeline', () => {
 
     await act(async () => { await vi.advanceTimersByTimeAsync(600) })
     expect(container.querySelectorAll('img')).toHaveLength(1)
-    expect(mocks.getVideoShots).toHaveBeenCalledTimes(1)
+    // Read-only lookup only: an empty list never makes a hover generate.
+    expect(mocks.peekVideoShots).toHaveBeenCalledTimes(1)
+    expect(mocks.getVideoShots).not.toHaveBeenCalled()
   })
 })
 

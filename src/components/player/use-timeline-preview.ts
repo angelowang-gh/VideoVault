@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { RefObject, MouseEvent as ReactMouseEvent } from 'react'
 import { api } from '@/lib/api'
 import type { VideoShot } from '@/lib/types'
+import { rememberShotsList } from '@/lib/shots-session-cache'
 
 /* ── Timeline hover preview + chapter times ── */
 
-// Shots are shared with the grid hover preview through the browser HTTP cache;
-// the promise cache additionally collapses concurrent fetches per video.
+// Shots are shared with the grid hover preview through the session list
+// cache; the promise cache additionally collapses concurrent fetches per
+// video. Only a load that produced a list stays in it — a miss is forgotten
+// at once, so reopening the video asks again.
 const playerShotsCache = new Map<string, Promise<VideoShot[] | null>>()
 
 function getShots(videoId: string): Promise<VideoShot[] | null> {
@@ -15,6 +18,11 @@ function getShots(videoId: string): Promise<VideoShot[] | null> {
     job = api.getVideoShots(videoId)
       .then(result => (result.shots.length > 0 ? result.shots : null))
       .catch(() => null)
+      .then(shots => {
+        if (shots) rememberShotsList(videoId, shots)
+        else playerShotsCache.delete(videoId)
+        return shots
+      })
     playerShotsCache.set(videoId, job)
   }
   return job

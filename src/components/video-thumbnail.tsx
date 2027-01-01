@@ -1,9 +1,10 @@
 import { useState, useEffect, useRef, memo } from 'react'
 import { useStoreActions } from '@/lib/store'
-import type { VideoShot } from '@/lib/types'
 import { FileVideo } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { api, getThumbnailUrl, isLocalClient } from '@/lib/api'
+import type { VideoShotsResult } from '@/lib/api'
+import { knownShotsList, rememberShotsList } from '@/lib/shots-session-cache'
 
 // Cache failures by URL so a newly selected cover can still load.
 const failedThumbUrls = new Set<string>()
@@ -17,29 +18,19 @@ const loadedThumbUrls = new Set<string>()
 
 // --- Hover shot preview (video-site style browsing) ---
 
-// One shots list per video per session; null marks "no shots" so hovering a
-// video without screenshots never re-requests. Shot bitmaps themselves are
-// cached by the browser (server sends max-age=7d for /api/shots images).
-const shotsListCache = new Map<string, VideoShot[] | null>()
+// The lists themselves live in shots-session-cache, shared with the player:
+// a set that lands while a video is open is what the next hover shows.
 
 // These module-level caches live for the whole tab session and would otherwise
-// grow with every video ever seen; both are capped by insertion order (Set/Map
-// iterate oldest-first, so dropping the first key evicts the earliest entry).
-// Eviction is harmless: a dropped thumbnail flag only re-flashes a spinner, a
-// dropped shots list is re-fetched on the next hover.
+// grow with every thumbnail ever seen; they are capped by insertion order
+// (Set/Map iterate oldest-first, so dropping the first key evicts the earliest
+// entry). Eviction is harmless: a dropped thumbnail flag only re-flashes a
+// spinner.
 const THUMB_CACHE_LIMIT = 2000
-const SHOTS_CACHE_LIMIT = 500
 
 function rememberThumbState(set: Set<string>, url: string) {
   if (set.size >= THUMB_CACHE_LIMIT && !set.has(url)) set.delete(set.values().next().value!)
   set.add(url)
-}
-
-function rememberShotsList(videoId: string, shots: VideoShot[] | null) {
-  if (shotsListCache.size >= SHOTS_CACHE_LIMIT && !shotsListCache.has(videoId)) {
-    shotsListCache.delete(shotsListCache.keys().next().value!)
-  }
-  shotsListCache.set(videoId, shots)
 }
 
 const PREVIEW_HOVER_DELAY_MS = 600
@@ -178,14 +169,22 @@ export const Thumbnail = memo(function Thumbnail({ videoId, coverVersion, classN
 
   const startPreview = async () => {
     const gen = previewGen.current
-    let shots = shotsListCache.get(videoId)
+    let shots = knownShotsList(videoId)
     if (shots === undefined) {
+      // Read-only on purpose: a hover shows what exists and never asks the
+      // host to run a capture pass — opening the video does that.
+      let fetched: VideoShotsResult
       try {
-        const fetched = (await api.getVideoShots(videoId)).shots
-        shots = fetched.length > 0 ? fetched : null
+        fetched = await api.peekVideoShots(videoId)
       } catch {
-        shots = null
+        // Not generated yet, offline or refused: nothing to preview.
+        return
       }
+      // A pass another request started is not a list yet, and a miss is not
+      // remembered: the next hover reads again instead of staying blank for
+      // the whole session.
+      if (fetched.pending) return
+      shots = fetched.shots.length > 0 ? fetched.shots : null
       rememberShotsList(videoId, shots)
     }
     if (!shots || previewGen.current !== gen) return

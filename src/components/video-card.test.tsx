@@ -30,7 +30,10 @@ const store = vi.hoisted(() => ({
 // The API surface is a per-key generator: each property is a fresh resolved
 // stub, so a test only has to override the call it actually exercises.
 const apiStory = vi.hoisted(() => ({
+  // The hover preview reads through peekVideoShots only; getVideoShots starts
+  // a capture pass on the host, so a hover must never reach it.
   getVideoShots: vi.fn().mockResolvedValue({ shots: [], version: 1, mode: 'random' }),
+  peekVideoShots: vi.fn().mockResolvedValue({ shots: [], version: 1, mode: 'random' }),
   getVideoFaces: vi.fn().mockResolvedValue({ faces: [] }),
   generateThumbnail: vi.fn().mockResolvedValue({ generated: true }),
   localClient: false,
@@ -72,6 +75,7 @@ vi.mock('@/lib/api', () => ({
   api: new Proxy({}, {
     get: (_target, key: string) => {
       if (key === 'getVideoShots') return apiStory.getVideoShots
+      if (key === 'peekVideoShots') return apiStory.peekVideoShots
       if (key === 'getVideoFaces') return apiStory.getVideoFaces
       if (key === 'generateThumbnail') return apiStory.generateThumbnail
       return vi.fn().mockResolvedValue({})
@@ -325,7 +329,7 @@ describe('VideoCard thumbnail pipeline', () => {
 
   it('keeps the placeholder when the shots lookup fails or comes back empty', async () => {
     vi.useFakeTimers()
-    apiStory.getVideoShots.mockRejectedValueOnce(new Error('shots offline'))
+    apiStory.peekVideoShots.mockRejectedValueOnce(new Error('shots offline'))
 
     const { container } = renderCard(<VideoCard video={video({ id: 'hover-1' })} />)
     const thumb = container.querySelector('img')!
@@ -335,16 +339,72 @@ describe('VideoCard thumbnail pipeline', () => {
     fireEvent.mouseEnter(surface)
     await act(async () => { await vi.advanceTimersByTimeAsync(700) })
 
-    expect(apiStory.getVideoShots).toHaveBeenCalledWith('hover-1')
+    expect(apiStory.peekVideoShots).toHaveBeenCalledWith('hover-1')
     expect(container.querySelector('img[src^="/api/shots/"]')).toBeNull()
 
-    // A failed lookup is cached as "no shots", so a second hover asks again only
-    // after the cache entry is dropped — it must not re-request here.
+    // A failed lookup is not remembered, so the next hover reads again; this
+    // time the answer is an empty list…
     fireEvent.mouseLeave(surface)
     fireEvent.mouseEnter(surface)
     await act(async () => { await vi.advanceTimersByTimeAsync(700) })
-    expect(apiStory.getVideoShots).toHaveBeenCalledTimes(1)
+    expect(apiStory.peekVideoShots).toHaveBeenCalledTimes(2)
     expect(container.querySelector('img[src^="/api/shots/"]')).toBeNull()
+
+    // …and that is cached as "no shots": a third hover must not re-request.
+    fireEvent.mouseLeave(surface)
+    fireEvent.mouseEnter(surface)
+    await act(async () => { await vi.advanceTimersByTimeAsync(700) })
+    expect(apiStory.peekVideoShots).toHaveBeenCalledTimes(2)
+    expect(container.querySelector('img[src^="/api/shots/"]')).toBeNull()
+  })
+
+  it('never asks the host to generate screenshots on hover', async () => {
+    vi.useFakeTimers()
+    apiStory.peekVideoShots.mockRejectedValueOnce(new Error('not generated yet'))
+
+    const { container } = renderCard(<VideoCard video={video({ id: 'hover-3' })} />)
+    const thumb = container.querySelector('img')!
+    await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+    fireEvent.mouseEnter(thumb.parentElement!)
+    await act(async () => { await vi.advanceTimersByTimeAsync(700) })
+
+    // The read-only lookup ran and found nothing; the generating request —
+    // the one that used to make a hover spawn dozens of ffmpeg processes on
+    // the host — was never made, not even as a fallback.
+    expect(apiStory.peekVideoShots).toHaveBeenCalledTimes(1)
+    expect(apiStory.getVideoShots).not.toHaveBeenCalled()
+    expect(container.querySelector('img[src^="/api/shots/"]')).toBeNull()
+  })
+
+  it('does not remember a set that another request is still generating', async () => {
+    vi.useFakeTimers()
+    // jsdom never loads images: resolve the preload on its error path.
+    vi.stubGlobal('Image', class {
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      set src(_value: string) { queueMicrotask(() => this.onerror?.()) }
+    })
+    apiStory.peekVideoShots.mockResolvedValueOnce({ shots: [], version: 0, mode: null, pending: true })
+    const shots = { shots: [{ index: 1, url: '/api/shots/9.jpg' }], version: 1, mode: 'random' }
+
+    const { container } = renderCard(<VideoCard video={video({ id: 'hover-4' })} />)
+    const thumb = container.querySelector('img')!
+    await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+    const surface = thumb.parentElement!
+
+    fireEvent.mouseEnter(surface)
+    await act(async () => { await vi.advanceTimersByTimeAsync(700) })
+    expect(container.querySelector('img[src="/api/shots/9.jpg"]')).toBeNull()
+
+    // The pass landed meanwhile: the next hover shows it instead of a "no
+    // shots" remembered from the pending answer.
+    apiStory.peekVideoShots.mockResolvedValueOnce(shots)
+    fireEvent.mouseLeave(surface)
+    fireEvent.mouseEnter(surface)
+    await act(async () => { await vi.advanceTimersByTimeAsync(700) })
+    expect(apiStory.peekVideoShots).toHaveBeenCalledTimes(2)
+    expect(container.querySelector('img[src="/api/shots/9.jpg"]')).not.toBeNull()
+    expect(apiStory.getVideoShots).not.toHaveBeenCalled()
   })
 
   it('steps through shots on hover even when the image never fires onload', async () => {
@@ -356,7 +416,7 @@ describe('VideoCard thumbnail pipeline', () => {
       onerror: (() => void) | null = null
       set src(_value: string) { queueMicrotask(() => this.onerror?.()) }
     })
-    apiStory.getVideoShots.mockResolvedValueOnce({
+    apiStory.peekVideoShots.mockResolvedValueOnce({
       shots: [{ index: 0, url: '/api/shots/0.jpg' }, { index: 1, url: '/api/shots/1.jpg' }],
       version: 1,
       mode: 'random',

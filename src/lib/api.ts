@@ -60,6 +60,42 @@ function redirectToSignIn(): never {
   throw new ApiError('Redirecting to sign-in', 401)
 }
 
+// What the shots routes answer. `pending` (with no mode) is the host saying a
+// capture pass is running: nothing to show yet, ask the read route again.
+export interface VideoShotsResult {
+  shots: VideoShot[]
+  version: number
+  mode: 'scene' | 'random' | null
+  pending?: boolean
+}
+
+// A pass is one ffmpeg process seeking 36 times: seconds on a healthy disk,
+// minutes on a slow one. Every poll is a cached read that spawns nothing.
+const SHOTS_POLL_INTERVAL_MS = 1000
+const SHOTS_POLL_LIMIT = 120
+
+// Resolves once a set is there: the first answer, or a later one while the
+// host keeps answering "pending". A 404 after a pending answer means the pass
+// ended without writing a set — the source could not be decoded.
+async function awaitVideoShots(videoId: string, first: Promise<VideoShotsResult>): Promise<VideoShotsResult> {
+  let result = await first
+  for (let polls = 0; result.pending; polls++) {
+    if (polls >= SHOTS_POLL_LIMIT) {
+      throw new ApiError('Screenshots are still being generated', 503, 'shots-generation-timeout')
+    }
+    await new Promise<void>(resolve => { setTimeout(resolve, SHOTS_POLL_INTERVAL_MS) })
+    try {
+      result = await request<VideoShotsResult>(`/videos/${videoId}/shots`)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        throw new ApiError('Screenshots could not be generated', 500, 'shots-generation-failed')
+      }
+      throw err
+    }
+  }
+  return result
+}
+
 // --- Access password (/auth surface, outside the /api prefix) ---
 // Which Host names this deployment answers as (the settings panel's
 // "allowed hosts" display). Host-only endpoint: a LAN client gets 403.
@@ -576,12 +612,21 @@ export const api = {
       body: JSON.stringify({ shotIndex, shotVersion }),
     }),
 
-  // Generation is host-only and lives on a POST; a LAN client reads whatever
-  // the cache already holds.
-  getVideoShots: (videoId: string) =>
-    isLocalClient
-      ? request<{ shots: VideoShot[]; version: number; mode: 'scene' | 'random' }>(`/videos/${videoId}/shots/ensure`, { method: 'POST' })
-      : request<{ shots: VideoShot[]; version: number; mode: 'scene' | 'random' }>(`/videos/${videoId}/shots`),
+  // Opening a video: the host asks its cache for the set and starts a capture
+  // pass only when there is none. That request answers 202 at once and never
+  // waits for the frames; the read route is polled until the set lands. A LAN
+  // client only reads whatever the cache already holds.
+  getVideoShots: (videoId: string): Promise<VideoShotsResult> =>
+    awaitVideoShots(
+      videoId,
+      isLocalClient
+        ? request<VideoShotsResult>(`/videos/${videoId}/shots/ensure`, { method: 'POST' })
+        : request<VideoShotsResult>(`/videos/${videoId}/shots`),
+    ),
+
+  // Read-only: lists whatever the cache holds and never starts a pass. Hover
+  // previews go through it, so browsing cannot queue ffmpeg work on the host.
+  peekVideoShots: (videoId: string) => request<VideoShotsResult>(`/videos/${videoId}/shots`),
 
   regenerateVideoShots: (videoId: string) =>
     request<{ shots: VideoShot[]; version: number; mode: 'scene' | 'random' }>(`/videos/${videoId}/shots`, {

@@ -8,6 +8,7 @@ import { SHOTS_DIR } from '../../core/paths'
 import { findVideo } from '../../core/scan'
 import {
   streamFile,
+  runFfmpeg,
   runFfmpegCollect,
   probeVideoInfoCached,
   isDecodeFailureCached,
@@ -22,7 +23,6 @@ import { createRateLimiter } from '../../core/rate-limit'
 
 // Cross-module wiring (symbols moved with their owning state).
 import { bumpCacheAccess } from './cache'
-import { writeThumbnailFrame } from './thumbnails'
 export const shotsLimiter = createRateLimiter({ capacity: 30, refillPerSecond: 1 })
 
 // --- Random preview screenshots ---
@@ -111,6 +111,69 @@ export async function detectSceneCutTimes(videoPath: string, priority: FfmpegPri
   })
 }
 
+// One process writes the whole set. A launch costs this server more than the
+// frame does: on Windows CreateProcess runs on the main thread, and the
+// static ffmpeg took half a second to start here — thirty-six launches froze
+// every other request thirty-six times per video. Each frame is still its own
+// input seek, so these are the frames the per-shot command wrote, byte for
+// byte (measured on 720p and 1080p sources). Every input decodes
+// single-threaded: thirty-six decoders at ffmpeg's default threading peaked
+// at 2–5 GB on a 1080p clip, this way the pass stays within a few hundred MB
+// and takes about as long as the old four-at-a-time run did.
+// The whole pass gets one budget rather than one per frame: a seek decodes at
+// most a GOP, and 4K sources on a slow machine are the case it has to cover.
+const SHOT_PASS_TIMEOUT_MS = 180000
+
+function temporaryPath(outPath: string): string {
+  // Keep the extension: ffmpeg infers the image encoder from it.
+  return outPath.replace(/(\.\w+)$/, '.tmp$1')
+}
+
+// A WebP is complete when its RIFF box ends where the file does. The process
+// is killed on a timeout and may leave a frame half written, and its exit code
+// says nothing about which frames landed — this does.
+function isCompleteWebp(file: string): boolean {
+  let fd: number | undefined
+  try {
+    const size = fs.statSync(file).size
+    if (size < 12) return false
+    const header = Buffer.alloc(12)
+    fd = fs.openSync(file, 'r')
+    fs.readSync(fd, header, 0, 12, 0)
+    return header.toString('ascii', 0, 4) === 'RIFF'
+      && header.toString('ascii', 8, 12) === 'WEBP'
+      && header.readUInt32LE(4) + 8 === size
+  } catch {
+    return false
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd) } catch { /* best effort */ } }
+  }
+}
+
+// Seeks to every time and writes one scaled frame per output path. Resolves
+// to which outputs landed, in order; a frame that did not is simply false.
+export async function captureShots(videoPath: string, times: number[], outPaths: string[], priority: FfmpegPriority = 'foreground'): Promise<boolean[]> {
+  const args: string[] = []
+  times.forEach(time => args.push('-threads', '1', '-ss', time.toFixed(1), '-i', videoPath))
+  outPaths.forEach((outPath, i) => args.push(
+    '-map', `${i}:V:0`, '-frames:v', '1', '-an', '-vf', `scale=${SHOT_WIDTH}:-2`,
+    '-c:v', 'libwebp', '-quality', '80', '-compression_level', '4', temporaryPath(outPath),
+  ))
+  await runFfmpeg(args, SHOT_PASS_TIMEOUT_MS, priority)
+  return outPaths.map(outPath => {
+    const tmp = temporaryPath(outPath)
+    try {
+      if (!isCompleteWebp(tmp)) return false
+      fs.renameSync(tmp, outPath)
+      return true
+    } catch {
+      return false
+    } finally {
+      try { fs.rmSync(tmp, { force: true }) } catch { /* best effort */ }
+    }
+  })
+}
+
 export async function generateShots(video: VideoInfo, options: { scene: boolean }, priority: FfmpegPriority = 'foreground'): Promise<ShotGeneration> {
   try {
     let duration = video.meta.duration
@@ -131,21 +194,11 @@ export async function generateShots(video: VideoInfo, options: { scene: boolean 
     const detected = options.scene ? await detectSceneCutTimes(video.path, priority) : null
     const scene = !!detected
     const times = scene ? capShotTimes(detected!) : randomShotTimes(duration)
-    // Fail fast on sources ffmpeg cannot decode: probe a few spread positions
-    // first — if every probe capture comes back empty, the remaining ~33 would
-    // too, and each is a pooled ffmpeg process.
-    const shotPath = (i: number) => path.join(dir, shotFileName(i + 1))
-    const probeIndexes = [0, Math.floor((times.length - 1) / 2), times.length - 1]
-    const probeOk = await Promise.all(probeIndexes.map(i => captureShot(video.path, times[i], shotPath(i), priority)))
-    if (probeOk.every(ok => !ok)) {
+    // One process for the set. Nothing written at all means ffmpeg cannot
+    // decode this source; a few missing frames only shrink the set.
+    const captured = await captureShots(video.path, times, times.map((_, i) => path.join(dir, shotFileName(i + 1))), priority)
+    if (!captured.some(Boolean)) {
       fs.rmSync(dir, { recursive: true, force: true })
-      recordDecodeFailure(video.id)
-      return null
-    }
-    await Promise.all(times.map((t, i) => (
-      probeIndexes.includes(i) || fs.existsSync(shotPath(i)) ? null : captureShot(video.path, t, shotPath(i), priority)
-    )))
-    if (!times.some((_, i) => findShotFile(video.id, i + 1))) {
       recordDecodeFailure(video.id)
       return null
     }
@@ -172,51 +225,35 @@ export function capShotTimes(times: number[]): number[] {
   return [...new Set(picked)]
 }
 
-export async function captureShot(videoPath: string, seekPos: number, outPath: string, priority: FfmpegPriority = 'foreground'): Promise<boolean> {
-  // Keep the extension: ffmpeg infers the image encoder from it.
-  const tmpPath = outPath.replace(/(\.\w+)$/, '.tmp$1')
-  try {
-    if (await writeThumbnailFrame(videoPath, seekPos, tmpPath, SHOT_WIDTH, priority, 'webp')) {
-      fs.renameSync(tmpPath, outPath)
-      return true
-    }
-    return false
-  } finally {
-    fs.rmSync(tmpPath, { force: true })
-  }
-}
-
-
-
-export function ensureShots(video: VideoInfo, priority: FfmpegPriority = 'foreground'): Promise<ShotGeneration> {
-  const metaPath = getShotMetaPath(video.id)
-  if (fs.existsSync(metaPath)) {
-    try {
-      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'))
-      // Scene caches may hold fewer than SHOT_COUNT shots; the legacy random
-      // format still requires the full count so stale partial caches rebuild.
-      const isScene = meta.mode === 'scene'
-      const countOk = isScene ? meta.times.length >= 1 : meta.times.length === SHOT_COUNT
-      if (Array.isArray(meta.times) && countOk && meta.width === SHOT_WIDTH) {
-        return Promise.resolve({ times: meta.times, mode: isScene ? 'scene' : 'random' })
-      }
-    } catch {
-      // Fall through and regenerate
-    }
-  }
+// Registers a generation for a video without a cache and returns its promise:
+// a cache hit resolves at once, an undecodable source resolves to null, and
+// anything already running is shared. `launch` decides when the work starts —
+// the default is now, and the HTTP route holds it until its answer is out.
+// The job is on the map before this returns, so a reader can tell "a
+// generation is under way" from "nothing is happening" in the same tick.
+export function scheduleShots(video: VideoInfo, priority: FfmpegPriority = 'foreground', launch: (run: () => void) => void = run => run()): Promise<ShotGeneration> {
+  // Same rule as the read route: a cache a reader may serve needs no work.
+  const cached = readCachedShots(video.id)
+  if (cached) return Promise.resolve(cached)
   const pending = shotJobs.get(video.id)
   if (pending) return pending
   // A remembered failure means ffmpeg already proved this source unreadable;
   // answering instantly keeps the browse path cheap instead of respawning the
   // capture attempts behind every card mount.
   if (isDecodeFailureCached(video.id)) return Promise.resolve(null)
-  // The browse path must stay fast: generate the quick random set now and let
-  // the background upgrader replace it with scene chapters later.
-  const job = generateShots(video, { scene: false }, priority)
+  const job = new Promise<ShotGeneration>((resolve, reject) => {
+    launch(() => { generateShots(video, { scene: false }, priority).then(resolve, reject) })
+  })
   shotJobs.set(video.id, job)
   void job.finally(() => shotJobs.delete(video.id)).catch(() => {})
+  // The browse path must stay cheap: the quick random set is what the job
+  // writes, and the background upgrader replaces it with scene chapters later.
   enqueueSceneUpgrade(video.id)
   return job
+}
+
+export function ensureShots(video: VideoInfo, priority: FfmpegPriority = 'foreground'): Promise<ShotGeneration> {
+  return scheduleShots(video, priority)
 }
 
 export async function regenerateShots(video: VideoInfo): Promise<ShotGeneration> {
@@ -306,46 +343,36 @@ export function readShotsVersion(videoId: string): number {
 }
 
 // --- Random preview screenshots ---
-export async function handleShotsGeneration(req: express.Request, res: express.Response, regenerate: boolean) {
+// The gates both generation routes share: id shape, host-only, rate limit,
+// existing file. Returns the video row, or null once it has answered itself.
+function resolveShotTarget(req: express.Request, res: express.Response): VideoInfo | null {
   const videoId = String(req.params.videoId)
   if (!/^\w+$/.test(videoId)) {
     res.status(400).json({ success: false, error: 'Invalid video id' })
-    return
+    return null
   }
-  // Both generation modes are real ffmpeg passes on the host machine; the
-  // read route above never spawns anything.
+  // Both routes are real ffmpeg passes on the host machine; the read route
+  // below never spawns anything.
   if (!isLocalControlRequest(req)) {
     res.status(403).json({ success: false, error: 'Screenshot generation is only available to local clients' })
-    return
+    return null
   }
   if (!shotsLimiter.take(clientKey(req))) {
     res.setHeader('Retry-After', '2')
     res.status(429).json({ success: false, error: 'Screenshot requests are coming too fast' })
-    return
+    return null
   }
-  const data = loadData()
-  const video = findVideo(data, videoId)
+  const video = findVideo(loadData(), videoId)
   if (!video || !fs.existsSync(video.path)) {
     res.status(404).json({ success: false, error: 'Video not found' })
-    return
+    return null
   }
-  try {
-    const generation = regenerate ? await regenerateShots(video) : await ensureShots(video)
-    if (!generation) {
-      res.status(500).json({ success: false, error: 'Screenshots could not be generated' })
-      return
-    }
-    res.json({ success: true, data: shotsResponse(videoId, generation) })
-  } catch (err) {
-    // Async-handler rejections are not forwarded by Express 4.
-    console.error('[shots] generation failed:', err)
-    if (!res.headersSent) res.status(500).json({ success: false, error: 'Screenshots could not be generated' })
-  }
+  return video
 }
 
 // The cache format a read-only request may serve: scene caches hold at least
 // one shot, the legacy random format must be complete or it is stale.
-export function readCachedShots(videoId: string): { times: number[]; mode: 'scene' | 'random' } | null {
+export function readCachedShots(videoId: string): ShotGeneration {
   try {
     const meta = JSON.parse(fs.readFileSync(getShotMetaPath(videoId), 'utf-8'))
     if (!Array.isArray(meta.times) || meta.width !== SHOT_WIDTH) return null
@@ -357,11 +384,73 @@ export function readCachedShots(videoId: string): { times: number[]; mode: 'scen
   }
 }
 
+// What a reader is told while the pass runs: nothing to show yet, and the
+// `pending` flag that tells the client to ask again instead of giving up.
+function pendingShots(videoId: string) {
+  return { shots: [], version: readShotsVersion(videoId), mode: null, pending: true }
+}
+
 export function shotsResponse(videoId: string, generation: { times: number[]; mode: 'scene' | 'random' }) {
   return {
     shots: listShots(videoId, generation.times),
     version: readShotsVersion(videoId),
     mode: generation.mode,
+  }
+}
+
+// Opening a video calls this. The answer never waits for the frames: a cache
+// hit is 200 at once and a remembered failure is 500 at once; anything else
+// is a 202, and the pass starts only once that answer is on the wire —
+// spawn() blocks the event loop for half a second here, and that must not
+// land in front of the 202. The client then polls the read route.
+export function handleShotsEnsure(req: express.Request, res: express.Response) {
+  const video = resolveShotTarget(req, res)
+  if (!video) return
+  const cached = readCachedShots(video.id)
+  if (cached) {
+    res.json({ success: true, data: shotsResponse(video.id, cached) })
+    return
+  }
+  if (isDecodeFailureCached(video.id)) {
+    res.status(500).json({ success: false, error: 'Screenshots could not be generated' })
+    return
+  }
+  let launched = false
+  scheduleShots(video, 'foreground', run => {
+    launched = true
+    // `close` also fires after `finish`, and on its own when the client hangs
+    // up before the answer; the flag keeps the pass single.
+    let started = false
+    const start = () => {
+      if (started) return
+      started = true
+      run()
+    }
+    res.once('finish', start)
+    res.once('close', start)
+  }).catch(err => {
+    // A request that joined a running job leaves the report to its launcher.
+    if (launched) console.error('[shots] generation failed:', err)
+  })
+  res.status(202).json({ success: true, data: pendingShots(video.id) })
+}
+
+// The explicit regenerate request: the caller asked for a scene pass and
+// waits for its result.
+export async function handleShotsGeneration(req: express.Request, res: express.Response) {
+  const video = resolveShotTarget(req, res)
+  if (!video) return
+  try {
+    const generation = await regenerateShots(video)
+    if (!generation) {
+      res.status(500).json({ success: false, error: 'Screenshots could not be generated' })
+      return
+    }
+    res.json({ success: true, data: shotsResponse(video.id, generation) })
+  } catch (err) {
+    // Caught here so the answer keeps this route's envelope.
+    console.error('[shots] generation failed:', err)
+    if (!res.headersSent) res.status(500).json({ success: false, error: 'Screenshots could not be generated' })
   }
 }
 
@@ -376,6 +465,12 @@ app.get('/api/videos/:videoId/shots', (req, res) => {
   // on the machine serving it.
   const cached = readCachedShots(videoId)
   if (!cached) {
+    // The host client that just got a 202 from ensure polls this route: say
+    // the pass is running rather than let a 404 read as a dead end.
+    if (isLocalControlRequest(req) && shotJobs.has(videoId)) {
+      res.status(202).json({ success: true, data: pendingShots(videoId) })
+      return
+    }
     // A missing or old-format cache cannot be rebuilt here and generation is
     // host-only, so the code lets a LAN client say "generate on the host"
     // instead of showing a dead preview with no way out.
@@ -388,8 +483,8 @@ app.get('/api/videos/:videoId/shots', (req, res) => {
   }
   res.json({ success: true, data: shotsResponse(videoId, cached) })
 })
-app.post('/api/videos/:videoId/shots/ensure', (req, res) => handleShotsGeneration(req, res, false))
-app.post('/api/videos/:videoId/shots', (req, res) => handleShotsGeneration(req, res, true))
+app.post('/api/videos/:videoId/shots/ensure', (req, res) => handleShotsEnsure(req, res))
+app.post('/api/videos/:videoId/shots', (req, res) => handleShotsGeneration(req, res))
 
 app.get('/api/shots/:videoId/:index', (req, res) => {
   const { videoId, index } = req.params

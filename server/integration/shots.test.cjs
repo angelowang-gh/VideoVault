@@ -31,6 +31,11 @@ async function startServer(tempRoot) {
   const running = new Set()
   const holds = new Set()
   const clock = { now: undefined }
+  // Routes whose response has left the server, and the spawn wrapper copies
+  // the set into every call: it tells "FFmpeg started after the answer was
+  // out" from "started in front of it", which timing cannot show while the
+  // server and the client share one event loop.
+  const flushed = new Set()
   const wrappedExpress = Object.assign(function (...args) {
     assert.equal(capturedApp, undefined)
     capturedApp = express(...args)
@@ -46,7 +51,7 @@ async function startServer(tempRoot) {
       const relative = path.relative(tempRoot, input)
       assert.ok(relative && !relative.startsWith('..') && !path.isAbsolute(relative),
         'FFmpeg must only read temporary fixture files')
-      spawnCalls.push([...args])
+      spawnCalls.push(Object.assign([...args], { after: [...flushed] }))
       // Same per-command budget as the production ffmpeg pool (60s): a tighter
       // cap turns machine slowness into missing-shot assertion failures that
       // mask the real story.
@@ -102,7 +107,10 @@ async function startServer(tempRoot) {
     ? module.exports.__closeDatabase
     : null
 
-  const server = http.createServer(capturedApp)
+  const server = http.createServer((req, res) => {
+    res.once('finish', () => flushed.add(req.url))
+    capturedApp(req, res)
+  })
   try {
     await new Promise((resolve, reject) => {
       server.once('error', reject)
@@ -366,10 +374,31 @@ async function assertGenerated(f, video, result, previousVersion) {
   }
 }
 
+// One generation is one FFmpeg process: the capture command seeks to every
+// time and maps one output per screenshot. It used to launch one process per
+// frame, and every launch froze the server for half a second.
 function assertOneBatch(f, start, count) {
-  const calls = f.spawnCalls.slice(start)
-  assert.equal(calls.filter(args => args.includes('-frames:v')).length, count,
-    'exactly one real extraction per screenshot; no redundant generation')
+  const captures = f.spawnCalls.slice(start).filter(args => args.includes('-frames:v'))
+  assert.equal(captures.length, 1, 'one FFmpeg process captures the whole set; no redundant generation')
+  assert.equal(captures[0].filter(arg => arg === '-i').length, count, 'every screenshot time is an input of that process')
+  assert.equal(captures[0].filter(arg => arg === '-map').length, count, 'every screenshot is an output of that process')
+}
+
+// ensure answers before the pass runs. The read route says 202 until the job
+// is over, then `status` (200 for a set that landed, 404 for a source that
+// produced nothing).
+async function awaitShots(f, video, status = 200) {
+  const deadline = Date.now() + 120000
+  for (;;) {
+    const response = await f.request('GET', video.route)
+    if (response.status !== 202) {
+      assert.equal(response.status, status, `GET ${video.route}: ${JSON.stringify(response.body)}`)
+      assert.equal(response.body.success, status < 400)
+      return response.body.data
+    }
+    assert.ok(Date.now() < deadline, 'the screenshot pass did not settle')
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
 }
 
 function fileTree(root, ignored = []) {
@@ -446,22 +475,84 @@ async function rejectCover(f, video, body, status, route = video.coverRoute, raw
   assert.deepEqual(fileTree(f.tempRoot), before, 'rejected selection leaves every file and mtime untouched')
 }
 
-// ~150 real FFmpeg spawns flow through the 4-slot pool, and each spawn costs
-// seconds on a Windows desktop with background load (AV hooks, resident
-// helpers): the same commits measure anywhere from ~4 to ~7+ minutes here.
-// The former 360s budget sat inside that band, so a loaded run timed out —
-// and the timeout's cleanup closes the in-process server, cascading
-// ECONNREFUSED into every later subtest. 15 minutes covers the loaded case.
+// About twenty real FFmpeg spawns flow through the 4-slot pool (one per
+// screenshot set since a single process captures the whole set; it used to be
+// about 150), and each spawn costs seconds on a Windows desktop with
+// background load (AV hooks, resident helpers): the same commits measure
+// anywhere from ~4 to ~7+ minutes here. The former 360s budget sat inside
+// that band, so a loaded run timed out — and the timeout's cleanup closes the
+// in-process server, cascading ECONNREFUSED into every later subtest. 15
+// minutes covers the loaded case.
 test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 900000 }, async t => {
   const f = await fixture(t)
   const { landscape, portrait } = f.videos
+
+  await t.test('opening a video does not wait for the screenshot pass: ensure answers 202 and starts FFmpeg only after that answer is out', async () => {
+    const start = f.spawnCalls.length
+    // Hold the capture's completion: while it is held, a route that waited
+    // for the frames could not answer at all.
+    const hold = f.holdNextSpawn(args => args.includes('-frames:v'))
+    const order = []
+    const ensure = f.request('POST', `${landscape.route}/ensure`)
+      .then(response => { order.push('answer'); return response })
+    const captured = hold.reached.then(() => { order.push('captured') })
+    try {
+      const answer = await Promise.race([ensure, new Promise((_, reject) => {
+        const timer = setTimeout(() => reject(new Error('ensure waited for the screenshot pass')), 15000)
+        timer.unref()
+      })])
+      assert.equal(answer.status, 202, JSON.stringify(answer.body))
+      assert.deepEqual(answer.body, { success: true, data: { shots: [], version: 0, mode: null, pending: true } },
+        'the reader is told a set is coming')
+      // FFmpeg has finished; the server has not been told yet.
+      await hold.reached
+      // While the pass is pending the read route says so instead of 404…
+      const running = f.spawnCalls.length
+      const during = await f.request('GET', landscape.route)
+      assert.equal(during.status, 202)
+      assert.equal(during.body.data.pending, true)
+      // …and a second open joins the running pass without another process.
+      const joined = await f.request('POST', `${landscape.route}/ensure`)
+      assert.equal(joined.status, 202)
+      assert.equal(f.spawnCalls.length, running, 'a second open adds no FFmpeg process')
+    } finally {
+      hold.release()
+    }
+    await captured
+    try {
+      const result = await awaitShots(f, landscape)
+      await assertGenerated(f, landscape, result, 0)
+      assert.deepEqual(order, ['answer', 'captured'], 'the answer left before the pass completed')
+      assertOneBatch(f, start, result.shots.length)
+      assert.ok(f.spawnCalls[start].after.includes(`${landscape.route}/ensure`),
+        'FFmpeg starts only after the 202 has left the server: its launch blocks the event loop')
+    } finally {
+      // Leave the next subtests a video without a cache.
+      fs.rmSync(landscape.dir, { recursive: true, force: true })
+    }
+  })
+
+  await t.test('one generation starts FFmpeg exactly once for the whole set', async () => {
+    // The state ensure rebuilds on a first open: a cache the reader refuses.
+    seedCache(landscape, 20, 1280)
+    const start = f.spawnCalls.length
+    await f.api('POST', `${landscape.route}/ensure`, undefined, 202)
+    const result = await awaitShots(f, landscape)
+    assert.equal(result.mode, 'random')
+    assert.equal(result.shots.length, 36, 'the random set is complete')
+    // Plus at most the duration probe of a video nothing has timed yet.
+    assert.ok(f.spawnCalls.length <= start + 2,
+      `one capture for 36 frames, not 36 captures (${f.spawnCalls.length - start} processes)`)
+    assertOneBatch(f, start, 36)
+  })
 
   // Use the current width to test the count guard independently.
   await t.test('GET refuses a stale fixed-count cache and POST ensure rebuilds it as an ordered 1280px scene generation', async () => {
     const legacy = seedCache(landscape, 20, 1280)
     await f.api('GET', landscape.route, undefined, 404)
     const start = f.spawnCalls.length
-    const result = await f.api('POST', `${landscape.route}/ensure`)
+    await f.api('POST', `${landscape.route}/ensure`, undefined, 202)
+    const result = await awaitShots(f, landscape)
     await assertGenerated(f, landscape, result, legacy.generatedAt)
     assertOneBatch(f, start, result.shots.length)
   })
@@ -469,7 +560,8 @@ test('isolated screenshot and cover API regression (real FFmpeg)', { timeout: 90
   await t.test('POST ensure rebuilds a wrong-width cache and preserves portrait aspect ratio', async () => {
     const legacy = seedCache(portrait, 36, 480)
     const start = f.spawnCalls.length
-    const result = await f.api('POST', `${portrait.route}/ensure`)
+    await f.api('POST', `${portrait.route}/ensure`, undefined, 202)
+    const result = await awaitShots(f, portrait)
     await assertGenerated(f, portrait, result, legacy.generatedAt)
     assertOneBatch(f, start, result.shots.length)
   })

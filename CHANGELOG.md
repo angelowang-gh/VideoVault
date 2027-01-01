@@ -33,6 +33,34 @@
 
 ### Fixed
 
+- **Opening a video no longer waits for its screenshots, and one set costs
+  one FFmpeg process instead of thirty-six.** The player asks the host for a
+  video's 36 preview frames through one request that used to generate them
+  inside the request: thirty-six separate ffmpeg launches, with the page
+  waiting for all of them — 30 seconds at the median in the request log, 175
+  at the worst. Each launch blocks the server for about half a second on
+  Windows (the static ffmpeg executable is 83 MB and `CreateProcess` runs on
+  the main thread), so while one video's frames were captured every other
+  request stuttered — and the request log could not show it, because its
+  timer starts only when a handler begins. Hovering a card sent the same
+  request, so a video that had never been opened generated its whole set from
+  a hover. One process now seeks to every time and writes the set in a
+  single pass; the frames are byte-identical to the old per-shot ones, and
+  with each input decoded single-threaded the pass measured 7.8–9.7 s within
+  284–651 MB on real 720p/1080p files, where the old launches took 28.7–32.1
+  s and thirty-six default-threaded decoders peaked at 2.4–5.2 GB. Every
+  frame is written under a temporary name and renamed only once its WebP box
+  ends where the file does, so a pass killed on its 180-second budget leaves
+  no half-written frame under a final name. The request answers `202` at
+  once and the pass starts only after that answer is on the wire; the client
+  reads the shots route once a second until the set lands (`202` while it
+  runs, `200` once it is there), reports a pass that ends without a set — a
+  404 after a 202 — as a failed generation rather than a missing cache, and
+  gives up after two minutes with a 503. Hovering is read-only: it shows
+  what exists, never asks for a pass, and remembers neither a miss nor a
+  still-running pass. The player forgets a load that produced nothing, so
+  reopening the video asks again, and hands the list it gets to the hover
+  preview.
 - **A cross-drive move that is interrupted no longer leaves a half-written
   video behind, and the next start finishes what can be finished.** Such a
   move copied straight onto the destination and removed the source only after
@@ -237,6 +265,17 @@
 
 ### Tests
 
+- **Two integration tests pin the screenshot contract.** One holds the
+  capture's completion and requires `shots/ensure` to answer `202` while
+  FFmpeg is still running, the read route to say `202` meanwhile and a second
+  open to add no process; the harness records for every spawn which responses
+  had already left the server, so "FFmpeg started after the answer" is an
+  observed fact rather than a timing taken on a shared event loop. The other
+  requires exactly one capture process per set, with one input and one output
+  per frame (plus at most the duration probe of a video nothing has timed
+  yet). Every fix above is killed by its own mutation: eleven seeded, eleven
+  red on the target assertion. The whole screenshot suite dropped from
+  several minutes to about fifty seconds with the spawns gone.
 - **`check-release`'s own test removes its template repository on every exit
   path.** It built one per run at module load and never removed it — the
   per-test checkouts were cleaned up, the template they were copied from was

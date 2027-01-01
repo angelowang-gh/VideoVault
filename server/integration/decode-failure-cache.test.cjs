@@ -172,10 +172,29 @@ async function fixture(t, { ffmpegStatic } = {}) {
   }
 }
 
+// ensure answers 202 before its pass runs; the read route keeps saying 202
+// until the job is over and then answers `status` — 200 for a set that
+// landed, 404 for a source that produced nothing.
+async function settleShots(f, video, status) {
+  const route = `/api/videos/${video.id}/shots`
+  const deadline = Date.now() + 120000
+  for (;;) {
+    const response = await f.server.request('GET', route)
+    if (response.status !== 202) {
+      assert.equal(response.status, status, `GET ${route}: ${response.text}`)
+      return response
+    }
+    assert.ok(Date.now() < deadline, 'the screenshot pass did not settle')
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+}
+
 test('a failed shots pass is remembered — repeats and thumbnails spawn nothing new', async t => {
   const f = await fixture(t)
   const first = await f.server.request('POST', `/api/videos/${f.brokenA.id}/shots/ensure`)
-  assert.equal(first.status, 500, 'an undecodable source cannot produce shots')
+  assert.equal(first.status, 202, 'the answer does not wait for the pass')
+  await settleShots(f, f.brokenA, 404)
+  assert.equal(f.state.isDecodeFailureCached(f.brokenA.id), true, 'an undecodable source is remembered')
   const spent = f.spawnsFor(f.brokenA.path)
   assert.ok(spent >= 1, 'the first pass must actually try ffmpeg')
 
@@ -208,7 +227,8 @@ test('a failed thumbnail pass is remembered on its own', async t => {
 test('manual regeneration bypasses the cache exactly once', async t => {
   const f = await fixture(t)
   const first = await f.server.request('POST', `/api/videos/${f.brokenA.id}/shots/ensure`)
-  assert.equal(first.status, 500)
+  assert.equal(first.status, 202)
+  await settleShots(f, f.brokenA, 404)
   const cached = f.spawnsFor(f.brokenA.path)
 
   const manual = await f.server.request('POST', `/api/videos/${f.brokenA.id}/shots`)
@@ -223,9 +243,17 @@ test('manual regeneration bypasses the cache exactly once', async t => {
 
 test('a healthy source keeps generating shots and thumbnails normally', async t => {
   const f = await fixture(t)
-  const shots = await f.server.request('POST', `/api/videos/${f.healthy.id}/shots/ensure`)
-  assert.equal(shots.status, 200, shots.text)
+  const requested = await f.server.request('POST', `/api/videos/${f.healthy.id}/shots/ensure`)
+  assert.equal(requested.status, 202, requested.text)
+  assert.deepEqual(requested.body.data, { shots: [], version: 0, mode: null, pending: true },
+    'the answer carries no frames, only the promise of a set')
+  const shots = await settleShots(f, f.healthy, 200)
   assert.ok(shots.body.data.shots.length >= 1, 'shots must exist')
+
+  // A later ensure finds the cache and answers with it at once.
+  const hit = await f.server.request('POST', `/api/videos/${f.healthy.id}/shots/ensure`)
+  assert.equal(hit.status, 200)
+  assert.deepEqual(hit.body.data, shots.body.data)
 
   // The read route serves the cache the POST just filled…
   const cachedRead = await f.server.request('GET', `/api/videos/${f.healthy.id}/shots`)
@@ -262,7 +290,8 @@ test('undecodable sources are badged in the library listing', async t => {
   assert.notEqual(before.healthy.undecodable, true)
 
   const failed = await f.server.request('POST', `/api/videos/${f.brokenA.id}/shots/ensure`)
-  assert.equal(failed.status, 500)
+  assert.equal(failed.status, 202)
+  await settleShots(f, f.brokenA, 404)
 
   // The card badge data rides along on the next listing: only the file whose
   // attempt failed is flagged; its siblings and healthy files stay clean.
@@ -314,7 +343,8 @@ test('a spawn failure is a short machine-flavored mark, not a day-long corrupt b
   const f = await fixture(t, { ffmpegStatic: missingFfmpeg })
 
   const first = await f.server.request('POST', `/api/videos/${f.healthy.id}/shots/ensure`)
-  assert.equal(first.status, 500, 'without a spawnable ffmpeg nothing can be generated')
+  assert.equal(first.status, 202, 'the answer leaves before the pass runs')
+  await settleShots(f, f.healthy, 404)
   assert.equal(f.state.decodeFailureTtlMs(f.healthy.id), 5 * 60 * 1000,
     'a spawn-window failure must carry the short TTL, not 24h')
   assert.equal(f.state.isDecodeFailureCached(f.healthy.id), true,
