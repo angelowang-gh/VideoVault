@@ -1,6 +1,8 @@
+import crypto from 'crypto'
 import fs from 'fs'
 import http from 'http'
 import https from 'https'
+import { isIPv4, isIPv6 } from 'net'
 import os from 'os'
 import path from 'path'
 import tls from 'tls'
@@ -68,8 +70,15 @@ export interface FaceModelStatus {
 
 const DETECTOR_FILE = 'det_10g.onnx'
 const RECOGNIZER_FILE = 'w600k_r50.onnx'
+const MODEL_FILES = [DETECTOR_FILE, RECOGNIZER_FILE] as const
+// Extraction and its checks happen in a staging directory beside the models
+// directory — the same volume, so moving a file in is a rename and not a
+// copy, and nothing else walks it.
+const STAGING_DIR = `${MODELS_DIR}.staging`
+// Where a swap parks the installed file it is about to replace.
+const PREVIOUS_SUFFIX = '.previous'
 // The official model zoo package; both models ship inside this one archive
-// (275,951,529 bytes ≈ 263 MiB). Sources are tried in the order below. The
+// (288,621,354 bytes ≈ 275 MiB). Sources are tried in the order below. The
 // GitHub API asset endpoint comes first: on networks where plain github.com
 // is unreachable, api.github.com and its asset CDN host still answer (the
 // API hands out a 302 to that CDN), so it is the one address this download
@@ -78,12 +87,59 @@ const RECOGNIZER_FILE = 'w600k_r50.onnx'
 // a mirror of their own.
 const MODEL_ASSET_API_URL = 'https://api.github.com/repos/deepinsight/insightface/releases/assets/372348396'
 const MODEL_RELEASE_URL = 'https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip'
+// What every source has to deliver, byte for byte: the official buffalo_l.zip
+// from the v0.7 release. Without this a mirror — or a redirect on the way to
+// one — could put any ONNX graphs in front of the host, and the entry checks
+// below would vouch for them, because a zip's records are the package's own
+// word about itself. The digest and the size were taken from the asset the
+// release host serves, and cross-checked against the digests public copies
+// of the same bytes record; the two models inside also match the SHA-256s
+// the immich project publishes for its buffalo_l copy.
+const OFFICIAL_PACKAGE_SHA256 = '80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f'
+const OFFICIAL_PACKAGE_BYTES = 288_621_354
 
 function modelPackageUrls(): string[] {
   const urls = [MODEL_ASSET_API_URL, MODEL_RELEASE_URL]
   const custom = process.env.VIDEOVAULT_MODEL_URL?.trim()
   if (custom) urls.push(custom)
   return urls
+}
+
+// A model package decides which graphs the host loads, so the connection it
+// comes over has to be one nobody can tamper with in transit. HTTPS is the
+// rule for VIDEOVAULT_MODEL_URL and for every redirect on the way; plain HTTP
+// is admitted only for a host that is private to the machine or the LAN,
+// where a certificate is rarely on hand. Names do not count as private: only
+// `localhost` and address literals, so nothing depends on how a name resolves.
+function isPrivateHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
+  if (host === 'localhost' || host.endsWith('.localhost')) return true
+  if (isIPv4(host)) {
+    const [first, second] = host.split('.').map(Number)
+    return first === 127 || first === 10 || (first === 172 && second >= 16 && second <= 31)
+      || (first === 192 && second === 168) || (first === 169 && second === 254)
+  }
+  if (isIPv6(host)) {
+    if (host === '::1' || host === '::') return true
+    if (/^f[cd][0-9a-f]{2}:/.test(host)) return true
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(host)
+    return mapped ? isPrivateHost(mapped[1]) : false
+  }
+  return false
+}
+
+// The URL a package may be fetched from, or a refusal that names the reason.
+function sourceUrl(raw: string): URL {
+  let target: URL
+  try {
+    target = new URL(raw)
+  } catch {
+    throw new DownloadError(`not a valid URL: ${raw}`, false)
+  }
+  if (target.protocol === 'https:') return target
+  if (target.protocol === 'http:' && isPrivateHost(target.hostname)) return target
+  const what = target.protocol === 'http:' ? 'plain HTTP' : `the ${target.protocol} scheme`
+  throw new DownloadError(`${what} is not accepted for a model package source (${target.host || raw}); use https://, or http:// on a loopback or private address`, false)
 }
 
 function modelPath(file: string): string {
@@ -103,7 +159,7 @@ export function hasFaceModels(): boolean {
 }
 
 // --- One-time model download ---
-// The archive is ≈263 MiB (275,951,529 bytes), so it is streamed to a
+// The archive is ≈275 MiB (288,621,354 bytes), so it is streamed to a
 // temporary file (never held in memory), its length is asserted against the
 // server's Content-Length, and the request gets an inactivity timeout plus
 // retries. A proxy is honored through HTTPS_PROXY/HTTP_PROXY (+ NO_PROXY)
@@ -143,6 +199,28 @@ class ArchiveError extends Error {
   }
 }
 
+const describeError = (err: unknown): string => (err instanceof Error ? err.message : String(err))
+
+interface ExpectedPackage {
+  sha256: string
+  // Known only for the official package. An installation that pins a package
+  // of its own does not state its size.
+  bytes: number | null
+}
+
+// VIDEOVAULT_MODEL_SHA256 replaces the official digest for an installation
+// that vouches for a package of its own — rebuilt, or rezipped so the archive
+// no longer hashes the same. It has to be a digest: anything else would turn
+// the check it stands for off without saying so.
+function expectedPackage(): ExpectedPackage {
+  const override = process.env.VIDEOVAULT_MODEL_SHA256?.trim().toLowerCase()
+  if (!override) return { sha256: OFFICIAL_PACKAGE_SHA256, bytes: OFFICIAL_PACKAGE_BYTES }
+  if (!/^[0-9a-f]{64}$/.test(override)) {
+    throw new DownloadError('VIDEOVAULT_MODEL_SHA256 must be a SHA-256 digest (64 hexadecimal characters); no package can be checked against it as it stands', false)
+  }
+  return { sha256: override, bytes: null }
+}
+
 // The one writer that may touch the models directory — a download or an
 // import — for the whole install, extraction and swap included. The HTTP
 // layer asks isModelInstallInFlight() to refuse a second one.
@@ -151,6 +229,50 @@ let writer: Promise<void> | null = null
 export function isModelInstallInFlight(): boolean {
   return writer !== null
 }
+
+// Puts the models directory back into a known state after a swap that did not
+// run to its end — the process was killed, or the rollback of a failed swap
+// failed itself. Files parked as `.previous` are the installed pair: without
+// this the next swap swept them away as leftovers, which is how a good pair
+// came to be lost, and until then hasModels() reported it missing. A swap
+// parks every installed file before it moves a staged one in, and it only
+// ever starts from a whole pair or from nothing, so what is on disk is never
+// ambiguous:
+//   - parked files, and every installed file in place: the new pair had been
+//     moved in whole and only the cleanup remained. It stays; the parked
+//     files go.
+//   - parked files, and an installed file missing: the swap was still under
+//     way. Whatever was parked goes back over what stands in its place.
+//   - a staging directory is an extraction or a swap that never finished.
+//     Its files were never announced, and a half-written entry looks exactly
+//     like a whole one, so they are dropped — unless the caller is the swap
+//     about to move them in (`keepStaging`).
+// Returns what it did, for the log.
+export function recoverInterruptedModelSwap(options: { keepStaging?: boolean } = {}): string[] {
+  const done: string[] = []
+  try {
+    const parked = MODEL_FILES.filter(file => fs.existsSync(modelPath(file) + PREVIOUS_SUFFIX))
+    if (parked.length > 0) {
+      const complete = MODEL_FILES.every(file => fs.existsSync(modelPath(file)))
+      for (const file of parked) {
+        if (complete) {
+          fs.rmSync(modelPath(file) + PREVIOUS_SUFFIX, { force: true })
+          done.push(`removed the parked ${file}.previous: the swap had moved the new pair in whole`)
+        } else {
+          fs.renameSync(modelPath(file) + PREVIOUS_SUFFIX, modelPath(file))
+          done.push(`restored ${file} from ${file}.previous`)
+        }
+      }
+    }
+    if (!options.keepStaging) fs.rmSync(STAGING_DIR, { recursive: true, force: true })
+  } catch (err) {
+    console.warn(`[face-engine] recovering an interrupted model swap failed: ${describeError(err)}`)
+  }
+  return done
+}
+
+for (const action of recoverInterruptedModelSwap()) console.log(`[face-engine] ${action} (an interrupted model swap)`)
+
 const modelStatus: FaceModelStatus = { state: hasModels() ? 'ready' : 'missing', receivedBytes: 0, totalBytes: 0 }
 
 function setModelState(state: FaceModelState, patch: Partial<FaceModelStatus> = {}): void {
@@ -232,7 +354,23 @@ function requestOnce(target: URL, redirects: number): Promise<http.IncomingMessa
       const location = response.headers.location
       if (status >= 300 && status < 400 && location && redirects < MODEL_DOWNLOAD_MAX_REDIRECTS) {
         response.resume()
-        resolve(requestOnce(new URL(location, target), redirects + 1))
+        // Every hop is held to the same rule as the source: a mirror that
+        // answers with a redirect to plain HTTP has not made anything safe.
+        let hop: string
+        try {
+          hop = new URL(location, target).href
+        } catch {
+          reject(new DownloadError(`invalid redirect from ${target.hostname}: ${location}`, false))
+          return
+        }
+        let next: URL
+        try {
+          next = sourceUrl(hop)
+        } catch (err) {
+          reject(err as Error)
+          return
+        }
+        resolve(requestOnce(next, redirects + 1))
         return
       }
       if (status !== 200) {
@@ -286,15 +424,27 @@ function requestOnce(target: URL, redirects: number): Promise<http.IncomingMessa
 }
 
 // Streams the archive to `<zip>.part`, then atomically promotes it once the
-// received byte count matches the advertised Content-Length.
-async function streamArchive(response: http.IncomingMessage, partPath: string): Promise<number> {
+// received byte count matches the advertised Content-Length. The SHA-256 is
+// taken on the way through; the caller holds it against the expected package
+// once the file has proved to be a readable archive (see verifyPackage).
+async function streamArchive(response: http.IncomingMessage, partPath: string, expected: ExpectedPackage): Promise<{ received: number; sha256: string }> {
   const total = Number(response.headers['content-length'] || 0)
+  // A source that states what it will send, and states another size, is
+  // refused before a byte is stored. The official package has one size, and
+  // this is what makes a mirror of a different package — another release's
+  // model set, for instance — cost a request instead of a 275 MiB download.
+  if (expected.bytes !== null && total > 0 && total !== expected.bytes) {
+    response.destroy()
+    throw new DownloadError(`the source advertises ${total} bytes; the official buffalo_l.zip is ${expected.bytes} bytes`, false)
+  }
   setModelState('downloading', { receivedBytes: 0, totalBytes: total })
   let received = 0
+  const digest = crypto.createHash('sha256')
   const counter = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       received += chunk.length
       modelStatus.receivedBytes = received
+      digest.update(chunk)
       callback(null, chunk)
     },
   })
@@ -305,13 +455,15 @@ async function streamArchive(response: http.IncomingMessage, partPath: string): 
   if (received < MIN_ARCHIVE_BYTES) {
     throw new DownloadError(`download is implausibly small: ${received} bytes`)
   }
-  return received
+  return { received, sha256: digest.digest('hex') }
 }
 
 // Tries every source in order and keeps each failure; the thrown error names
 // all of them, so the operator sees which mirrors were reached and why each
-// one failed instead of one opaque address.
-async function downloadArchive(zipPath: string): Promise<number> {
+// one failed instead of one opaque address. Resolves with what the source
+// that answered delivered: its byte count, the SHA-256 taken while streaming,
+// and the address it came from.
+async function downloadArchive(zipPath: string, expected: ExpectedPackage): Promise<{ received: number; sha256: string; source: string }> {
   const partPath = `${zipPath}.part`
   const failures: string[] = []
   // Carry the per-source verdict out of the aggregate: a 404 from every
@@ -326,20 +478,20 @@ async function downloadArchive(zipPath: string): Promise<number> {
     fs.rmSync(partPath, { force: true })
     let response: http.IncomingMessage
     try {
-      response = await requestOnce(new URL(source), 0)
+      response = await requestOnce(sourceUrl(source), 0)
     } catch (err) {
       record(err)
-      failures.push(`${source}: ${err instanceof Error ? err.message : String(err)}`)
+      failures.push(`${source}: ${describeError(err)}`)
       continue
     }
     try {
-      const received = await streamArchive(response, partPath)
+      const delivered = await streamArchive(response, partPath, expected)
       fs.renameSync(partPath, zipPath)
-      return received
+      return { ...delivered, source }
     } catch (err) {
       record(err)
       fs.rmSync(partPath, { force: true })
-      failures.push(`${source}: ${err instanceof Error ? err.message : String(err)}`)
+      failures.push(`${source}: ${describeError(err)}`)
     }
   }
   throw new DownloadError(`all model sources failed — ${failures.join('; ')}`, retryable)
@@ -363,7 +515,6 @@ const END_MAX_BYTES = 22 + 0xffff
 // what a forged directory record can make the extraction write before the
 // size check catches the lie.
 const MAX_MODEL_BYTES = 1024 * 1024 * 1024
-const MODEL_FILES = [DETECTOR_FILE, RECOGNIZER_FILE] as const
 
 interface ArchiveEntry {
   name: string
@@ -515,16 +666,33 @@ const isZlibError = (err: unknown): boolean =>
   typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string' && err.code.startsWith('Z_')
 
 // --- Staging and activation ---
-// Extraction and its checks happen in a staging directory beside the models
-// directory — the same volume, so moving a file in is a rename and not a
-// copy, and nothing else walks it. The live weights are only ever replaced
-// by a pair that passed.
+// The live weights are only ever replaced by a pair that was extracted into
+// the staging directory and checked there.
 
-const STAGING_DIR = `${MODELS_DIR}.staging`
-const PREVIOUS_SUFFIX = '.previous'
 // How long a running detection may keep the old sessions before the swap
 // releases them anyway.
 const SWAP_DRAIN_MS = 30_000
+
+// The archive on disk is accepted in three steps, the same for a download and
+// for an import — a file picked by hand is a mirror all the same. First its
+// directory has to be readable: a zip cut short shows only in its missing
+// end record, and that is the one failure a second download can end
+// differently, so it must be classified before anything else. Then its bytes
+// have to be the expected package. Only then are the entries extracted and
+// held against their records.
+async function verifyPackage(zipPath: string, expected: ExpectedPackage, sha256: string, origin: string): Promise<void> {
+  await readArchiveEntries(zipPath)
+  if (sha256 !== expected.sha256) {
+    throw new DownloadError(`${origin}: the package's SHA-256 is ${sha256}, not the expected ${expected.sha256}`
+      + ' (a package of your own is installed by naming its digest in VIDEOVAULT_MODEL_SHA256)', false)
+  }
+}
+
+async function sha256OfFile(file: string): Promise<string> {
+  const digest = crypto.createHash('sha256')
+  await pipeline(fs.createReadStream(file), digest)
+  return digest.digest('hex')
+}
 
 // Extracts both models into the staging directory and checks them there.
 // Returns the staged paths in the order of MODEL_FILES; the caller owns the
@@ -555,8 +723,6 @@ async function stageModels(zipPath: string): Promise<string[]> {
   return staged
 }
 
-const describeError = (err: unknown): string => (err instanceof Error ? err.message : String(err))
-
 // Moves the staged pair over the live one. The sessions still mapping the
 // old files are released first — on Windows a mapped model cannot be
 // replaced at all — and every live file is parked as `.previous` until both
@@ -567,13 +733,25 @@ async function activateModels(staged: string[]): Promise<void> {
   weightsSwapping = new Promise<void>(resolve => { finishSwap = resolve })
   try {
     await retireSessions()
+    // A retried swap starts from the installed pair, never from the remains
+    // of the last one: whatever is still parked goes back first (see
+    // recoverInterruptedModelSwap), while the pair staged for this swap
+    // stays where it is. Parked files that would not go back end the swap
+    // here, with the directory as it is — the log says why the move failed.
+    recoverInterruptedModelSwap({ keepStaging: true })
+    if (MODEL_FILES.some(file => fs.existsSync(modelPath(file) + PREVIOUS_SUFFIX))) {
+      throw new Error('the weights parked by an interrupted swap could not be put back; they are left as they are, see the log')
+    }
+    // And a half pair on disk — one file deleted by hand, or the one file an
+    // interrupted first install had moved in — is of no use to the engine and
+    // would make that recovery ambiguous, so the swap starts from nothing
+    // instead.
+    if (!hasModels()) for (const file of MODEL_FILES) fs.rmSync(modelPath(file), { force: true })
     const live = MODEL_FILES.map(file => modelPath(file))
     const parked: number[] = []
     const movedIn: number[] = []
     try {
       for (let index = 0; index < live.length; index += 1) {
-        // A parked file left behind by a crash in an earlier swap.
-        fs.rmSync(live[index] + PREVIOUS_SUFFIX, { force: true })
         if (fs.existsSync(live[index])) {
           fs.renameSync(live[index], live[index] + PREVIOUS_SUFFIX)
           parked.push(index)
@@ -607,11 +785,21 @@ async function downloadModels(): Promise<void> {
   ensureDataDir()
   fs.mkdirSync(MODELS_DIR, { recursive: true })
   const zipPath = path.join(MODELS_DIR, 'buffalo_l.zip')
+  // A malformed pin stops the download before a single request — no source
+  // can pass it — and names the variable to fix.
+  let expected: ExpectedPackage
+  try {
+    expected = expectedPackage()
+  } catch (err) {
+    setModelState('error', { error: describeError(err), receivedBytes: 0, totalBytes: 0 })
+    throw err
+  }
   setModelState('downloading', { receivedBytes: 0, totalBytes: 0 })
   let lastError: Error | null = null
   for (let attempt = 1; attempt <= MODEL_DOWNLOAD_ATTEMPTS; attempt++) {
     try {
-      const received = await downloadArchive(zipPath)
+      const delivered = await downloadArchive(zipPath, expected)
+      await verifyPackage(zipPath, expected, delivered.sha256, delivered.source)
       // The archive has done its job once both entries are staged.
       const staged = await stageModels(zipPath)
       fs.rmSync(zipPath, { force: true })
@@ -622,7 +810,7 @@ async function downloadModels(): Promise<void> {
         throw new DownloadError(`the new weights could not be activated — ${describeError(err)}`, false)
       }
       fs.rmSync(STAGING_DIR, { recursive: true, force: true })
-      setModelState('ready', { receivedBytes: received, totalBytes: received })
+      setModelState('ready', { receivedBytes: delivered.received, totalBytes: delivered.received })
       return
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err))
@@ -644,7 +832,7 @@ async function downloadModels(): Promise<void> {
   }
   setModelState('error', {
     error: `${lastError?.message ?? 'model download failed'}`
-      + ' Set VIDEOVAULT_MODEL_URL to a reachable mirror, or import buffalo_l.zip from disk (Settings → Face engine → Import model zip).',
+      + ' Set VIDEOVAULT_MODEL_URL to a reachable https mirror, or import buffalo_l.zip from disk (Settings → Face engine → Import model zip).',
     receivedBytes: 0,
     totalBytes: 0,
   })
@@ -673,6 +861,11 @@ export async function importModelPackage(zipPath: string): Promise<void> {
   const completeBefore = hasModels()
   writer = (async () => {
     try {
+      // Pinned like a download: an archive fetched by hand is a mirror all
+      // the same, and the checks on the entries vouch only for the package's
+      // own word about itself.
+      const expected = expectedPackage()
+      await verifyPackage(zipPath, expected, await sha256OfFile(zipPath), zipPath)
       await activateModels(await stageModels(zipPath))
     } finally {
       fs.rmSync(STAGING_DIR, { recursive: true, force: true })
@@ -763,16 +956,26 @@ let inferenceInFlight = 0
 
 // Settings-driven override of the inference thread cap (null = auto). The face
 // pipeline applies the persisted value at startup. The sessions capture
-// intraOpNumThreads when they are created, so changing the cap drops them and
-// lets the next job rebuild with the new value.
+// intraOpNumThreads when they are created, so changing the cap retires them
+// and lets the next job rebuild with the new value.
 let threadOverride: number | null = null
 
 export function setFaceInferenceThreads(threads: number | null): void {
   const next = threads === null || !Number.isInteger(threads) || threads < 1 ? null : threads
   if (next === threadOverride) return
   threadOverride = next
-  sessions = null
-  sessionsPromise = null
+  // The same retirement a weight swap performs, and for the same reason. A
+  // session that is only dropped keeps its model file mapped until it is
+  // released, and on Windows a mapped file cannot be renamed: the next import
+  // or re-download would then fail at the swap with nothing left to release,
+  // and only a restart cleared it. Retiring also covers a load still under
+  // way — it waits for the pair that load produces and releases that, where
+  // dropping the reference used to let the load's own completion put the old
+  // pair back. The caller does not wait: the next detection asks for the
+  // sessions and finds them gone.
+  void retireSessions().catch(err => {
+    console.error('[face-engine] releasing the sessions after a thread change failed:', describeError(err))
+  })
 }
 
 // Inference thread cap — the core-side sibling of the ffmpeg pool's background
@@ -812,18 +1015,31 @@ async function loadSessions(): Promise<Sessions> {
 // nobody left to release it — and a running detection is given time to
 // finish: released under it, that frame's detection throws, and the pipeline
 // skips a frame whose detection throws.
-async function retireSessions(): Promise<void> {
-  if (sessionsPromise) {
-    try { await sessionsPromise } catch { /* the load failed; nothing to release */ }
+// One retirement at a time: a weight swap and a thread change can both call
+// for one, and the swap must not reach its renames while a release is still
+// under way. A second call waits for the first, then finds nothing — or the
+// pair loaded meanwhile — and acts on that.
+let retiring: Promise<void> | null = null
+
+function retireSessions(): Promise<void> {
+  const run = async (): Promise<void> => {
+    if (sessionsPromise) {
+      try { await sessionsPromise } catch { /* the load failed; nothing to release */ }
+    }
+    const retired = sessions
+    sessions = null
+    sessionsPromise = null
+    const deadline = Date.now() + SWAP_DRAIN_MS
+    while (inferenceInFlight > 0 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20))
+    if (inferenceInFlight > 0) console.warn(`[face-engine] a detection is still running after ${SWAP_DRAIN_MS / 1000}s; releasing the sessions anyway`)
+    if (!retired) return
+    await Promise.all([retired.detect.release(), retired.recognize.release()])
   }
-  const retired = sessions
-  sessions = null
-  sessionsPromise = null
-  const deadline = Date.now() + SWAP_DRAIN_MS
-  while (inferenceInFlight > 0 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20))
-  if (inferenceInFlight > 0) console.warn(`[face-engine] a detection is still running after ${SWAP_DRAIN_MS / 1000}s; replacing the weights anyway`)
-  if (!retired) return
-  await Promise.all([retired.detect.release(), retired.recognize.release()])
+  const settled = (retiring ? retiring.then(run, run) : run()).finally(() => {
+    if (retiring === settled) retiring = null
+  })
+  retiring = settled
+  return settled
 }
 
 async function getSessions(): Promise<Sessions | null> {
@@ -848,7 +1064,8 @@ async function getSessions(): Promise<Sessions | null> {
     }
     if (sessions) return sessions
     // The sessions just awaited were retired while loading — the weights were
-    // replaced underneath. Go around for the new pair.
+    // replaced, or the thread cap changed, underneath. Go around for the new
+    // pair.
   }
 }
 

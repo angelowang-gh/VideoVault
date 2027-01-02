@@ -140,7 +140,7 @@ VideoVault 是一个基于 Web 的本地视频库管理应用。它扫描你指�
 
 4.  打开浏览器访问 <http://localhost:5173>。后端默认监听 `3001`，开发时由 Vite 代理 API 请求。
 
-FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里：首次启用人脸功能时，服务端按顺序尝试下载 insightface 官方发布包（`deepinsight/insightface` v0.7 的 `buffalo_l.zip`，263 MiB）：先走 GitHub API 资产端点（`api.github.com` 及其资产 CDN 在 github.com 直链不可达的网络里通常仍可达），再走 release 页直链，最后是 `VIDEOVAULT_MODEL_URL` 指定的镜像地址。解压出的 `det_10g.onnx` 与 `w600k_r50.onnx`（约 16 MB + 166 MB）落在 `data/models/`，下载完成前「人物整理」会显示 missing。拿不到模型有三条路：自动下载（上面三个来源按顺序尝试，支持 `HTTPS_PROXY`）；设置 → Face Recognition Engine → 「Import zip」，从服务端磁盘浏览导入已下载好的 `buffalo_l.zip`；或手动把两个 `.onnx` 文件放进 `data/models/`。后端以启动工作目录下的 `data/` 保存运行数据，请始终从项目根目录启动。
+FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里：首次启用人脸功能时，服务端按顺序尝试下载 insightface 官方发布包（`deepinsight/insightface` v0.7 的 `buffalo_l.zip`，275 MiB）：先走 GitHub API 资产端点（`api.github.com` 及其资产 CDN 在 github.com 直链不可达的网络里通常仍可达），再走 release 页直链，最后是 `VIDEOVAULT_MODEL_URL` 指定的镜像地址。无论来自哪个源，也无论是手动导入的压缩包，都要与官方包的 SHA-256 逐字节相符（或与 `VIDEOVAULT_MODEL_SHA256` 指定的指纹相符）；镜像地址必须是 `https://`，明文 `http://` 只接受回环或内网地址。解压出的 `det_10g.onnx` 与 `w600k_r50.onnx`（约 16 MB + 166 MB）落在 `data/models/`，下载完成前「人物整理」会显示 missing。拿不到模型有三条路：自动下载（上面三个来源按顺序尝试，支持 `HTTPS_PROXY`）；设置 → Face Recognition Engine → 「Import zip」，从服务端磁盘浏览导入已下载好的 `buffalo_l.zip`；或手动把两个 `.onnx` 文件放进 `data/models/`。后端以启动工作目录下的 `data/` 保存运行数据，请始终从项目根目录启动。
 
 #### 生产运行
 
@@ -229,7 +229,8 @@ FFmpeg 由依赖提供，无需安装系统 FFmpeg。人脸模型不在仓库里
 | `VIDEOVAULT_OPENSUBTITLES_API_KEY` | 未设置 | OpenSubtitles API Key；设置后在播放器字幕菜单启用在线搜索/下载，留空则隐藏 |
 | `VIDEOVAULT_OPENSUBTITLES_USER_AGENT` | `VideoVault` | 请求 OpenSubtitles 时发送的 User-Agent（其 API 要求可识别标识） |
 | `HTTPS_PROXY` / `NO_PROXY` | 未设置 | 人脸模型与更新检查遵循标准代理变量 |
-| `VIDEOVAULT_MODEL_URL` | 未设置 | 人脸模型的自定义下载地址（镜像）；排在内置两个来源之后尝试，供内网或特殊网络使用 |
+| `VIDEOVAULT_MODEL_URL` | 未设置 | 人脸模型包的自定义下载地址（镜像）；排在内置两个来源之后尝试，供内网或特殊网络使用。必须是 `https://`（明文 `http://` 仅限回环或内网地址），且必须逐字节提供官方包 |
+| `VIDEOVAULT_MODEL_SHA256` | 未设置 | 替换人脸模型包的官方 SHA-256 校验值（下载与导入同样生效）。只在你确信某个自行准备的包时设置：64 位十六进制摘要 |
 | `VIDEOVAULT_UPDATE_CHECK` | 启用 | 设为 `0` 关闭设置 →「关于」的手动检查更新（只在点击时请求 Gitee 发布接口） |
 
 #### 使用说明

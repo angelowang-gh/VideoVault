@@ -30,9 +30,55 @@
   duration, error cause — stays diagnosable, on all three sinks. The
   diagnostics bundle keeps its own, independent pass, so log files written
   before this change are scrubbed again on export (`07ff2a2`).
+- **The face model package is pinned to the official bytes, and a mirror has
+  to be HTTPS.** `buffalo_l.zip` decides which ONNX graphs the server loads,
+  and nothing checked which package arrived: the entry checks compare each
+  file against the zip's own directory record, which any package states about
+  itself. A mirror named in `VIDEOVAULT_MODEL_URL` — or a redirect on the way
+  to one — could put any graphs in front of the host, and so could an archive
+  picked by hand in "Import zip". Every source, and every import, now has to
+  hash to the SHA-256 of the official v0.7 asset (`80ffe37d…b0ca2f`,
+  288,621,354 bytes). The digest is taken while the download streams and
+  compared once the file has proved to be a readable archive, so a zip cut
+  short keeps its retry; a source that advertises another size is turned
+  away before a byte is stored. `VIDEOVAULT_MODEL_SHA256` names a different
+  digest for a package an operator vouches for, and anything but 64 hex
+  digits stops the download before a request. `VIDEOVAULT_MODEL_URL` and
+  every redirect hop must be `https:`; plain `http:` is admitted only on a
+  loopback or private address. The digest was taken from the asset the release
+  host serves — the package downloaded whole from its CDN and hashed — and
+  matches the digests public copies of the same bytes record.
 
 ### Fixed
 
+- **A subtitle upload that outlives its video no longer overwrites the next
+  video's track list.** Uploading a sidecar for one video and moving on to
+  the next left the upload running with no guard for the switch: when it
+  finished it fetched the previous video's tracks and put them on the new
+  video's list, and the new video's Upload button stayed disabled until it
+  did. The upload now carries the generation check the online search already
+  had — the toast still reports the file that was saved, because it was; the
+  track list and the button belong to the video on screen.
+- **Changing the face inference thread cap no longer leaves the old sessions
+  mapped to their files.** The setting only dropped the references. The two
+  ONNX sessions stayed alive with the model files mapped, and on Windows a
+  mapped file cannot be renamed, so a model import or re-download that
+  followed failed at the swap, could not be retried, and only a restart
+  cleared it. The cap change now goes through the retirement a weight swap
+  performs: the pair is released, a pair that a load still under way produces
+  is released too instead of resurfacing with the old cap, and a swap that
+  starts while that release runs waits for it.
+- **A model swap that is interrupted no longer costs the installed weights.**
+  Replacing the models parks the installed files as `.previous` and moves the
+  new pair in. A process killed in between left them parked, the models were
+  reported missing, and the next swap deleted the parked files as leftovers —
+  the good pair was gone. At start, and before every swap, the parked files
+  go back over what stands in their place; if every new file had already
+  moved in, the new pair stays and only the parked files go. The staging area
+  of a swap or an extraction that never finished is dropped, a half-written
+  entry looking exactly like a whole one. A retried swap that cannot put a
+  parked file back refuses to start rather than touch anything, and no swap
+  starts from a half pair.
 - **Opening a video no longer waits for its screenshots, and one set costs
   one FFmpeg process instead of thirty-six.** The player asks the host for a
   video's 36 preview frames through one request that used to generate them
@@ -279,6 +325,26 @@
 
 ### Tests
 
+- **The model download suite pins the package, the source rule, the recovery
+  after an interrupted swap and the thread-change retirement
+  (`server/core/face-engine.download.test.cjs`, 24 → 46 cases).** Its fixture
+  names each case's own stand-in for the official package, the way an operator
+  would pin one. A package with the right entries and the wrong bytes is
+  refused once, by digest; a malformed pin stops before a request; a source
+  advertising another size is refused before a byte is stored; a zip cut
+  short is still retried although its digest fails too. Plain HTTP is refused
+  outside the loopback and private ranges and admitted inside them, at every
+  redirect hop as well. A restart puts parked files back, keeps a pair that
+  had moved in whole and drops a staging area that never finished; a swap
+  retried after its rollback failed still has the parked file to restore, and
+  refuses to start while the fault blocks that restore. A thread change
+  releases the loaded pair, releases the pair a load still under way
+  produces, and a swap that starts during that release waits for it. The
+  subtitle hook has four cases for an upload that outlives its video
+  (`use-player-subtitles.test.tsx`): a late finish, a late failure, a track
+  refresh still in flight at the switch, and a stale upload ending while the
+  new video's own upload is running. Each guard is killed by its own
+  mutation — 21 across the two files.
 - **The scene upgrader has its own integration suite
   (`server/integration/scene-upgrade.test.cjs`), with the upgrader on.** A
   capture is held past the worker's turn: no scene pass may run on top of it.

@@ -92,10 +92,20 @@ export function usePlayerSubtitles({ videoId, offlineTracks, isOfflinePlayback, 
     if (autoId && autoId !== subtitleId) setSubtitleId(autoId)
   }, [playbackTracks, videoId, defaultLanguage, subtitleId])
 
+  // The player page outlives the video it shows: moving to the next episode
+  // rerenders this hook instead of remounting it. Every upload and online
+  // request is sent for the video that was open when it started, so each one
+  // remembers this counter and drops its own answer once the video has moved
+  // on — a late response for the previous video must neither refill the menu
+  // nor overwrite the new video's track list. The effect below ticks it.
+  const generationRef = useRef(0)
+
   const [uploadingSubtitle, setUploadingSubtitle] = useState(false)
   const subtitleUploadRef = useRef<HTMLInputElement>(null)
   const uploadSubtitle = async (file: File) => {
     if (!videoId) return
+    const generation = generationRef.current
+    const isCurrent = () => generation === generationRef.current
     setUploadingSubtitle(true)
     try {
       const contentBase64 = await new Promise<string>((resolve, reject) => {
@@ -105,12 +115,20 @@ export function usePlayerSubtitles({ videoId, offlineTracks, isOfflinePlayback, 
         reader.readAsDataURL(file)
       })
       const result = await api.uploadSubtitle(videoId, { filename: file.name, contentBase64 })
+      // The request named the video it was started for, so the file landed
+      // next to that video whatever is on screen by now and the toast below
+      // stays true. The track list describes the current video, so an upload
+      // that outlived its video only reports, nothing more.
       toast(`Subtitle saved as ${result.filename}`)
-      api.getPlaybackTracks(videoId).then(tracks => setPlaybackTracks(tracks)).catch(() => {})
+      if (!isCurrent()) return
+      api.getPlaybackTracks(videoId).then(tracks => { if (isCurrent()) setPlaybackTracks(tracks) }).catch(() => {})
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Subtitle upload failed', 'error')
     } finally {
-      setUploadingSubtitle(false)
+      // A new video starts with the button free (the effect below), and an
+      // upload it is running itself keeps it busy: a stale upload must not
+      // speak to either.
+      if (isCurrent()) setUploadingSubtitle(false)
     }
   }
 
@@ -124,13 +142,6 @@ export function usePlayerSubtitles({ videoId, offlineTracks, isOfflinePlayback, 
   const [onlineError, setOnlineError] = useState<string | null>(null)
   const [onlineDownloading, setOnlineDownloading] = useState<number | null>(null)
 
-  // The player page outlives the video it shows: moving to the next episode
-  // rerenders this hook instead of remounting it. Each online request is sent
-  // for the video that was open when it started, so it remembers this counter
-  // and drops its own answer once the video has moved on — a late response for
-  // the previous video must neither refill the menu nor overwrite the new
-  // video's track list. The effect below ticks it.
-  const generationRef = useRef(0)
   // Searches for one video can overlap — the menu disables the button while
   // one runs, but the hook does not lean on that. Only the latest search may
   // write the results panel, and each start ticks this counter. Downloads do
@@ -143,6 +154,7 @@ export function usePlayerSubtitles({ videoId, offlineTracks, isOfflinePlayback, 
   // once their operation has gone stale.
   useEffect(() => {
     generationRef.current += 1
+    setUploadingSubtitle(false)
     setOnlineResults(null)
     setOnlineSearching(false)
     setOnlineError(null)

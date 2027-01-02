@@ -113,13 +113,16 @@ The check only reads source files: it does not modify the database, and it never
 - Windows is the primary target (Explorer reveal, recycle bin).
 - `ffmpeg-static` supplies the FFmpeg binary; hardware encoders are probed at runtime.
 - Face models are loaded by `onnxruntime-node` on the server. The weights
-  (`buffalo_l.zip`, 263 MiB) are not in the repository: on first use the
+  (`buffalo_l.zip`, 275 MiB) are not in the repository: on first use the
   server downloads them, trying the GitHub API asset endpoint first (its
   host and CDN answer on networks where plain github.com does not), then the
-  release-page link, then `VIDEOVAULT_MODEL_URL` as a mirror. If no route
-  works, import the archive from disk in Settings → Face Recognition Engine →
-  "Import zip", or drop the extracted `.onnx` files into `data/models/`
-  (about 16 MB + 166 MB) by hand.
+  release-page link, then `VIDEOVAULT_MODEL_URL` as a mirror. Every source —
+  and every archive imported by hand — has to hash to the official package's
+  SHA-256 (or to the digest named in `VIDEOVAULT_MODEL_SHA256`), and a mirror
+  has to be `https://`, plain `http://` only on a loopback or private
+  address. If no route works, import the archive from disk in Settings →
+  Face Recognition Engine → "Import zip", or drop the extracted `.onnx`
+  files into `data/models/` (about 16 MB + 166 MB) by hand.
 
 ## Quick start
 
@@ -221,7 +224,8 @@ The server does **not** read `.env` automatically; export variables in the shell
 | `VIDEOVAULT_OPENSUBTITLES_API_KEY` | unset | OpenSubtitles API key; enables online subtitle search/download in the player (hidden when empty) |
 | `VIDEOVAULT_OPENSUBTITLES_USER_AGENT` | `VideoVault` | User-Agent sent to OpenSubtitles (their API requires an identifying one) |
 | `HTTPS_PROXY` / `NO_PROXY` | unset | The face model download and the update check honour the standard proxy variables |
-| `VIDEOVAULT_MODEL_URL` | unset | Custom (mirror) download URL for the face model; tried after the two built-in sources, for intranets and restrictive networks |
+| `VIDEOVAULT_MODEL_URL` | unset | Custom (mirror) download URL for the face model package; tried after the two built-in sources, for intranets and restrictive networks. Must be `https://` — plain `http://` only on a loopback or private address — and must serve the official package byte for byte |
+| `VIDEOVAULT_MODEL_SHA256` | unset | Replaces the official SHA-256 the face model package is checked against (downloads and imports alike). Set it only to install a package of your own that you vouch for: a 64-digit digest |
 | `VIDEOVAULT_UPDATE_CHECK` | on | `0` hides the manual update button in Settings → About (which only calls the Gitee release API when clicked) |
 
 

@@ -5,6 +5,7 @@
 // no onnx runtime, ffmpeg job or model download is involved.
 
 const assert = require('node:assert/strict')
+const crypto = require('node:crypto')
 const fs = require('node:fs')
 const http = require('node:http')
 const { createRequire } = require('node:module')
@@ -32,7 +33,7 @@ async function startServer(tempRoot, options = {}) {
     cwd: { value: () => tempRoot },
     // The interval tick must stay a no-op in tests: no library scan bursts and
     // above all no accidental model download from the network.
-    env: { value: { ...process.env, VIDEOVAULT_FACE_PIPELINE: '0' } },
+    env: { value: { ...process.env, VIDEOVAULT_FACE_PIPELINE: '0', ...(options.env || {}) } },
   })
   const module = { exports: {} }
   vm.runInNewContext(compiledServer, {
@@ -627,18 +628,28 @@ test('pose metrics measure frontal geometry, sharpness measures detail', async t
 })
 
 // The import endpoint is the no-GitHub route to the weights: a buffalo_l.zip
-// fetched elsewhere, handed over as a path. Same entry checks as the download
-// path, and a foreign archive must leave data/models empty — a half-populated
-// models directory would read as "ready" and ship broken inference.
+// fetched elsewhere, handed over as a path. The package is pinned like a
+// download — here to the digest of the archive this test built, the way an
+// operator pins one — so a foreign archive is refused before anything is
+// staged and data/models stays empty: a half-populated models directory would
+// read as "ready" and ship broken inference. (The entry checks behind the
+// pin have their own suite: server/core/face-engine.download.test.cjs.)
 test('model-import validates its path, refuses a foreign archive and imports the real thing', async t => {
   const tempRoot = makeTempRoot()
-  const f = await startServer(tempRoot, { quietLogs: true })
+  const AdmZip = projectRequire('adm-zip')
+  const archivePath = path.join(tempRoot, 'buffalo_l.zip')
+  const good = new AdmZip()
+  good.addFile('det_10g.onnx', Buffer.alloc(2 * 1024 * 1024, 1))
+  good.addFile('w600k_r50.onnx', Buffer.alloc(2 * 1024 * 1024, 2))
+  const goodBytes = good.toBuffer()
+  const f = await startServer(tempRoot, {
+    quietLogs: true,
+    env: { VIDEOVAULT_MODEL_SHA256: crypto.createHash('sha256').update(goodBytes).digest('hex') },
+  })
   t.after(async () => {
     await f.stop()
     fs.rmSync(tempRoot, { recursive: true, force: true })
   })
-  const AdmZip = projectRequire('adm-zip')
-  const archivePath = path.join(tempRoot, 'buffalo_l.zip')
 
   const empty = await f.request('POST', '/api/faces/engine/model-import', {})
   assert.equal(empty.status, 400)
@@ -652,13 +663,10 @@ test('model-import validates its path, refuses a foreign archive and imports the
   foreign.writeZip(archivePath)
   const refused = await f.request('POST', '/api/faces/engine/model-import', { path: archivePath })
   assert.equal(refused.status, 400)
-  assert.match(refused.body.error, /missing det_10g\.onnx/)
+  assert.match(refused.body.error, /SHA-256 is [0-9a-f]{64}, not the expected/)
   assert.equal(fs.existsSync(path.join(tempRoot, 'data', 'models', 'det_10g.onnx')), false)
 
-  const good = new AdmZip()
-  good.addFile('det_10g.onnx', Buffer.alloc(2 * 1024 * 1024, 1))
-  good.addFile('w600k_r50.onnx', Buffer.alloc(2 * 1024 * 1024, 2))
-  good.writeZip(archivePath)
+  fs.writeFileSync(archivePath, goodBytes)
   const imported = await f.request('POST', '/api/faces/engine/model-import', { path: archivePath })
   assert.equal(imported.status, 200)
   assert.equal(imported.body.data.model.state, 'ready')

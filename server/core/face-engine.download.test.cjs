@@ -1,12 +1,14 @@
 'use strict'
 
 // Fault paths of the one network download the server performs, and what both
-// install paths (download, import) share once the archive is on disk. The
-// transport (http/https request), the clock, the data directory, the file
-// system and onnxruntime are all replaced, so retries, failure
-// classification, .part cleanup, concurrent joins, staged activation and the
-// session hand-over are exercised without touching GitHub, waiting five
-// seconds per retry or loading a real model.
+// install paths (download, import) share once the archive is on disk: the
+// package pin and the rule on where a package may come from, retries and
+// failure classification, .part cleanup, concurrent joins, staged activation,
+// the recovery after an interrupted swap and the session hand-over — at a
+// weight swap and at a thread change. The transport (http/https request), the
+// clock, the data directory, the file system and onnxruntime are all
+// replaced, so none of it touches GitHub, waits five seconds per retry or
+// loads a real model.
 
 const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
@@ -36,13 +38,22 @@ function modelArchive() {
 }
 
 // Both entries, each a run of one byte, so which package a file on disk came
-// from is a single look at its first byte.
+// from is a single look at its first byte. Memoized: adm-zip stamps every
+// entry with the current time, so two calls with the same arguments would
+// produce different bytes and different digests — a fixture that pins one
+// call and writes another would only agree when both ran within the same
+// second, which made the swap cases a coin flip.
+const packageOfCache = new Map()
 function packageOf(detectorByte, recognizerByte, mib = 1) {
-  const zip = new AdmZip()
-  zip.addFile('det_10g.onnx', Buffer.alloc(mib * 1024 * 1024 + 1, detectorByte))
-  // The release package nests its files under buffalo_l/.
-  zip.addFile('buffalo_l/w600k_r50.onnx', Buffer.alloc(mib * 1024 * 1024 + 2, recognizerByte))
-  return zip.toBuffer()
+  const key = `${detectorByte}:${recognizerByte}:${mib}`
+  if (!packageOfCache.has(key)) {
+    const zip = new AdmZip()
+    zip.addFile('det_10g.onnx', Buffer.alloc(mib * 1024 * 1024 + 1, detectorByte))
+    // The release package nests its files under buffalo_l/.
+    zip.addFile('buffalo_l/w600k_r50.onnx', Buffer.alloc(mib * 1024 * 1024 + 2, recognizerByte))
+    packageOfCache.set(key, zip.toBuffer())
+  }
+  return packageOfCache.get(key)
 }
 
 // A zip writer for the shapes adm-zip never produces: data descriptors,
@@ -107,12 +118,14 @@ const FAKE_ORT = `
 'use strict'
 const crypto = require('node:crypto')
 const fs = require('node:fs')
-const state = { created: [], released: [], runsEntered: 0, releasesEntered: 0, holdRuns: null, holdRelease: null }
+const state = { created: [], released: [], runsEntered: 0, releasesEntered: 0, createsEntered: 0, holdRuns: null, holdRelease: null, holdCreate: null }
 class Tensor {
   constructor(type, data, dims) { this.type = type; this.data = data; this.dims = dims }
 }
 const InferenceSession = {
   async create(modelPath, options) {
+    state.createsEntered += 1
+    if (state.holdCreate) await state.holdCreate
     state.created.push({ modelPath, options, head: crypto.createHash('sha256').update(fs.readFileSync(modelPath)).digest('hex') })
     return {
       // No outputs at all: the engine decodes that as "no faces" and returns.
@@ -125,9 +138,23 @@ const InferenceSession = {
 module.exports = { InferenceSession, Tensor, __state: state }
 `
 
+const sha256 = bytes => crypto.createHash('sha256').update(bytes).digest('hex')
+
+// The engine under test, bundled once for every fixture.
+let engineBundle = null
+function bundleEngine() {
+  engineBundle ??= esbuild.buildSync({
+    entryPoints: [path.join(__dirname, 'face-engine.ts')],
+    bundle: true, platform: 'node', format: 'cjs', target: 'es2022',
+    packages: 'external', write: false, logLevel: 'silent',
+  }).outputFiles[0].text
+  return engineBundle
+}
+
 // A request emitter just rich enough for requestOnce: setTimeout, error and a
-// response callback. The two hard-coded GitHub sources always fail; the custom
-// VIDEOVAULT_MODEL_URL is the one every case drives.
+// response callback. The two hard-coded GitHub sources always fail, by host
+// and whatever the scheme; the custom VIDEOVAULT_MODEL_URL is the one every
+// case drives, and so is anything a case's mirror redirects to.
 function transportFor(respond) {
   const urls = []
   const headers = []
@@ -143,7 +170,9 @@ function transportFor(respond) {
         void (async () => {
           // The two hard-coded GitHub addresses are unreachable here as a
           // plain 404: non-retryable, so they cannot keep a test retrying.
-          const spec = url.startsWith('https://')
+          const host = new URL(url).hostname
+          const builtin = ['api.github.com', 'github.com'].includes(host)
+          const spec = builtin
             ? { status: 404, body: Buffer.alloc(0) }
             : await respond(url, urls.filter(entry => entry === url).length)
           if (spec.error) { req.emit('error', new Error(spec.error)); return }
@@ -170,11 +199,7 @@ function fixture(t, respond, options = {}) {
     fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'fixture', version: options.packageVersion }))
   }
   const { transport, urls, headers } = transportFor(respond)
-  const bundled = esbuild.buildSync({
-    entryPoints: [path.join(__dirname, 'face-engine.ts')],
-    bundle: true, platform: 'node', format: 'cjs', target: 'es2022',
-    packages: 'external', write: false, logLevel: 'silent',
-  }).outputFiles[0].text
+  const bundled = bundleEngine()
   // The stand-in runtime sits where the engine's lazy require resolves from:
   // its own file name is placed under the temp root, so `onnxruntime-node`
   // is found in the fake node_modules there and nowhere else.
@@ -191,15 +216,31 @@ function fixture(t, respond, options = {}) {
     if (id === 'tls' || id === 'node:tls') return { connect: () => { throw new Error('no TLS in tests') } }
     const builtin = id.replace(/^node:/, '')
     if (builtin === 'fs') return bundledFs
-    if (['path', 'stream', 'url', 'events', 'os', 'module'].includes(builtin)) return require(`node:${builtin}`)
+    if (['path', 'stream', 'url', 'events', 'os', 'module', 'crypto', 'net'].includes(builtin)) return require(`node:${builtin}`)
     if (builtin === 'stream/promises') return streamPromises
     return projectRequire(id)
   }
   // Empty proxy env: the tunnel branch belongs to a different test seam.
   const env = { ...process.env }
-  for (const key of ['https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY', 'no_proxy', 'NO_PROXY']) delete env[key]
+  for (const key of ['https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY', 'no_proxy', 'NO_PROXY',
+    'VIDEOVAULT_MODEL_URL', 'VIDEOVAULT_MODEL_SHA256', 'VIDEOVAULT_FACE_THREADS']) delete env[key]
   env.VIDEOVAULT_DATA_DIR = path.join(root, 'data')
-  env.VIDEOVAULT_MODEL_URL = 'http://model.test/buffalo_l.zip'
+  // A mirror on a private address: the one shape of plain HTTP the engine
+  // admits, so every case can drive its source through the fake transport.
+  env.VIDEOVAULT_MODEL_URL = options.modelUrl ?? 'http://192.168.1.20/buffalo_l.zip'
+  const modelsDir = path.join(root, 'data', 'models')
+  const stagingDir = `${modelsDir}.staging`
+  // The engine installs only the package whose SHA-256 it expects: the
+  // official release's, which no case here can serve. A case names its own
+  // stand-in for it, exactly as an operator pins a package they vouch for
+  // (`package`, or `sha256` for the literal variable); `pin` does the same
+  // later, for a case that moves on to another package.
+  const pin = bytes => { env.VIDEOVAULT_MODEL_SHA256 = sha256(bytes) }
+  if (options.package) pin(options.package)
+  if (options.sha256 !== undefined) env.VIDEOVAULT_MODEL_SHA256 = options.sha256
+  // A models directory left by a swap that never finished, planted before
+  // the engine loads and its start-up recovery runs.
+  if (options.beforeLoad) options.beforeLoad({ modelsDir, stagingDir })
   // The retry delay is a no-op by default: this suite is about which attempts
   // happen. The swap drain is real time, so tests that hold a detection
   // running pass realTimers and never touch the retry path.
@@ -216,8 +257,6 @@ function fixture(t, respond, options = {}) {
   const api = module.exports
   // The same module instance the engine under test loads.
   const ort = projectRequire(path.join(ortDir, 'index.js')).__state
-  const modelsDir = path.join(root, 'data', 'models')
-  const stagingDir = `${modelsDir}.staging`
   // Anything in or beside the models directory that is not an installed
   // weight: a .part, an archive, the staging area or a swapped-out .previous.
   const leftovers = () => [
@@ -232,20 +271,35 @@ function fixture(t, respond, options = {}) {
     const bytes = fs.readFileSync(target)
     return { head: bytes[0], size: bytes.length, sha: crypto.createHash('sha256').update(bytes).digest('hex') }
   })
-  return { api, urls, headers, modelsDir, stagingDir, root, leftovers, ort, installed }
+  return { api, urls, headers, modelsDir, stagingDir, root, leftovers, ort, installed, pin }
 }
 
-// Polls from the outer realm, whose timers are always real.
+// Polls from the outer realm, whose timers are always real. Returns what it
+// saw — `quiet` — rather than failing, so that the assertion which follows is
+// the one that names the miss.
 async function until(predicate, what) {
   for (let step = 0; step < 500 && !predicate(); step += 1) await new Promise(resolve => setTimeout(resolve, 10))
   assert.ok(predicate(), `timed out waiting for ${what}`)
+}
+
+// Waits until `predicate` holds or `ms` has passed, whichever comes first.
+async function quiet(predicate, ms = 300) {
+  for (const end = Date.now() + ms; !predicate() && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 10))
+  return predicate()
+}
+
+// A model file whose whole content is one byte, so which package a file on
+// disk came from is a single look at it.
+function weight(dir, file, head) {
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, file), Buffer.alloc(1024 * 1024 + 1, head))
 }
 
 const detectNothing = api => api.getFaceEngine().detect(new Uint8Array(16), 1, 1)
 
 test('a successful download extracts both models, reports ready and keeps no archive', async t => {
   const zip = modelArchive()
-  const { api, urls, modelsDir, leftovers } = fixture(t, () => ({ body: zip }))
+  const { api, urls, modelsDir, leftovers } = fixture(t, () => ({ body: zip }), { package: zip })
   await api.ensureFaceModels()
 
   assert.equal(api.getFaceModelStatus().state, 'ready')
@@ -256,16 +310,17 @@ test('a successful download extracts both models, reports ready and keeps no arc
   assert.equal(urls.length, 3)
   assert.match(urls[0], /^https:\/\/api\.github\.com/)
   assert.match(urls[1], /^https:\/\/github\.com/)
-  assert.equal(urls[2], 'http://model.test/buffalo_l.zip')
+  assert.equal(urls[2], 'http://192.168.1.20/buffalo_l.zip')
 })
 
 test('a truncated archive is retried three times and leaves no .part behind', async t => {
   let seen = 0
   const { api, urls, leftovers } = fixture(t, () => {
     seen += 1
-    // Advertise more than is delivered: streamArchive must reject the short
-    // body and downloadModels must wipe the partial file before retrying.
-    return { headers: { 'content-length': String(4 * 1024 * 1024) }, body: Buffer.alloc(64 * 1024, 7) }
+    // Advertise the official size and deliver far less: streamArchive must
+    // reject the short body and downloadModels must wipe the partial file
+    // before retrying.
+    return { headers: { 'content-length': String(288621354) }, body: Buffer.alloc(64 * 1024, 7) }
   })
   await assert.rejects(api.ensureFaceModels(), /all model sources failed|download truncated/)
   assert.equal(urls.filter(url => url.startsWith('http://')).length, 3)
@@ -288,13 +343,14 @@ test('a non-retryable refusal stops after one attempt', async t => {
 // --- What a second download cannot fix ---
 // The transport did its job for these bodies: the byte count matches what was
 // advertised and the size floor is cleared. What is wrong is what the source
-// serves, and fetching it again brings back the same bytes — 263 MiB of them
+// serves, and fetching it again brings back the same bytes — 275 MiB of them
 // for the real package, three times over.
 
 test('a body that is not the model package is fetched once, not three times', async t => {
-  // An error page large enough to pass every transport check.
+  // An error page large enough to pass every transport check, with no length
+  // advertised — so nothing about it can be judged before its content is.
   const page = Buffer.alloc(2 * 1024 * 1024, 0x3c)
-  const { api, urls, leftovers } = fixture(t, () => ({ body: page }))
+  const { api, urls, leftovers } = fixture(t, () => ({ headers: {}, body: page }))
   await assert.rejects(api.ensureFaceModels(), /not a zip archive/)
   assert.equal(urls.filter(url => url.startsWith('http://')).length, 1)
   assert.deepEqual(leftovers(), [])
@@ -303,7 +359,9 @@ test('a body that is not the model package is fetched once, not three times', as
 
 test('a zip that is not the model package is fetched once as well', async t => {
   const other = craftZip([{ name: 'readme.txt', data: crypto.randomBytes(2 * 1024 * 1024) }])
-  const { api, urls, leftovers } = fixture(t, () => ({ body: other }))
+  // Pinned as a package of the operator's own, so that what refuses it is
+  // its content and not the digest.
+  const { api, urls, leftovers } = fixture(t, () => ({ body: other }), { package: other })
   await assert.rejects(api.ensureFaceModels(), /package is missing det_10g\.onnx/)
   assert.equal(urls.filter(url => url.startsWith('http://')).length, 1)
   assert.deepEqual(leftovers(), [])
@@ -315,11 +373,13 @@ test('a zip cut short with no Content-Length advertised is still retried', async
   // body is short — the length is not advertised, and half of a stored,
   // incompressible package clears the size floor — so the missing end
   // record is the only evidence, and a second download may well complete.
+  // The digest, which the half body fails as well, comes after that
+  // classification on purpose: a mismatch is never retried, a cut is.
   const whole = craftZip([
     { name: 'det_10g.onnx', method: 0, data: crypto.randomBytes(3 * 1024 * 1024) },
     { name: 'buffalo_l/w600k_r50.onnx', method: 0, data: crypto.randomBytes(3 * 1024 * 1024) },
   ])
-  const { api, urls } = fixture(t, () => ({ headers: {}, body: whole.subarray(0, whole.length / 2) }))
+  const { api, urls } = fixture(t, () => ({ headers: {}, body: whole.subarray(0, whole.length / 2) }), { package: whole })
   await assert.rejects(api.ensureFaceModels(), /not a zip archive/)
   assert.equal(urls.filter(url => url.startsWith('http://')).length, 3)
   assert.match(api.getFaceModelStatus().error, /not a zip archive/)
@@ -328,6 +388,9 @@ test('a zip cut short with no Content-Length advertised is still retried', async
 test('a package whose compressed data is damaged is fetched once too', async t => {
   // The directory stays honest; only the deflate stream is spoiled, and from
   // its first byte, so zlib itself rejects it before any record check runs.
+  // The archive is pinned as it stands — damaged and all — so that it is the
+  // extraction which refuses it. In transit, without a pin of its own, the
+  // digest would have refused the same bytes first.
   const data = crypto.randomBytes(2 * 1024 * 1024)
   const whole = craftZip([{ name: 'det_10g.onnx', data }])
   const dataStart = 30 + Buffer.byteLength('det_10g.onnx')
@@ -336,14 +399,140 @@ test('a package whose compressed data is damaged is fetched once too', async t =
   const compressed = whole.length - dataStart - 46 - Buffer.byteLength('det_10g.onnx') - 22
   assert.ok(compressed > 1024 * 1024, `the entry should compress poorly, got ${compressed} bytes`)
   Buffer.alloc(compressed, 0xff).copy(whole, dataStart)
-  const { api, urls } = fixture(t, () => ({ body: whole }))
+  const { api, urls } = fixture(t, () => ({ body: whole }), { package: whole })
   await assert.rejects(api.ensureFaceModels(), /corrupt zip archive: det_10g\.onnx could not be inflated/)
   assert.equal(urls.filter(url => url.startsWith('http://')).length, 1)
 })
 
+// --- The pin ---
+// A mirror — or a redirect on the way to one — gets to decide what the host
+// loads only if the package's bytes go unchecked. They do not: every source,
+// and every file picked by hand, has to hash to the official digest, or to
+// the one the operator names.
+
+test('a package that is not the pinned one is refused once, by name', async t => {
+  // Right shape, right entries, wrong bytes: only the digest can tell. No
+  // length is advertised, so the size cannot tell first.
+  const zip = modelArchive()
+  const { api, urls, installed, leftovers } = fixture(t, () => ({ headers: {}, body: zip }))
+  await assert.rejects(api.ensureFaceModels(), /192\.168\.1\.20\/buffalo_l\.zip: the package's SHA-256 is [0-9a-f]{64}, not the expected 80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f/)
+  assert.equal(urls.filter(url => url.startsWith('http://')).length, 1)
+  assert.deepEqual(installed(), [null, null])
+  assert.deepEqual(leftovers(), [])
+  assert.equal(api.getFaceModelStatus().state, 'error')
+  assert.match(api.getFaceModelStatus().error, /VIDEOVAULT_MODEL_SHA256/)
+})
+
+test('the operator can pin a package of their own', async t => {
+  const zip = modelArchive()
+  // Upper case, as an operator may well paste it.
+  const { api, installed } = fixture(t, () => ({ body: zip }), { sha256: sha256(zip).toUpperCase() })
+  await api.ensureFaceModels()
+  assert.equal(api.getFaceModelStatus().state, 'ready')
+  assert.ok(installed().every(Boolean))
+})
+
+test('a malformed pin stops the download before a single request', async t => {
+  const { api, urls } = fixture(t, () => ({ body: modelArchive() }), { sha256: 'trust-me' })
+  await assert.rejects(api.ensureFaceModels(), /VIDEOVAULT_MODEL_SHA256 must be a SHA-256 digest/)
+  assert.deepEqual(urls, [], 'no source was asked')
+  const status = api.getFaceModelStatus()
+  assert.equal(status.state, 'error')
+  assert.match(status.error, /VIDEOVAULT_MODEL_SHA256 must be a SHA-256 digest/)
+})
+
+test('a source advertising another size is refused before a byte is stored', async t => {
+  // What a mirror of a different package from the same release looks like.
+  // Stating its size is enough to turn it away; the digest would only get
+  // its say after the whole download.
+  const other = modelArchive()
+  const { api, urls, modelsDir, leftovers } = fixture(t, () => ({ headers: { 'content-length': String(275951529) }, body: other }))
+  await assert.rejects(api.ensureFaceModels(), /advertises 275951529 bytes; the official buffalo_l\.zip is 288621354 bytes/)
+  assert.equal(urls.filter(url => url.startsWith('http://')).length, 1)
+  assert.deepEqual(fs.readdirSync(modelsDir), [])
+  assert.deepEqual(leftovers(), [])
+})
+
+test('an import is pinned like a download', async t => {
+  const bytes = packageOf(0xaa, 0xbb)
+  const { api, root, installed, pin, stagingDir } = fixture(t, () => ({}))
+  const archive = path.join(root, 'buffalo_l.zip')
+  fs.writeFileSync(archive, bytes)
+
+  await assert.rejects(api.importModelPackage(archive), /SHA-256 is [0-9a-f]{64}, not the expected 80ffe37d/)
+  assert.deepEqual(installed(), [null, null])
+  assert.equal(fs.existsSync(stagingDir), false, 'nothing was staged for a package that is not the one expected')
+
+  pin(bytes)
+  await api.importModelPackage(archive)
+  assert.deepEqual(installed().map(file => file.head), [0xaa, 0xbb])
+})
+
+// --- Where a package may come from ---
+// Plain HTTP lets anyone on the path swap the package for another. The
+// custom source, and every hop a source redirects through, has to be HTTPS
+// unless the host is private to the machine or the LAN.
+
+const BUILTIN_REQUESTS = 2
+
+test('a mirror on plain HTTP outside the private ranges is refused without a request', async t => {
+  for (const modelUrl of ['http://mirror.example.com/buffalo_l.zip', 'http://172.32.0.5/buffalo_l.zip',
+    'http://192.169.0.5/buffalo_l.zip', 'http://localhost.example.com/buffalo_l.zip']) {
+    const { api, urls } = fixture(t, () => ({ body: modelArchive() }), { modelUrl })
+    await assert.rejects(api.ensureFaceModels(), /plain HTTP is not accepted for a model package source \(/, modelUrl)
+    assert.equal(urls.length, BUILTIN_REQUESTS, `${modelUrl}: only the two built-in sources were asked`)
+    assert.match(api.getFaceModelStatus().error, /use https:\/\/, or http:\/\/ on a loopback or private address/)
+  }
+})
+
+test('a mirror on another scheme, or no URL at all, is refused the same way', async t => {
+  const cases = [
+    ['ftp://192.168.1.20/buffalo_l.zip', /the ftp: scheme is not accepted for a model package source/],
+    ['file:///C:/models/buffalo_l.zip', /the file: scheme is not accepted for a model package source/],
+    ['buffalo_l.zip', /not a valid URL: buffalo_l\.zip/],
+  ]
+  for (const [modelUrl, expected] of cases) {
+    const { api, urls } = fixture(t, () => ({}), { modelUrl })
+    await assert.rejects(api.ensureFaceModels(), expected, modelUrl)
+    assert.equal(urls.length, BUILTIN_REQUESTS, `${modelUrl}: only the two built-in sources were asked`)
+  }
+})
+
+test('plain HTTP on a loopback or private address is admitted', async t => {
+  for (const modelUrl of ['http://127.0.0.1:8080/buffalo_l.zip', 'http://127.8.8.8/buffalo_l.zip', 'http://[::1]:8080/buffalo_l.zip',
+    'http://localhost:8080/buffalo_l.zip', 'http://10.0.0.5/buffalo_l.zip', 'http://172.16.0.5/buffalo_l.zip',
+    'http://172.31.255.255/buffalo_l.zip', 'http://192.168.0.5/buffalo_l.zip', 'http://169.254.1.1/buffalo_l.zip']) {
+    const zip = modelArchive()
+    const { api, urls } = fixture(t, () => ({ body: zip }), { modelUrl, package: zip })
+    await api.ensureFaceModels()
+    assert.equal(api.getFaceModelStatus().state, 'ready', modelUrl)
+    assert.ok(urls.includes(modelUrl), `${modelUrl}: requested`)
+  }
+})
+
+test('a redirect to plain HTTP is not followed', async t => {
+  const zip = modelArchive()
+  // An https mirror that hands the download on to a plain-HTTP host.
+  const { api, urls } = fixture(t, url => (url === 'https://mirror.test/buffalo_l.zip'
+    ? { status: 302, headers: { location: 'http://cdn.mirror.test/buffalo_l.zip' } }
+    : { body: zip }), { modelUrl: 'https://mirror.test/buffalo_l.zip', package: zip })
+  await assert.rejects(api.ensureFaceModels(), /plain HTTP is not accepted for a model package source \(cdn\.mirror\.test\)/)
+  assert.equal(urls.includes('http://cdn.mirror.test/buffalo_l.zip'), false, 'the plain-HTTP hop was never requested')
+})
+
+test('an https redirect is followed', async t => {
+  const zip = modelArchive()
+  const { api, urls } = fixture(t, url => (url === 'https://mirror.test/buffalo_l.zip'
+    ? { status: 302, headers: { location: 'https://cdn.mirror.test/buffalo_l.zip' } }
+    : { body: zip }), { modelUrl: 'https://mirror.test/buffalo_l.zip', package: zip })
+  await api.ensureFaceModels()
+  assert.equal(api.getFaceModelStatus().state, 'ready')
+  assert.ok(urls.includes('https://cdn.mirror.test/buffalo_l.zip'))
+})
+
 test('the download names the running version, not a literal left at 0.1', async t => {
   const zip = modelArchive()
-  const { api, headers } = fixture(t, () => ({ body: zip }), { packageVersion: '9.9.9' })
+  const { api, headers } = fixture(t, () => ({ body: zip }), { packageVersion: '9.9.9', package: zip })
   await api.ensureFaceModels()
   const agents = [...new Set(headers.map(sent => sent?.['user-agent']))]
   assert.deepEqual(agents, ['VideoVault/9.9.9 (+insightface buffalo_l download)'])
@@ -353,7 +542,7 @@ test('two concurrent callers join one download instead of writing the same .part
   const zip = modelArchive()
   let release
   const { api, urls } = fixture(t, () => new Promise(resolve => { release = resolve })
-    .then(body => ({ body })))
+    .then(body => ({ body })), { package: zip })
   // The transport above is synchronous; hold the response at the emitter
   // instead so both callers are waiting when the second one arrives.
   const first = api.ensureFaceModels()
@@ -379,9 +568,11 @@ test('two concurrent callers join one download instead of writing the same .part
 // released first — on Windows a mapped model cannot be replaced at all.
 
 test('a package that fails its checks leaves the installed weights untouched', async t => {
-  const { api, root, leftovers, installed } = fixture(t, () => ({}))
+  const { api, root, leftovers, installed, pin } = fixture(t, () => ({}))
+  const goodBytes = packageOf(0xaa, 0xbb)
   const good = path.join(root, 'good.zip')
-  fs.writeFileSync(good, packageOf(0xaa, 0xbb))
+  fs.writeFileSync(good, goodBytes)
+  pin(goodBytes)
   await api.importModelPackage(good)
   assert.deepEqual(installed().map(file => file.head), [0xaa, 0xbb])
 
@@ -391,8 +582,10 @@ test('a package that fails its checks leaves the installed weights untouched', a
   const small = new AdmZip()
   small.addFile('det_10g.onnx', Buffer.alloc(4096, 0xcc))
   small.addFile('w600k_r50.onnx', Buffer.alloc(1024 * 1024 + 2, 0xdd))
+  const badBytes = small.toBuffer()
   const bad = path.join(root, 'bad.zip')
-  fs.writeFileSync(bad, small.toBuffer())
+  fs.writeFileSync(bad, badBytes)
+  pin(badBytes)
   await assert.rejects(api.importModelPackage(bad), /det_10g\.onnx looks truncated/)
 
   assert.deepEqual(installed().map(file => file.head), [0xaa, 0xbb])
@@ -401,10 +594,11 @@ test('a package that fails its checks leaves the installed weights untouched', a
 })
 
 test('the event loop keeps turning while a package is extracted', async t => {
-  const { api, root, modelsDir } = fixture(t, () => ({}))
   // Deflate has real work to do: 24 MiB of compressible data per entry.
+  const bytes = packageOf(0xaa, 0xbb, 24)
+  const { api, root, modelsDir } = fixture(t, () => ({}), { package: bytes })
   const archive = path.join(root, 'big.zip')
-  fs.writeFileSync(archive, packageOf(0xaa, 0xbb, 24))
+  fs.writeFileSync(archive, bytes)
   let turns = 0
   let pending = setImmediate(function count() { turns += 1; pending = setImmediate(count) })
 
@@ -416,7 +610,7 @@ test('the event loop keeps turning while a package is extracted', async t => {
 })
 
 test('replacing the weights releases the loaded sessions and the next detection loads the new pair', async t => {
-  const { api, root, ort, installed } = fixture(t, () => ({}))
+  const { api, root, ort, installed, pin } = fixture(t, () => ({}), { package: packageOf(0xaa, 0xbb) })
   const v1 = path.join(root, 'v1.zip')
   fs.writeFileSync(v1, packageOf(0xaa, 0xbb))
   await api.importModelPackage(v1)
@@ -425,6 +619,7 @@ test('replacing the weights releases the loaded sessions and the next detection 
 
   const v2 = path.join(root, 'v2.zip')
   fs.writeFileSync(v2, packageOf(0x11, 0x22))
+  pin(packageOf(0x11, 0x22))
   await api.importModelPackage(v2)
 
   assert.equal(ort.released.length, 2, 'the sessions built on the old files were released, not just forgotten')
@@ -434,7 +629,7 @@ test('replacing the weights releases the loaded sessions and the next detection 
 })
 
 test('a detection already running finishes on the old sessions before they are released', async t => {
-  const { api, root, ort, stagingDir } = fixture(t, () => ({}), { realTimers: true })
+  const { api, root, ort, stagingDir, pin } = fixture(t, () => ({}), { realTimers: true, package: packageOf(0xaa, 0xbb) })
   const v1 = path.join(root, 'v1.zip')
   fs.writeFileSync(v1, packageOf(0xaa, 0xbb))
   await api.importModelPackage(v1)
@@ -446,6 +641,7 @@ test('a detection already running finishes on the old sessions before they are r
 
   const v2 = path.join(root, 'v2.zip')
   fs.writeFileSync(v2, packageOf(0x11, 0x22))
+  pin(packageOf(0x11, 0x22))
   const importing = api.importModelPackage(v2)
   // Both files staged: the import is past extraction and waiting.
   await until(() => fs.existsSync(path.join(stagingDir, 'w600k_r50.onnx')), 'the package to be staged')
@@ -463,7 +659,7 @@ test('a detection already running finishes on the old sessions before they are r
 })
 
 test('a detection that starts while the weights are being swapped waits for the new pair', async t => {
-  const { api, root, ort, installed } = fixture(t, () => ({}), { realTimers: true })
+  const { api, root, ort, installed, pin } = fixture(t, () => ({}), { realTimers: true, package: packageOf(0xaa, 0xbb) })
   const v1 = path.join(root, 'v1.zip')
   fs.writeFileSync(v1, packageOf(0xaa, 0xbb))
   await api.importModelPackage(v1)
@@ -474,6 +670,7 @@ test('a detection that starts while the weights are being swapped waits for the 
 
   const v2 = path.join(root, 'v2.zip')
   fs.writeFileSync(v2, packageOf(0x11, 0x22))
+  pin(packageOf(0x11, 0x22))
   const importing = api.importModelPackage(v2)
   await until(() => ort.releasesEntered > 0, 'the swap to start releasing')
 
@@ -510,7 +707,7 @@ function renameFailsOnSecondWeight(armed = true) {
 
 test('a swap that fails half-way restores the installed pair', async t => {
   const failing = renameFailsOnSecondWeight(false)
-  const { api, root, leftovers, installed } = fixture(t, () => ({}), { fs: failing.fs })
+  const { api, root, leftovers, installed, pin } = fixture(t, () => ({}), { fs: failing.fs, package: packageOf(0xaa, 0xbb) })
   const v1 = path.join(root, 'v1.zip')
   fs.writeFileSync(v1, packageOf(0xaa, 0xbb))
   await api.importModelPackage(v1)
@@ -518,6 +715,7 @@ test('a swap that fails half-way restores the installed pair', async t => {
 
   const v2 = path.join(root, 'v2.zip')
   fs.writeFileSync(v2, packageOf(0x11, 0x22))
+  pin(packageOf(0x11, 0x22))
   await assert.rejects(api.importModelPackage(v2), /EPERM/)
 
   assert.deepEqual(installed().map(file => file.head), [0xaa, 0xbb], 'the old pair is back in place')
@@ -529,9 +727,9 @@ test('a swap whose rollback also fails says so instead of reporting ready', asyn
   // The second staged file cannot move in, and the first parked file cannot
   // move back: the worst case, where the installed pair ends up incomplete.
   const blocked = (from, to) => (String(from).includes(`${path.sep}models.staging${path.sep}`) && String(to).endsWith(`${path.sep}w600k_r50.onnx`))
-    || (String(from).endsWith(`det_10g.onnx.previous`) && String(to).endsWith(`${path.sep}det_10g.onnx`))
+    || (String(from).endsWith('det_10g.onnx.previous') && String(to).endsWith(`${path.sep}det_10g.onnx`))
   let armed = false
-  const { api, root, modelsDir, leftovers, installed } = fixture(t, () => ({}), {
+  const { api, root, modelsDir, leftovers, installed, pin } = fixture(t, () => ({}), {
     fs: {
       ...fs,
       renameSync(from, to) {
@@ -539,6 +737,7 @@ test('a swap whose rollback also fails says so instead of reporting ready', asyn
         return fs.renameSync(from, to)
       },
     },
+    package: packageOf(0xaa, 0xbb),
   })
   const v1 = path.join(root, 'v1.zip')
   fs.writeFileSync(v1, packageOf(0xaa, 0xbb))
@@ -547,6 +746,7 @@ test('a swap whose rollback also fails says so instead of reporting ready', asyn
 
   const v2 = path.join(root, 'v2.zip')
   fs.writeFileSync(v2, packageOf(0x11, 0x22))
+  pin(packageOf(0x11, 0x22))
   await assert.rejects(api.importModelPackage(v2), /putting the old pair back failed too/)
 
   // The recognizer was restored, the detector is only parked: that is on
@@ -560,9 +760,247 @@ test('a swap whose rollback also fails says so instead of reporting ready', asyn
   assert.match(status.error, /left the installed pair incomplete/)
 })
 
+// --- After an interrupted swap ---
+// Files parked as `.previous` are the installed pair. A process killed between
+// parking and moving in must not cost them — neither at the next start, nor
+// at a swap retried in the same process — and the staging area of a swap that
+// never finished is nobody's to keep.
+
+test('a restart after the swap was killed mid-way puts the parked pair back', async t => {
+  // Parked both, moved neither in.
+  const { api, installed, leftovers } = fixture(t, () => ({}), {
+    beforeLoad({ modelsDir, stagingDir }) {
+      weight(modelsDir, 'det_10g.onnx.previous', 0xaa)
+      weight(modelsDir, 'w600k_r50.onnx.previous', 0xbb)
+      weight(stagingDir, 'det_10g.onnx', 0x11)
+      weight(stagingDir, 'w600k_r50.onnx', 0x22)
+    },
+  })
+  assert.equal(api.getFaceModelStatus().state, 'ready', 'the installed pair is whole again, so the engine does not report it missing')
+  assert.deepEqual(installed().map(file => file.head), [0xaa, 0xbb])
+  assert.deepEqual(leftovers(), [])
+})
+
+test('a parked file goes back over the staged file that had replaced it', async t => {
+  // Parked both, moved the detector in, killed before the recognizer.
+  const { api, installed, leftovers } = fixture(t, () => ({}), {
+    beforeLoad({ modelsDir, stagingDir }) {
+      weight(modelsDir, 'det_10g.onnx', 0x11)
+      weight(modelsDir, 'det_10g.onnx.previous', 0xaa)
+      weight(modelsDir, 'w600k_r50.onnx.previous', 0xbb)
+      weight(stagingDir, 'w600k_r50.onnx', 0x22)
+    },
+  })
+  assert.equal(api.getFaceModelStatus().state, 'ready')
+  assert.deepEqual(installed().map(file => file.head), [0xaa, 0xbb])
+  assert.deepEqual(leftovers(), [])
+})
+
+test('a restart after every staged file had moved in keeps the new pair', async t => {
+  // Moved both in, cleaned neither: only the cleanup remained.
+  const { api, installed, leftovers } = fixture(t, () => ({}), {
+    beforeLoad({ modelsDir }) {
+      weight(modelsDir, 'det_10g.onnx', 0x11)
+      weight(modelsDir, 'w600k_r50.onnx', 0x22)
+      weight(modelsDir, 'det_10g.onnx.previous', 0xaa)
+      weight(modelsDir, 'w600k_r50.onnx.previous', 0xbb)
+    },
+  })
+  assert.equal(api.getFaceModelStatus().state, 'ready')
+  assert.deepEqual(installed().map(file => file.head), [0x11, 0x22])
+  assert.deepEqual(leftovers(), [])
+})
+
+test('a restart after the cleanup was half done finishes it', async t => {
+  // The parked detector had been removed, the parked recognizer not yet.
+  const { api, installed, leftovers } = fixture(t, () => ({}), {
+    beforeLoad({ modelsDir }) {
+      weight(modelsDir, 'det_10g.onnx', 0x11)
+      weight(modelsDir, 'w600k_r50.onnx', 0x22)
+      weight(modelsDir, 'w600k_r50.onnx.previous', 0xbb)
+    },
+  })
+  assert.deepEqual(installed().map(file => file.head), [0x11, 0x22])
+  assert.deepEqual(leftovers(), [])
+})
+
+test('a restart after a first install was cut short during extraction leaves nothing behind', async t => {
+  // No installed pair to lose: one staged entry whole, the other half
+  // written — indistinguishable from a whole one by its mere existence.
+  const { api, modelsDir, leftovers } = fixture(t, () => ({}), {
+    beforeLoad({ stagingDir }) {
+      weight(stagingDir, 'det_10g.onnx', 0x11)
+      fs.writeFileSync(path.join(stagingDir, 'w600k_r50.onnx'), Buffer.alloc(4096, 0x22))
+    },
+  })
+  assert.equal(api.getFaceModelStatus().state, 'missing')
+  assert.deepEqual(fs.existsSync(modelsDir) ? fs.readdirSync(modelsDir) : [], [])
+  assert.deepEqual(leftovers(), [])
+})
+
+test('a restart after a first install had moved one file in does not report ready', async t => {
+  // Nothing was parked, so there is no pair to put back; the half pair on
+  // disk is not an installed one, and the staged remainder is dropped.
+  const { api, leftovers } = fixture(t, () => ({}), {
+    beforeLoad({ modelsDir, stagingDir }) {
+      weight(modelsDir, 'det_10g.onnx', 0x11)
+      weight(stagingDir, 'w600k_r50.onnx', 0x22)
+    },
+  })
+  assert.equal(api.getFaceModelStatus().state, 'missing')
+  assert.deepEqual(leftovers(), [])
+})
+
+test('a swap retried after its rollback failed still has the parked file to restore', async t => {
+  // The fault of "a swap whose rollback also fails", left armed across a
+  // second attempt. Putting the parked file back needs the very move the
+  // fault blocks, so the retry must refuse to start — and leave everything
+  // as it is — rather than sweep the file away or treat the half pair as
+  // the installed one.
+  const blocked = (from, to) => (String(from).includes(`${path.sep}models.staging${path.sep}`) && String(to).endsWith(`${path.sep}w600k_r50.onnx`))
+    || (String(from).endsWith('det_10g.onnx.previous') && String(to).endsWith(`${path.sep}det_10g.onnx`))
+  let armed = false
+  const { api, root, modelsDir, installed, leftovers, pin } = fixture(t, () => ({}), {
+    fs: {
+      ...fs,
+      renameSync(from, to) {
+        if (armed && blocked(from, to)) throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' })
+        return fs.renameSync(from, to)
+      },
+    },
+    package: packageOf(0xaa, 0xbb),
+  })
+  const v1 = path.join(root, 'v1.zip')
+  fs.writeFileSync(v1, packageOf(0xaa, 0xbb))
+  await api.importModelPackage(v1)
+  armed = true
+  const v2 = path.join(root, 'v2.zip')
+  fs.writeFileSync(v2, packageOf(0x11, 0x22))
+  pin(packageOf(0x11, 0x22))
+  await assert.rejects(api.importModelPackage(v2), /putting the old pair back failed too/)
+
+  await assert.rejects(api.importModelPackage(v2), /parked by an interrupted swap could not be put back/)
+
+  assert.equal(fs.existsSync(path.join(modelsDir, 'det_10g.onnx.previous')), true, 'the parked detector survived the retry')
+  assert.equal(installed()[1] && installed()[1].head, 0xbb, 'the installed recognizer survived the retry')
+  assert.equal(installed()[0], null, 'and nothing was moved in over the parked detector')
+
+  // With the fault gone, the next attempt puts the pair back first and then swaps it.
+  armed = false
+  await assert.doesNotReject(api.importModelPackage(v2), 'the retry restores the pair, then swaps it')
+  assert.deepEqual(installed().map(file => file.head), [0x11, 0x22])
+  assert.deepEqual(leftovers(), [])
+})
+
+test('a swap never starts from a half pair: the one file on disk goes first', async t => {
+  // The detector alone — the recognizer deleted by hand, say. Useless to the
+  // engine, and impossible to tell from a file the swap itself parked, so it
+  // is not parked at all. The swap below fails at its second move and rolls
+  // back cleanly: what was there before is not put back as if installed.
+  const { api, root, installed, leftovers, pin, modelsDir } = fixture(t, () => ({}), { fs: renameFailsOnSecondWeight().fs })
+  weight(modelsDir, 'det_10g.onnx', 0xaa)
+  assert.equal(api.getFaceModelStatus().state, 'missing')
+  const bytes = packageOf(0x11, 0x22)
+  pin(bytes)
+  const archive = path.join(root, 'half.zip')
+  fs.writeFileSync(archive, bytes)
+
+  await assert.rejects(api.importModelPackage(archive), /EPERM/)
+
+  assert.deepEqual(installed(), [null, null], 'the lone file was not put back as if it were an installed pair')
+  assert.deepEqual(leftovers(), [])
+  assert.equal(api.getFaceModelStatus().state, 'missing')
+})
+
+// --- The inference thread cap ---
+// The sessions are built with the cap in force at creation. A change has to
+// retire the live pair — release it, not just drop the reference, or its
+// files stay mapped and the next swap cannot rename them — including a pair
+// that a load still under way is about to produce.
+
+test('a thread change releases the loaded sessions and the next detection builds with the new cap', async t => {
+  const { api, root, ort } = fixture(t, () => ({}), { package: packageOf(0xaa, 0xbb) })
+  const archive = path.join(root, 'v1.zip')
+  fs.writeFileSync(archive, packageOf(0xaa, 0xbb))
+  await api.importModelPackage(archive)
+  await detectNothing(api)
+  const before = api.faceInferenceThreads()
+  assert.deepEqual(ort.created.map(session => session.options.intraOpNumThreads), [before, before])
+  assert.deepEqual(ort.released, [])
+
+  api.setFaceInferenceThreads(1)
+  assert.equal(await quiet(() => ort.released.length === 2), true, `the old pair was released, not only dropped (${ort.released.length} releases)`)
+  assert.equal(api.faceInferenceThreads(), 1)
+  await detectNothing(api)
+  assert.deepEqual(ort.created.slice(2).map(session => session.options.intraOpNumThreads), [1, 1], 'the new pair was built with the new cap')
+
+  // The same value again changes nothing.
+  api.setFaceInferenceThreads(1)
+  assert.equal(ort.released.length, 2, 'setting the same value again retires nothing')
+})
+
+test('a thread change while the sessions are loading releases the pair that load produces', async t => {
+  const { api, root, ort } = fixture(t, () => ({}), { package: packageOf(0xaa, 0xbb) })
+  const archive = path.join(root, 'v1.zip')
+  fs.writeFileSync(archive, packageOf(0xaa, 0xbb))
+  await api.importModelPackage(archive)
+  // Hold the load inside InferenceSession.create().
+  let letCreate
+  ort.holdCreate = new Promise(resolve => { letCreate = resolve })
+  const detection = detectNothing(api)
+  await until(() => ort.createsEntered === 2, 'both sessions to be loading')
+
+  api.setFaceInferenceThreads(2)
+  letCreate()
+  await detection
+  assert.equal(await quiet(() => ort.released.length === 2), true, `the stale pair was released once the load produced it (${ort.released.length} releases)`)
+  await detectNothing(api)
+  assert.deepEqual(ort.created.slice(2).map(session => session.options.intraOpNumThreads), [2, 2], 'the next detection did not run on the stale pair')
+})
+
+test('a swap that starts while a thread change is still releasing waits for that release', async t => {
+  const { api, root, ort, stagingDir, pin } = fixture(t, () => ({}), { realTimers: true, package: packageOf(0xaa, 0xbb) })
+  const v1 = path.join(root, 'v1.zip')
+  fs.writeFileSync(v1, packageOf(0xaa, 0xbb))
+  await api.importModelPackage(v1)
+  let letCreate
+  ort.holdCreate = new Promise(resolve => { letCreate = resolve })
+  const detection = detectNothing(api)
+  await until(() => ort.createsEntered === 2, 'both sessions to be loading')
+  // The thread change retires a pair that is still loading; the release of
+  // that pair, once the load completes, is held below.
+  let letRelease
+  ort.holdRelease = new Promise(resolve => { letRelease = resolve })
+  api.setFaceInferenceThreads(3)
+  const v2 = path.join(root, 'v2.zip')
+  fs.writeFileSync(v2, packageOf(0x11, 0x22))
+  pin(packageOf(0x11, 0x22))
+  let settled = false
+  const importing = api.importModelPackage(v2).finally(() => { settled = true })
+  // The import is past extraction once the recognizer is staged — unless a
+  // swap that does not wait has already run to its end, which is the miss.
+  await until(() => settled || fs.existsSync(path.join(stagingDir, 'w600k_r50.onnx')), 'the package to be staged')
+  assert.equal(settled, false, 'the swap did not run to its end while the thread change had released nothing yet')
+  letCreate()
+  await until(() => settled || ort.releasesEntered === 2, 'the stale pair to start releasing')
+  assert.equal(settled, false, 'the swap did not run to its end before the stale pair even began to release')
+  await new Promise(resolve => setTimeout(resolve, 80))
+  // The swap is waiting on the retirement already under way: it has not
+  // moved a file while the release is held.
+  assert.deepEqual(fs.existsSync(stagingDir) ? fs.readdirSync(stagingDir).sort() : [], ['det_10g.onnx', 'w600k_r50.onnx'], 'no staged file moved in while a release is under way')
+  assert.equal(api.isModelInstallInFlight(), true)
+
+  letRelease()
+  await detection
+  await importing
+  assert.deepEqual(ort.released, ort.created.slice(0, 2).map(session => session.modelPath), 'one pair was released exactly once')
+  await detectNothing(api)
+  assert.deepEqual(ort.created.slice(2).map(session => session.options.intraOpNumThreads), [3, 3])
+})
+
 test('a download that cannot activate the new weights fails once instead of fetching again', async t => {
   const zip = modelArchive()
-  const { api, urls, installed } = fixture(t, () => ({ body: zip }), { fs: renameFailsOnSecondWeight().fs })
+  const { api, urls, installed } = fixture(t, () => ({ body: zip }), { fs: renameFailsOnSecondWeight().fs, package: zip })
   await assert.rejects(api.ensureFaceModels(), /could not be activated/)
   assert.equal(urls.filter(url => url.startsWith('http://')).length, 1, 'the package was fetched once')
   assert.equal(api.getFaceModelStatus().state, 'error')
@@ -576,12 +1014,15 @@ test('a download that cannot activate the new weights fails once instead of fetc
 // for are refused before anything is written.
 
 test('the archive reader accepts data descriptors, stored entries and a comment', async t => {
-  const { api, root, modelsDir } = fixture(t, () => ({}))
-  const archive = path.join(root, 'odd.zip')
-  fs.writeFileSync(archive, craftZip([
+  // A copy of the package rezipped elsewhere: not the official bytes, and
+  // admitted only because the operator pinned it. Its entries are fine.
+  const bytes = craftZip([
     { name: 'buffalo_l/det_10g.onnx', data: Buffer.alloc(1024 * 1024 + 1, 0x5a) },
     { name: 'buffalo_l/w600k_r50.onnx', data: Buffer.alloc(1024 * 1024 + 2, 0xa5), method: 0 },
-  ], { dataDescriptor: true, comment: 'built elsewhere, then rezipped' }))
+  ], { dataDescriptor: true, comment: 'built elsewhere, then rezipped' })
+  const { api, root, modelsDir } = fixture(t, () => ({}), { package: bytes })
+  const archive = path.join(root, 'odd.zip')
+  fs.writeFileSync(archive, bytes)
 
   await api.importModelPackage(archive)
 
@@ -615,7 +1056,10 @@ test('the archive reader refuses what it cannot vouch for', async t => {
     ), /CRC32/],
   ]
   for (const [what, bytes, expected] of cases) {
-    const { api, root, modelsDir, installed } = fixture(t, () => ({}))
+    // Each archive pinned as it stands, so that what refuses it is the
+    // reader and not the digest; the first case is no zip at all, and the
+    // reader says so before the digest is ever compared.
+    const { api, root, modelsDir, installed } = fixture(t, () => ({}), what === 'not a zip archive' ? {} : { package: bytes })
     const archive = path.join(root, 'refused.zip')
     fs.writeFileSync(archive, bytes)
 

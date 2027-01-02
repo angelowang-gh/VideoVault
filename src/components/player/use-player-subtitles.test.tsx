@@ -227,6 +227,99 @@ describe('usePlayerSubtitles', () => {
       expect(api.getPlaybackTracks.mock.calls.filter(([videoId]) => videoId === 'a')).toHaveLength(1)
       expect(localStorage.getItem('videovault-subtitle:b')).toBeNull()
     })
+
+    it('an upload that finishes after the switch leaves the new video\'s track list alone', async () => {
+      const late = deferred<{ filename: string }>()
+      api.uploadSubtitle.mockReturnValue(late.promise)
+      api.getPlaybackTracks.mockImplementation((videoId: string) => Promise.resolve(tracksOf(videoId)))
+      const { rerender } = render(<Harness videoId="a" />)
+      await waitFor(() => expect(probe.current?.playbackTracks?.subtitles).toEqual(onlyTrack('a')))
+      let pending: Promise<void> | undefined
+      act(() => { pending = probe.current?.uploadSubtitle(new File(['1'], 'a.srt')) })
+      expect(probe.current?.uploadingSubtitle).toBe(true)
+
+      rerender(<Harness videoId="b" />)
+      await waitFor(() => expect(probe.current?.playbackTracks?.subtitles).toEqual(onlyTrack('b')))
+      // The new video's Upload button is not held by the previous video's upload.
+      expect(probe.current?.uploadingSubtitle).toBe(false)
+
+      await act(async () => { late.resolve({ filename: 'a.srt' }); await pending })
+
+      // The file landed next to a and the toast is still true; b's list was
+      // never replaced by a's, and a was not asked for its tracks a second time.
+      expect(toast).toHaveBeenCalledWith('Subtitle saved as a.srt')
+      expect(probe.current?.playbackTracks?.subtitles).toEqual(onlyTrack('b'))
+      expect(api.getPlaybackTracks.mock.calls.filter(([videoId]) => videoId === 'a')).toHaveLength(1)
+      expect(probe.current?.uploadingSubtitle).toBe(false)
+    })
+
+    it('an upload that fails after the switch reports the failure and nothing else', async () => {
+      const late = deferred<{ filename: string }>()
+      api.uploadSubtitle.mockReturnValue(late.promise)
+      api.getPlaybackTracks.mockImplementation((videoId: string) => Promise.resolve(tracksOf(videoId)))
+      const { rerender } = render(<Harness videoId="a" />)
+      await waitFor(() => expect(probe.current?.playbackTracks?.subtitles).toEqual(onlyTrack('a')))
+      let pending: Promise<void> | undefined
+      act(() => { pending = probe.current?.uploadSubtitle(new File(['1'], 'a.srt')) })
+
+      rerender(<Harness videoId="b" />)
+      await waitFor(() => expect(probe.current?.playbackTracks?.subtitles).toEqual(onlyTrack('b')))
+
+      await act(async () => { late.reject(new Error('disk full')); await pending })
+
+      expect(toast).toHaveBeenCalledWith('disk full', 'error')
+      expect(probe.current?.playbackTracks?.subtitles).toEqual(onlyTrack('b'))
+      expect(probe.current?.uploadingSubtitle).toBe(false)
+    })
+
+    it('a track refresh still in flight at the switch cannot overwrite the new video\'s list', async () => {
+      const lateTracks = deferred<PlaybackTracks>()
+      let asksForA = 0
+      api.uploadSubtitle.mockResolvedValue({ filename: 'a.srt' })
+      api.getPlaybackTracks.mockImplementation((videoId: string) => {
+        if (videoId !== 'a') return Promise.resolve(tracksOf(videoId))
+        asksForA += 1
+        return asksForA === 1 ? Promise.resolve(tracksOf('a')) : lateTracks.promise
+      })
+      const { rerender } = render(<Harness videoId="a" />)
+      await waitFor(() => expect(probe.current?.playbackTracks?.subtitles).toEqual(onlyTrack('a')))
+      await act(async () => { await probe.current?.uploadSubtitle(new File(['1'], 'a.srt')) })
+      // The upload finished while a was still open, so its refresh went out.
+      expect(asksForA).toBe(2)
+      expect(probe.current?.uploadingSubtitle).toBe(false)
+
+      rerender(<Harness videoId="b" />)
+      await waitFor(() => expect(probe.current?.playbackTracks?.subtitles).toEqual(onlyTrack('b')))
+
+      await act(async () => { lateTracks.resolve({ subtitles: [track('a-zh', 'zh-CN')], audio: [] }) })
+
+      expect(probe.current?.playbackTracks?.subtitles).toEqual(onlyTrack('b'))
+    })
+
+    it('a stale upload finishing late does not switch off the new video\'s own upload button', async () => {
+      const forA = deferred<{ filename: string }>()
+      const forB = deferred<{ filename: string }>()
+      api.uploadSubtitle.mockImplementation((_videoId: string, { filename }: { filename: string }) => (filename === 'a.srt' ? forA.promise : forB.promise))
+      api.getPlaybackTracks.mockImplementation((videoId: string) => Promise.resolve(tracksOf(videoId)))
+      const { rerender } = render(<Harness videoId="a" />)
+      let uploadA: Promise<void> | undefined
+      act(() => { uploadA = probe.current?.uploadSubtitle(new File(['1'], 'a.srt')) })
+
+      rerender(<Harness videoId="b" />)
+      let uploadB: Promise<void> | undefined
+      act(() => { uploadB = probe.current?.uploadSubtitle(new File(['2'], 'b.srt')) })
+      expect(probe.current?.uploadingSubtitle).toBe(true)
+
+      await act(async () => { forA.resolve({ filename: 'a.srt' }); await uploadA })
+
+      // b's upload is still running; a's ending says nothing about it.
+      expect(probe.current?.uploadingSubtitle).toBe(true)
+
+      await act(async () => { forB.resolve({ filename: 'b.srt' }); await uploadB })
+
+      expect(probe.current?.uploadingSubtitle).toBe(false)
+      expect(probe.current?.playbackTracks?.subtitles).toEqual(onlyTrack('b'))
+    })
   })
 
   // The menu disables Search while one is running; these hold the hook to the
