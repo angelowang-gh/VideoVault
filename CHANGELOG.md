@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.4] - 2027-01-02
+
 ### Security
 
 - **The post-login redirect can no longer leave the app.** The link that
@@ -288,8 +290,9 @@
   `action-gh-release@v3`, `docker/setup-buildx-action@v4`,
   `docker/login-action@v4`, `docker/metadata-action@v6`,
   `docker/build-push-action@v7`); every major's release notes were checked
-  against the workflows' `with:` inputs before bumping. Not yet exercised on
-  a GitHub runner (the mirror has not been pushed).
+  against the workflows' `with:` inputs before bumping, and all four jobs in
+  [ci #28](https://github.com/angelowang-gh/VideoVault/actions/runs/53290324695)
+  passed on GitHub runners (`1c2ea1c`).
 - **The store module keeps its provider and hands the rest to focused files.**
   `src/lib/store/index.tsx` had grown to 1,249 lines carrying everything from
   the URL seeding to the consumer hooks alongside the 1,030-line provider.
@@ -425,6 +428,9 @@
   the table from the API), and the `alerts` job described as what it now is:
   run on `ubuntu-latest` and green, rather than rehearsed on a developer
   machine. The `test` job's description also names its `i18n:check` step.
+  Updated again on 2027-01-02 with [ci #28](https://github.com/angelowang-gh/VideoVault/actions/runs/53290324695)
+  (`1c2ea1c`, all four jobs green on the Node 24 action majors) and the
+  live Gitee Release status (`v0.3.3` published with five assets).
 
 ### Tests
 

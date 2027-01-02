@@ -165,11 +165,12 @@ curl.exe -s https://gitee.com/api/v5/repos/angelowang/VideoVault/releases/latest
 - 实时运行列表：`https://github.com/angelowang-gh/VideoVault/actions`。下面「门禁运行记录」是从中抄录的几次，带日期；要回答「上次在哪跑的」以那边为准，以这里为据。
 - 新克隆要补上镜像远端：`git remote add github https://github.com/angelowang-gh/VideoVault.git`（连同步推通道：`~/.ssh/config` 的 443 重定向和 `url.insteadOf` 重写见「一次性准备」）。
 
-**门禁运行记录**（截至 2027-01-01，取自 GitHub API；`ci` 共 27 次，`release` 共 3 次。只列值得知道的几次，作业级结论取自 `actions/runs/<运行 ID>/jobs`）：
+**门禁运行记录**（截至 2027-01-02，取自 GitHub API；`ci` 共 28 次，`release` 共 3 次。只列值得知道的几次，作业级结论取自 `actions/runs/<运行 ID>/jobs`）：
 
 | 工作流 | 运行 | 时间（UTC） | 提交 | 结论 |
 |---|---|---|---|---|
-| `ci` | [#27](https://github.com/angelowang-gh/VideoVault/actions/runs/53083788186) | 2027-01-01 03:42 | `21cb4f9` | **绿**：`test (ubuntu-latest)`、`test (windows-latest)`、`alerts`、`e2e` 四个作业全过。最近一次运行；`21cb4f9` 也是最近一个经云端验证的提交 |
+| `ci` | [#28](https://github.com/angelowang-gh/VideoVault/actions/runs/53290324695) | 2027-01-02 11:22 | `1c2ea1c` | **绿**：`test (ubuntu-latest)`、`test (windows-latest)`、`alerts`、`e2e` 四个作业全过（总耗时 6 分 52 秒）。最近一次运行，也是全部 17 处 workflow action 升到 Node 24 主版本后的首次云端验证；`1c2ea1c` 是最近一个经云端验证的提交 |
+| `ci` | [#27](https://github.com/angelowang-gh/VideoVault/actions/runs/53083788186) | 2027-01-01 03:42 | `21cb4f9` | **绿**：`test (ubuntu-latest)`、`test (windows-latest)`、`alerts`、`e2e` 四个作业全过 |
 | `ci` | [#25](https://github.com/angelowang-gh/VideoVault/actions/runs/52977583543) → [#26](https://github.com/angelowang-gh/VideoVault/actions/runs/52977865936) | 2026-12-31 13:59 / 14:01 | `2494b76` → `1b498b8` | **红**：`e2e` 作业失败，其余三个过；两分钟后的 #26 绿 |
 | `release` | [#3](https://github.com/angelowang-gh/VideoVault/actions/runs/50095192097) | 2026-12-17 15:58 | `9738dc6`（`v0.3.3`） | **绿**：`verify`、`windows-package`、`docker` 全过——v0.3.3 的 zip 与 `ghcr.io` 镜像出自这一次 |
 | `release` | [#2](https://github.com/angelowang-gh/VideoVault/actions/runs/50094771400) | 2026-12-17 15:56 | `e6da4c4`（`v0.3.3`） | **红**：`verify` 失败，`windows-package` 与 `docker` 跳过 |
