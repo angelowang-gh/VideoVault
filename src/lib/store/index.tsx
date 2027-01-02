@@ -1,99 +1,32 @@
-import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react'
+import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react'
 import { api, isLocalClient, type ProgressMeta } from '../api'
 import { buildSeriesIndex } from '../series'
 import { toast, withSlowHint } from '../../components/ui/toast'
 import { t } from '../i18n'
-import type { Collection, SeriesInfo, VideoFile, VideoMeta, VideoClassification, VideoTagChanges, SortField, SortDirection, PersonNameConfirmation, WatchState } from '../types'
-import type { AppContextType, AppState, DomainPatch, Filters, LibrarySlice, CatalogSlice, ViewSlice, SelectionSlice } from './types'
+import type { Collection, VideoFile, VideoMeta, VideoClassification, VideoTagChanges, SortField, SortDirection, PersonNameConfirmation, WatchState } from '../types'
+import type { AppContextType, AppState, Filters, LibrarySlice, CatalogSlice, ViewSlice, SelectionSlice } from './types'
 import { defaultFilters } from './types'
-import { searchParamsToFilters, searchParamsToViewState, hasQueryCriteria, queryCriteriaToParams } from '../filters-query'
+import { hasQueryCriteria, queryCriteriaToParams } from '../filters-query'
 import { enqueueOfflineProgress, flushOfflineProgress } from '../offline-progress'
+import { ActionsContext, AppContext, CatalogContext, DerivedContext, LibraryContext, MemberContext, SelectionContext, ViewContext } from './contexts'
+import type { StoreActions } from './contexts'
+import { consumePendingMetaEdits, MERGE_WATCHED_FIELDS, MERGE_WATCHED_LABELS } from './meta-echo'
+import type { MergeWatchedField, PendingMetaEdit } from './meta-echo'
+import { initialFiltersFromLocation, initialViewFromLocation } from './location-seed'
+import { useDomain } from './use-domain'
 
-// Browser-only store seed: test harnesses render the provider inside VM
-// sandboxes without a window/location.
-function initialFiltersFromLocation(): Partial<Filters> {
-  try {
-    if (typeof window === 'undefined') return {}
-    return searchParamsToFilters(new URLSearchParams(window.location.search))
-  } catch {
-    return {}
-  }
-}
-
-function initialViewFromLocation(): ReturnType<typeof searchParamsToViewState> {
-  try {
-    if (typeof window === 'undefined') return {}
-    return searchParamsToViewState(new URLSearchParams(window.location.search))
-  } catch {
-    return {}
-  }
-}
 import { filterVideos, computeView } from './derive-view'
 import { onPinyinReady } from '../pinyin'
 import { useDuplicatesEngine } from './use-duplicates'
 
 export type { WatchFilter, Filters } from './types'
 export { isInProgress } from './utils'
+export { AppContext } from './contexts'
+export { useApp, useLibraryData, useCatalog, useViewPrefs, useSelection, useStoreActions, useMemberRevision, useDerived } from './subscription'
 
-// Exported for the node:test sandbox (src/lib/store.test.cjs): its fixture
-// walks the provider tree and finds this context by object identity, so a
-// reorder of the nested domain providers cannot break the fixture again.
-export const AppContext = createContext<AppContextType | null>(null)
-
-// --- Domain contexts ---
-// The merged AppContext re-renders every consumer on any store change. These
-// narrower contexts exist so per-card leaves — the hundreds of components that
-// need only the tag list or the series index — can subscribe to one domain
-// and sit through unrelated updates (a selection toggle, a member switch,
-// opening settings) without re-rendering at all. `useApp()` keeps its exact
-// behavior for everything else.
-const LibraryContext = createContext<{
-  videos: VideoFile[]
-  loading: boolean
-  videosFullyLoaded: boolean
-  seriesInfoByVideoId: Map<string, SeriesInfo>
-} | null>(null)
-const CatalogContext = createContext<CatalogSlice | null>(null)
-const ViewContext = createContext<ViewSlice | null>(null)
-const SelectionContext = createContext<SelectionSlice | null>(null)
-const MemberContext = createContext<number | null>(null)
-// computeView's output: every counter the sidebar renders and the grid's
-// filtered list. Its input deliberately excludes selection, settings and the
-// member revision, so the identity holds across exactly those updates.
-const DerivedContext = createContext<ReturnType<typeof computeView> | null>(null)
-const ActionsContext = createContext<StoreActions | null>(null)
-
-// Every action callback in the provider. The update functions and the
-// callbacks themselves are stable (the dependency audit keeps them so), which
-// makes this one memo a stable identity — consumers of ActionsContext never
-// re-render because the store changed.
-type StoreActions = {
-  setFilter: AppContextType['setFilter']
-  applyFilters: AppContextType['applyFilters']
-  clearFilters: AppContextType['clearFilters']
-  setViewMode: AppContextType['setViewMode']
-  setSortField: AppContextType['setSortField']
-  setSortDirection: AppContextType['setSortDirection']
-  setGroupByMonth: AppContextType['setGroupByMonth']
-  setShowSettings: AppContextType['setShowSettings']
-  refreshVideos: AppContextType['refreshVideos']
-  loadMoreVideos: AppContextType['loadMoreVideos']
-  setSelectionMode: AppContextType['setSelectionMode']
-  setSelectedVideoIds: AppContextType['setSelectedVideoIds']
-  saveProgress: AppContextType['saveProgress']
-  setVideoWatched: AppContextType['setVideoWatched']
-  clearWatchHistory: AppContextType['clearWatchHistory']
-  batchUpdateMeta: AppContextType['batchUpdateMeta']
-  batchUpdateTags: AppContextType['batchUpdateTags']
-  deleteVideos: AppContextType['deleteVideos']
-  moveVideos: AppContextType['moveVideos']
-  addScanPath: AppContextType['addScanPath']
-  createCollection: AppContextType['createCollection']
-  addToCollection: AppContextType['addToCollection']
-  setShuffleSeed: AppContextType['setShuffleSeed']
-  reshuffle: AppContextType['reshuffle']
-  registerVisibleDuplicateVideo: AppContextType['registerVisibleDuplicateVideo']
-}
+// The merged AppContext token and the domain contexts live in ./contexts,
+// shared with the subscription hooks; the sandbox fixture in store.test.cjs
+// resolves AppContext from this module's exports, which re-export it above.
 
 // Watcher-driven structure refreshes (file add/remove/move) restart the paged
 // library load from page 1, which blanks filtered views until every page
@@ -109,57 +42,7 @@ const STRUCTURE_REFRESH_MIN_INTERVAL_MS = 5000
 const QUERY_WINDOW_REFETCH_MIN_INTERVAL_MS = 15_000
 const LIBRARY_POLL_INTERVAL_MS = 5000
 
-// Single-value metadata fields. Tags, watch progress and collections merge
-// incrementally across clients, but these are last-write-wins: another tab or
-// phone overwriting one is silent and, weeks later, looks like "my edit never
-// stuck". Watching them costs a Map entry per edit, not a conflict UI.
-const MERGE_WATCHED_FIELDS = ['rating', 'country', 'scene', 'person', 'title', 'year', 'favorite'] as const
-type MergeWatchedField = typeof MERGE_WATCHED_FIELDS[number]
-const MERGE_WATCHED_LABELS: Record<MergeWatchedField, string> = {
-  rating: 'rating', country: 'country', scene: 'scene', person: 'person',
-  title: 'title', year: 'year', favorite: 'favorite',
-}
-// A local edit that never comes back as a delta (server restart drops the ring,
-// or the video left the loaded window) must not stay armed forever.
-const MERGE_ECHO_TIMEOUT_MS = 120_000
-
-type PendingMetaEdit = { at: number; fields: Map<MergeWatchedField, unknown> }
-
-// Consumes the delta echo of this tab's own metadata edits and reports the ones
-// another client overwrote. A delta carrying the value we wrote is our own
-// write coming back; anything else for an armed field is a remote overwrite.
-function consumePendingMetaEdits(
-  pending: Map<string, PendingMetaEdit>,
-  entries: Array<{ id: string; meta: VideoMeta }>,
-): MergeWatchedField[] {
-  const now = Date.now()
-  for (const [videoId, record] of pending) {
-    if (now - record.at > MERGE_ECHO_TIMEOUT_MS) pending.delete(videoId)
-  }
-  if (pending.size === 0) return []
-  const overwritten = new Set<MergeWatchedField>()
-  for (const entry of entries) {
-    const record = pending.get(entry.id)
-    if (!record) continue
-    const incoming = entry.meta as unknown as Record<string, unknown>
-    for (const [field, wrote] of [...record.fields]) {
-      record.fields.delete(field)
-      if (incoming[field] !== wrote) overwritten.add(field)
-    }
-    if (record.fields.size === 0) pending.delete(entry.id)
-  }
-  return [...overwritten]
-}
-
-// One atom per store domain. The update takes a patch (plain or functional),
-// so callers keep stable `[]` dependency lists while still reading fresh state.
-function useDomain<S>(initial: S | (() => S)): [S, (patch: DomainPatch<S>) => void] {
-  const [slice, setSlice] = useState(initial)
-  const update = useCallback((patch: DomainPatch<S>) => {
-    setSlice(prev => ({ ...prev, ...(typeof patch === 'function' ? patch(prev) : patch) }))
-  }, [])
-  return [slice, update]
-}
+// One atom per store domain — useDomain — lives in ./use-domain.ts.
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   // --- Domain atoms ---
@@ -1194,55 +1077,5 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   )
 }
 
-export function useApp() {
-  const ctx = useContext(AppContext)
-  if (!ctx) throw new Error('useApp must be used within AppProvider')
-  return ctx
-}
-
-// --- Narrow subscriptions ---
-// For per-card leaves and other high-count consumers. Each returns only its
-// domain, so an update to any other domain — selection, settings, member —
-// does not re-render the component at all.
-
-export function useLibraryData() {
-  const ctx = useContext(LibraryContext)
-  if (!ctx) throw new Error('useLibraryData must be used within AppProvider')
-  return ctx
-}
-
-export function useCatalog() {
-  const ctx = useContext(CatalogContext)
-  if (!ctx) throw new Error('useCatalog must be used within AppProvider')
-  return ctx
-}
-
-export function useViewPrefs() {
-  const ctx = useContext(ViewContext)
-  if (!ctx) throw new Error('useViewPrefs must be used within AppProvider')
-  return ctx
-}
-
-export function useSelection() {
-  const ctx = useContext(SelectionContext)
-  if (!ctx) throw new Error('useSelection must be used within AppProvider')
-  return ctx
-}
-
-export function useStoreActions() {
-  const ctx = useContext(ActionsContext)
-  if (!ctx) throw new Error('useStoreActions must be used within AppProvider')
-  return ctx
-}
-
-export function useMemberRevision() {
-  const ctx = useContext(MemberContext)
-  if (ctx === null) throw new Error('useMemberRevision must be used within AppProvider')
-  return ctx
-}
-
-export function useDerived() {
-  const ctx = useContext(DerivedContext)
-  if (!ctx) throw new Error('useDerived must be used within AppProvider')
-  return ctx
-}
+// The consumer hooks — useApp and the narrow per-domain subscriptions —
+// live in ./subscription.ts and are re-exported above.

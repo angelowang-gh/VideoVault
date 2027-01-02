@@ -43,6 +43,23 @@ export default tseslint.config(
     },
   },
   {
+    // The store's internals (contexts, subscription, meta-echo, location-seed,
+    // use-domain) were private to store/index.tsx by module scope before the
+    // split. This keeps callers outside src/lib/store/ on the './store' facade
+    // (and './store/types'), so nothing imports a context directly and splits
+    // the provider tree. scripts/lint-store-boundary.test.cjs pins both sides.
+    files: ['src/**/*.ts', 'src/**/*.tsx'],
+    ignores: ['src/lib/store/**'],
+    rules: {
+      'no-restricted-imports': ['error', {
+        patterns: [{
+          group: ['**/store/contexts', '**/store/subscription', '**/store/meta-echo', '**/store/location-seed', '**/store/use-domain'],
+          message: "Import from '@/lib/store': the store's internal modules are private to it.",
+        }],
+      }],
+    },
+  },
+  {
     // Build and release scripts under scripts/ are ESM run directly by Node.
     // Without Node globals every `process`/`console` read as undefined, which
     // kept this whole directory out of lint — including the release gates.

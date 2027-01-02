@@ -268,6 +268,25 @@
 
 ### Changed
 
+- **The store module keeps its provider and hands the rest to focused files.**
+  `src/lib/store/index.tsx` had grown to 1,249 lines carrying everything from
+  the URL seeding to the consumer hooks alongside the 1,030-line provider.
+  Five move-only extractions split the surroundings out, each with the code
+  and its comments unchanged: the URL seed helpers
+  (`location-seed.ts`), the cross-tab metadata-merge rules (`meta-echo.ts`),
+  the context identities and the actions type (`contexts.ts` — defining a
+  context twice would silently split the tree in two, so this module is the
+  single source of every identity), the consumer hooks (`subscription.ts`)
+  and the domain-atom hook (`use-domain.ts`). The facade's export surface is
+  untouched — the same twelve names — and `AppContext` keeps its exact
+  object identity for the sandbox fixture that finds the provider tree by
+  it. The provider body itself stays one function: its 63 callbacks share
+  the domain atoms and revision refs directly, and carving it into hooks
+  would be a redesign, not a move. An eslint boundary rule keeps callers
+  outside `src/lib/store/` on the facade and `store/types`, pinned by
+  `scripts/lint-store-boundary.test.cjs` in both directions (direct imports
+  and re-exports). The store sandbox suite (43 cases) and the provider tests
+  (84 cases) run against the split unmodified.
 - **The gate chain gained a preflight, and lost an orphan script.**
   `release:check` learned `--preflight`: it runs the three items that must
   hold at every commit — the lockfile version, the repository URL pairing and
