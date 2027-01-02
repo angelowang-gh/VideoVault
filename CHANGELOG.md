@@ -268,6 +268,19 @@
 
 ### Changed
 
+- **The GitHub workflows moved off the Node 20 action runtime.** All 17
+  `uses:` steps across `.github/workflows/ci.yml` and
+  `.github/workflows/release.yml` pointed at Node 20 action majors
+  (`actions/checkout@v4`, `actions/setup-node@v4`,
+  `actions/upload-artifact@v4`, `softprops/action-gh-release@v2`, and the
+  four `docker/*` actions at `v3`/`v3`/`v5`/`v6`), which trigger GitHub's
+  Node 20 deprecation warning. Every step now names the current Node 24
+  major (`checkout`/`setup-node`/`upload-artifact@v7`,
+  `action-gh-release@v3`, `docker/setup-buildx-action@v4`,
+  `docker/login-action@v4`, `docker/metadata-action@v6`,
+  `docker/build-push-action@v7`); every major's release notes were checked
+  against the workflows' `with:` inputs before bumping. Not yet exercised on
+  a GitHub runner (the mirror has not been pushed).
 - **The store module keeps its provider and hands the rest to focused files.**
   `src/lib/store/index.tsx` had grown to 1,249 lines carrying everything from
   the URL seeding to the consumer hooks alongside the 1,030-line provider.
