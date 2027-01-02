@@ -71,10 +71,16 @@ export function ShotsModal({ video, onClose }: ShotsModalProps) {
     return () => { cancelled = true }
   }, [video.id])
 
+  // Every caller — the open effect, the re-analysis poll, a finished face
+  // operation — refreshes through here, and the calls can overlap: a slow
+  // answer that arrives after a newer request must not put the older list
+  // back over it. The last request wins.
+  const facesRequestRef = useRef(0)
   const loadFaces = () => {
+    const generation = ++facesRequestRef.current
     api.getVideoFaces(video.id)
-      .then(data => setVideoFaces(data.faces))
-      .catch(() => setVideoFaces([]))
+      .then(data => { if (generation === facesRequestRef.current) setVideoFaces(data.faces) })
+      .catch(() => { if (generation === facesRequestRef.current) setVideoFaces([]) })
   }
 
   useEffect(() => {

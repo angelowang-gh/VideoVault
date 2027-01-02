@@ -259,7 +259,11 @@ export function PeoplePage({ onSelectCluster }: { onSelectCluster: (id: string) 
           </div>
         )}
       </div>
-      {managing && <FaceClusterManager cluster={managing} onClose={() => setManaging(null)} />}
+      {/* key: one dialog instance per cluster, so opening another group's
+          manager while one is open remounts instead of re-rendering the old
+          instance with new props — its local state belongs to the previous
+          cluster. */}
+      {managing && <FaceClusterManager key={managing.id} cluster={managing} onClose={() => setManaging(null)} />}
     </div>
   )
 }

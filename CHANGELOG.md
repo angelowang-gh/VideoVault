@@ -51,6 +51,14 @@
 
 ### Fixed
 
+- **A face move no longer meets the face list of the video before it.** The
+  shots modal's face loader took whatever answer came back: a list requested
+  for one video that arrived after the modal had been pointed at another
+  video overwrote the newer list. Every refresh now carries a generation, and
+  the last request wins. On the people page, opening one group's manager and
+  then another group's while it is open remounts the dialog instead of
+  re-rendering the old instance with new props — the dialog's local state
+  belonged to the previous cluster.
 - **A subtitle upload that outlives its video no longer overwrites the next
   video's track list.** Uploading a sidecar for one video and moving on to
   the next left the upload running with no guard for the switch: when it
@@ -243,6 +251,43 @@
 
 ### Changed
 
+- **The gate chain gained a preflight, and lost an orphan script.**
+  `release:check` learned `--preflight`: it runs the three items that must
+  hold at every commit — the lockfile version, the repository URL pairing and
+  the compose image tags — and skips what is red by design between releases
+  (the clean tree, the version's CHANGELOG section and its tag, the packaged
+  build, the network audit). `npm run test:all` runs the preflight, so the
+  full gate finally has a release-consistency step that can actually pass
+  while there is work in progress; the release paths keep running the whole
+  gate. `typecheck:e2e` is gone: `tsc -b` has built the e2e specs all along
+  (a type error under `e2e/` fails `npm run typecheck`), so the standalone
+  script only ever repeated part of a gate nobody called; `npx tsc -p
+  tsconfig.e2e.json` checks the specs alone.
+- **The model archive lives in its own module.** `face-engine.ts` had grown
+  to 1,469 lines mixing the download transport, the package archive, the
+  swap and the ONNX sessions. The package side — the model file names, the
+  staging directory, the pinned digest, the archive reader, the verifier and
+  the extraction — moved to `server/core/model-archive.ts` unchanged
+  (`face-engine.ts` is now 1,197 lines; the download suite exercises both
+  through the same bundle as before).
+- **The pinyin dictionary is asked for when the browser is idle, not while
+  the first screen is still painting.** The shell imported the loader module
+  dynamically at script evaluation, which neither waited for the first render
+  nor split anything off — the store imports that module statically, so the
+  bundler kept the import in the entry chunk and said so on every build
+  (`INEFFECTIVE_DYNAMIC_IMPORT`). The shell now imports the loader directly
+  and asks for the ~287 KB chunk after its first render, on idle
+  (`requestIdleCallback`, a 500 ms fallback without it). The chunk itself was
+  and stays a separate async chunk; the warning is gone.
+- **The i18n gate sees dynamic keys, and dead entries fail it.** It counted
+  only literal `t('…')` calls, so 23 live keys reached through a template
+  (`nav.${tabId}`) or a data-driven `labelKey` looked unused, and the gap
+  between used and defined only ever grew. The gate now recognizes the
+  template prefix and the literals named in the same file as an expression
+  call, refuses any defined entry with no caller of any shape, and excludes
+  the dictionary file itself from the scan — its entries are definitions, not
+  uses. Three entries nothing referenced (`settings.group.overview/data/
+  library`) were removed; the gate reports 109 used, 109 defined.
 - **Dependencies moved to their next majors as scoped batches.** The ledger,
   with each breaking point and how it was handled, is
   `docs/dependency-majors.md`.
@@ -325,6 +370,25 @@
 
 ### Tests
 
+- **The follow-up round's additions, each killed by its own mutation.** The
+  release gate has four preflight cases (`check-release.test.cjs`, 41 → 45):
+  between releases the preflight passes where the whole gate is red by
+  design, it still refuses a stale lockfile, a foreign repository and a
+  stale compose tag, it never consults the audit, and the `test:all` wiring
+  is pinned. The i18n gate's fixture suite is new
+  (`scripts/check-i18n.test.cjs`, 6 cases): literal calls, template
+  prefixes, data-driven labelKeys, the dictionary file excluded from the
+  use scan, and dead entries refused. The meta-delta counters gain the
+  restore case (`library-version.test.cjs`, 4 → 5): after a database
+  restore every counter and the change log reset, so stale baselines are
+  told to reload instead of patching against rows that no longer exist. The
+  shots modal gains the late-face-list case, the people page the remount
+  case for a manager opened over an open one. The CI budgets register
+  gains the App shell's 6 s async-util budget (`2494b76`) and a detector
+  for that form, per the register's rule 1 in the same change. Ten
+  mutations across the five files — the manager key, the face-loader
+  guard, the restore reset, the four preflight behaviors, the four i18n
+  recognition rules — all red on their target assertion.
 - **The model download suite pins the package, the source rule, the recovery
   after an interrupted swap and the thread-change retirement
   (`server/core/face-engine.download.test.cjs`, 24 → 46 cases).** Its fixture

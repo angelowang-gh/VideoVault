@@ -25,9 +25,6 @@ export const MESSAGES: Record<string, Entry> = {
   'nav.trash': { en: 'Trash', zh: '回收站' },
   'nav.settings': { en: 'Settings', zh: '设置' },
 
-  'settings.group.overview': { en: 'Overview', zh: '概览' },
-  'settings.group.data': { en: 'Data & Storage', zh: '数据与存储' },
-  'settings.group.library': { en: 'Library', zh: '媒体库' },
   'settings.nav.stats': { en: 'Library Stats', zh: '媒体库统计' },
   'settings.nav.appearance': { en: 'Appearance & Language', zh: '外观与语言' },
   'settings.nav.about': { en: 'About', zh: '关于' },

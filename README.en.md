@@ -258,7 +258,7 @@ npm run test:components   # Vitest + Testing Library, with coverage
 npm run test:integration
 npm run build
 npm run test:e2e          # Playwright; build first, runs Chromium + WebKit + four Pixel 7 tests
-npm run test:all          # the release gate: typecheck, lint, i18n:check, npm test, build, E2E, smoke
+npm run test:all          # the release gate: typecheck, lint, i18n:check, release preflight, npm test, build, E2E, smoke
 ```
 
 Frontend: React 19, React Router 7, Vite 8, Tailwind CSS 4. Backend: Express 5, better-sqlite3, FFmpeg, onnxruntime-node.

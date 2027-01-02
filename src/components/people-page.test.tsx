@@ -72,7 +72,10 @@ vi.mock('./ui/confirm', () => ({ useConfirm: () => ({ confirm: mocks.confirm, di
 vi.mock('./face-engine-panel', () => ({ FaceEnginePanel: () => <div data-testid="engine-panel" /> }))
 vi.mock('./face-cluster-manager', () => ({
   FaceClusterManager: ({ cluster, onClose }: { cluster: FaceClusterInfo; onClose: () => void }) => (
-    <div role="dialog" aria-label="Manage faces">
+    <div role="dialog" aria-label="Manage faces" data-manager={cluster.id}>
+      {/* A scratch field whose DOM state survives only while this instance
+          lives: remounting for another cluster resets it. */}
+      <input aria-label="manager scratch" defaultValue="" />
       {cluster.name}
       <button onClick={onClose}>close manager</button>
     </div>
@@ -260,6 +263,26 @@ describe('PeoplePage cleanup and dialogs', () => {
     await userEvent.click(screen.getByRole('button', { name: /Orphan cleanup/ }))
     await screen.findByText(/3 fragment\(s\)/)
   }
+
+  it('mounts a fresh manager dialog when another group is opened while one is open', async () => {
+    setClusters([cluster('c_alice', 'Alice', 4), cluster('c_bob', 'Bob', 3)])
+    renderPage()
+    await userEvent.click(await screen.findByRole('button', { name: /Edit/ }))
+
+    await userEvent.click(within((await screen.findByAltText('Alice')).closest('div.group')!).getByRole('button', { name: 'Manage faces' }))
+    expect(await screen.findByRole('dialog', { name: 'Manage faces' })).toHaveAttribute('data-manager', 'c_alice')
+    // The user has typed into this dialog's own state…
+    const scratch = screen.getByRole('textbox', { name: 'manager scratch' })
+    await userEvent.type(scratch, 'typed')
+
+    // …and opens another group's manager without closing the first. That is a
+    // different dialog, not the same one with new props: its scratch field is
+    // empty. Without the key, React keeps the old instance alive — the typed
+    // state and any in-flight request of Alice's manager would leak into Bob's.
+    await userEvent.click(within((await screen.findByAltText('Bob')).closest('div.group')!).getByRole('button', { name: 'Manage faces' }))
+    expect(await screen.findByRole('dialog', { name: 'Manage faces' })).toHaveAttribute('data-manager', 'c_bob')
+    expect(screen.getByRole('textbox', { name: 'manager scratch' })).toHaveValue('')
+  })
 
   async function openConflict() {
     setClusters([cluster('c_alice', 'Alice', 4), cluster('c_bob', 'Bob', 3), cluster('c_p9', 'Person 9', 1)])

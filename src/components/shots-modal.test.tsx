@@ -78,6 +78,12 @@ function face(id: string, clusterId: string): FaceCatalogEntry {
   }
 }
 
+function deferred(): { resolve: (value: unknown) => void; promise: Promise<unknown> } {
+  let resolve!: (value: unknown) => void
+  const promise = new Promise(resolvePromise => { resolve = resolvePromise })
+  return { resolve, promise }
+}
+
 const onClose = vi.fn()
 
 beforeEach(() => {
@@ -192,6 +198,33 @@ describe('ShotsModal', () => {
     await waitFor(() => expect(mocks.moveFaces).toHaveBeenCalledWith(['f1'], { clusterId: 'c2' }))
     expect(toast).toHaveBeenCalledWith('Face moved to "Grace"', 'success')
     expect(mocks.refreshFaces).toHaveBeenCalled()
+  })
+
+  it('a face list that answers late cannot put the older video back over the current one', async () => {
+    let calls = 0
+    const late = deferred()
+    mocks.getVideoFaces.mockImplementation(() => {
+      calls += 1
+      if (calls === 1) {
+        // The open-time load hangs, answering the first video's face…
+        return late.promise.then(() => ({ faces: [face('f1', 'c1')] }))
+      }
+      // …while the next video's load answers at once.
+      return Promise.resolve({ faces: [face('f9', 'c2')] })
+    })
+    const view = render(<ShotsModal video={{ ...video, id: 'v1' }} onClose={onClose} />)
+    await screen.findByRole('dialog', { name: 'Video shots' })
+
+    // Switching the target while the first list is still in flight loads the
+    // new video's faces; the newer request wins…
+    view.rerender(<ShotsModal video={{ ...video, id: 'v2', name: 'Dusk.mp4' }} onClose={onClose} />)
+    await waitFor(() => expect(calls).toBe(2))
+    expect(await screen.findByText('Grace')).toBeInTheDocument()
+
+    // …and the stale answer that arrives now is dropped instead of overwriting.
+    late.resolve(undefined as unknown as void)
+    await waitFor(() => expect(screen.queryByText('Ada')).not.toBeInTheDocument())
+    expect(screen.getByText('Grace')).toBeInTheDocument()
   })
 
   it('creates a new person from a detected face', async () => {

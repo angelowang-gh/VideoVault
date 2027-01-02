@@ -335,7 +335,7 @@ npm run test:components
 # 只跑真 FFmpeg 集成测试（server/integration/，串行执行，单用例 5 分钟显式超时）
 npm run test:integration
 
-# 发版前的完整门禁 = typecheck + lint + i18n 检查 + npm test + 构建 + 浏览器 E2E + 首播冒烟
+# 发版前的完整门禁 = typecheck + lint + i18n 检查 + 发版预检（release:check --preflight）+ npm test + 构建 + 浏览器 E2E + 首播冒烟
 npm run test:all
 
 # 浏览器端到端测试（Playwright，Chromium 与 WebKit）：先构建，再驱动真实服务端

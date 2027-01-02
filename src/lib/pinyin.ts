@@ -5,11 +5,12 @@
 // never hurts. Both sides import this one module so the key derivation can
 // never drift between the browse path and the server-side query pushdown.
 //
-// pinyin-pro is ~317 KB — almost half the client entry chunk — and only matters
-// for a query whose raw haystack missed. It is therefore loaded on demand:
-// the client warms it right after the first render (a separate async chunk,
-// outside the first-screen download), the server warms it at import time. Until
-// it arrives, matching falls back to the raw text exactly as if the row had no
+// pinyin-pro is ~287 KB minified (142 KB gzipped) — nearly the size of the
+// client entry chunk — and only matters for a query whose raw haystack
+// missed. It is therefore loaded on demand, as its own async chunk: the
+// client asks for it once its first render is done and the browser is idle
+// (warmPinyinWhenIdle), the server warms it at import time. Until it
+// arrives, matching falls back to the raw text exactly as if the row had no
 // pinyin keys, which costs nothing for ASCII queries.
 type PinyinFn = typeof import('pinyin-pro')['pinyin']
 
@@ -43,6 +44,27 @@ export function warmPinyin(): Promise<void> {
       .catch(() => { /* raw-text matching stays available without the dictionary */ })
   }
   return loading
+}
+
+// How long a browser without requestIdleCallback waits before the warm-up:
+// past the first paint, yet soon enough that a query typed a moment later
+// still finds the dictionary on its way.
+const IDLE_FALLBACK_MS = 500
+
+// Asks for the dictionary once the browser has nothing more urgent to do.
+// The client calls this right after its first render. Requested at script
+// evaluation instead — which is what a dynamic import of this module amounted
+// to — the chunk's download and its parse on the main thread competed with
+// the first screen; and that import could not have split anything off anyway,
+// because the store imports this module statically, so the bundler kept it in
+// the entry chunk and said so on every build.
+export function warmPinyinWhenIdle(): void {
+  const warm = () => { void warmPinyin() }
+  // Through globalThis: the server compiles this module without the DOM
+  // library, and never calls this function.
+  const schedule = (globalThis as { requestIdleCallback?: (callback: () => void) => number }).requestIdleCallback
+  if (typeof schedule === 'function') schedule.call(globalThis, warm)
+  else setTimeout(warm, IDLE_FALLBACK_MS)
 }
 
 export function getPinyinKeys(text: string): { full: string; initials: string } {

@@ -30,8 +30,13 @@ const e2eFiles = () => walk('e2e').filter(file => file.endsWith('.ts'))
 // Mirrors the test:unit and test:integration globs in package.json.
 const nodeTestFiles = () => [...walk('server'), ...walk('scripts'), ...walk('src')]
   .filter(file => /\.test\.(cjs|mjs)$/.test(file))
+// The Vitest suites: .ts/.tsx tests live only under src/.
+const vitestTestFiles = () => walk('src').filter(file => /\.test\.(ts|tsx)$/.test(file))
 const suiteBudget = file => file.startsWith('server/integration/') ? INTEGRATION_TIMEOUT_MS : UNIT_TIMEOUT_MS
 const timeoutsIn = text => [...text.matchAll(/timeout:\s*([0-9_]+)/g)]
+  .map(match => Number(match[1].replace(/_/g, '')))
+const ASYNC_UTIL_TIMEOUT_MS = 1_000
+const asyncUtilTimeoutsIn = text => [...text.matchAll(/asyncUtilTimeout:\s*([0-9_]+)/g)]
   .map(match => Number(match[1].replace(/_/g, '')))
 
 const rules = [
@@ -70,6 +75,12 @@ const rules = [
     files: nodeTestFiles,
     relaxed: text => /until\([^)]*timeout\s*=\s*[0-9_]+/.test(text),
     anchor: 'server/duplicates.test.cjs',
+  },
+  {
+    kind: 'a testing-library async util timeout above its 1 s default',
+    files: vitestTestFiles,
+    relaxed: text => asyncUtilTimeoutsIn(text).some(ms => ms > ASYNC_UTIL_TIMEOUT_MS),
+    anchor: 'src/App.test.tsx',
   },
 ]
 

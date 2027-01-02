@@ -9,7 +9,7 @@ const mocks = vi.hoisted(() => ({
   applyClientContext: vi.fn(),
   guessLocalClient: vi.fn(),
   captureInstallPrompt: vi.fn(),
-  warmPinyin: vi.fn(),
+  warmPinyinWhenIdle: vi.fn(),
 }))
 
 vi.mock('react-dom/client', () => ({ default: { createRoot: mocks.createRoot } }))
@@ -26,7 +26,7 @@ vi.mock('./lib/pwa-install', () => ({
   captureInstallPrompt: (...args: unknown[]) => mocks.captureInstallPrompt(...args),
 }))
 vi.mock('./lib/pinyin', () => ({
-  warmPinyin: (...args: unknown[]) => mocks.warmPinyin(...args),
+  warmPinyinWhenIdle: (...args: unknown[]) => mocks.warmPinyinWhenIdle(...args),
 }))
 vi.mock('./index.css', () => ({}))
 
@@ -81,15 +81,26 @@ describe('main.tsx boot', () => {
     expect(mocks.render).toHaveBeenCalledTimes(1)
   })
 
-  it('warms the pinyin chunk off the critical path, after the shell renders', async () => {
-    mocks.getLibraryVersion.mockResolvedValue({
+  it('asks for the pinyin dictionary only after the first render, never while the first screen is still booting', async () => {
+    let reportVersion!: (value: unknown) => void
+    // The status call is held: this is the window in which the first screen
+    // is still on its way.
+    mocks.getLibraryVersion.mockReturnValue(new Promise(resolve => { reportVersion = resolve }))
+    const shell = mountShell()
+    await import('./main')
+    await Promise.resolve()
+    expect(mocks.warmPinyinWhenIdle).not.toHaveBeenCalled()
+    expect(mocks.render).not.toHaveBeenCalled()
+
+    reportVersion({
       local: true, capability: 'full', hasPassword: false, dlnaEnabled: false, bindLoopback: true, lanTrusted: false,
     })
-    await boot()
+    await vi.waitFor(() => expect(mocks.render).toHaveBeenCalled())
 
-    // The ~317 KB dictionary is a separate async chunk: it loads without
-    // blocking the first screen, and the app is already mounted when it lands.
-    await vi.waitFor(() => expect(mocks.warmPinyin).toHaveBeenCalled())
-    expect(mocks.render).toHaveBeenCalledTimes(1)
+    // ~287 KB in their own async chunk, asked for once, after the app is mounted.
+    expect(mocks.warmPinyinWhenIdle).toHaveBeenCalledTimes(1)
+    expect(mocks.warmPinyinWhenIdle.mock.invocationCallOrder[0])
+      .toBeGreaterThan(mocks.render.mock.invocationCallOrder[0])
+    expect(shell.boot.isConnected).toBe(false)
   })
 })

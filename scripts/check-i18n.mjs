@@ -38,19 +38,52 @@ if (!messages) {
 
 const failures = []
 const keys = new Set()
+// Not every key is called as a literal `t('…')`, and a dictionary only the
+// literal calls can see rots the other way around: keys that a template or a
+// data-driven label uses look unused, get deleted as dead, and the page loses
+// its text at the next build. Three shapes are recognized, all from real
+// call sites in this repository:
+//   1. t('key') / t("key") — the exact key.
+//   2. t(`nav.${tabId}`) — every dictionary key under the literal prefix.
+//   3. t(section.labelKey) — an expression the script cannot follow, so the
+//      string literals in that one file that name a dictionary key count as
+//      uses (the data-driven label keeps its key as a literal somewhere in
+//      the same file). The dictionary file itself is excluded: its entries
+//      are definitions, not uses, and counting them would make every key
+//      used and the check below meaningless.
+const DICTIONARY_FILE = /src[\\/]lib[\\/]i18n\.tsx?$/
+const expressionCall = /\bt\(\s*(?!['"`])([A-Za-z_$][\w.$]*)/
+const prefixes = new Set()
+
 const walk = dir => {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name)
     if (entry.isDirectory()) walk(full)
-    else if (/\.tsx?$/.test(entry.name) && !entry.name.includes('.test.')) {
+    else if (/\.tsx?$/.test(entry.name) && !entry.name.includes('.test.') && !DICTIONARY_FILE.test(full)) {
       const source = fs.readFileSync(full, 'utf8')
       for (const match of source.matchAll(/\bt\(\s*['"]([^'"]+)['"]/g)) {
         keys.add(match[1])
+      }
+      for (const match of source.matchAll(/\bt\(\s*`([^`$]+)`\s*\)/g)) {
+        keys.add(match[1])
+      }
+      for (const match of source.matchAll(/\bt\(\s*`([^`$]*)\$\{/g)) {
+        prefixes.add(match[1])
+      }
+      if (expressionCall.test(source)) {
+        // A non-literal argument: whatever key names appear as string
+        // literals in this file are the keys it passes.
+        for (const key of Object.keys(messages)) {
+          if (source.includes(`'${key}'`) || source.includes(`"${key}"`)) keys.add(key)
+        }
       }
     }
   }
 }
 walk(path.join(root, 'src'))
+for (const [key] of Object.entries(messages)) {
+  if ([...prefixes].some(prefix => key.startsWith(prefix))) keys.add(key)
+}
 
 for (const key of keys) {
   if (!messages[key]) failures.push(`t('${key}') has no dictionary entry`)
@@ -65,6 +98,11 @@ for (const [key, entry] of Object.entries(messages)) {
   const en = placeholders(entry?.en).join(',')
   const zh = placeholders(entry?.zh).join(',')
   if (en !== zh) failures.push(`${key} placeholders differ between en (${en || 'none'}) and zh (${zh || 'none'})`)
+}
+for (const key of Object.keys(messages)) {
+  if (!keys.has(key)) {
+    failures.push(`'${key}' is defined but never used — remove the entry, or call it (a template like \`nav.${'$'}{tabId}\` and a data-driven labelKey both count)`)
+  }
 }
 
 if (failures.length > 0) {

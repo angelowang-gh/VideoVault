@@ -185,6 +185,72 @@ test('a consistent checkout passes', t => {
   assert.match(r.out, /v0\.3\.2 is consistent/)
 })
 
+// --- The preflight: what must hold at every commit ---
+// `npm run test:all` runs the gate with --preflight. Between releases the
+// whole gate is red by design — the tree is dirty while there is work, the
+// version's CHANGELOG section and its tag do not exist yet — so only the
+// three items that hold at every commit can run on every test run.
+
+test('the preflight passes where the whole gate is red by design: between releases', t => {
+  // Work in progress on a tracked file, the version's section not written
+  // yet, no tag, no package.
+  const { root, write } = scaffold(t)
+  write('CHANGELOG.md', '# Changelog\n\n## [Unreleased]\n\n- Not yet.\n')
+  const whole = runIn(root, '--skip-package')
+  assert.equal(whole.status, 1)
+  assert.match(whole.out, /has no "## \[0\.3\.2\]" section/)
+  assert.match(whole.out, /working tree has uncommitted changes/)
+
+  const r = runIn(root, '--preflight')
+  assert.equal(r.status, 0, r.out)
+  assert.match(r.out, /v0\.3\.2 passes the preflight/)
+  // Nothing about the release state is even reported.
+  assert.doesNotMatch(r.out, /tag v0\.3\.2/)
+  assert.doesNotMatch(r.out, /packaged build/)
+})
+
+test('the preflight still fails on what must hold at every commit', t => {
+  const cases = [
+    ['the lockfile version', 'package-lock.json',
+      JSON.stringify({ version: '0.3.1', lockfileVersion: 3, packages: { '': { version: '0.3.2' } } }),
+      /package-lock\.json version is 0\.3\.1/],
+    ['the repository the update check reads', 'server/core/update-check.ts',
+      "export const UPDATE_REPO = 'someoneelse/VideoVault'\n",
+      /origin is https:\/\/gitee\.com\/angelowang\/VideoVault\.git but the update check reads someoneelse\/videovault/],
+    ['a compose image tag', 'docker-compose.yml',
+      'services:\n  videovault:\n    image: ${VIDEOVAULT_IMAGE:-videovault:0.2.0}\n',
+      /docker-compose\.yml tags the image videovault:0\.2\.0/],
+  ]
+  for (const [what, file, text, expected] of cases) {
+    const { root, write } = scaffold(t)
+    write(file, text)
+    const r = runIn(root, '--preflight')
+    assert.equal(r.status, 1, `${what}: ${r.out}`)
+    assert.match(r.out, expected, what)
+  }
+})
+
+test('the preflight does not consult the audit', t => {
+  // A stand-in npm whose audit "cannot reach the registry": the whole gate
+  // fails closed on that; the preflight must not even ask, so that the local
+  // gate never depends on the network.
+  const { root } = scaffold(t)
+  const bin = auditShim(t, { error: { summary: 'ENOTFOUND registry.npmjs.org' } })
+  const whole = runAudit(root, bin)
+  assert.equal(whole.status, 1)
+  assert.match(whole.out, /could not reach/)
+  const r = runAudit(root, bin, '--preflight')
+  assert.equal(r.status, 0, r.out)
+  assert.match(r.out, /passes the preflight/)
+})
+
+test('the full local gate runs the preflight', () => {
+  // Wiring, pinned: a gate nobody calls is the orphan the review rounds kept
+  // finding, and `test:all` is the one chain a developer runs before pushing.
+  const { scripts } = require(path.join(projectRoot, 'package.json'))
+  assert.match(scripts['test:all'], /npm run release:check -- --preflight/)
+})
+
 test('the lockfile version must match package.json', t => {
   const { root, write } = scaffold(t)
   write('package-lock.json', JSON.stringify({ version: '0.3.1', lockfileVersion: 3, packages: { '': { version: '0.3.2' } } }))

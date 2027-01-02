@@ -37,8 +37,15 @@
 //      --skip-audit is for offline runs and this gate's own unit tests, which
 //      use a tiny lockfile and must never make a network call.
 //
-// Usage: node scripts/check-release.mjs [--allow-dirty] [--skip-package] [--require-tag] [--skip-audit]
+// Usage: node scripts/check-release.mjs [--allow-dirty] [--skip-package] [--require-tag] [--skip-audit] [--preflight]
 // Exit code 0 = consistent, 1 = a mismatch was found.
+//
+// --preflight runs only what must hold at every commit — items 1, 5 and 7 —
+// and is what `npm run test:all` runs. Between releases the other items are
+// red by design: the tree is dirty while there is work in progress, the
+// version's CHANGELOG section and its tag do not exist yet, no package has
+// been built, and the audit needs the network. The release paths (release.yml,
+// release-windows.mjs and the release checklist) run the whole gate.
 
 import fs from 'node:fs'
 import path from 'node:path'
@@ -50,6 +57,7 @@ const allowDirty = process.argv.includes('--allow-dirty')
 const skipPackage = process.argv.includes('--skip-package')
 const requireTag = process.argv.includes('--require-tag')
 const skipAudit = process.argv.includes('--skip-audit')
+const preflight = process.argv.includes('--preflight')
 
 // npm's advisory database is only served by the public registry. Developer
 // machines may point npm at a mirror that proxies tarballs but does not
@@ -115,35 +123,37 @@ if (lock) {
 }
 
 // 2. CHANGELOG has this version's section, and it has content.
-const changelogPath = path.join(root, 'CHANGELOG.md')
-let changelog = ''
-try {
-  changelog = fs.readFileSync(changelogPath, 'utf8')
-} catch (err) {
-  fail(`CHANGELOG.md could not be read (${err.message})`)
-}
-if (changelog) {
-  // Line-based on purpose (same as release-windows.mjs): headings may carry a
-  // date and bodies contain ### subsections.
-  const lines = changelog.split('\n')
-  const start = lines.findIndex(line => line.startsWith(`## [${version}]`))
-  if (start === -1) {
-    fail(`CHANGELOG.md has no "## [${version}]" section — retitle the Unreleased section first`)
-  } else {
-    const body = []
-    for (let i = start + 1; i < lines.length && !lines[i].startsWith('## ['); i += 1) body.push(lines[i])
-    if (!/^[-*] /m.test(body.join('\n'))) fail(`CHANGELOG.md section "## [${version}]" is empty`)
+if (!preflight) {
+  const changelogPath = path.join(root, 'CHANGELOG.md')
+  let changelog = ''
+  try {
+    changelog = fs.readFileSync(changelogPath, 'utf8')
+  } catch (err) {
+    fail(`CHANGELOG.md could not be read (${err.message})`)
   }
-  const unreleasedAt = lines.findIndex(line => line.startsWith('## [Unreleased]'))
-  const versionAt = lines.findIndex(line => line.startsWith(`## [${version}]`))
-  if (unreleasedAt !== -1 && versionAt !== -1 && unreleasedAt > versionAt) {
-    fail('CHANGELOG.md lists [Unreleased] below the released version — the newest section must come first')
+  if (changelog) {
+    // Line-based on purpose (same as release-windows.mjs): headings may carry a
+    // date and bodies contain ### subsections.
+    const lines = changelog.split('\n')
+    const start = lines.findIndex(line => line.startsWith(`## [${version}]`))
+    if (start === -1) {
+      fail(`CHANGELOG.md has no "## [${version}]" section — retitle the Unreleased section first`)
+    } else {
+      const body = []
+      for (let i = start + 1; i < lines.length && !lines[i].startsWith('## ['); i += 1) body.push(lines[i])
+      if (!/^[-*] /m.test(body.join('\n'))) fail(`CHANGELOG.md section "## [${version}]" is empty`)
+    }
+    const unreleasedAt = lines.findIndex(line => line.startsWith('## [Unreleased]'))
+    const versionAt = lines.findIndex(line => line.startsWith(`## [${version}]`))
+    if (unreleasedAt !== -1 && versionAt !== -1 && unreleasedAt > versionAt) {
+      fail('CHANGELOG.md lists [Unreleased] below the released version — the newest section must come first')
+    }
   }
 }
 
 // 3. A clean tree. The release notes and build-info record a commit; a dirty
 // tree means the zip contains code that commit does not describe.
-if (!allowDirty) {
+if (!preflight && !allowDirty) {
   const status = git(['status', '--porcelain', '--untracked-files=no'])
   if (status.status !== 0) fail('git status failed — is this a git checkout?')
   else if (status.stdout !== '') fail(`working tree has uncommitted changes:\n${status.stdout}`)
@@ -153,15 +163,17 @@ if (!allowDirty) {
 // --require-tag it has to exist at all.
 const tag = `v${version}`
 const head = git(['rev-parse', 'HEAD'])
-const tagged = git(['rev-parse', '-q', '--verify', `${tag}^{commit}`])
-if (tagged.status === 0 && head.status === 0 && tagged.stdout !== head.stdout) {
-  fail(`tag ${tag} points at ${tagged.stdout.slice(0, 12)} but HEAD is ${head.stdout.slice(0, 12)} — move the tag or bump the version`)
-} else if (tagged.status === 0) {
-  notes.push(`tag ${tag} → ${tagged.stdout.slice(0, 12)}`)
-} else if (requireTag) {
-  fail(`tag ${tag} does not exist — create it on ${head.status === 0 ? `HEAD (${head.stdout.slice(0, 12)})` : 'HEAD'} before building or publishing v${version}`)
-} else {
-  notes.push(`tag ${tag} does not exist yet (create it on the commit you push)`)
+if (!preflight) {
+  const tagged = git(['rev-parse', '-q', '--verify', `${tag}^{commit}`])
+  if (tagged.status === 0 && head.status === 0 && tagged.stdout !== head.stdout) {
+    fail(`tag ${tag} points at ${tagged.stdout.slice(0, 12)} but HEAD is ${head.stdout.slice(0, 12)} — move the tag or bump the version`)
+  } else if (tagged.status === 0) {
+    notes.push(`tag ${tag} → ${tagged.stdout.slice(0, 12)}`)
+  } else if (requireTag) {
+    fail(`tag ${tag} does not exist — create it on ${head.status === 0 ? `HEAD (${head.stdout.slice(0, 12)})` : 'HEAD'} before building or publishing v${version}`)
+  } else {
+    notes.push(`tag ${tag} does not exist yet (create it on the commit you push)`)
+  }
 }
 
 // 5. Every repository URL is paired with the declared name of its host. The
@@ -238,7 +250,7 @@ if (!repoMatch) {
 
 // 6. A packaged build in release/ agrees with package.json on the version.
 // The packager names it release/VideoVault-<version>-win-x64.
-if (!skipPackage) {
+if (!preflight && !skipPackage) {
   const packageDir = path.join(root, 'release', `VideoVault-${version}-win-x64`)
   const manifestPath = path.join(packageDir, 'build-info.json')
   if (!fs.existsSync(manifestPath)) {
@@ -289,7 +301,7 @@ for (const file of ['docker-compose.yml', 'deploy/compose.remote.yml']) {
 // version/remote/tag checks: "we released with a critical CVE" used to be
 // something only `npm audit` noticed, after the zip was already uploaded.
 // Fail closed: an audit that cannot reach the registry is not a clean audit.
-if (!skipAudit) {
+if (!preflight && !skipAudit) {
   const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
   const audit = spawnSync(npm, ['audit', '--omit=dev', '--json', '--registry', AUDIT_REGISTRY], {
     cwd: root, encoding: 'utf8', shell: process.platform === 'win32',
@@ -329,4 +341,6 @@ if (failures.length > 0) {
   console.error(`[release-check] ${failures.length} problem(s) for v${version}`)
   process.exit(1)
 }
-console.log(`[release-check] v${version} is consistent`)
+console.log(`[release-check] v${version} ${preflight
+  ? 'passes the preflight: lockfile, repository URLs and compose image tags agree'
+  : 'is consistent'}`)

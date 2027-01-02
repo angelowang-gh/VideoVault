@@ -83,3 +83,27 @@ test('facets, collections and faces bump independent counters', () => {
   assert.equal(lib.getFaceVersion(), 1)
   assert.equal(lib.getMetaVersion(), 0, 'facet edits are not per-video meta edits')
 })
+
+test('a database restore clears every counter and log, so stale baselines reset', () => {
+  // resetLibraryVersions runs after a backup is restored in place. The log
+  // from before the restore names videos that may no longer exist; replaying
+  // it would patch rows the restored database does not have.
+  const lib = load()
+  lib.noteVideoMetaChanged('v_a')
+  lib.noteFacetsChanged()
+  lib.noteCollectionsChanged()
+  lib.noteFacesChanged()
+
+  lib.resetLibraryVersions()
+
+  assert.equal(lib.getMetaVersion(), 0)
+  const delta = lib.getVideoMetaDeltaSince(0)
+  assert.equal(delta.reset, false)
+  assert.deepEqual([...delta.videoIds], [], 'the pre-restore log must not replay after a restore')
+  // A client that kept its baseline across the restore is now ahead of the
+  // counter: the only reconcilable answer is a full reload.
+  assert.equal(lib.getVideoMetaDeltaSince(1).reset, true)
+  assert.equal(lib.getFacetVersion(), 0)
+  assert.equal(lib.getCollectionsVersion(), 0)
+  assert.equal(lib.getFaceVersion(), 0)
+})
