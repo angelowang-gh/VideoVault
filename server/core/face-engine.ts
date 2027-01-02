@@ -82,7 +82,11 @@ export interface FaceModelStatus {
 // can complete on. The release-page link follows for networks where it is
 // the other way around, and VIDEOVAULT_MODEL_URL last, for deployments with
 // a mirror of their own.
-const MODEL_ASSET_API_URL = 'https://api.github.com/repos/deepinsight/insightface/releases/assets/372348396'
+// Asset 101975360 is buffalo_l, the package the digest below pins. The id
+// that stood here before (372348396) is buffalo_m — a different package
+// without the detector, which is why the size check rejected that source
+// before a byte of it was stored.
+const MODEL_ASSET_API_URL = 'https://api.github.com/repos/deepinsight/insightface/releases/assets/101975360'
 const MODEL_RELEASE_URL = 'https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip'
 
 function modelPackageUrls(): string[] {
@@ -621,7 +625,7 @@ export async function importModelPackage(zipPath: string): Promise<void> {
 
 // What the operator's "download" button may do given the current state. Kept
 // pure so the HTTP layer's force/concurrency contract can be tested without a
-// 263 MiB download: a second request while one is streaming must be a 409,
+// ≈275 MiB download: a second request while one is streaming must be a 409,
 // not a silent join, and `force` is what starts a fresh download when the
 // weights are already on disk.
 export function planModelDownload(state: FaceModelState, force: boolean): 'start' | 'noop' | 'conflict' {

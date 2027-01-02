@@ -51,6 +51,23 @@
 
 ### Fixed
 
+- **The first built-in download source is now the right release asset.** The
+  GitHub API address the download tries first pointed at asset 372348396 —
+  `buffalo_m.zip`, a package without the detector — instead of 101975360,
+  `buffalo_l.zip`. That source could only ever fail; the size check added
+  with the package pin rejects it before a byte is stored, but on a network
+  where the API is the only reachable route, the download had no working
+  built-in source at all. It now points at the buffalo_l asset, the test
+  pins the URL by id, and the size it advertises matches the pinned digest's
+  package. The UI's "about 263 MB" is now "about 275 MB" — 263 MB was
+  buffalo_m's size.
+- **An API failure after the response has started no longer leaves the
+  request open.** The JSON envelope for `/api` and `/video-stream` returned
+  silently on sent headers, just like the fallback middleware below it did
+  before its own fix: a streaming response failing mid-flight had nobody to
+  end it, and the connection hung until the client gave up. The envelope
+  hands the error on now, and Express's default handler destroys the socket
+  — the client sees a cut-off response instead of a hung connection.
 - **A face move no longer meets the face list of the video before it.** The
   shots modal's face loader took whatever answer came back: a list requested
   for one video that arrived after the modal had been pointed at another

@@ -57,6 +57,12 @@ async function startServer(t) {
       res.type('text/plain').write('partial')
       throw new Error('boom after headers')
     })
+    // The API envelope's own already-on-the-wire branch: same failure shape,
+    // but under a route the envelope claims.
+    capturedApp.get('/api/__test/throw-after-write', (_req, res) => {
+      res.type('text/plain').write('partial')
+      throw new Error('boom after headers')
+    })
     return capturedApp
   }, express)
   const module = { exports: {} }
@@ -185,5 +191,19 @@ test('a failure after the response has started cuts the connection off instead o
   assert.equal(outcome.body, 'partial')
   // Nothing more can reach the client, so the server log is the only place
   // this failure leaves a trace.
+  assert.ok(server.logged().some(line => line.includes('boom after headers')), 'the cause is logged server-side')
+})
+
+test('an API failure after the response has started cuts the connection off instead of leaving it open', async t => {
+  // The API envelope used to `return` on sent headers just like the fallback
+  // middleware below it did: a streaming response failing mid-flight hung
+  // until the client gave up.
+  const server = await startServer(t)
+
+  const outcome = await settle(server.port, '/api/__test/throw-after-write')
+
+  assert.notEqual(outcome.how, 'hung', 'the response never ended: the socket was left open')
+  assert.equal(outcome.complete, false, 'the response must not end as a complete one')
+  assert.equal(outcome.body, 'partial')
   assert.ok(server.logged().some(line => line.includes('boom after headers')), 'the cause is logged server-side')
 })

@@ -119,11 +119,11 @@ export function FaceEnginePanel({ className }: { className?: string }) {
     }
   }
 
-  // The model is ~263 MB and comes from GitHub: the download is an explicit,
+  // The model is ~275 MB and comes from GitHub: the download is an explicit,
   // confirmed action here instead of a side effect of adding a scan folder.
   const downloadModel = async () => {
     const ok = await confirm(
-      'Download the face recognition model (about 263 MB) from GitHub now?\nThe pipeline stays idle until the weights are on disk. Proxy settings are read from HTTPS_PROXY / HTTP_PROXY; if no mirror is reachable, use Import zip instead.'
+      'Download the face recognition model (about 275 MB) from GitHub now?\nThe pipeline stays idle until the weights are on disk. Proxy settings are read from HTTPS_PROXY / HTTP_PROXY; if no mirror is reachable, use Import zip instead.'
     )
     if (!ok) return
     setBusy(true)
@@ -222,7 +222,7 @@ export function FaceEnginePanel({ className }: { className?: string }) {
                 variant="outline"
                 size="sm"
                 disabled={busy}
-                title="Download the buffalo_l weights (about 263 MB) from GitHub"
+                title="Download the buffalo_l weights (about 275 MB) from GitHub"
                 onClick={() => void downloadModel()}
               >
                 <Download className="mr-1 h-3.5 w-3.5" />

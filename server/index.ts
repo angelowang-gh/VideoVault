@@ -71,7 +71,15 @@ app.use((err: unknown, req: express.Request, res: express.Response, next: expres
   const message = err instanceof Error ? err.message : String(err)
   logError(`${req.method} ${req.originalUrl} failed:`, err)
   if (!isApi) { next(err); return }
-  if (res.headersSent) return
+  if (res.headersSent) {
+    // A response already on the wire cannot be turned into a JSON envelope.
+    // Returning here used to leave the request open until the client gave
+    // up — a streaming response failing mid-flight had nobody to end it.
+    // Handed on, Express's default handler destroys the socket and the
+    // client sees a cut-off response instead of a hung connection.
+    next(err)
+    return
+  }
   // body-parser's own rejections are user-facing facts, not server faults.
   const type = (err as { type?: string })?.type
   const detail = type === 'entity.too.large' ? 'Request body too large'

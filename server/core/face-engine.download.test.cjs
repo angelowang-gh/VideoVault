@@ -307,8 +307,11 @@ test('a successful download extracts both models, reports ready and keeps no arc
   assert.ok(fs.statSync(path.join(modelsDir, 'w600k_r50.onnx')).size > 1024 * 1024)
   assert.deepEqual(leftovers(), [])
   // The two GitHub addresses were tried first, then the reachable custom one.
+  // The first one is pinned to the buffalo_l asset by id: 372348396 (the id
+  // that stood here for months) is buffalo_m, a package without the detector
+  // that could only ever fail.
   assert.equal(urls.length, 3)
-  assert.match(urls[0], /^https:\/\/api\.github\.com/)
+  assert.equal(urls[0], 'https://api.github.com/repos/deepinsight/insightface/releases/assets/101975360')
   assert.match(urls[1], /^https:\/\/github\.com/)
   assert.equal(urls[2], 'http://192.168.1.20/buffalo_l.zip')
 })
