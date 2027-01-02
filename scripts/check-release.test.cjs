@@ -146,10 +146,17 @@ function installScriptCopy(root) {
 
 function runIn(root, ...flags) {
   const local = installScriptCopy(root)
-  // The audit check makes a network call; every case here is about another
-  // branch of the gate. The audit's own branches are covered below with a
-  // stand-in npm on PATH.
-  const r = spawnSync(process.execPath, [local, '--skip-audit', ...flags], { cwd: root, encoding: 'utf8' })
+  // The audit and remote-sync checks both touch the network; every case here
+  // is about another branch of the gate. Those two branches have their own
+  // offline harnesses below (a stand-in npm on PATH and local bare repos via
+  // url.<base>.insteadOf).
+  const r = spawnSync(process.execPath, [local, '--skip-audit', '--skip-remotes', ...flags], { cwd: root, encoding: 'utf8' })
+  return { status: r.status, out: r.stdout + r.stderr }
+}
+
+function runRaw(root, ...flags) {
+  const local = installScriptCopy(root)
+  const r = spawnSync(process.execPath, [local, ...flags], { cwd: root, encoding: 'utf8' })
   return { status: r.status, out: r.stdout + r.stderr }
 }
 
@@ -171,7 +178,7 @@ function auditShim(t, report, exitCode = 0) {
 
 function runAudit(root, bin, ...flags) {
   const local = installScriptCopy(root)
-  const r = spawnSync(process.execPath, [local, ...flags], {
+  const r = spawnSync(process.execPath, [local, '--skip-remotes', ...flags], {
     cwd: root, encoding: 'utf8',
     env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` },
   })
@@ -646,4 +653,139 @@ test('the startup sweep removes templates whose process is gone, and nothing els
   for (const kept of [`${TEMPLATE_PREFIX}7`, `${TEMPLATE_PREFIX}999`, `${TEMPLATE_PREFIX}556`, 'videovault-release-check-abcdef', `${TEMPLATE_PREFIX}notapid`]) {
     assert.equal(fs.existsSync(path.join(tmp, kept)), true, `${kept} must stay`)
   }
+})
+
+// --- Item 9: cross-remote master sync ---
+// Exercised against real local bare repositories via GIT_SSH_COMMAND: both
+// remotes keep real SSH URLs on their declared hosts (git@gitee.com:… and
+// git@github.com:…, so item 5 passes on them with no insteadOf rewrite), and
+// when `git ls-remote` invokes ssh, the shim runs `git upload-pack` against
+// the matching local bare repo — real git protocol, zero network, works
+// identically on Windows and Linux without shadowing git.exe.
+
+function remotePair(t) {
+  const bareBase = fs.mkdtempSync(path.join(os.tmpdir(), 'vv-remote-bare-'))
+  t.after(() => fs.rmSync(bareBase, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
+  const giteeBare = path.join(bareBase, 'gitee.git')
+  const githubBare = path.join(bareBase, 'github.git')
+  git(bareBase, ['init', '--bare', '-q', giteeBare])
+  git(bareBase, ['init', '--bare', '-q', githubBare])
+
+  const mapFile = path.join(bareBase, 'remotes.json')
+  fs.writeFileSync(mapFile, JSON.stringify({ 'gitee.com': giteeBare, 'github.com': githubBare }))
+  const sshShim = path.join(bareBase, 'ssh-shim.mjs')
+  fs.writeFileSync(sshShim, [
+    "import fs from 'node:fs'",
+    "import { spawnSync } from 'node:child_process'",
+    `const map = JSON.parse(fs.readFileSync(${JSON.stringify(mapFile)}, 'utf8'))`,
+    'const args = process.argv.slice(2)',
+    "const host = (args[0] || '').split('@').pop()",
+    'const target = Object.hasOwn(map, host) ? map[host] : null',
+    'if (!target) { console.error(`no shim for ${host}`); process.exit(1) }',
+    "const r = spawnSync('git', ['upload-pack', target], { stdio: 'inherit', shell: false })",
+    'process.exit(r.status ?? 1)',
+  ].join('\n'))
+  // Forward slashes keep Git's sh -c from eating backslashes on Windows.
+  const sshCommand = `"${process.execPath.replace(/\\/g, '/')}" "${sshShim.replace(/\\/g, '/')}"`
+
+  const { root } = scaffold(t)
+  git(root, ['remote', 'set-url', 'origin', 'git@gitee.com:angelowang/VideoVault.git'])
+  git(root, ['remote', 'add', 'github', 'git@github.com:angelowang-gh/VideoVault.git'])
+
+  const pushBoth = () => {
+    git(root, ['push', '-q', giteeBare, 'master'])
+    git(root, ['push', '-q', githubBare, 'master'])
+  }
+  const commitNext = (file = 'bump.txt', text = 'next\n') => {
+    fs.writeFileSync(path.join(root, file), text)
+    git(root, ['add', file])
+    git(root, ['commit', '-q', '-m', 'next'])
+    git(root, ['tag', '-f', 'v0.3.2'])
+  }
+  const runSynced = (...flags) => {
+    const local = installScriptCopy(root)
+    const r = spawnSync(process.execPath, [local, ...flags], {
+      cwd: root, encoding: 'utf8',
+      env: { ...process.env, GIT_SSH_COMMAND: sshCommand },
+    })
+    return { status: r.status, out: r.stdout + r.stderr }
+  }
+  return { root, giteeBare, githubBare, pushBoth, commitNext, runSynced }
+}
+
+test('both remotes pointing at HEAD pass the sync check', t => {
+  const { pushBoth, runSynced } = remotePair(t)
+  pushBoth()
+  const r = runSynced('--skip-package', '--skip-audit')
+  assert.equal(r.status, 0, r.out)
+  assert.match(r.out, /origin\/master and github\/master both point at HEAD/)
+})
+
+test('a lagging github mirror fails the sync check', t => {
+  const { root, giteeBare, githubBare, pushBoth, commitNext, runSynced } = remotePair(t)
+  pushBoth()
+  const oldSha = git(root, ['rev-parse', 'HEAD'])
+  commitNext()
+  // Only Gitee was pushed; the GitHub mirror stayed on the previous commit.
+  git(root, ['push', '-q', giteeBare, 'master'])
+  assert.equal(git(githubBare, ['rev-parse', 'master']), oldSha)
+  const r = runSynced('--skip-package', '--skip-audit')
+  assert.equal(r.status, 1, r.out)
+  assert.match(r.out, new RegExp(`github/master is at ${oldSha.slice(0, 12)} but HEAD is`))
+  assert.doesNotMatch(r.out, /origin\/master is at/)
+})
+
+test('a lagging origin on Gitee fails the sync check too', t => {
+  const { root, giteeBare, githubBare, pushBoth, commitNext, runSynced } = remotePair(t)
+  pushBoth()
+  const oldSha = git(root, ['rev-parse', 'HEAD'])
+  commitNext()
+  // Only the GitHub mirror was pushed; Gitee stayed behind.
+  git(root, ['push', '-q', githubBare, 'master'])
+  assert.equal(git(giteeBare, ['rev-parse', 'master']), oldSha)
+  const r = runSynced('--skip-package', '--skip-audit')
+  assert.equal(r.status, 1, r.out)
+  assert.match(r.out, new RegExp(`origin/master is at ${oldSha.slice(0, 12)} but HEAD is`))
+  assert.doesNotMatch(r.out, /github\/master is at/)
+})
+
+test('a remote without refs/heads/master fails the sync check', t => {
+  const { root, giteeBare, githubBare, runSynced } = remotePair(t)
+  // Gitee has master; github has only `other` and no master branch.
+  git(root, ['push', '-q', giteeBare, 'master'])
+  git(root, ['push', '-q', githubBare, 'master:other'])
+  const r = runSynced('--skip-package', '--skip-audit')
+  assert.equal(r.status, 1, r.out)
+  assert.match(r.out, /github \(.*\) has no refs\/heads\/master/)
+})
+
+test('an unreachable remote fails closed instead of passing silently', t => {
+  const { githubBare, pushBoth, runSynced } = remotePair(t)
+  pushBoth()
+  fs.rmSync(githubBare, { recursive: true, force: true })
+  const r = runSynced('--skip-package', '--skip-audit')
+  assert.equal(r.status, 1, r.out)
+  assert.match(r.out, /could not reach github .* to verify master is synced/)
+})
+
+test('a single-remote checkout (such as a GitHub runner) skips the sync check with a note', t => {
+  const { root } = scaffold(t)
+  // Template repo has only `origin` and no `github` remote — same layout as actions/checkout.
+  const r = runRaw(root, '--skip-package', '--skip-audit')
+  assert.equal(r.status, 0, r.out)
+  assert.match(r.out, /single-remote checkout; skipping cross-remote master sync check/)
+})
+
+test('--skip-remotes and --preflight both bypass the cross-remote sync check without touching the network', t => {
+  const { root, pushBoth, commitNext, runSynced } = remotePair(t)
+  pushBoth()
+  commitNext()
+  // Neither remote has the new commit; both flags must skip without failing.
+  const skipped = runSynced('--skip-package', '--skip-audit', '--skip-remotes')
+  assert.equal(skipped.status, 0, skipped.out)
+  assert.doesNotMatch(skipped.out, /origin\/master and github\/master both point at HEAD/)
+
+  const pre = runSynced('--preflight')
+  assert.equal(pre.status, 0, pre.out)
+  assert.match(pre.out, /passes the preflight/)
 })

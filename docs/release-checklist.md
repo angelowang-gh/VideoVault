@@ -11,7 +11,7 @@
 
 发版因此是两段：标签推到 GitHub，`release.yml` 自己跑完整门禁并出包；然后到 Gitee 手工建 Release，把包交给「检查更新」。把发版时要知道、但代码里看不出来的事实写在前面：
 
-- **应用内「检查更新」读的是 Gitee 的 Release，不是 GitHub 的，也不是 git 标签。** `server/core/update-check.ts` 请求 `GET /api/v5/repos/angelowang/VideoVault/releases/latest`，只推标签不建 Release，这个接口就返回 404，About 面板里看到的是「无法检查」而不是「已是最新」。截至 2026-12-05，Gitee 上 v0.2.0 / v0.3.0 / v0.3.1 / v0.3.2 都只有标签、没有任何 Release——第一个 Gitee Release 建好后，这条链路才第一次接通。
+- **应用内「检查更新」读的是 Gitee 的 Release，不是 GitHub 的，也不是 git 标签。** `server/core/update-check.ts` 请求 `GET /api/v5/repos/angelowang/VideoVault/releases/latest`，只推标签不建 Release，这个接口就返回旧版本（从未建过 Release 时返回 404），About 面板里就看不到新版本。早期 v0.2.0–v0.3.2 只有标签没有 Release；v0.3.3 起 Gitee 上已建立 Release 并挂齐附件，这条链路已接通。
 - **每个到达 GitHub 的 `v*` 标签都会触发 `release.yml`，发布一个 GitHub Release。** 只推本次要发的那个标签，不要 `--tags`：旧标签推上去会各跑一遍完整门禁、各发一个旧版本的 Release，外加它们的 Docker 镜像。
 - **Gitee 社区版附件单文件上限 100MB，单仓库附件总容量 1GB**（[Gitee 产品配额说明](https://help.gitee.com/questions/Gitee产品配额说明)）。2026-12-10 打包瘦身落地后，zip（7-Zip `-tzip -mx=9`）实测 **94.3 MiB（96.6 MB），单个附件放得下**；瘦身前是 208.6 MiB，只能切三个分卷。分卷做法保留在下方作后备——版本增长再越过 100MB 时接着用。
 - **门禁最近一次在哪里跑过**：见文末「CI 与镜像」。写在 `.github/workflows` 里的东西不等于门禁存在，看得到那次运行才算数。
@@ -44,7 +44,7 @@ git remote set-url --add --push origin https://github.com/angelowang-gh/VideoVau
 - 两份 compose 文件（`docker-compose.yml`、`deploy/compose.remote.yml`）里 `image:` 的默认标签是 `videovault:<版本>`。标签随版本走，门禁会拒绝落后于 `package.json` 的标签——`docker compose up -d` 会复用本地已存在的同名镜像，标签不变的话，升级了代码也还在跑旧版。
 - 工作树干净（`git status` 无已跟踪文件的改动）。
 - `master` 最近一次推送到 GitHub 的 CI 是绿的（`https://github.com/angelowang-gh/VideoVault/actions`）。「标签指向的提交被验证过」的依据不再只有开发者的记忆：标签一到 GitHub，`release.yml` 的 `verify` 作业会把整套门禁（typecheck、lint、三组测试含覆盖率门槛、浏览器 E2E、首播冒烟，外加 `check-release --require-tag`）原样再跑一次，跑不过就没有包。本地的 `npm run test:all` 仍可在打标签前先跑一遍，少一次白等的往返；跑的期间不要在同一台机器上并行别的重活（另一次构建、正式库上的查重或元数据补全）：E2E 驱动真实服务端，机器被占满时服务端连接会被重置，回收站用例会以与自身无关的 `ECONNRESET` 失败。
-- 在 master 上快速自检（不要求标签，也不检查包）：`node scripts/check-release.mjs --skip-package`。
+- 在 master 上快速自检（不要求标签，也不检查包）：`node scripts/check-release.mjs --skip-package`（未推双远端前离线自检可加 `--skip-remotes`；推完 `origin` 与 `github` 的 `master` 后不带该开关，确认双远端都指向 HEAD）。
 
 ## 第 1 步：打标签并推送到两个远端
 
@@ -90,7 +90,7 @@ git worktree remove --force ..\VideoVault-release
 
 `npm ci` 要在这个工作树里真正装一遍，**不要用目录联接或符号链接把主检出的 `node_modules` 接过来**——至少 v0.3.2 不能：它的打包脚本（标签指向的提交）用 `fs.cpSync(node_modules, …, { recursive: true })` 复制依赖，遇到联接不会复制目录树，而是在包里重建一个链接。没有创建符号链接权限的机器上直接以 `EPERM` 崩溃；有权限的机器上包里的 `node_modules` 会指向主检出，紧随其后的 `npm prune --omit=dev` 便把开发环境的 devDependencies 一并删掉。master 上的打包脚本已改为 `dereference: true`（复制联接指向的实体目录树），从包含该改动的提交构建时，才可以放心用联接省掉 `npm ci`。
 
-`release:win` 依次做：`check-release --skip-package --require-tag`（版本、CHANGELOG 小节、干净树、标签、远端、systemd 单元的仓库地址、两份 compose 文件的镜像标签）→ 构建 + 打包 → `Compress-Archive` → 写 sha256 → 写发布说明 → 完整的 `check-release`（含包内 `build-info.json` 的版本与 commit）。脚本把**运行它的那个 `node.exe`**（`process.execPath`）原样打进包里，构建前先看一眼 `node --version`，并把内置版本写进发版说明。
+`release:win` 依次做：`check-release --skip-package --require-tag`（版本、CHANGELOG 小节、干净树、标签、远端、systemd 单元的仓库地址、两份 compose 文件的镜像标签、生产依赖审计、双远端 `master` 同步）→ 构建 + 打包 → `Compress-Archive` → 写 sha256 → 写发布说明 → 完整的 `check-release`（含包内 `build-info.json` 的版本与 commit）。脚本把**运行它的那个 `node.exe`**（`process.execPath`）原样打进包里，构建前先看一眼 `node --version`，并把内置版本写进发版说明。
 
 两种包是同一提交的两个构建：`build-info.json` 里的 commit 相同，zip 的 sha256 不同。拿去建 Gitee Release 的是哪一个，就以哪一个的 `.sha256` 为准。
 

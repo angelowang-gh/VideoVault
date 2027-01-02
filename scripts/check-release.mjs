@@ -36,8 +36,16 @@
 //      a remotely reachable body-parser DoS. Dev-only advisories do not ship.
 //      --skip-audit is for offline runs and this gate's own unit tests, which
 //      use a tiny lockfile and must never make a network call.
+//   9. When both remotes (origin on Gitee and github on the mirror) are
+//      configured, both remotes' master branches point at HEAD. Releases used
+//      to drift when commits landed on Gitee while the GitHub mirror stayed on
+//      an older commit (or vice versa), leaving CI and tags out of step with
+//      the primary repository. --skip-remotes is for offline runs and unit
+//      tests that must not touch a remote; single-remote checkouts (such as
+//      actions/checkout on a GitHub runner) have no second remote to compare
+//      and skip with a note.
 //
-// Usage: node scripts/check-release.mjs [--allow-dirty] [--skip-package] [--require-tag] [--skip-audit] [--preflight]
+// Usage: node scripts/check-release.mjs [--allow-dirty] [--skip-package] [--require-tag] [--skip-audit] [--skip-remotes] [--preflight]
 // Exit code 0 = consistent, 1 = a mismatch was found.
 //
 // --preflight runs only what must hold at every commit — items 1, 5 and 7 —
@@ -57,6 +65,7 @@ const allowDirty = process.argv.includes('--allow-dirty')
 const skipPackage = process.argv.includes('--skip-package')
 const requireTag = process.argv.includes('--require-tag')
 const skipAudit = process.argv.includes('--skip-audit')
+const skipRemotes = process.argv.includes('--skip-remotes')
 const preflight = process.argv.includes('--preflight')
 
 // npm's advisory database is only served by the public registry. Developer
@@ -89,13 +98,18 @@ function ownerRepo(url) {
   return repositoryPath(url).split('/').slice(-2).join('/')
 }
 
-function git(args) {
+function git(args, options = {}) {
   // Never through a shell: cmd.exe treats `^` as an escape, which turns the
   // `v0.3.2^{commit}` revision below into `v0.3.2{commit}` and makes every
   // tag lookup fail silently on the one platform this project releases on.
-  const result = spawnSync('git', args, { cwd: root, encoding: 'utf8', shell: false })
-  if (result.error) throw result.error
-  return { status: result.status, stdout: (result.stdout ?? '').trim() }
+  const result = spawnSync('git', args, { cwd: root, encoding: 'utf8', shell: false, ...options })
+  if (result.error) {
+    if (options.timeout && result.error.code === 'ETIMEDOUT') {
+      return { status: 1, stdout: '', stderr: `timed out after ${Math.round(options.timeout / 1000)}s` }
+    }
+    throw result.error
+  }
+  return { status: result.status, stdout: (result.stdout ?? '').trim(), stderr: (result.stderr ?? '').trim() }
 }
 
 function readJson(file) {
@@ -331,6 +345,51 @@ if (!preflight && !skipAudit) {
       } else {
         notes.push('production dependencies have 0 known advisories')
       }
+    }
+  }
+}
+
+// 9. Both remotes' master branches point at HEAD. The development checkout
+// carries two remotes (origin on Gitee and the github mirror), and letting
+// them drift means CI and release tags can lag behind the primary branch.
+// Single-remote checkouts (such as actions/checkout on a GitHub runner, where
+// there is no separate `github` remote) have no second remote to compare and
+// record a note instead. Fail closed when a configured remote cannot be
+// reached, matching the audit rule above.
+if (!preflight && !skipRemotes) {
+  const originUrl = git(['remote', 'get-url', 'origin'])
+  const mirrorUrl = git(['remote', 'get-url', 'github'])
+  if (originUrl.status !== 0 || mirrorUrl.status !== 0) {
+    notes.push('single-remote checkout; skipping cross-remote master sync check')
+  } else if (head.status !== 0) {
+    fail('could not resolve HEAD to compare against origin/master and github/master')
+  } else {
+    const headSha = head.stdout
+    const synced = []
+    let remoteFailed = false
+    for (const [name, url] of [['origin', originUrl.stdout], ['github', mirrorUrl.stdout]]) {
+      const listed = git(['ls-remote', '--heads', name, 'master'], { timeout: 30_000 })
+      if (listed.status !== 0) {
+        const reason = listed.stderr || `exit ${listed.status}`
+        fail(`could not reach ${name} (${url}) to verify master is synced (${reason}) — pass --skip-remotes when offline`)
+        remoteFailed = true
+        continue
+      }
+      const match = listed.stdout.match(/^([0-9a-f]{40})\s+refs\/heads\/master$/m)
+      if (!match) {
+        fail(`${name} (${url}) has no refs/heads/master — push master before releasing`)
+        remoteFailed = true
+        continue
+      }
+      if (match[1] !== headSha) {
+        fail(`${name}/master is at ${match[1].slice(0, 12)} but HEAD is ${headSha.slice(0, 12)} — push master so both remotes point at the same commit`)
+        remoteFailed = true
+        continue
+      }
+      synced.push(`${name}/master`)
+    }
+    if (!remoteFailed && synced.length === 2) {
+      notes.push(`origin/master and github/master both point at HEAD (${headSha.slice(0, 12)})`)
     }
   }
 }

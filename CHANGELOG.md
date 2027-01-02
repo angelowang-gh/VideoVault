@@ -268,6 +268,15 @@
 
 ### Changed
 
+- **The release gate now requires both remotes' `master` branches to match
+  `HEAD`.** `scripts/check-release.mjs` checked that `origin` and `github`
+  named the declared Gitee and GitHub repositories, not whether they actually
+  carried the same commit — commits landed on Gitee while the GitHub mirror
+  stayed ten commits behind, so CI and tags could drift away from the primary
+  branch. Item 9 runs `git ls-remote --heads <remote> master` against both
+  remotes when both are configured (30 s timeout, fail-closed if unreachable,
+  `--skip-remotes` for offline runs, and a note on single-remote checkouts
+  like GitHub Actions runners).
 - **The GitHub workflows moved off the Node 20 action runtime.** All 17
   `uses:` steps across `.github/workflows/ci.yml` and
   `.github/workflows/release.yml` pointed at Node 20 action majors
@@ -419,6 +428,16 @@
 
 ### Tests
 
+- **The cross-remote master sync check has seven offline cases
+  (`scripts/check-release.test.cjs`, 45 → 52).** Both remotes keep real SSH
+  URLs on `gitee.com` and `github.com` while `GIT_SSH_COMMAND` routes
+  `git ls-remote` through `git upload-pack` against local bare repositories —
+  real git protocol, zero network, Windows and Linux alike. Covered: both
+  synced, `github/master` lagging, `origin/master` lagging, a remote missing
+  `refs/heads/master`, an unreachable remote failing closed, a single-remote
+  runner checkout skipping with a note, and `--skip-remotes` / `--preflight`
+  bypassing the check. All five mutations (`RS1`–`RS5`) are killed on their
+  target assertions.
 - **The follow-up round's additions, each killed by its own mutation.** The
   release gate has four preflight cases (`check-release.test.cjs`, 41 → 45):
   between releases the preflight passes where the whole gate is red by
